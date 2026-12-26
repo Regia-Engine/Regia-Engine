@@ -1365,6 +1365,9 @@ mod tests {
             stream_color0: Vec::new(),
             morph_targets: Vec::new(),
             skin_influences: regia_asset::DEFAULT_SKIN_INFLUENCES,
+            stream_uv1: Vec::new(),
+            deform_weights: Vec::new(),
+            stream_curvature: Vec::new(),
         };
         for p in positions {
             for c in p {

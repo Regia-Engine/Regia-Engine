@@ -1,6 +1,6 @@
 [package]
 name = "regia_dylib"
-description = "The engine built as one Rust dylib (re-exports `regia`) for the hot-reload editor and game dylib; the force-link from `regia` is not wired yet."
+description = "The engine built as one Rust dylib (re-exports `regia_internal`) for the hot-reload editor and game dylib."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,49 +14,57 @@ crate-type = ["dylib"]
 workspace = true
 
 [dependencies]
-regia = { workspace = true, default-features = false }
+regia_internal = { workspace = true, default-features = false }
 
-# Forwards every optional `regia` feature so the shared copy can be built with the same feature list as the
-# launcher (a mismatch makes the hot-reload host refuse the load). `regia` is taken with its defaults off and this
+# Forwards every optional `regia_internal` feature so the shared copy can be built with the same feature list as the
+# launcher (a mismatch makes the hot-reload host refuse the load). `regia_internal` is taken with its defaults off and this
 # crate's own `default` mirrors them (`client`, `agent`, `functional-tests`, `ui`, `quick`, `procgen`), so
 # `--no-default-features --features server` builds the headless server without the client stack. A shipping or
 # server dylib turns `functional-tests` off with `--no-default-features` (spec 41 § 9).
 [features]
 default = ["client", "agent", "functional-tests", "ui", "quick", "procgen"]
-agent = ["regia/agent"]
-dcc-feed = ["regia/dcc-feed"]
-functional-tests = ["regia/functional-tests"]
-ui = ["regia/ui"]
-quick = ["regia/quick"]
-procgen = ["regia/procgen"]
-steam = ["regia/steam"]
-steamworks = ["regia/steamworks"]
-crash = ["regia/crash"]
-update = ["regia/update"]
-dev-assets = ["regia/dev-assets"]
-static-dxc = ["regia/static-dxc"]
-physics2d = ["regia/physics2d"]
-frame-gen = ["regia/frame-gen"]
-dlss = ["regia/dlss"]
-xess = ["regia/xess"]
-upstream-wgpu-hal = ["regia/upstream-wgpu-hal"]
-net = ["regia/net"]
-voice-net = ["regia/voice-net"]
-xr = ["regia/xr"]
-fluid = ["regia/fluid"]
-media = ["regia/media"]
-content-http = ["regia/content-http"]
-content-signing = ["regia/content-signing"]
-media-codecs = ["regia/media-codecs"]
-media-codecs-asm = ["regia/media-codecs-asm"]
-media-encode = ["regia/media-encode"]
-explosion-fx = ["regia/explosion-fx"]
-destruction-fx = ["regia/destruction-fx"]
-lua = ["regia/lua"]
-client = ["regia/client"]
-server = ["regia/server"]
-voice-opus = ["regia/voice-opus"]
-accesskit = ["regia/accesskit"]
-net-quic = ["regia/net-quic"]
-logic = ["regia/logic"]
-tracy = ["regia/tracy"]
+agent = ["regia_internal/agent"]
+dcc-feed = ["regia_internal/dcc-feed"]
+functional-tests = ["regia_internal/functional-tests"]
+ui = ["regia_internal/ui"]
+quick = ["regia_internal/quick"]
+procgen = ["regia_internal/procgen"]
+steam = ["regia_internal/steam"]
+crash = ["regia_internal/crash"]
+update = ["regia_internal/update"]
+dev-assets = ["regia_internal/dev-assets"]
+static-dxc = ["regia_internal/static-dxc"]
+physics2d = ["regia_internal/physics2d"]
+frame-gen = ["regia_internal/frame-gen"]
+dlss = ["regia_internal/dlss"]
+xess = ["regia_internal/xess"]
+upstream-wgpu-hal = ["regia_internal/upstream-wgpu-hal"]
+net = ["regia_internal/net"]
+voice-net = ["regia_internal/voice-net"]
+xr = ["regia_internal/xr"]
+fluid = ["regia_internal/fluid"]
+media = ["regia_internal/media"]
+content-http = ["regia_internal/content-http"]
+content-signing = ["regia_internal/content-signing"]
+media-codecs = ["regia_internal/media-codecs"]
+media-codecs-asm = ["regia_internal/media-codecs-asm"]
+media-encode = ["regia_internal/media-encode"]
+explosion-fx = ["regia_internal/explosion-fx"]
+destruction-fx = ["regia_internal/destruction-fx"]
+lua = ["regia_internal/lua"]
+luau = ["regia_internal/luau"]
+client = ["regia_internal/client"]
+server = ["regia_internal/server"]
+voice-opus = ["regia_internal/voice-opus"]
+accesskit = ["regia_internal/accesskit"]
+net-quic = ["regia_internal/net-quic"]
+logic = ["regia_internal/logic"]
+kit = ["regia_internal/kit"]
+steamworks = ["regia_internal/steamworks"]
+tracy = ["regia_internal/tracy"]
+experimental_gpu_physics = ["regia_internal/experimental_gpu_physics"]
+
+[dev-dependencies]
+# The facade test compares `regia::DefaultPlugins` with this crate's re-export. Default features
+# link `regia_internal` and do not enable `hot-reload`, so the comparison is one static copy.
+regia = { workspace = true }

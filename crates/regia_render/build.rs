@@ -56,6 +56,7 @@ fn vendored_graphics_crates() {
     println!("cargo::rustc-check-cfg=cfg(regia_prepare_capture)");
     println!("cargo::rustc-check-cfg=cfg(regia_present_wait)");
     println!("cargo::rustc-check-cfg=cfg(regia_acquire_poll)");
+    println!("cargo::rustc-check-cfg=cfg(regia_submit_observer)");
     let hal_api = dep_api("DEP_REGIA_WGPU_HAL_API");
     let naga_api = dep_api("DEP_REGIA_NAGA_API");
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -88,6 +89,11 @@ fn vendored_graphics_crates() {
     }
     if hal_api >= 4 {
         println!("cargo::rustc-cfg=regia_acquire_poll");
+    }
+    // API level 5: a callback for every queue submission, so the suspended-submit audit also counts
+    // submits that do not go through `TrackedQueue`.
+    if hal_api >= 5 {
+        println!("cargo::rustc-cfg=regia_submit_observer");
     }
 }
 

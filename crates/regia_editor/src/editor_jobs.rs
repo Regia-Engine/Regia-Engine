@@ -547,6 +547,7 @@ pub fn tick(world: &mut World) {
     crate::cloth_panel::tick_paint_job(world);
     // Polygon modeling ▸ Export (spec 127 § 10): a returned writer publishes its GLB.
     crate::modeling_export::tick(world);
+    crate::geometry_processing::tick(world);
     // The material analyzer's project scan (AST-22).
     crate::material_analyzer::tick(world);
 }

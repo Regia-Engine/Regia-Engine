@@ -578,7 +578,7 @@ fn every_v1_fixture_migrates_to_v2_and_round_trips() {
         assert_eq!(as_written.version, 1);
         let def = AudioPatchDef::from_ron(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(def.version, PATCH_VERSION, "{name}: migrated");
-        assert_eq!(PATCH_VERSION, 3);
+        assert_eq!(PATCH_VERSION, 4);
         assert!(!def.uses_v2_fields(), "{name}: nothing new is invented");
         for layer in &def.layers {
             let kind = layer.kind().unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -588,7 +588,7 @@ fn every_v1_fixture_migrates_to_v2_and_round_trips() {
             );
         }
         let saved = def.to_ron().expect("saves");
-        assert!(saved.contains("version: 3"), "{name}: saved as v3");
+        assert!(saved.contains("version: 4"), "{name}: saved as v4");
         let back = AudioPatchDef::from_ron(&saved).expect("reloads");
         assert_eq!(back, def, "{name}: round trip");
         assert_eq!(back.to_ron().expect("saves again"), saved, "{name}: idempotent");

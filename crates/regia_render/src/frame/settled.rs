@@ -41,6 +41,10 @@ pub(super) const MAT_PLAIN_OPAQUE: u8 = 1 << 0;
 pub(super) const MAT_DOUBLE_SIDED: u8 = 1 << 1;
 /// Bit 2: material is unlit.
 pub(super) const MAT_UNLIT: u8 = 1 << 2;
+/// Bit 3: material has a height march (`pom_scale`), so the silhouette profile switch changes its draw.
+pub(super) const MAT_RELIEF: u8 = 1 << 3;
+/// Bit 4: a [`MAT_RELIEF`] material opts in to silhouette POM whatever the profile says.
+pub(super) const MAT_SILHOUETTE_OPT_IN: u8 = 1 << 4;
 
 /// Packs the material classification bits used by prepared-draw reuse.
 ///
@@ -66,7 +70,23 @@ pub(super) fn material_plain_flags(mat: &LabMaterial, all_shared_images: bool) -
     if mat.unlit {
         flags |= MAT_UNLIT;
     }
+    if mat.hard_surface.pom_scale > 1.0e-5 {
+        flags |= MAT_RELIEF;
+        if mat.hard_surface.pom_opt_in {
+            flags |= MAT_SILHOUETTE_OPT_IN;
+        }
+    }
     flags
+}
+
+/// Whether a draw whose material packs `flags` may take the silhouette-POM pipelines (ADR-16683).
+///
+/// Such a draw is prepared every frame: it binds its own pipeline, an object uniform and the
+/// mesh's current curvature stream, which a prepared draw kept from the last frame does not refresh.
+pub(super) fn may_draw_silhouette(flags: u8, profile_on: bool) -> bool {
+    super::gpu_types::silhouette_pipelines_link()
+        && flags & MAT_RELIEF != 0
+        && (profile_on || flags & MAT_SILHOUETTE_OPT_IN != 0)
 }
 
 /// What the pass found for one submitted mesh. The default row settles nothing.

@@ -168,6 +168,12 @@ pub(crate) fn contact_inverse_mass(body: &Body, other: &Body, awake: bool) -> (f
     }
 }
 
+/// Whether `contact_inverse_mass(body, other, awake).0 == 0.0`, without copying `inv_inertia_world`.
+#[inline(always)]
+pub(crate) fn contact_is_immovable(body: &Body, other: &Body, awake: bool) -> bool {
+    !awake || contact_rank(body) > contact_rank(other) || body.inv_mass == 0.0
+}
+
 /// Prepare one masked row from split world slices (Box3D's `b3PrepareOverflowContacts` for one
 /// manifold).
 pub(crate) fn prepare_from(

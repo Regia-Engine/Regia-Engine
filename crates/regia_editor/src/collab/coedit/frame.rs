@@ -190,6 +190,19 @@ pub struct RequestFrame {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditCommand {
+    /// Restore serialized subtrees, or apply a host-planned duplicate with assigned identities.
+    Subtrees {
+        /// The captured scene records, using the scene crate's existing RON format.
+        scene: String,
+        /// Root GUIDs to remove when compensating this commit.
+        roots: Vec<Guid>,
+        /// All GUIDs created by the serialized subtrees.
+        created: Vec<Guid>,
+        /// External parents to reattach after the scene records have spawned.
+        parents: BTreeMap<Guid, Guid>,
+        /// Source-to-copy identities for a duplicate; empty for a restore.
+        copies: BTreeMap<Guid, Guid>,
+    },
     /// Create one entity with a host-assigned GUID.
     Spawn {
         /// The new entity's GUID.
@@ -247,6 +260,9 @@ impl EditCommand {
     #[must_use]
     pub fn touched(&self) -> Vec<Guid> {
         let mut out = match self {
+            Self::Subtrees { parents, copies, .. } => {
+                parents.values().chain(copies.keys()).copied().collect()
+            }
             Self::Spawn { parent, .. } => parent.iter().copied().collect(),
             Self::SetProperty { guid, .. }
             | Self::AddComponent { guid, .. }
@@ -264,7 +280,7 @@ impl EditCommand {
     pub fn structural(&self) -> bool {
         matches!(
             self,
-            Self::Spawn { .. } | Self::Delete { .. } | Self::Reparent { .. }
+            Self::Subtrees { .. } | Self::Spawn { .. } | Self::Delete { .. } | Self::Reparent { .. }
         )
     }
 }
@@ -386,6 +402,9 @@ pub enum Frame {
         path: Option<String>,
         /// Pump steps left, for a grant.
         ttl_steps: Option<u64>,
+        /// Whether manipulation, rather than ordinary channel traffic, refreshes this lease.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        gesture: bool,
     },
     /// Host → client scope change.
     Scope {
@@ -574,6 +593,11 @@ impl FrameReader {
     /// # Errors
     /// [`FRAME_TOO_LARGE`] or [`SCHEMA_MISMATCH`]; the channel closes on either.
     pub fn next_frame(&mut self) -> Result<Option<Frame>, FrameError> {
+        self.next_body()?.as_deref().map(decode_body).transpose()
+    }
+
+    /// Takes one length-delimited body, also used by the encrypted record layer.
+    pub(super) fn next_body(&mut self) -> Result<Option<Vec<u8>>, FrameError> {
         self.check()?;
         let Some(len) = self.declared() else {
             return Ok(None);
@@ -582,9 +606,9 @@ impl FrameReader {
         if self.buffer.len() < end {
             return Ok(None);
         }
-        let frame = decode_body(&self.buffer[LENGTH_PREFIX..end]);
+        let frame = self.buffer[LENGTH_PREFIX..end].to_vec();
         self.buffer.drain(..end);
-        frame.map(Some)
+        Ok(Some(frame))
     }
 
     /// Bytes buffered toward the next frame.

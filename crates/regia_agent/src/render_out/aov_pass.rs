@@ -524,10 +524,11 @@ pub(crate) fn skin_positions(mesh: &CpuMesh, palette: &[JointMatrix]) -> Vec<[f3
 pub(crate) fn camera_matrices(frame: &ExtractedFrame, width: u32, height: u32) -> (Mat4, Mat4, Vec3) {
     let index = frame.window_views().first().map_or(0, |(index, _)| *index);
     let aspect = width.max(1) as f32 / height.max(1) as f32;
-    let (eye, target, fov_y, near, far) = frame.views.get(index).map_or(
+    let (eye, target, up, fov_y, near, far) = frame.views.get(index).map_or(
         (
             [0.0; 3],
             [0.0, 0.0, -1.0],
+            [0.0, 1.0, 0.0],
             std::f32::consts::FRAC_PI_4,
             0.1,
             1000.0,
@@ -536,6 +537,7 @@ pub(crate) fn camera_matrices(frame: &ExtractedFrame, width: u32, height: u32) -
             (
                 v.camera.eye,
                 v.camera.target,
+                v.camera.up,
                 v.camera.fov_y,
                 v.camera.near,
                 v.camera.far,
@@ -550,7 +552,7 @@ pub(crate) fn camera_matrices(frame: &ExtractedFrame, width: u32, height: u32) -
     };
     let eye_v = Vec3::from_array(eye);
     let eye_v = if eye_v.is_finite() { eye_v } else { Vec3::ZERO };
-    let view = regia_render::view_math::look_at_view(eye_v, Vec3::from_array(target), Vec3::Y);
+    let view = regia_render::view_math::look_at_view(eye_v, Vec3::from_array(target), Vec3::from_array(up));
     (view, perspective(fov_y, aspect, near, far), eye_v)
 }
 

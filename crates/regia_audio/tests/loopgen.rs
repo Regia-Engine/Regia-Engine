@@ -44,6 +44,7 @@ fn patch_def(layers: Vec<PatchLayerDef>) -> AudioPatchDef {
             max: 1.0,
             smoothing_secs: 0.1,
             binding: None,
+            derivative: None,
         }],
         layers,
     }

@@ -3287,12 +3287,14 @@ pub(crate) const DDGI_FREEZE_MIN_FRAMES: u32 = 600;
 /// `DDGI_YOUNG_UPDATES`, ADR-5506): what [`DdgiSettings::young_budget`] meters.
 pub(crate) const DDGI_YOUNG_UPDATES: u32 = 16;
 
-/// Words of the young-probe budget's buffer (`ddgi_trace.wgsl` `DdgiYoung`): the view-projection matrix, the
-/// eye, the parameters, the passes' state and a 256-bin histogram.
+/// Words of the fixed head of the young-probe budget's buffer (`ddgi_trace.wgsl` `DdgiYoung`): the
+/// view-projection matrix, the eye, the parameters, the passes' state and a 256-bin histogram. One
+/// persistent `u32` per probe (`since`, ADR-15791) follows in the buffer.
 pub(crate) const YOUNG_WORDS: u64 = 16 + 4 + 4 + 4 + 256;
-/// Of those, the words the CPU writes each frame (the matrix, the eye and the parameters); the rest the
-/// passes write, from zero each frame.
+/// Of those, the words the CPU writes each frame (the matrix, the eye and the parameters).
 pub(crate) const YOUNG_PARAM_WORDS: u64 = 16 + 4 + 4;
+/// Words cleared each frame (`state` and the 256-bin `hist`), leaving the per-probe `since` tail intact.
+pub(crate) const YOUNG_CLEAR_WORDS: u64 = 4 + 256;
 
 /// The CPU-written head of the young-probe budget's buffer (`DdgiYoung` up to `state`).
 #[repr(C)]
@@ -6597,5 +6599,69 @@ mod tests {
             let pow2 = 2f32.powi(e as i32 - 24);
             assert_eq!(bitcast.to_bits(), pow2.to_bits(), "exponent {e}");
         }
+    }
+
+    /// KI-GI-006: default young-probe policy stays off (`DdgiSettings::default().young_budget == 0`),
+    /// while `ddgi_trace.wgsl` implements persistent per-probe `young_since` tracking and an
+    /// age-aware promotion key so far young probes cannot starve under a tight budget.
+    #[test]
+    fn kib_render_gi_probe_updates_young_scheduler_is_age_aware_without_policy_change() {
+        assert_eq!(
+            DdgiSettings::default().young_budget,
+            0,
+            "default policy stays off"
+        );
+        assert_eq!(YOUNG_PARAM_WORDS + YOUNG_CLEAR_WORDS, YOUNG_WORDS);
+        let trace = include_str!("../shaders/ddgi_trace.wgsl");
+        for needle in [
+            "since: array<u32>",
+            "const DDGI_YOUNG_AGING_FRAMES: u32 = u32(DDGI_YOUNG_UPDATES);",
+            "ddgi_young.since[probe]",
+            "if (wait >= DDGI_YOUNG_AGING_FRAMES)",
+        ] {
+            assert!(
+                trace.contains(needle),
+                "ddgi_trace.wgsl lacks age-aware young-probe scheduling token: {needle}"
+            );
+        }
+
+        // Exact CPU mirror of `ddgi_trace.wgsl` `young_key` verifying starvation-free ordering.
+        let key_of = |probe: u32,
+                      total: u32,
+                      ring: u32,
+                      out_of_view: u32,
+                      age: u32,
+                      frame: u32,
+                      stamp: u32,
+                      since: u32|
+         -> u32 {
+            let last = stamp.max(since);
+            let wait = frame.saturating_sub(last).min(255);
+            let priority = if wait >= DDGI_YOUNG_UPDATES {
+                let has_traced = u32::from(age > 0);
+                ((255 - wait) << 8) | (has_traced << 7) | (ring.min(63) << 1) | out_of_view
+            } else {
+                (1 << 16) | (ring.min(255) << 8) | (out_of_view << 7) | (127 - wait)
+            };
+            let bits = 32 - (total.max(2) - 1).leading_zeros();
+            let low = bits.max(15);
+            ((priority >> (low - 15)) << low) | probe
+        };
+        // Non-aged probes still order nearest first.
+        let near_fresh = key_of(10, 288, 1, 0, 0, 20, 0, 20);
+        let far_fresh = key_of(1, 288, 20, 1, 0, 20, 0, 20);
+        assert!(near_fresh < far_fresh, "fresh near beats fresh far");
+        // An aged far probe (waited >= 16 frames) beats a brand-new near in-view probe.
+        let far_aged = key_of(200, 288, 255, 1, 0, 20, 0, 4);
+        assert!(
+            far_aged < near_fresh,
+            "aged far probe must preempt fresh near probe"
+        );
+        // Among aged probes, longest waiting beats shorter wait, and unlit beats already-traced.
+        let older_aged = key_of(201, 288, 255, 1, 1, 21, 0, 4);
+        assert!(older_aged < far_aged);
+        let aged_unlit = key_of(202, 288, 50, 1, 0, 20, 0, 4);
+        let aged_traced = key_of(2, 288, 0, 0, 3, 20, 4, 1);
+        assert!(aged_unlit < aged_traced);
     }
 }

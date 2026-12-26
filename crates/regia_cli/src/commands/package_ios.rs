@@ -5,7 +5,7 @@
 //! Everything here is target-independent Rust that the Linux tests cover: the XML property-list
 //! writer and reader, the `Info.plist` keys per mode, the app icons, the provisioning-profile
 //! reader and its refusals, the entitlements derived from a profile, the flat bundle assembly and
-//! check, the `.ipa` (ZIP) writer and reader, and the command lines of `codesign`, `vtool` and
+//! check, the `.ipa` (ZIP) writer and reader, and the command lines of `codesign` and
 //! `plutil`. Only running those commands (and the iOS build) needs a Mac; `package.rs` refuses other
 //! hosts with `ios_needs_macos` before it cooks or builds anything.
 //!
@@ -30,10 +30,10 @@ pub const IOS_SIM_TARGET: &str = "aarch64-apple-ios-sim";
 /// `IPHONEOS_DEPLOYMENT_TARGET` (spec 140 § 2).
 pub const MIN_IOS: &str = "16.0";
 
-/// The linked-SDK version written into the executable's build-version load command until winit
-/// gains the UIScene life cycle (ADR-10753 § 1): UIKit refuses a scene-less app linked against
-/// SDK 27 or later, and takes the legacy app-delegate path for an SDK of 26.
-pub const SDK_STAMP: &str = "26.0";
+/// The class winit's iOS backend registers as the window scene's delegate (`vendor/winit`,
+/// ADR-10753). UIKit creates it by this name from the scene manifest, and refuses an app linked
+/// against SDK 27 or later that has none.
+pub const SCENE_DELEGATE: &str = "RegiaWindowSceneDelegate";
 
 /// The provisioning profile's file name inside a device bundle.
 pub const PROFILE_FILE: &str = "embedded.mobileprovision";
@@ -99,15 +99,6 @@ impl IosTarget {
         match self {
             Self::Simulator => "iPhoneSimulator",
             Self::Device => "iPhoneOS",
-        }
-    }
-
-    /// The `vtool -set-build-version` platform name.
-    #[must_use]
-    pub fn vtool_platform(self) -> &'static str {
-        match self {
-            Self::Simulator => "iossim",
-            Self::Device => "ios",
         }
     }
 
@@ -556,6 +547,27 @@ pub fn icon_files(devices: IosDevices) -> Vec<(&'static str, u32)> {
     }
 }
 
+/// `UIApplicationSceneManifest`: the one window scene and its delegate ([`SCENE_DELEGATE`]).
+fn scene_manifest() -> PlistValue {
+    let scene = dict(vec![
+        ("UISceneConfigurationName", PlistValue::String("Default".into())),
+        (
+            "UISceneDelegateClassName",
+            PlistValue::String(SCENE_DELEGATE.into()),
+        ),
+    ]);
+    dict(vec![
+        ("UIApplicationSupportsMultipleScenes", PlistValue::Bool(false)),
+        (
+            "UISceneConfigurations",
+            dict(vec![(
+                "UIWindowSceneSessionRoleApplication",
+                PlistValue::Array(vec![scene]),
+            )]),
+        ),
+    ])
+}
+
 /// The bundle's `Info.plist` as an XML property list (spec 140 § 5.1).
 ///
 /// # Errors
@@ -616,6 +628,7 @@ pub fn info_plist(info: &BundleInfo) -> Result<String> {
                 ),
             ])]),
         ),
+        ("UIApplicationSceneManifest", scene_manifest()),
         ("UIApplicationSupportsIndirectInputEvents", PlistValue::Bool(true)),
         ("UIDeviceFamily", PlistValue::Array(families)),
         ("UILaunchScreen", PlistValue::Dict(BTreeMap::new())),
@@ -1162,24 +1175,6 @@ fn path_arg(path: &Path) -> String {
     path.display().to_string()
 }
 
-/// The SDK stamp (ADR-10753 § 1, [`SDK_STAMP`]): rewrites the executable's build-version load
-/// command in place to `<platform> 16.0 26.0`. Run before signing (it invalidates a signature).
-#[must_use]
-pub fn sdk_stamp_command(exe: &Path, target: IosTarget) -> Vec<String> {
-    vec![
-        "xcrun".into(),
-        "vtool".into(),
-        "-set-build-version".into(),
-        target.vtool_platform().into(),
-        MIN_IOS.into(),
-        SDK_STAMP.into(),
-        "-replace".into(),
-        "-output".into(),
-        path_arg(exe),
-        path_arg(exe),
-    ]
-}
-
 /// `plutil -lint` of a property list.
 #[must_use]
 pub fn plutil_lint_command(plist: &Path) -> Vec<String> {
@@ -1560,5 +1555,5 @@ pub fn write_ipa(app: &Path, executable: &str, ipa: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-#[path = "package_ios_tests.rs"]
+#[path = "package_ios/tests.rs"]
 mod tests;

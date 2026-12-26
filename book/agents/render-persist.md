@@ -27,6 +27,7 @@ main view's upload counters or reuse report.
 
 ## Per-instance override
 
+<!-- ignore-reason: the draw list, mesh and material are the host's -->
 ```rust,ignore
 list.submit(
     key,

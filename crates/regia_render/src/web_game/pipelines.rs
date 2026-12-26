@@ -5,14 +5,14 @@
 //! blending, depth state) that both the browser host and the GL-backend test create, so the
 //! layouts the gate checks are the layouts that are drawn with:
 //!
-//! - [`LowPipelineKind`] names the ten pipelines; [`LowPipelineKind::draw_desc`] is the draw
+//! - [`LowPipelineKind`] names the eleven pipelines; [`LowPipelineKind::draw_desc`] is the draw
 //!   the WebGL2 gate ([`super::check_webgl2_draw`]) checks and [`LowPipelineKind::for_draw`] maps
 //!   a CPU draw list entry ([`super::LowDrawClass`]) to the pipeline that draws it.
 //! - [`low_bind_group_entries`] are the five bind group layouts, sized from the host uniform
 //!   blocks of [`super::uniforms`] (themselves checked against the WGSL by the shader-contract
 //!   ratchet).
 //! - [`LowPipelines::new`] gates every pipeline against the probed capabilities **before**
-//!   creating anything, then creates the layouts, both shader modules and all ten pipelines.
+//!   creating anything, then creates the layouts, both shader modules and all eleven pipelines.
 //!   wgpu reports driver-side rejections asynchronously, so a caller that wants them wraps the
 //!   call in a validation error scope (the GL test does).
 
@@ -188,7 +188,7 @@ pub fn low_bind_group_entries() -> [Vec<wgpu::BindGroupLayoutEntry>; 5] {
     ]
 }
 
-/// The ten pipelines of the Low tier.
+/// The eleven pipelines of the Low tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LowPipelineKind {
     /// Static mesh, opaque.
@@ -213,11 +213,15 @@ pub enum LowPipelineKind {
     /// Depth-only cascade render of a uniform-palette skinned opaque caster: the same palette
     /// blend as [`Self::SkinnedOpaque`], so the shadow follows the forward pose.
     ShadowSkinned,
+    /// Depth-only cascade render of a uniform-palette skinned alpha-tested caster: blends the
+    /// same palette as [`Self::SkinnedOpaque`] and discards below the material's cutoff, so an
+    /// animated cut-out caster projects only its kept texels at its skinned pose.
+    ShadowSkinnedMasked,
 }
 
 impl LowPipelineKind {
     /// Every pipeline, in the order [`LowPipelines`] stores them.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Opaque,
         Self::Masked,
         Self::Transparent,
@@ -228,6 +232,7 @@ impl LowPipelineKind {
         Self::Copy,
         Self::ShadowMasked,
         Self::ShadowSkinned,
+        Self::ShadowSkinnedMasked,
     ];
 
     fn index(self) -> usize {
@@ -248,6 +253,7 @@ impl LowPipelineKind {
             Self::Copy => ("vs_fullscreen", "fs_copy"),
             Self::ShadowMasked => ("vs_shadow_masked", "fs_shadow_masked"),
             Self::ShadowSkinned => ("vs_shadow_skinned", "fs_shadow"),
+            Self::ShadowSkinnedMasked => ("vs_shadow_skinned_masked", "fs_shadow_masked"),
         }
     }
 
@@ -265,6 +271,7 @@ impl LowPipelineKind {
             Self::Copy => "vs_fullscreen+fs_copy",
             Self::ShadowMasked => "vs_shadow_masked+fs_shadow_masked",
             Self::ShadowSkinned => "vs_shadow_skinned+fs_shadow",
+            Self::ShadowSkinnedMasked => "vs_shadow_skinned_masked+fs_shadow_masked",
         }
     }
 
@@ -287,13 +294,19 @@ impl LowPipelineKind {
     /// Reads the skin palette (group 2) and the skin vertex buffer (slot 2).
     #[must_use]
     pub fn is_skinned(self) -> bool {
-        matches!(self, Self::SkinnedOpaque | Self::ShadowSkinned)
+        matches!(
+            self,
+            Self::SkinnedOpaque | Self::ShadowSkinned | Self::ShadowSkinnedMasked
+        )
     }
 
     /// Writes depth only (no color target).
     #[must_use]
     pub fn is_depth_only(self) -> bool {
-        matches!(self, Self::Shadow | Self::ShadowMasked | Self::ShadowSkinned)
+        matches!(
+            self,
+            Self::Shadow | Self::ShadowMasked | Self::ShadowSkinned | Self::ShadowSkinnedMasked
+        )
     }
 
     /// Color blending; `None` = replace (and depth writes on).
@@ -307,8 +320,8 @@ impl LowPipelineKind {
 
     /// The layout bound at each shader group slot (`None` = an empty slot the pipeline does not
     /// read; the shadow pipelines leave group 0 empty so the atlas they render is not bound,
-    /// the masked one binds the caster's material at group 1 for its cutoff and the skinned one
-    /// the caster's palette at group 2).
+    /// masked shadow pipelines bind the caster's material at group 1 for its cutoff and skinned
+    /// shadow pipelines bind the caster's palette at group 2).
     #[must_use]
     pub fn group_layouts(self) -> &'static [Option<usize>] {
         match self {
@@ -328,11 +341,17 @@ impl LowPipelineKind {
                 Some(LOW_LAYOUT_SHADOW_PASS),
             ],
             Self::ShadowSkinned => &[None, None, Some(LOW_LAYOUT_SKIN), Some(LOW_LAYOUT_SHADOW_PASS)],
+            Self::ShadowSkinnedMasked => &[
+                None,
+                Some(LOW_LAYOUT_MATERIAL),
+                Some(LOW_LAYOUT_SKIN),
+                Some(LOW_LAYOUT_SHADOW_PASS),
+            ],
             Self::EdgeAa | Self::Copy => &[Some(LOW_LAYOUT_POST)],
         }
     }
 
-    /// Vertex buffers by slot: mesh vertices, instances, then skin vertices for the two skinned
+    /// Vertex buffers by slot: mesh vertices, instances, then skin vertices for the skinned
     /// pipelines; none for post.
     #[must_use]
     pub fn vertex_buffers(self) -> Vec<wgpu::VertexBufferLayout<'static>> {
@@ -389,16 +408,17 @@ impl LowPipelineKind {
     }
 
     /// The shadow pipeline of a caster of `class` that does (`palette`) or does not carry a skin
-    /// palette: [`Self::Shadow`] for opaque, [`Self::ShadowSkinned`] for palette-skinned opaque
-    /// and [`Self::ShadowMasked`] for alpha-tested casters. `None` for a class that never casts
-    /// (transparent, water) and for an alpha-tested caster with a palette, which has no
-    /// pipeline in the forward pass either (CPU-skin it, see [`Self::for_draw`]).
+    /// palette: [`Self::Shadow`] for opaque, [`Self::ShadowSkinned`] for palette-skinned opaque,
+    /// [`Self::ShadowMasked`] for static/CPU-skinned alpha-tested casters and
+    /// [`Self::ShadowSkinnedMasked`] for palette-skinned alpha-tested casters. `None` for a class
+    /// that never casts (transparent, water).
     #[must_use]
     pub fn shadow_for(class: LowDrawClass, palette: bool) -> Option<Self> {
         match (class, palette) {
             (LowDrawClass::Opaque, false) => Some(Self::Shadow),
             (LowDrawClass::Opaque, true) => Some(Self::ShadowSkinned),
             (LowDrawClass::Masked, false) => Some(Self::ShadowMasked),
+            (LowDrawClass::Masked, true) => Some(Self::ShadowSkinnedMasked),
             _ => None,
         }
     }
@@ -463,7 +483,7 @@ pub fn gate_low_pipelines(caps: &WebCapabilities, color: wgpu::TextureFormat) ->
         .collect()
 }
 
-/// The created Low pipeline set: five bind group layouts and ten pipelines.
+/// The created Low pipeline set: five bind group layouts and eleven pipelines.
 #[derive(Debug)]
 pub struct LowPipelines {
     layouts: [wgpu::BindGroupLayout; 5],
@@ -639,6 +659,18 @@ mod tests {
         assert_eq!(skinned_shadow.bind_groups[3], entries[LOW_LAYOUT_SHADOW_PASS]);
         assert_eq!(skinned_shadow.vertex_strides, vec![56, 64, 32]);
         assert!(skinned_shadow.color_formats.is_empty());
+        let skinned_masked_shadow =
+            LowPipelineKind::ShadowSkinnedMasked.draw_desc(wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(skinned_masked_shadow.bind_groups.len(), 4);
+        assert!(skinned_masked_shadow.bind_groups[0].is_empty());
+        assert_eq!(skinned_masked_shadow.bind_groups[1], entries[LOW_LAYOUT_MATERIAL]);
+        assert_eq!(skinned_masked_shadow.bind_groups[2], entries[LOW_LAYOUT_SKIN]);
+        assert_eq!(
+            skinned_masked_shadow.bind_groups[3],
+            entries[LOW_LAYOUT_SHADOW_PASS]
+        );
+        assert_eq!(skinned_masked_shadow.vertex_strides, vec![56, 64, 32]);
+        assert!(skinned_masked_shadow.color_formats.is_empty());
         let skinned = LowPipelineKind::SkinnedOpaque.draw_desc(wgpu::TextureFormat::Rgba8Unorm);
         assert_eq!(skinned.vertex_strides, vec![56, 64, 32]);
         assert_eq!(skinned.vertex_attributes, 11);
@@ -653,7 +685,7 @@ mod tests {
         caps.limits.max_vertex_buffer_array_stride = 32;
         let refused = gate_low_pipelines(&caps, wgpu::TextureFormat::Rgba8Unorm);
         let names: Vec<&str> = refused.iter().map(|r| r.pipeline).collect();
-        // Every forward pipeline has a 56-byte vertex stride; the three shadow pipelines also need
+        // Every forward pipeline has a 56-byte vertex stride; the four shadow pipelines also need
         // four groups. Only the post pipelines (no vertex buffers, one group) still fit.
         assert_eq!(
             names,
@@ -666,6 +698,7 @@ mod tests {
                 "vs_shadow+fs_shadow",
                 "vs_shadow_masked+fs_shadow_masked",
                 "vs_shadow_skinned+fs_shadow",
+                "vs_shadow_skinned_masked+fs_shadow_masked",
             ]
         );
         assert!(refused.iter().all(|r| r.code == "web_low_pipeline_refused"));
@@ -684,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn casters_map_to_their_shadow_pipeline_and_a_masked_palette_has_none() {
+    fn casters_map_to_their_shadow_pipeline_including_masked_palettes() {
         use LowDrawClass::{Masked, Opaque, Transparent, Water};
         assert_eq!(
             LowPipelineKind::shadow_for(Opaque, false),
@@ -698,21 +731,27 @@ mod tests {
             LowPipelineKind::shadow_for(Masked, false),
             Some(LowPipelineKind::ShadowMasked)
         );
-        assert_eq!(LowPipelineKind::shadow_for(Masked, true), None);
+        assert_eq!(
+            LowPipelineKind::shadow_for(Masked, true),
+            Some(LowPipelineKind::ShadowSkinnedMasked)
+        );
         for palette in [false, true] {
             assert_eq!(LowPipelineKind::shadow_for(Transparent, palette), None);
             assert_eq!(LowPipelineKind::shadow_for(Water, palette), None);
         }
-        // Every shadow pipeline is depth-only, and the skinned one reads the skin stream.
+        // Every shadow pipeline is depth-only, and the two skinned ones read the skin stream.
         for kind in [Opaque, Masked]
             .into_iter()
             .filter_map(|c| LowPipelineKind::shadow_for(c, false))
         {
             assert!(kind.is_depth_only() && !kind.is_skinned());
         }
-        assert!(
-            LowPipelineKind::ShadowSkinned.is_depth_only() && LowPipelineKind::ShadowSkinned.is_skinned()
-        );
+        for kind in [
+            LowPipelineKind::ShadowSkinned,
+            LowPipelineKind::ShadowSkinnedMasked,
+        ] {
+            assert!(kind.is_depth_only() && kind.is_skinned());
+        }
     }
 
     #[test]
@@ -738,5 +777,54 @@ mod tests {
             LowPipelineKind::for_draw(Water, false),
             (LowPipelineKind::Water, false)
         );
+    }
+
+    #[test]
+    fn kib_web_low_skin_shadows_masked_palette_has_depth_skinned_material_shadow_pipeline() {
+        use LowDrawClass::{Masked, Opaque, Transparent, Water};
+        let kind = LowPipelineKind::shadow_for(Masked, true)
+            .expect("alpha-tested palette-skinned caster must resolve to a Low shadow pipeline");
+        assert!(kind.is_depth_only(), "{kind:?} must be depth-only");
+        assert!(
+            kind.is_skinned(),
+            "{kind:?} must read the skin palette and stream"
+        );
+        assert_eq!(
+            kind.group_layouts(),
+            &[
+                None,
+                Some(LOW_LAYOUT_MATERIAL),
+                Some(LOW_LAYOUT_SKIN),
+                Some(LOW_LAYOUT_SHADOW_PASS),
+            ],
+            "{kind:?} must bind material at group 1, skin at group 2, and shadow pass at group 3"
+        );
+        let (vs, fs) = kind.entries();
+        assert_eq!(fs, "fs_shadow_masked");
+        assert!(
+            low_entry_exists(&format!("{}:{vs}", kind.shader_file())),
+            "{vs} must be registered in LOW_SHADERS"
+        );
+        assert_eq!(kind.vertex_buffers().len(), 3);
+        let desc = kind.draw_desc(wgpu::TextureFormat::Rgba8Unorm);
+        assert!(desc.color_formats.is_empty());
+        assert_eq!(desc.vertex_strides, vec![56, 64, 32]);
+        assert!(
+            check_webgl2_draw(&desc, &WebCapabilities::webgl2_floor()).is_empty(),
+            "{kind:?} must satisfy the WebGL2 downlevel floor"
+        );
+        // Static fallback and opaque palette shadow pipelines stay intact; blended classes never cast.
+        assert_eq!(
+            LowPipelineKind::shadow_for(Masked, false),
+            Some(LowPipelineKind::ShadowMasked)
+        );
+        assert_eq!(
+            LowPipelineKind::shadow_for(Opaque, true),
+            Some(LowPipelineKind::ShadowSkinned)
+        );
+        for palette in [false, true] {
+            assert_eq!(LowPipelineKind::shadow_for(Transparent, palette), None);
+            assert_eq!(LowPipelineKind::shadow_for(Water, palette), None);
+        }
     }
 }

@@ -16,9 +16,9 @@ use crate::frame_work::counted::*;
 const SOURCE: &str = include_str!("../../shaders/gi_denoise.wgsl");
 const WORKGROUP: u32 = 8;
 /// `vec4<f32>` slots per pixel in the frame input, history and temporal buffers.
-const INPUT_SLOTS: u64 = 3;
-const HISTORY_SLOTS: u64 = 3;
-const ACC_SLOTS: u64 = 3;
+pub(crate) const INPUT_SLOTS: u64 = 3;
+pub(crate) const HISTORY_SLOTS: u64 = 3;
+pub(crate) const ACC_SLOTS: u64 = 3;
 const VEC4: u64 = 16;
 /// Parameter slots: one for the reproject, anti-lag, temporal, variance and store passes, one
 /// per à-trous pass.

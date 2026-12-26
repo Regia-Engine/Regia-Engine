@@ -173,3 +173,29 @@ fn the_workspace_patches_winit_to_the_vendored_crate() {
         "the workspace does not patch winit"
     );
 }
+
+/// The iOS backend has a scene life cycle, marked text and orientation changes on open windows.
+/// UIKit is only on the Mac, so the behavior is checked in the Simulator; this keeps a winit
+/// update from dropping the wiring.
+#[test]
+fn kib_ios_lifecycle_platform_vendored_ios_backend_is_wired() {
+    let optional = |name: &str| fs::read_to_string(vendor().join(name)).unwrap_or_default();
+    let scene = optional("src/platform_impl/ios/scene.rs");
+    for method in [
+        "scene:willConnectToSession:options:",
+        "sceneDidDisconnect:",
+        "sceneDidBecomeActive:",
+        "sceneWillResignActive:",
+        "sceneWillEnterForeground:",
+        "sceneDidEnterBackground:",
+    ] {
+        assert!(scene.contains(method), "the scene delegate has no {method}");
+    }
+    assert!(text("src/platform_impl/ios/event_loop.rs").contains("scene::register("));
+    let input = optional("src/platform_impl/ios/text_input.rs");
+    for method in ["setMarkedText:selectedRange:", "unmarkText", "markedTextRange"] {
+        assert!(input.contains(method), "the text input client has no {method}");
+    }
+    let controller = text("src/platform_impl/ios/view_controller.rs");
+    assert!(controller.contains("setNeedsUpdateOfSupportedInterfaceOrientations"));
+}

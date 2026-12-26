@@ -56,6 +56,9 @@ version = "0.1.0"
 build_number = 1
 engine = "0.9.2"
 organization = "Example"
+
+[agent]
+seat = "drive"
 """
 
 

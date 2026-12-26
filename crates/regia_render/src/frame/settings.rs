@@ -5,6 +5,22 @@
 use super::*;
 
 impl FrameRenderer {
+    /// Sets the world-space up vector used to build the view matrix for subsequent draws, until it
+    /// is set again. [`Self::set_next_view_up`] overrides it for one frame.
+    ///
+    /// Passing `[0.0, 0.0, 0.0]` restores the default world `+Y` up axis. Views carrying
+    /// [`crate::CameraFullOrientation`] pass the camera transform's local `+Y` vector here so
+    /// camera roll, horizon lock, and inverted flight orientations render accurately.
+    pub fn set_camera_up(&mut self, up: [f32; 3]) {
+        self.camera_up = up;
+    }
+
+    /// The world-space up vector set by [`Self::set_camera_up`] (`[0.0, 0.0, 0.0]` means `+Y`).
+    #[must_use]
+    pub fn camera_up(&self) -> [f32; 3] {
+        self.camera_up
+    }
+
     /// Marks the next frame as a camera cut (`crate::camera_cut`): it starts with no
     /// temporal history, exactly like a fresh renderer's first frame. Dropped are the TAAU/TSR
     /// history and motion, the froxel fog history, the static-screen SSGI/SSR cache, the
@@ -951,6 +967,8 @@ impl FrameRenderer {
         self.shared_draw = draw;
         self.shared_draw_set = true;
         self.shared_shadow_keys = [None; 4];
+        self.shared_extra_shadow_keys = [None; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES];
+        self.shared_local_shadow_stamp = None;
         self.ddgi.hf_epoch = self.ddgi.hf_epoch.wrapping_add(1);
     }
 
@@ -1509,6 +1527,11 @@ impl FrameRenderer {
             let cascades = self.csm.as_ref().map_or(1, |(_, count, _)| *count);
             self.sun_pages =
                 crate::paged_shadow::SunPageCache::new(cascades, crate::paged_shadow::SUN_PAGES_PER_AXIS);
+            self.extra_pages = crate::paged_shadow::SunPageCache::new(
+                self.extra_pages_count.max(1) as u32,
+                crate::paged_shadow::SUN_PAGES_PER_AXIS,
+            );
+            self.extra_tile_rects = [None; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES];
             self.foliage_drift = crate::foliage_dynamics::FoliageShadowDrift::new();
             self.atlas_tiles = crate::paged_shadow::AtlasTileCache::new();
         }
@@ -1557,6 +1580,11 @@ impl FrameRenderer {
             let cascades = self.csm.as_ref().map_or(1, |(_, count, _)| *count);
             self.sun_pages =
                 crate::paged_shadow::SunPageCache::new(cascades, crate::paged_shadow::SUN_PAGES_PER_AXIS);
+            self.extra_pages = crate::paged_shadow::SunPageCache::new(
+                self.extra_pages_count.max(1) as u32,
+                crate::paged_shadow::SUN_PAGES_PER_AXIS,
+            );
+            self.extra_tile_rects = [None; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES];
             self.foliage_drift = crate::foliage_dynamics::FoliageShadowDrift::new();
             self.atlas_tiles = crate::paged_shadow::AtlasTileCache::new();
         }

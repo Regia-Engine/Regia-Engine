@@ -330,6 +330,7 @@ fn simulate_shafts(
     let cam = LayerCamera {
         eye,
         target,
+        up: [0.0, 1.0, 0.0],
         fov_y: 1.1,
         near: 0.1,
         far: 500.0,

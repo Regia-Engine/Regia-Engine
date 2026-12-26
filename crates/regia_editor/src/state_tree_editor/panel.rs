@@ -280,11 +280,11 @@ fn perform(world: &mut World, action: Action) {
     }
     let result: Result<(), String> = match action {
         Action::Undo => {
-            crate::command::undo_world(world);
+            crate::command::undo_world_feedback(world);
             Ok(())
         }
         Action::Redo => {
-            crate::command::redo_world(world);
+            crate::command::redo_world_feedback(world);
             Ok(())
         }
         Action::New => {
@@ -451,7 +451,7 @@ fn toolbar(
             actions.push(Action::New);
         }
         ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.path_field)
+            crate::controls::floor_singleline(ui, &mut editor.ui.path_field)
                 .hint_text(tr!(
                     "ed-state-tree-editor-assets-ai-statetree-ron",
                     "assets/ai/….statetree.ron"
@@ -514,25 +514,33 @@ fn toolbar(
         let mark = if editor.dirty() { " *" } else { "" };
         ui.label(format!("{file}{mark}"));
         if errors == 0 {
+            let kib_status_color_1 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Ok,
+                egui::Color32::from_rgb(90, 170, 90),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
+                kib_status_color_1,
+                crate::controls::status_line(
                     crate::theme::Tone::Ok,
-                    egui::Color32::from_rgb(90, 170, 90),
+                    tr!("ed-state-tree-editor-valid", "valid"),
                 ),
-                tr!("ed-state-tree-editor-valid", "valid"),
             );
         } else {
+            let kib_status_color_2 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Error,
+                egui::Color32::from_rgb(220, 80, 70),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
+                kib_status_color_2,
+                crate::controls::status_line(
                     crate::theme::Tone::Error,
-                    egui::Color32::from_rgb(220, 80, 70),
-                ),
-                tr!(
-                    "ed-state-tree-editor-error-s",
-                    "{ $errors ->\n    [one] { $errors } error\n   *[other] { $errors } errors\n}",
-                    errors = errors
+                    tr!(
+                        "ed-state-tree-editor-error-s",
+                        "{ $errors ->\n    [one] { $errors } error\n   *[other] { $errors } errors\n}",
+                        errors = errors
+                    ),
                 ),
             );
         }
@@ -893,7 +901,7 @@ fn inspector(
         }
         let to = match editor.ui.rename.as_mut() {
             Some((_, text)) => {
-                ui.add(egui::TextEdit::singleline(text).desired_width(140.0));
+                ui.add(crate::controls::floor_singleline(ui, text).desired_width(140.0));
                 text.clone()
             }
             None => name.clone(),
@@ -1061,7 +1069,13 @@ fn tasks_section(
     for (k, task) in state.tasks.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.monospace(task.as_str());
-            if ui.small_button(tr!("ed-state-tree-editor-x", "x")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-state-tree-editor-x", "x"),
+                ))
+                .clicked()
+            {
                 let mut list = state.tasks.clone();
                 list.remove(k);
                 actions.push(Action::Edit {
@@ -1123,7 +1137,13 @@ fn params_section(ui: &mut egui::Ui, editor: &mut StEditor, state: &StateDef, ac
     for (key, literal) in &state.enter_set {
         ui.horizontal(|ui| {
             ui.monospace(format!("{key} = {}", literal_text(literal)));
-            if ui.small_button(tr!("ed-state-tree-editor-x", "x")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-state-tree-editor-x", "x"),
+                ))
+                .clicked()
+            {
                 actions.push(Action::Edit {
                     label: format!("{name} parameter {key}"),
                     merge_key: None,
@@ -1138,7 +1158,7 @@ fn params_section(ui: &mut egui::Ui, editor: &mut StEditor, state: &StateDef, ac
     }
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.param_key)
+            crate::controls::floor_singleline(ui, &mut editor.ui.param_key)
                 .hint_text(tr!("ed-state-tree-editor-key", "key"))
                 .desired_width(80.0),
         );
@@ -1150,7 +1170,7 @@ fn params_section(ui: &mut egui::Ui, editor: &mut StEditor, state: &StateDef, ac
                 }
             });
         ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.param_value)
+            crate::controls::floor_singleline(ui, &mut editor.ui.param_value)
                 .hint_text(tr!("ed-state-tree-editor-value", "value"))
                 .desired_width(80.0),
         );
@@ -1227,7 +1247,14 @@ fn transitions_section(ui: &mut egui::Ui, state: &StateDef, actions: &mut Vec<Ac
                     }],
                 });
             }
-            if k > 0 && ui.small_button(tr!("ed-state-tree-editor-up", "up")).clicked() {
+            if k > 0
+                && ui
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-state-tree-editor-up", "up"),
+                    ))
+                    .clicked()
+            {
                 actions.push(Action::Edit {
                     label: format!("{name} transition order"),
                     merge_key: None,
@@ -1240,7 +1267,10 @@ fn transitions_section(ui: &mut egui::Ui, state: &StateDef, actions: &mut Vec<Ac
             }
             if k + 1 < count
                 && ui
-                    .small_button(tr!("ed-state-tree-editor-down", "down"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-state-tree-editor-down", "down"),
+                    ))
                     .clicked()
             {
                 actions.push(Action::Edit {
@@ -1253,7 +1283,13 @@ fn transitions_section(ui: &mut egui::Ui, state: &StateDef, actions: &mut Vec<Ac
                     }],
                 });
             }
-            if ui.small_button(tr!("ed-state-tree-editor-x", "x")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-state-tree-editor-x", "x"),
+                ))
+                .clicked()
+            {
                 actions.push(Action::Edit {
                     label: format!("{name} remove transition"),
                     merge_key: None,
@@ -1274,7 +1310,7 @@ fn palette(ui: &mut egui::Ui, editor: &mut StEditor, tasks: &[String], actions: 
     let selected = editor.selected.clone();
     ui.horizontal(|ui| {
         let field = ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.new_state)
+            crate::controls::floor_singleline(ui, &mut editor.ui.new_state)
                 .hint_text(tr!("ed-state-tree-editor-new-state", "new state"))
                 .desired_width(110.0),
         );
@@ -1324,7 +1360,7 @@ fn palette(ui: &mut egui::Ui, editor: &mut StEditor, tasks: &[String], actions: 
                 });
             if editor.ui.trigger_kind == 1 {
                 ui.add(
-                    egui::TextEdit::singleline(&mut editor.ui.event_name)
+                    crate::controls::floor_singleline(ui, &mut editor.ui.event_name)
                         .hint_text(tr!("ed-state-tree-editor-event", "event"))
                         .desired_width(70.0),
                 );
@@ -1500,13 +1536,14 @@ fn play_view(ui: &mut egui::Ui, editor: &StEditor, actions: &mut Vec<Action>) {
         };
         ui.label(outcome);
         if let Some(reason) = &reload.reason {
+            let kib_status_color_3 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Error,
+                egui::Color32::from_rgb(220, 80, 70),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
-                    crate::theme::Tone::Error,
-                    egui::Color32::from_rgb(220, 80, 70),
-                ),
-                reason.as_str(),
+                kib_status_color_3,
+                crate::controls::status_line(crate::theme::Tone::Error, reason.as_str()),
             );
         }
     }
@@ -1530,7 +1567,7 @@ fn utility_row(ui: &mut egui::Ui, editor: &mut StEditor, state: &StateDef, actio
     ui.horizontal(|ui| {
         ui.label(tr!("ed-state-tree-editor-utility", "Utility"));
         ui.add(
-            egui::TextEdit::singleline(&mut form.key)
+            crate::controls::floor_singleline(ui, &mut form.key)
                 .hint_text(tr!("ed-state-tree-editor-blackboard-key", "blackboard key"))
                 .desired_width(90.0),
         );
@@ -1573,14 +1610,14 @@ fn tree_section(ui: &mut egui::Ui, editor: &mut StEditor, tasks: &[String], acti
     }
     ui.horizontal(|ui| {
         ui.label(tr!("ed-state-tree-editor-description", "Description"));
-        ui.add(egui::TextEdit::singleline(&mut editor.ui.tree.description).desired_width(220.0));
+        ui.add(crate::controls::floor_singleline(ui, &mut editor.ui.tree.description).desired_width(220.0));
     });
     ui.horizontal(|ui| {
         ui.label(tr!("ed-state-tree-editor-seed", "Seed"));
         ui.add(egui::DragValue::new(&mut editor.ui.tree.seed));
         ui.label(tr!("ed-state-tree-editor-state-key", "State key"));
         ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.tree.state_key)
+            crate::controls::floor_singleline(ui, &mut editor.ui.tree.state_key)
                 .hint_text(tr!("ed-state-tree-editor-none", "(none)"))
                 .desired_width(110.0),
         );
@@ -1608,7 +1645,10 @@ fn tree_section(ui: &mut egui::Ui, editor: &mut StEditor, tasks: &[String], acti
         ui.horizontal(|ui| {
             ui.monospace(task.as_str());
             if ui
-                .small_button(tr!("ed-state-tree-editor-remove-ambient", "Remove ambient"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-state-tree-editor-remove-ambient", "Remove ambient"),
+                ))
                 .clicked()
             {
                 actions.push(Action::Edit {
@@ -1621,7 +1661,7 @@ fn tree_section(ui: &mut egui::Ui, editor: &mut StEditor, tasks: &[String], acti
     }
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.ambient_pick)
+            crate::controls::floor_singleline(ui, &mut editor.ui.ambient_pick)
                 .hint_text(tr!("ed-state-tree-editor-task-path", "task path"))
                 .desired_width(140.0),
         );
@@ -1665,8 +1705,8 @@ fn tree_section(ui: &mut egui::Ui, editor: &mut StEditor, tasks: &[String], acti
             .entry(include.prefix.clone())
             .or_insert_with(|| (include.prefix.clone(), include.path.clone()));
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(to_prefix).desired_width(80.0));
-            ui.add(egui::TextEdit::singleline(to_path).desired_width(200.0));
+            ui.add(crate::controls::floor_singleline(ui, to_prefix).desired_width(80.0));
+            ui.add(crate::controls::floor_singleline(ui, to_path).desired_width(200.0));
             let op = include_set_op(&include.prefix, &include.path, to_prefix.trim(), to_path.trim());
             if ui
                 .add_enabled(
@@ -1750,7 +1790,10 @@ fn tree_section(ui: &mut egui::Ui, editor: &mut StEditor, tasks: &[String], acti
                 }
             }
             if ui
-                .small_button(tr!("ed-state-tree-editor-remove-include", "Remove include"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-state-tree-editor-remove-include", "Remove include"),
+                ))
                 .clicked()
             {
                 actions.push(Action::Edit {
@@ -1765,12 +1808,12 @@ fn tree_section(ui: &mut egui::Ui, editor: &mut StEditor, tasks: &[String], acti
     }
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.include_prefix)
+            crate::controls::floor_singleline(ui, &mut editor.ui.include_prefix)
                 .hint_text(tr!("ed-state-tree-editor-prefix", "prefix"))
                 .desired_width(80.0),
         );
         ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.include_path)
+            crate::controls::floor_singleline(ui, &mut editor.ui.include_path)
                 .hint_text(tr!(
                     "ed-state-tree-editor-assets-ai-statetree-ron",
                     "assets/ai/….statetree.ron"
@@ -1828,7 +1871,7 @@ fn condition_row(
     ui.horizontal(|ui| {
         ui.label(label);
         ui.add(
-            egui::TextEdit::singleline(text)
+            crate::controls::floor_singleline(ui, text)
                 .desired_width(220.0)
                 .code_editor(),
         );

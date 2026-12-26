@@ -13,7 +13,8 @@
 //!
 //! The perspective pane's grid lies on the [`GridPlane`] of [`GridDisplay`] through the world
 //! origin; the orthographic panes keep the plane facing them, through the camera target.
-//! [`GridDisplay`] is view state: it is not on the undo stack and is not saved.
+//! [`GridDisplay`] is view state: it is not on the undo stack. The editor layout (version 5)
+//! saves the plane and the major interval.
 
 use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
@@ -94,8 +95,8 @@ impl GridPlane {
     }
 }
 
-/// Grid settings of the viewport: the perspective plane and the major interval. View state, not
-/// saved and not undoable.
+/// Grid settings of the viewport: the perspective plane and the major interval. View state, saved
+/// with the editor layout (version 5) and not undoable.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridDisplay {
     /// The plane of the perspective pane's grid.

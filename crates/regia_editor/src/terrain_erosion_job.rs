@@ -1460,7 +1460,8 @@ pub fn panel_ui(ui: &mut egui::Ui, world: &mut World, entity: Option<Entity>) {
             });
         preview_ui(ui, world, entity, panel.map);
         let label = ui.label(tr!("ed-terrain-erosion-job-mask-folder", "Mask folder"));
-        ui.text_edit_singleline(&mut panel.dir).labelled_by(label.id);
+        ui.add(crate::controls::floor_text_line(ui, &mut panel.dir))
+            .labelled_by(label.id);
         if action_button(ui, &parity::TERRAIN_EROSION_SAVE).clicked() {
             op = Some(PanelOp::Save);
         }

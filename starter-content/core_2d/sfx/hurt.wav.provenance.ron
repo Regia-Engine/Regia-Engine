@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sfx/hurt.wav",
+    origin: Generated(
+        generator: "regia_templates:audiogen",
+        seed: 904,
+        params_hash: "b3:20de6b8ccbe3859376935180ce1704eb4d84b711381a772d8cdb2344f4c979c2",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:7b2d93e60a35364d7f3fe36f6ae4d0e9bddb88ba1a6cdc19a1af1fbb031368d7",
+)

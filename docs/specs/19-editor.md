@@ -23,7 +23,7 @@ compiler and engine build with the game dylib (`specs/20`).
 ## 2. Layout and panels
 Dockable with `egui_dock`; default layout saved in `.regia/editor_layout.ron` per project; "Reset layout".
 The user's default layout, the editor preferences and the keymap live in the user config directory
-(`editor_layout.ron` at `format_version` 2 since ADR-2771, `editor_prefs.ron` and `editor_keymap.ron` at 1); a project opens with its own
+(`editor_layout.ron` at `format_version` 4, saving utility panels as `utility:<id>`, per-tool views as `tool:<id>` and extension panels as `ext:<id>` since ADR-15350; `editor_prefs.ron` and `editor_keymap.ron` at 1); a project opens with its own
 layout, else the user's default, else the built-in one (ADR-2321, `book/agents/editor-preferences.md`).
 World Settings (Edit ▸ World settings…) edits the current level's `LevelSettings`, undoable and saved with the level, and
 the Output Log's `file:line` and asset paths are links; the code editor command is a preference only the owner sets
@@ -184,22 +184,93 @@ Calls the same code as `regia new`.
   (incremental build) with state preserved; import → place → play loop works without restarting.
 
 ## 9. Editor tools (ADR-1523)
-- An **editor tool** is an out-of-process program described by `<id>.tool.toml` (format 1): how to
-  launch it, the scope of its token (permission names and method patterns), the methods it provides
-  and its panel title and link. Manifests are read from `<project>/.regia/tools/`, `<user dir>/tools/`
-  and `REGIA_TOOL_PATH`, first id wins; invalid ones are listed with their error. `autostart` is
-  honored only outside the project.
+- An **editor tool** is an out-of-process program described by `<id>.tool.toml` (format 1, and format 2
+  for the optional `[requires]` table and the `[launch]` keys `restart`, `heartbeat_secs` and `limits`): how to launch it, the scope of its token (permission names and
+  method patterns), the methods it provides and its panel title and link. Manifests are read from
+  `<project>/.regia/tools/`, `<user dir>/tools/`, then `[[editor_tool]]` files of enabled out-of-process
+  add-ons, then `REGIA_TOOL_PATH`. The first id wins, so a project or user file overrides a packaged
+  copy. Invalid ones are listed with their error. `autostart` is honored only outside the project.
+  Format 2 `[requires] regia` is a semver range. A packaged add-on uses its `[engine]` window instead.
+  Outside that range or window the tool stays listed and is not launchable, with one plain reason
+  (`tool_version_range`). The child environment includes `REGIA_EDITOR_VERSION`. A format-1 file that
+  sets a format-2 key is refused; format 1 without one is unchanged (ADR-15361, ADR-15345,
+  `docs/formats/editor-tool-manifest.md`).
 - **Launch** mints a scoped token per launch on a second loopback listener (the master token is never
   given out) and passes it in the child's environment only; exit, stop and editor close revoke it.
 - **`Panel::Tool`** (the Tools tab) lists the tools with launch/stop, and for the selected tool its
   tasks (progress events), its declarative view (heading, label, value, progress, button, link,
-  separator), its log and its provided methods.
+  separator), its log and its provided methods, plus **Open in tab** to dock the tool on its own.
+- **`Panel::ToolView(id)`** (ADR-15350) draws one out-of-process tool's view in its own dock tab,
+  opened from the Tools tab, **Window ▸ Tools**, or `editor.tool_view_open`, and saved in
+  `editor_layout.ron` as `tool:<id>`. When a restored layout references a missing tool, the tab
+  remains in place and draws a "not installed" stub with Refresh and Open Extensions controls.
+- **Start on project open** (ADR-15350): `Regia.toml [extensions] start_on_open` lists add-on or
+  tool ids to launch when the project opens (`editor.addon_start_on_open_get`,
+  `editor.addon_start_on_open_set`). Only installed (user-level or packaged) add-ons start;
+  manifests stored in `<project>/.regia/tools/` are always refused, and safe mode skips every entry.
 - **Proxy:** agents call provided methods with `editor.tool_call`; the tool takes work with
   `editor.tool_poll` and answers with `editor.tool_reply`. Progress is `editor.tool_progress`, also an
   `events.read` record. The full surface is `book/agents/editor-tools.md`.
 - Acceptance: a real child launched from a manifest connects with its token, is refused outside its
   scope, sets its view, reports progress, answers a proxied call and an error, takes a click, and exits
   on stop with its token revoked (`crates/regia_editor/tests/tools_e2e.rs`).
+- **Grant (ADR-15362):** the first launch, in a project, of a tool whose manifest asks for a
+  permission other than `read` shows those permissions and method patterns in plain words. The yes
+  or no is stored in `<project>/.regia/tool-grants.toml` (the project state directory), not in the
+  tool manifest. A later manifest that asks for more asks again. A read-only tool never asks and
+  does not read the file. A headless or agent launch does not open a dialog: `editor.tool_grant`
+  records the answer (`edit_scene`; a launched tool cannot call it) and a missing grant refuses
+  the launch with a plain reason.
+- **Wake (ADR-15362):** queueing an in-process `editor.tool_call` wakes the editor the same way a
+  master-listener request already does, so delivery does not wait for the idle keep-alive.
+- **Pending provider (ADR-15362):** `editor.generative_asset` accepts a reply that is exactly
+  `{"pending": "<job>"}` and then polls that job (or takes a later `editor.tool_reply`) instead of
+  stopping at a fixed 120 second timeout. Any other field on that object is refused and not staged.
+
+### Rich tool views (ADR-15397)
+
+`editor.tool_set_view {items}` also accepts `image {path,width?}`,
+`text_input {id,label,value}`, `number_input {id,label,value,min,max,step}`,
+`toggle {id,label,value}`, `choice {id,label,options,value}` and `row {cells,buttons}`.
+Cells are strings and row buttons have `id`, optional `label` and optional `confirm`,
+like standalone buttons. All ids are unique within one view. The 256-item budget includes
+rows, cells and row buttons; each text is at most 4096 UTF-8 bytes. Unknown kinds are skipped
+with one log line per distinct kind in a replacement; malformed known items still refuse it.
+
+Each editable control queues `{"kind":"change","item":id,"value":...}` only when its value
+changes. `editor.tool_change {tool,item,value}` shares validation, state and events with the
+panel, under the `tools` permission; `editor.tool_status` reads current values. Number values
+are finite and within `min..=max`, with positive drag `step`; choices use one of their distinct
+string options. Repeated egui passes are guarded by control/frame identity.
+
+A button with `confirm:true` opens the existing editor confirmation before any click is sent.
+This also applies to `editor.tool_click`; agents read `editor.dialogs` and answer
+`editor.tool_confirm {tool,item,accept}` with the `tools` permission. The generic
+`editor.dialog_answer` also checks `tools` for a tool confirmation, in addition to its
+existing `edit_scene` requirement. A scoped tool cannot approve another tool's action
+through the generic dialog method. No is the default. Headless tool confirmations wait for an explicit answer. Confirmations are bound
+to the current tool launch and installed view. The image path guard permits only the project
+and the launched tool's manifest folder, refuses traversal and symlink escapes, and is checked
+again by the decode worker. Relative paths use the project, or the tool folder without a
+project. The bounded image cache keys canonical path, mtime and size. Decoding is off the UI
+thread, with file/dimension/allocation limits; see `book/agents/tool-view-items.md`.
+No sections, tabs or paging are added. This is an additive, transient protocol change; it
+changes neither the tool manifest nor a frozen content format. Wire notes:
+`docs/formats/editor-tool-view.md`.
+- **Crash containment (ADR-15345):** every tool runs in its own process group (Unix: it leads a new
+  group; Windows: a job object that kills its processes when closed), and stop, the kill after the
+  grace and a missed heartbeat end the whole group. A tool that ends by itself with a non-zero code
+  or a signal is `crashed` (`ToolStatus::Crashed`) with the reason and its last 20 log lines; an exit
+  the editor asked for stays `exited`. Manifest format 2 adds three optional `[launch]` keys:
+  `heartbeat_secs` (5-3600; no tool-side request and no open poll for that long is a hang: killed,
+  crashed), `restart` (`never` default, `on-crash`: relaunch after 1 s, 5 s, 30 s, then stay crashed;
+  60 s of running starts a new series) and `limits` (`memory_mb`, `cpu_secs`: rlimits on Linux and
+  macOS, job limits on Windows; macOS does not enforce the memory limit). Format 1 reads unchanged and
+  refuses the new keys. Log lines are bounded (at most 4096 waiting and 4096 taken per frame); a
+  flood drops and counts the rest without blocking the tool. The panel shows the crash, the relaunch
+  countdown and a cancel; `editor.tool_health` reports it to agents. Acceptance: test children that
+  exit 1, abort, flood stderr, leave a grandchild and hang are each reported while the host stays
+  responsive (`crates/regia_editor/src/tools/host.rs` tests).
 
 ### Status (ADR-2771, editor diagnostics and settings)
 
@@ -623,8 +694,9 @@ pane flag. See book/agents/gizmo-drag-session.md.
 ### 10.5 Viewport display and debug
 
 - A per-pane **view-mode menu** (lit, unlit, wireframe, lit plus wireframe, lighting only, light complexity, overdraw,
-  buffer views) using the renderer's existing debug views (3211). `editor.set_viewport` `view_mode`,
-  `editor.capture_viewport` `debug_view`.
+  matcap, buffer views) using the renderer's existing debug views (3211, ADR-15975). `editor.set_viewport` `view_mode`,
+  `editor.capture_viewport` `debug_view`, `editor.set_matcap` / `editor.get_matcap` (built-in procedural matcap
+  presets stored in `editor_prefs.ron` `viewport.matcap`, plus a user-chosen session-only custom image).
 - Per-kind **icon filters** with size and opacity; a realtime-off badge; warning badges on non-default pane settings
   with reset; fixed exposure; screen percentage (3211). `editor.set_viewport`.
 - A **Rendering Debug** panel (view modes, per-entity render overrides, pass timings); **hide-in-editor** (H), unhide
@@ -1483,3 +1555,38 @@ changed.
 - **Effort.** One lane, 3–5 h calendar on one work sessions with mini-pc builds: entry flag and method 2 h, panel view 1 h,
   tests and guide 1 h, build waits. Coordinate the Activity panel layout with the IDEASSPARK undo-marker lane if both
   run in the same week.
+
+### Floating windows and responsive viewport controls (ADR-13202)
+
+Viewport control areas belong to their pane's paint layer. A floating editor window
+covers the underlying pane's control areas for both paint and pointer input. Controls
+inside a floated viewport remain above that viewport's picture and below other windows.
+Popup menus keep their normal popup layer.
+
+When an expanded control group cannot fit the pane width, its inline controls fold
+into its named, keyboard-focusable overflow button. The button opens the same controls
+in a vertical, scrollable menu. This is a transient presentation choice: resizing back
+restores the expanded group without changing saved overlay preferences. A quarter-width
+pane retains all six control groups and every applicable control through their menus.
+
+Replacing a layout invalidates the old OS-window surface identities and rectangles.
+Restored desktop positions may be negative relative to the main window; monitor checks
+use desktop coordinates and the current UI scale. Save the outer window origin with
+its inner size, so restoring does not accumulate a title-bar offset. A disappeared monitor docks the affected panels back. A drag
+released after the pointer leaves its source window carries only the primary-button
+payload, delivers it in the destination viewport's pass, and expires or cancels before
+an unrelated new drag. Tab docking and the keyboard Dock back command preserve panel
+instances and remain layout changes outside document undo.
+
+For monitors with different pixel scales, desktop origins are converted into main
+window points before subtracting the main origin. The child retains its own logical
+inner size. The native runner places the outer origin in physical pixels using the
+main window's pixels per point; it does not reinterpret that origin at the child's
+monitor scale. The same conversion applies to a pointer that detaches a child tab.
+
+If the compositor does not report a desktop origin, retain the previous origin and
+record the explicit viewport's inner size. A minimized window does not replace its
+saved usable size with the minimized surface size.
+
+Folding a group does not defer the project's snap-step initialization. Saved grid,
+angle and scale steps apply before any overflow menu is opened.

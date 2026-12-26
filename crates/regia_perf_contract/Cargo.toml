@@ -21,7 +21,7 @@ regia_phys_core = { workspace = true }
 # holds (the encoder is in the ECS-free core; a workspace dependency keeps the `ecs` default).
 regia_net = { path = "../regia_net", default-features = false }
 # The Lua VM the script host runs (same pinned build: Lua 5.1, vendored, `send`).
-mlua = { workspace = true }
+mlua = { workspace = true, features = ["lua51", "vendored", "send"] }
 # Affine composition for the transform hierarchy and the snapshot field values.
 glam = { workspace = true }
 # `--json` output of the runner.

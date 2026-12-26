@@ -185,31 +185,36 @@ fn restore(world: &mut World, key: &DocKey, bytes: &[u8]) -> Result<(), String> 
     let path = assets_relative(world, original);
     let text = std::str::from_utf8(bytes).map_err(|e| format!("not text: {e}"))?;
     let project: Option<PathBuf> = crate::matgraph_editor::project_root(world);
-    let mut panel = world.get_resource_or_insert_with(TablesPanel::default);
-    panel.open(project.as_deref(), &path).map_err(|e| e.message)?;
-    let lower = path.to_ascii_lowercase();
-    if super::DATA_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
-        let mut doc =
-            super::data::DataDoc::open(&path, text, &SchemaLookup::none()).map_err(|e| e.message)?;
-        doc.dirty = true;
-        panel.data = Some(doc);
-    } else if super::CHOOSER_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
-        let table = regia_framework::chooser::ChooserTable::from_ron_str(text).map_err(|e| e.to_string())?;
-        if let Some(doc) = panel.chooser.as_mut() {
-            doc.table = table;
-            doc.issues = doc.table.validate(&doc.nested);
+    let mut panel = super::take_panel(world, project.as_deref());
+    let result = (|| {
+        panel.open(project.as_deref(), &path).map_err(|e| e.message)?;
+        let lower = path.to_ascii_lowercase();
+        if super::DATA_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+            let mut doc =
+                super::data::DataDoc::open(&path, text, &SchemaLookup::none()).map_err(|e| e.message)?;
             doc.dirty = true;
+            panel.data = Some(doc);
+        } else if super::CHOOSER_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+            let table =
+                regia_framework::chooser::ChooserTable::from_ron_str(text).map_err(|e| e.to_string())?;
+            if let Some(doc) = panel.chooser.as_mut() {
+                doc.table = table;
+                doc.issues = doc.table.validate(&doc.nested);
+                doc.dirty = true;
+            }
+        } else {
+            let table =
+                regia_framework::curve_table::parse_curve_table(&path, text).map_err(|e| e.to_string())?;
+            if let Some(doc) = panel.curves.as_mut() {
+                doc.issues = table.validate();
+                doc.table = table;
+                doc.dirty = true;
+            }
         }
-    } else {
-        let table =
-            regia_framework::curve_table::parse_curve_table(&path, text).map_err(|e| e.to_string())?;
-        if let Some(doc) = panel.curves.as_mut() {
-            doc.issues = table.validate();
-            doc.table = table;
-            doc.dirty = true;
-        }
-    }
-    Ok(())
+        Ok(())
+    })();
+    world.insert_resource(panel);
+    result
 }
 
 /// The Save all hook (P-147, ADR-8147): the tab that holds the key's table is saved, as its Save

@@ -20,8 +20,12 @@ use regia_terrain::{WaterBody, WaterClock, WaterLook, WaterRenderer, WaterTier};
 
 const W: u32 = 256;
 const H: u32 = 256;
-const WATER_HDR_STAMPS: std::ops::Range<u32> = 51..53;
-const WATER_LDR_STAMPS: std::ops::Range<u32> = 53..55;
+/// The water pairs in the frame's timestamp layout: they follow the canopy medium stamps (49..52) and the
+/// temporal split (52..54).
+const WATER_HDR_STAMPS: std::ops::Range<u32> = 54..56;
+const WATER_LDR_STAMPS: std::ops::Range<u32> = 56..58;
+/// The pair of a frame's second interleaved water run: the first one after the fixed layout.
+const EXTRA_WATER_STAMPS: std::ops::Range<u32> = 58..60;
 
 static SERIAL_GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -292,8 +296,8 @@ fn water_pass_has_its_own_gpu_timestamps_in_hdr_and_ldr_frames() {
         .collect();
     assert_eq!(
         hdr_stamps,
-        vec![51, 52],
-        "HDR water frame writes HDR water stamps 51..53: {:?}",
+        WATER_HDR_STAMPS.collect::<Vec<_>>(),
+        "HDR water frame writes only the HDR water stamps 54..56: {:?}",
         hdr_gpu.stamps()
     );
     let hdr_nodes = hdr_gpu.node_passes();
@@ -343,8 +347,8 @@ fn water_pass_has_its_own_gpu_timestamps_in_hdr_and_ldr_frames() {
         .collect();
     assert_eq!(
         ldr_stamps,
-        vec![53, 54],
-        "LDR water frame writes LDR water stamps 53..55: {:?}",
+        WATER_LDR_STAMPS.collect::<Vec<_>>(),
+        "LDR water frame writes only the LDR water stamps 56..58: {:?}",
         ldr_gpu.stamps()
     );
     let ldr_nodes = ldr_gpu.node_passes();
@@ -445,6 +449,164 @@ fn display_water_pass_keeps_layer_order_and_decals() {
             "b draw"
         ],
         "one display frame, layers in order, each layer's decals before its draw"
+    );
+}
+
+/// Non-water translucent divider that participates in HDR when requested, forcing two
+/// surrounding `WaterRenderer` layers into separate interleaved `"water"` render passes.
+struct InterleavingDivider {
+    hdr: bool,
+}
+
+impl regia_render::TranslucentLayer for InterleavingDivider {
+    fn simulate(
+        &self,
+        _depth: &wgpu::TextureView,
+        _camera: &regia_render::LayerCamera,
+        _encoder: &mut wgpu::CommandEncoder,
+    ) {
+    }
+    fn draw(&self, _pass: &mut wgpu::RenderPass<'_>, _format: wgpu::TextureFormat) {}
+    fn participates_in_hdr(&self) -> bool {
+        self.hdr
+    }
+    fn draw_hdr(&self, _pass: &mut wgpu::RenderPass<'_>, _format: wgpu::TextureFormat) {}
+}
+
+/// Producer-to-consumer regression for KIF-2446 / ADR-16620: two real `WaterRenderer` layers
+/// separated by a non-water translucent layer stamp and sum both interleaved water runs in HDR
+/// and LDR frames and publish the combined total to `WaterFrameStats::frame_gpu_ms`.
+#[test]
+fn kib_water_gpu_accounting_two_water_renderers_interleaved_report_to_stats() {
+    let _guard = SERIAL_GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let device = shared_device();
+    let scene = OverheadScene::new();
+    let lake_a = l_lake_with_island();
+    let lake_b = l_lake_with_island();
+
+    let water_a = WaterRenderer::new(&device);
+    water_a.set_tier(WaterTier::High);
+    water_a.set_clock(WaterClock::default());
+    water_a.set_bodies(&[&lake_a]);
+
+    let water_b = WaterRenderer::new(&device);
+    water_b.set_tier(WaterTier::High);
+    water_b.set_clock(WaterClock::default());
+    water_b.set_bodies(&[&lake_b]);
+
+    let mut renderer = FrameRenderer::new();
+    renderer.set_gpu_timing(&device, true);
+    renderer.set_translucent_layers(vec![
+        water_a.layer(),
+        std::sync::Arc::new(InterleavingDivider { hdr: true }),
+        water_b.layer(),
+    ]);
+
+    // 1. HDR frame: two interleaved water runs inside translucent_hdr.
+    for _ in 0..4 {
+        renderer
+            .render_offscreen(&device, &scene.frame(W, H, true))
+            .expect("hdr interleaved water frame");
+    }
+    let hdr_gpu = renderer.gpu_timings();
+    water_a.set_frame_gpu_ms(hdr_gpu.water_ms);
+    if !device.capabilities.timestamp_mode.is_timed() {
+        assert_eq!(hdr_gpu.water_ms, 0.0);
+        assert_eq!(water_a.stats().frame_gpu_ms, 0.0);
+        return;
+    }
+    let hdr_water_stamps: Vec<u32> = hdr_gpu
+        .stamps()
+        .into_iter()
+        .filter(|s| s.owner == "translucent_hdr")
+        .map(|s| {
+            assert!(s.in_owner, "HDR water stamp outside owner: {s:?}");
+            s.query
+        })
+        .collect();
+    assert_eq!(
+        hdr_water_stamps,
+        WATER_HDR_STAMPS.chain(EXTRA_WATER_STAMPS).collect::<Vec<_>>(),
+        "two interleaved HDR WaterRenderer layers must stamp both runs: {:?}",
+        hdr_gpu.stamps()
+    );
+    assert!(hdr_gpu.water_ms > 0.0 && hdr_gpu.water_ms.is_finite());
+    assert_eq!(water_a.stats().frame_gpu_ms, hdr_gpu.water_ms);
+    let hdr_water_node = hdr_gpu
+        .node_passes()
+        .into_iter()
+        .find(|p| p.pass == "water")
+        .expect("water in HDR node_passes");
+    assert_eq!(hdr_water_node.node, "translucent_hdr");
+    assert_eq!(hdr_water_node.ms, hdr_gpu.water_ms);
+
+    // 2. LDR frame: two interleaved water runs inside translucent_layers.
+    for _ in 0..4 {
+        renderer
+            .render_offscreen(&device, &scene.frame(W, H, false))
+            .expect("ldr interleaved water frame");
+    }
+    let ldr_gpu = renderer.gpu_timings();
+    water_a.set_frame_gpu_ms(ldr_gpu.water_ms);
+    let ldr_water_stamps: Vec<u32> = ldr_gpu
+        .stamps()
+        .into_iter()
+        .filter(|s| s.owner == "translucent_layers")
+        .map(|s| {
+            assert!(s.in_owner, "LDR water stamp outside owner: {s:?}");
+            s.query
+        })
+        .collect();
+    assert_eq!(
+        ldr_water_stamps,
+        WATER_LDR_STAMPS.chain(EXTRA_WATER_STAMPS).collect::<Vec<_>>(),
+        "two interleaved LDR WaterRenderer layers must stamp both runs: {:?}",
+        ldr_gpu.stamps()
+    );
+    assert!(ldr_gpu.water_ms > 0.0 && ldr_gpu.water_ms.is_finite());
+    assert_eq!(water_a.stats().frame_gpu_ms, ldr_gpu.water_ms);
+    let ldr_water_node = ldr_gpu
+        .node_passes()
+        .into_iter()
+        .find(|p| p.pass == "water")
+        .expect("water in LDR node_passes");
+    assert_eq!(ldr_water_node.node, "translucent_layers");
+    assert_eq!(ldr_water_node.ms, ldr_gpu.water_ms);
+
+    // 3. Disabling the second water layer collapses back to one stamped run; disabling both
+    //    writes zero water stamps and reports 0.0 ms.
+    water_b.set_enabled(false);
+    for _ in 0..4 {
+        renderer
+            .render_offscreen(&device, &scene.frame(W, H, true))
+            .expect("single enabled water frame");
+    }
+    let one_gpu = renderer.gpu_timings();
+    let one_stamps: Vec<u32> = one_gpu
+        .stamps()
+        .into_iter()
+        .filter(|s| s.owner == "translucent_hdr" || s.owner == "translucent_layers")
+        .map(|s| s.query)
+        .collect();
+    assert_eq!(one_stamps, WATER_HDR_STAMPS.collect::<Vec<_>>());
+    assert!(one_gpu.water_ms > 0.0 && one_gpu.water_ms.is_finite());
+
+    water_a.set_enabled(false);
+    for _ in 0..4 {
+        renderer
+            .render_offscreen(&device, &scene.frame(W, H, true))
+            .expect("all water disabled frame");
+    }
+    let zero_gpu = renderer.gpu_timings();
+    water_a.set_frame_gpu_ms(zero_gpu.water_ms);
+    assert_eq!(zero_gpu.water_ms, 0.0);
+    assert_eq!(water_a.stats().frame_gpu_ms, 0.0);
+    assert!(!zero_gpu.node_passes().iter().any(|p| p.pass == "water"));
+    assert!(
+        !zero_gpu
+            .stamps()
+            .iter()
+            .any(|s| s.owner == "translucent_hdr" || s.owner == "translucent_layers")
     );
 }
 

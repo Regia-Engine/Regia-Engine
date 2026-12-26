@@ -777,6 +777,10 @@ All errors are `F0002` with `data.reason`:
 | `wfc_invalid_model` | The model is malformed: no tiles, a weight that is NaN, infinite or not > 0, a rule or constraint naming a missing tile, a constraint outside the grid or with an empty list, `n` of 0 or larger than the sample, a 2D sample on a 3D size, or a support table over 2^28 entries |
 | `wfc_contradiction` | No grid satisfies the model and constraints (the search was exhausted) |
 | `wfc_backtrack_limit` | The `max_backtracks` budget ran out before a grid was found or ruled out; raise it or relax the model |
+| `wfc_unsatisfiable` | Constrained solve (`border`/`count`/`path`) proven contradictory: no valid grid satisfies all constraints |
+| `wfc_gave_up` | Constrained solve exhausted its bounded `max_backtracks` and `max_restarts` budget without finding a grid |
+
+For `border`, `count`, `path`, `tile_tags`, `max_restarts` and `block_repair_attempts` solve-request parameters, see [WFC global constraints](wfc-constraints.md).
 
 ## Parallel evaluation, prefab overrides and the WFC node (ADR-2724)
 
@@ -829,6 +833,8 @@ search; a new `procgen.run` on the generator cancels an old one.
 | `wfc_invalid_model` | run | No tiles or sample, a bad weight, `n` larger than the sample, `border` naming no tile |
 | `wfc_contradiction` | run | No grid fits the tiles (and `border`) |
 | `wfc_backtrack_limit` | run | `max_backtracks` ran out; raise it or relax the tiles |
+| `wfc_unsatisfiable` | run | Global `border_constraints`, `count_constraints` or `path_constraints` are unsatisfiable |
+| `wfc_gave_up` | run | Global constraint search exhausted its backtrack/restart budget |
 
 ## Copy-on-write points, masks, ground layers and road pieces (ADR-2731)
 

@@ -189,6 +189,9 @@ pub fn reference_piece_cooked_file(piece: &LayerReferencePiece, id: AssetId) -> 
         stream_color0: Vec::new(),
         morph_targets: Vec::new(),
         skin_influences: DEFAULT_SKIN_INFLUENCES,
+        stream_uv1: Vec::new(),
+        deform_weights: Vec::new(),
+        stream_curvature: Vec::new(),
     };
     mesh.validate()
         .map_err(|e| format!("mouth {:?}: {e}", piece.hole))?;

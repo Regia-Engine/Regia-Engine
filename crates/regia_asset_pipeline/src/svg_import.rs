@@ -575,10 +575,11 @@ pub(crate) fn cook_svg(source: &Path, bytes: &[u8], platform: &str) -> Result<Sv
     let (type_path, payload) = crate::cook::cook_rgba8_payload(image, &texture_settings, usage, platform)?;
     let settings_hash = *blake3::hash(
         format!(
-            "{};{};svg_importer={}",
+            "{};{};svg_importer={}{}",
             texture_settings.fingerprint(),
             svg_settings.fingerprint(),
-            SVG_IMPORTER_VERSION
+            SVG_IMPORTER_VERSION,
+            crate::cook_diet::cap_key_text(crate::cook_diet::texture_cap())
         )
         .as_bytes(),
     )
@@ -810,5 +811,41 @@ mod tests {
         assert_eq!((ok.error.as_deref(), ok.cooked_size), (None, [16, 16]));
         let bad = report("b.svg", b"<svg", &SvgSettings::default());
         assert_eq!(bad.error.as_deref(), Some("svg_xml"));
+    }
+
+    const WIDE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+        <rect width="64" height="64" fill="#00ff00"/></svg>"##;
+
+    fn cooked_edge(type_path: &str, payload: &[u8]) -> (u32, u32) {
+        match type_path {
+            "regia_asset::CookedTexture" => {
+                let tex = regia_asset::CookedTexture::from_postcard(payload).expect("texture");
+                (tex.width, tex.height)
+            }
+            "regia_asset::CookedImage" => {
+                let image = regia_asset::CookedImage::from_postcard(payload).expect("image");
+                (image.width, image.height)
+            }
+            other => panic!("unexpected cooked type {other}"),
+        }
+    }
+
+    /// An SVG cook under a diet cap ships at most that edge, and the cap is in the settings hash.
+    #[test]
+    fn kib_asset_cook_cache_svg_cap_shrinks_and_changes_the_settings_hash() {
+        let dir = regia_test_utils::unique_temp_dir("kib-svg-cap");
+        let source = dir.join("wide.svg");
+        std::fs::write(&source, WIDE).expect("svg");
+        let capped =
+            crate::cook_diet::with_texture_cap(Some(16), || cook_svg(&source, WIDE.as_bytes(), "linux"))
+                .expect("capped");
+        let (w, h) = cooked_edge(&capped.type_path, &capped.payload);
+        assert!(w <= 16 && h <= 16, "diet cap 16 cooked {w}x{h}");
+        let open = crate::cook_diet::with_texture_cap(None, || cook_svg(&source, WIDE.as_bytes(), "linux"))
+            .expect("open");
+        assert_ne!(
+            capped.settings_hash, open.settings_hash,
+            "the diet cap is part of the SVG settings hash"
+        );
     }
 }

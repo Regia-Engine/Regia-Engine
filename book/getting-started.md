@@ -77,9 +77,12 @@ $ regia run
 `regia run` cooks the assets, builds the launcher and starts it (`regia run --dev` also reloads
 assets you save while it runs); `cargo run -p my_game_launcher` builds and runs it without the
 cook. The `<name>_launcher` crate comes with the `blank`, `first_person`, `third_person` and
-`top_down` templates; a `quick` app has none (use plain `cargo build` and `cargo run`), and a
-`net_game` project builds with plain `cargo build` and runs its `<name>_server` and `<name>_client`
-crates as its `README.md` says.
+`top_down` templates; a `quick` app has none (use plain `cargo build` and `cargo run`). A `net_game`
+project builds with plain `cargo build`; there `regia run` starts its `<name>_client` crate, and
+`cargo run -p <name>_server` starts the server it joins, as its `README.md` says.
+
+`regia new` ends with `cargo fetch` in the new project, so later builds work offline
+(`--no-fetch` skips it).
 
 The first build compiles the engine, which takes a few minutes; later builds only compile your
 crates. A window opens. It is empty: the blank `Game` plugin adds no systems, there is no camera

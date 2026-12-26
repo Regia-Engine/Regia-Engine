@@ -257,6 +257,8 @@ pub fn process_requests(world: &mut World) {
     if world.contains_resource::<regia_framework::demo_world::DemoCatchUp>() {
         return;
     }
+    crate::mesh_boolean::tick(world);
+    crate::gaussian_splats::advance(world);
     let Some(inbox) = world.get_resource::<AgentInbox>().map(|i| i.0.clone()) else {
         return;
     };
@@ -348,6 +350,8 @@ pub fn process_hosted_request(
         .unwrap_or(Value::Null);
     let started = Instant::now();
     let previous = world.remove_resource::<crate::scope::AgentCaller>();
+    let previous_assistant = world.remove_resource::<crate::seat::AssistantContext>();
+    world.insert_resource(crate::seat::AssistantContext { id: scope.id });
     let previous_session = world.remove_resource::<AgentSession>();
     world.insert_resource(AgentSession {
         client: scope.tool.clone(),
@@ -356,6 +360,10 @@ pub fn process_hosted_request(
     });
     if skip_abandoned(world, &request, &reply, started) {
         world.remove_resource::<AgentSession>();
+        world.remove_resource::<crate::seat::AssistantContext>();
+        if let Some(previous) = previous_assistant {
+            world.insert_resource(previous);
+        }
         if let Some(previous) = previous {
             world.insert_resource(previous);
         }
@@ -364,6 +372,7 @@ pub fn process_hosted_request(
         }
         return;
     }
+    let previous_root = crate::seat::root(world);
     let previous_permissions = world.remove_resource::<crate::AgentPermissions>();
     let mut effective = previous_permissions.clone().unwrap_or_default();
     if let Some(permissions) = permissions {
@@ -385,6 +394,10 @@ pub fn process_hosted_request(
     audit(world, &request, &outcome, started);
     world.remove_resource::<crate::scope::AgentCaller>();
     world.remove_resource::<AgentSession>();
+    world.remove_resource::<crate::seat::AssistantContext>();
+    if let Some(previous) = previous_assistant {
+        world.insert_resource(previous);
+    }
     world.remove_resource::<crate::AgentPermissions>();
     let rate = world.remove_resource::<RateLimit>().unwrap_or_default();
     world
@@ -394,7 +407,10 @@ pub fn process_hosted_request(
     if let Some(previous) = previous_rate {
         world.insert_resource(previous);
     }
-    if let Some(previous) = previous_permissions {
+    let current_root = crate::seat::root(world);
+    if current_root != previous_root {
+        world.insert_resource(crate::AgentPermissions::load(&current_root));
+    } else if let Some(previous) = previous_permissions {
         world.insert_resource(previous);
     }
     if let Some(previous) = previous {
@@ -445,7 +461,70 @@ fn handle(
     hosted_guard: Option<&HostedGuard<'_>>,
 ) -> Outcome {
     world.insert_resource(crate::safety::CreatedUndoEntry::default());
+    let connection = crate::server::take_connection(&reply);
+    if connection
+        .as_ref()
+        .is_some_and(crate::server::ConnectionLease::is_revoked)
+    {
+        return Outcome::Done(Err(crate::seat::error(
+            "seat_disconnected",
+            "The maker disconnected this client",
+        )));
+    }
+    let previous_connection = connection
+        .as_ref()
+        .and_then(|_| world.remove_resource::<crate::server::ConnectionLease>());
+    let previous_assistant = world.get_resource::<crate::seat::AssistantContext>().copied();
+    let previous_grant = world
+        .get_resource::<crate::automation::AutomationContext>()
+        .cloned();
+    if let Some(connection) = connection.as_ref() {
+        world.remove_resource::<crate::automation::AutomationContext>();
+        world.remove_resource::<crate::seat::AssistantContext>();
+        if let Some(grant) = &connection.automation {
+            world.insert_resource(grant.clone());
+        } else if connection.is_assistant() {
+            world.insert_resource(
+                previous_assistant.unwrap_or(crate::seat::AssistantContext { id: connection.id() }),
+            );
+        }
+        world.insert_resource(connection.clone());
+    }
+    // The transport's connection event reaches the UI even when the profile denies reads.
+    if connection
+        .as_ref()
+        .is_some_and(|c| c.is_assistant() && c.automation.is_none())
+        && request.id.is_none()
+        && request.method == "project.seat"
+        && let Some(hook) = world.get_resource::<crate::seat::SeatHook>().copied()
+        && let Some(method) = schema::method("project.seat")
+    {
+        let _ = (hook.0)(world, request, method);
+    }
+    let answered = connection.as_ref().filter(|_| request.id.is_some());
+    if let Some(connection) = answered {
+        connection.begin_answer();
+    }
     let outcome = handle_inner(world, request, id, reply.clone(), caller, hosted_guard);
+    if let Some(connection) = answered
+        && !matches!(outcome, Outcome::Done(_))
+    {
+        connection.defer_answer();
+    }
+    if connection.is_some() {
+        world.remove_resource::<crate::server::ConnectionLease>();
+        if let Some(previous) = previous_connection {
+            world.insert_resource(previous);
+        }
+    }
+    world.remove_resource::<crate::seat::AssistantContext>();
+    if let Some(previous) = previous_assistant {
+        world.insert_resource(previous);
+    }
+    world.remove_resource::<crate::automation::AutomationContext>();
+    if let Some(previous) = previous_grant {
+        world.insert_resource(previous);
+    }
     crate::server::take_connection(&reply);
     outcome
 }
@@ -547,6 +626,26 @@ fn handle_inner(
         return Outcome::Done(Err(unknown_method(&request.method)));
     };
 
+    if crate::seat::refresh_lowered(world)
+        && method.mutating
+        && (world.contains_resource::<crate::seat::AssistantContext>()
+            || world.contains_resource::<crate::automation::AutomationContext>()
+            || caller.is_some())
+    {
+        return Outcome::Done(Err(crate::seat::error(
+            "seat_lowered",
+            "The project seat changed before dispatch",
+        )));
+    }
+
+    if let Some(grant) = world
+        .get_resource::<crate::automation::AutomationContext>()
+        .cloned()
+        && let Err(error) = grant.check(world, method)
+    {
+        return Outcome::Done(Err(error));
+    }
+
     // A scoped token (ADR-1523) calls only the methods and permissions of its scope.
     if let Some(scope) = caller
         && (!scope.allows_method(method.name) || !scope.allows_permission(method.permission))
@@ -563,16 +662,55 @@ fn handle_inner(
         return Outcome::Done(Err(permissions.denied_error(method.permission)));
     }
 
-    if let Some(guard) = hosted_guard
-        && let Err(error) = guard(method)
-    {
-        return Outcome::Done(Err(error));
-    }
-
     // The method contract's parameter gate: an object, every limit, the default size caps
     // (ADR-1034). It runs before the rate limits so a refused call costs no budget.
     let contract = crate::contract::contract(&request.method);
     if let Err(error) = crate::contract::check_params(contract, &request.params) {
+        return Outcome::Done(Err(error));
+    }
+
+    if request.method == "project.seat_set" {
+        if let Err(error) = crate::golden_tools::guard_params(&request.method, &request.params) {
+            return Outcome::Done(Err(error));
+        }
+        if let Err(error) = crate::seat::check_set(world, &request.params) {
+            return Outcome::Done(Err(error));
+        }
+    }
+
+    if world.contains_resource::<crate::seat::AssistantContext>() {
+        // Seat hooks may stage calls or refuse maker controls before reaching admission.
+        // Validate protected paths before either outcome, just as for direct handlers.
+        if let Err(error) = crate::golden_tools::guard_params(&request.method, &request.params) {
+            return Outcome::Done(Err(error));
+        }
+        if let Some(hook) = world.get_resource::<crate::seat::SeatHook>().copied() {
+            if let Some(result) = (hook.0)(world, request, method) {
+                return Outcome::Done(result);
+            }
+        } else {
+            if let Err(error) = crate::seat::check(world, method) {
+                return Outcome::Done(Err(error));
+            }
+            if crate::seat::current(world) == crate::seat::Seat::Assist
+                && method.mutating
+                && !matches!(method.permission, Permission::Play)
+                && !matches!(
+                    method.name,
+                    "project.seat_set" | "review.propose" | "review.reject"
+                )
+            {
+                return Outcome::Done(Err(crate::seat::error(
+                    "seat_staging_unsupported",
+                    "This mutation requires an editor proposal",
+                )));
+            }
+        }
+    }
+
+    if let Some(guard) = hosted_guard
+        && let Err(error) = guard(method)
+    {
         return Outcome::Done(Err(error));
     }
 
@@ -599,10 +737,6 @@ fn handle_inner(
         return Outcome::Done(Err(error));
     }
 
-    let connection = crate::server::take_connection(&reply);
-    if let Some(connection) = connection {
-        world.insert_resource(connection);
-    }
     let guard = world
         .get_resource::<crate::server::RequestLifecycle>()
         .copied()
@@ -633,8 +767,6 @@ fn handle_inner(
         None
     };
     world.insert_resource(crate::safety::CreatedUndoEntry(created));
-    world.remove_resource::<crate::server::ConnectionLease>();
-
     // Provenance: successful authored edits (scene content and settings) are stamped into the
     // session's change log, readable through agent.changes (specs/23 § 5). `dry_run` skips the
     // record only for a method whose schema lists it; any other method ignores the flag and
@@ -646,7 +778,10 @@ fn handle_inner(
             .and_then(Value::as_bool)
             .unwrap_or(false);
     if let Outcome::Done(Ok(value)) = &outcome
-        && method.permission == Permission::EditScene
+        && (method.permission == Permission::EditScene
+            || (world.contains_resource::<crate::seat::AssistantContext>()
+                && method.permission == Permission::Assets
+                && !matches!(method.name, "review.propose" | "review.reject")))
         && !previewed
         && value.get("applied").and_then(Value::as_bool) != Some(false)
     {
@@ -671,6 +806,12 @@ fn route_now(world: &mut World, method: &str, params: &Value) -> Result<Value, R
     {
         return Err(scope.denied_error(schema.name, schema.permission));
     }
+    if let Some(grant) = world
+        .get_resource::<crate::automation::AutomationContext>()
+        .cloned()
+    {
+        grant.check(world, schema)?;
+    }
     let permissions = world
         .get_resource_or_insert_with::<crate::safety::AgentPermissions>(Default::default)
         .clone();
@@ -678,6 +819,30 @@ fn route_now(world: &mut World, method: &str, params: &Value) -> Result<Value, R
         return Err(permissions.denied_error(schema.permission));
     }
     crate::contract::check_params(crate::contract::contract(method), params)?;
+    if world.contains_resource::<crate::seat::AssistantContext>() {
+        if let Some(hook) = world.get_resource::<crate::seat::SeatHook>().copied() {
+            let request = Request {
+                jsonrpc: "2.0".into(),
+                id: None,
+                method: method.into(),
+                params: params.clone(),
+            };
+            if let Some(result) = (hook.0)(world, &request, schema) {
+                return result;
+            }
+        } else {
+            crate::seat::check(world, schema)?;
+            if crate::seat::current(world) == crate::seat::Seat::Assist
+                && schema.mutating
+                && schema.permission != Permission::Play
+            {
+                return Err(crate::seat::error(
+                    "seat_staging_unsupported",
+                    "This mutation requires an editor proposal",
+                ));
+            }
+        }
+    }
     let (reply, _answer) = crossbeam_channel::bounded(1);
     match route(world, method, params, Value::Null, reply) {
         Outcome::Done(result) => result,
@@ -715,6 +880,8 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
     }
 
     match method {
+        "project.seat" => Outcome::Done(crate::seat::get(world)),
+        "project.seat_set" => Outcome::Done(crate::seat::set(world, params)),
         "editor.asset_library" => Outcome::Done(Err(RpcError::new(
             crate::protocol::UNSUPPORTED,
             "editor_not_running",
@@ -1374,6 +1541,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "anim.spring_reset" => Outcome::Done(crate::anim::spring_reset(world, params)),
         "anim.spring_limits_get" => Outcome::Done(crate::anim::spring_limits_get(world, params)),
         "anim.spring_limits_set" => Outcome::Done(crate::anim::spring_limits_set(world, params)),
+        "anim.spring_bake_report" => Outcome::Done(crate::anim::spring_bake_report(world, params)),
         "anim.rig_attach" => Outcome::Done(crate::rig::rig_attach(world, params)),
         "anim.rig_state" => Outcome::Done(crate::rig::rig_state(world, params)),
         "anim.profile_check" => Outcome::Done(crate::rig::profile_check(world, params)),
@@ -1423,6 +1591,14 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         // Angular CCD sweep between two shapes or entities (ADR-2423).
         "physics.time_of_impact" => Outcome::Done(crate::physics_toi::time_of_impact(world, params)),
         // Convex decomposition of a trimesh collider (book/agents/convex-decomposition.md).
+        "physics.decompose" => match crate::collision_decompose::decompose_deferred(
+            world,
+            params,
+            crate::extension::DeferredReply::new(id, reply),
+        ) {
+            Ok(()) => Outcome::Deferred,
+            Err(error) => Outcome::Done(Err(error)),
+        },
         "physics.convex_decompose" => {
             Outcome::Done(crate::convex_decomposition::convex_decompose(world, params))
         }
@@ -1655,6 +1831,8 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "render.set_debug_view" => Outcome::Done(crate::studio_lighting::set_debug_view(world, params)),
         // Scatter LOD colors (book/agents/forest-horizon.md, ADR-16494).
         "render.view_mode" => Outcome::Done(crate::studio_lighting::view_mode(world, params)),
+        "render.get_matcap" => Outcome::Done(crate::studio_lighting::get_matcap(world)),
+        "render.set_matcap" => Outcome::Done(crate::studio_lighting::set_matcap(world, params)),
         // Directional lights and ambient volumes (book/agents/render-lights.md, ADR-7211).
         "render.lights" => Outcome::Done(crate::render_lights::lights(world)),
         "render.looks" => Outcome::Done(crate::render_looks::get(world, params)),
@@ -1720,6 +1898,10 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "material.set_rough_transmission" => {
             Outcome::Done(crate::material_rough_transmission::set(world, params))
         }
+        "material.silhouette_pom" => Outcome::Done(crate::material_silhouette_pom::get(world, params)),
+        "material.set_silhouette_pom" => Outcome::Done(crate::material_silhouette_pom::set(world, params)),
+        "material.real_size" => Outcome::Done(crate::material_real_size::get(world, params)),
+        "material.set_real_size" => Outcome::Done(crate::material_real_size::set(world, params)),
         "render.oit" => Outcome::Done(Ok(crate::oit::report(world))),
         "render.set_oit" => Outcome::Done(crate::oit::set_enabled(world, params)),
         // Navigation (specs/22 § T2.2, specs/23 § 3).
@@ -1887,6 +2069,11 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "tilemap.list" => Outcome::Done(crate::sprite2d::list_tilemaps(world, params)),
         "tilemap.get_tile" => Outcome::Done(crate::sprite2d::get_tile(world, params)),
         "view2d.get" => Outcome::Done(crate::sprite2d::get_view(world, params)),
+        "game2d.get" => Outcome::Done(crate::sprite2d::get_game2d(world, params)),
+        "atlas.pack_report" => Outcome::Done(crate::sprite2d::atlas_pack_report(world, params)),
+        "light2d.list" => Outcome::Done(crate::light2d::list_lights(world, params)),
+        "light2d.get" => Outcome::Done(crate::light2d::get_light(world, params)),
+        "light2d.occluders" => Outcome::Done(crate::light2d::occluders(world, params)),
         // Tilemap writes and auto-tiling (docs/specs/86-2d-toolkit.md § 5, ADR-1889).
         "tilemap.set_tile" => Outcome::Done(crate::tilemap_edit::set_tile(world, params)),
         "tilemap.autotile_register" => Outcome::Done(crate::tilemap_edit::autotile_register(world, params)),
@@ -2013,6 +2200,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         // Hair card shading (book/agents/hair-cards.md).
         "render.hair_get" => Outcome::Done(crate::hair::get(world, params)),
         "render.hair_set" => Outcome::Done(crate::hair::set(world, params)),
+        "asset.decompose" => Outcome::Done(crate::skin_decompose::start(world, params)),
         // Compute skinning, dual quaternions, eight influences (book/agents/skinning.md).
         "render.skinning" => Outcome::Done(crate::skinning::get(world)),
         "render.set_skinning" => Outcome::Done(crate::skinning::set(world, params)),
@@ -2138,6 +2326,9 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
                 Err(error) => Outcome::Done(Err(error)),
             }
         }
+        "plugin.install" => Outcome::Done(crate::plugins::install(world, params)),
+        "plugin.uninstall" => Outcome::Done(crate::plugins::uninstall(world, params)),
+        "plugin.update" => Outcome::Done(crate::plugins::update(world, params)),
 
         // Localization (book/agents/localization.md, ADR-1466).
         "localization.status" => Outcome::Done(crate::localization::status(world, params)),
@@ -2149,6 +2340,7 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "localization.set_key_display" => Outcome::Done(crate::localization::set_key_display(world, params)),
         "localization.coverage" => Outcome::Done(crate::localization::coverage(world, params)),
         "localization.glyph_coverage" => Outcome::Done(crate::localization::glyph_coverage(world, params)),
+        "text.font_coverage" => Outcome::Done(crate::text::font_coverage(world, params)),
         "loc.status" => Outcome::Done(crate::loc_tools::status(world, params)),
         "loc.check_fit" => Outcome::Done(crate::loc_tools::check_fit(world, params)),
         "localization.set_audio_locale" => {
@@ -2248,6 +2440,10 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "voice_chat.talk" => Outcome::Done(crate::voice_chat::talk(world, params)),
         "voice_chat.relay" => Outcome::Done(crate::voice_chat::relay(world, params)),
         "voice_chat.processing" => Outcome::Done(crate::voice_chat::processing(world, params)),
+        // Gaussian splat captures (book/agents/gaussian-splats.md, ADR-15477).
+        "splat.load" => Outcome::Done(crate::gaussian_splats::load(world, params)),
+        "splat.inspect" => Outcome::Done(crate::gaussian_splats::inspect(world, params)),
+        "splat.set" => Outcome::Done(crate::gaussian_splats::set(world, params)),
         // Froxel fog local lights (book/agents/volumetric-fog.md, ADR-1365).
         "render.volumes" => Outcome::Done(crate::sparse_volumes::get(world, params)),
         "render.set_volume_quality" => Outcome::Done(crate::sparse_volumes::set_quality(world, params)),
@@ -2421,6 +2617,9 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "render.planar_reflection_debug" => {
             Outcome::Done(crate::planar_reflections::set_debug(world, params))
         }
+        // Off-screen water reflections across every tier (book/agents/water-offscreen-reflections.md, ADR-15932).
+        "water.reflections" => Outcome::Done(crate::water_reflections::get(world, params)),
+        "water.set_reflections" => Outcome::Done(crate::water_reflections::set(world, params)),
 
         // Determinism state hash (book/agents/determinism.md, ADR-537).
         "sim.state_hash" => Outcome::Done(crate::state_hash::sim_state_hash(world, params)),
@@ -2506,10 +2705,15 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         // Retarget quality report and crowd animation (book/agents/retarget-crowds.md, ADR-1857).
         "anim.retarget_check" => Outcome::Done(crate::anim_crowd::retarget_check(world, params)),
         "anim.crowd_status" => Outcome::Done(crate::anim_crowd::crowd_status(world, params)),
+        // Live retargeting (book/agents/bvh-import.md).
+        "anim.retarget_live_start" => Outcome::Done(crate::anim_retarget_live::start(world, params)),
+        "anim.retarget_live_push" => Outcome::Done(crate::anim_retarget_live::push(world, params)),
+        "anim.retarget_live_stop" => Outcome::Done(crate::anim_retarget_live::stop(world, params)),
         // Crowd promotion (book/agents/crowd-promotion.md, ADR-10992).
         "crowd.promote" => Outcome::Done(crate::crowd_promotion::promote(world, params)),
         "crowd.demote" => Outcome::Done(crate::crowd_promotion::demote(world, params)),
         "crowd.promotion_status" => Outcome::Done(crate::crowd_promotion::status(world, params)),
+        "crowd.validate" => Outcome::Done(crate::crowd_files::validate(world, params)),
 
         // Networking: endpoint status, peers, network conditioner (book/agents/net.md, ADR-1600).
         "net.status" => Outcome::Done(crate::net::status(world, params)),
@@ -2900,6 +3104,12 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "audio.impacts" => Outcome::Done(crate::physics_audio::impacts(world)),
         "audio.impact_probe" => Outcome::Done(crate::physics_audio::impact_probe(world, params)),
         "audio.impacts_set" => Outcome::Done(crate::physics_audio::impacts_set(world, params)),
+        // Simulation-driven sound emitters and event hooks (book/agents/sim-event-audio.md, ADR-15931).
+        "audio.sim_events" => Outcome::Done(crate::sim_event_audio::sim_events(world)),
+        "audio.sim_events_set" => Outcome::Done(crate::sim_event_audio::sim_events_set(world, params)),
+        "audio.fire_probe" => Outcome::Done(crate::sim_event_audio::fire_probe(params)),
+        "audio.cooling_probe" => Outcome::Done(crate::sim_event_audio::cooling_probe(params)),
+        "audio.trigger_sim_event" => Outcome::Done(crate::sim_event_audio::trigger_sim_event(world, params)),
         // Sight acquire and lose cones (book/agents/perception-hysteresis.md, ADR-4586).
         "ai.perception_hysteresis" => {
             Outcome::Done(crate::perception_hysteresis::perception_hysteresis(world, params))
@@ -2975,7 +3185,22 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "input.keyboard_keymap" => Outcome::Done(crate::keyboard_layout::keymap(world, params)),
         "input.state" => Outcome::Done(crate::input_state::state(world, params)),
         // Procedural mesh recipes (book/agents/gen-mesh.md, ADR-7240).
+        "mesh.boolean" => Outcome::Done(crate::mesh_boolean::start(world, params)),
         "gen.mesh" => Outcome::Done(crate::gen_mesh::gen_mesh(params)),
+        "sculpt.begin" => Outcome::Done(crate::sculpt::dispatch(world, method, params)),
+        "sculpt.stroke" => Outcome::Done(crate::sculpt::dispatch(world, method, params)),
+        "sculpt.end" => Outcome::Done(crate::sculpt::dispatch(world, method, params)),
+        "sculpt.remesh" => Outcome::Done(crate::sculpt::dispatch(world, method, params)),
+        "sculpt.set_level" => Outcome::Done(crate::sculpt::dispatch(world, method, params)),
+        "sculpt.undo" => Outcome::Done(crate::sculpt::dispatch(world, method, params)),
+        "sculpt.stats" => Outcome::Done(crate::sculpt::dispatch(world, method, params)),
+        "gen.remesh_uniform" => Outcome::Done(crate::geometry_processing::call(method, params)),
+        "gen.remesh_adaptive" => Outcome::Done(crate::geometry_processing::call(method, params)),
+        "gen.fair" => Outcome::Done(crate::geometry_processing::call(method, params)),
+        "gen.fill_holes" => Outcome::Done(crate::geometry_processing::call(method, params)),
+        "gen.curvature" => Outcome::Done(crate::geometry_processing::call(method, params)),
+        "gen.geodesic" => Outcome::Done(crate::geometry_processing::call(method, params)),
+        "gen.decimate" => Outcome::Done(crate::geometry_processing::call(method, params)),
         // Marching-squares contours (book/agents/gen-mesh.md, ADR-8044).
         "gen.contour" => Outcome::Done(crate::gen_contour::gen_contour(params)),
         // Procedural textures and heightfields (book/agents/gen-textures.md, ADR-7280).
@@ -3124,6 +3349,10 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "physics.signed_distance" => Outcome::Done(crate::physics_contacts::signed_distance(world, params)),
         "physics.report_only" => Outcome::Done(crate::physics_contacts::report_only(world, params)),
         "physics.report_only_set" => Outcome::Done(crate::physics_contacts::report_only_set(world, params)),
+        // Supersonic Doppler, retarded-time propagation and sonic booms (book/agents/audio-supersonic.md, ADR-15929).
+        "audio.supersonic_state" => Outcome::Done(crate::audio_supersonic::supersonic_state(world, params)),
+        "audio.arrival_time" => Outcome::Done(crate::audio_supersonic::arrival_time(world, params)),
+        "audio.set_supersonic" => Outcome::Done(crate::audio_supersonic::set_supersonic(world, params)),
 
         // In-world AI debug layers (book/agents/ai.md, ADR-8463).
         "ai.debug_layers" => Outcome::Done(crate::debug_layers::debug_layers(world, params)),
@@ -3252,6 +3481,54 @@ fn route(world: &mut World, method: &str, params: &Value, id: Value, reply: Send
         "net.seat_health" => Outcome::Done(crate::net_seat_health::seat_health(world, params)),
         // Host-to-client rules transfer status (book/agents/pie-net.md, ADR-17231).
         "net.rules_transfer" => Outcome::Done(crate::net_session::rules_transfer(world, params)),
+        "procgen.wfc_generate" => Outcome::Done(crate::procgen_wfc::wfc_generate(world, params)),
+        // GPU mesh maps (book/agents/mesh-map-bake.md, ADR-15356).
+        "mesh.bake_maps" => Outcome::Done(crate::mesh_map_bake::bake(world, params)),
+        "mesh.bake_batch" => Outcome::Done(crate::mesh_map_bake::bake_batch(world, params)),
+        "mesh.bake_status" => Outcome::Done(crate::mesh_map_bake::status(world, params)),
+        "mesh.bake_cancel" => Outcome::Done(crate::mesh_map_bake::cancel(world, params)),
+        // First-person weapon feel kit (book/agents/fps-kit.md, ADR-16614).
+        "fps_kit.state" => Outcome::Done(crate::fps_kit::state(world, params)),
+        "fps_kit.set_params" => Outcome::Done(crate::fps_kit::set_params(world, params)),
+        "fps_kit.action" => Outcome::Done(crate::fps_kit::action(world, params)),
+        // Lava heat haze (book/agents/lava-haze.md, ADR-16606).
+        "render.lava_heat_haze" => Outcome::Done(crate::render_lava_heat_haze::get(world)),
+        "render.set_lava_heat_haze" => Outcome::Done(crate::render_lava_heat_haze::set(world, params)),
+        "gpu_physics.status" => Outcome::Done(crate::gpu_physics::status(world, params)),
+        "gpu_physics.set_mode" => Outcome::Done(crate::gpu_physics::set_mode(world, params)),
+        "gpu_physics.tag_body" => Outcome::Done(crate::gpu_physics::tag_body(world, params)),
+        "gpu_physics.untag_body" => Outcome::Done(crate::gpu_physics::untag_body(world, params)),
+        // High-speed camera zoom, stabilized gimbal and shock-wave shake (book/agents/camera-highspeed.md, ADR-15937).
+        "camera.zoom" => Outcome::Done(crate::camera_highspeed::zoom(world, params)),
+        "camera.zoom_state" => Outcome::Done(crate::camera_highspeed::zoom_state(world, params)),
+        "camera.gimbal" => Outcome::Done(crate::camera_highspeed::gimbal_get(world, params)),
+        "camera.set_gimbal" => Outcome::Done(crate::camera_highspeed::gimbal_set(world, params)),
+        "camera.shock_wave" => Outcome::Done(crate::camera_highspeed::shock_wave(world, params)),
+        // Playable multirotor drone (book/agents/drone-flight.md, ADR-15927).
+        "drone.spawn" => Outcome::Done(crate::drone::spawn(world, params)),
+        "drone.command" => Outcome::Done(crate::drone::command(world, params)),
+        "drone.apply_impulse" => Outcome::Done(crate::drone::apply_impulse(world, params)),
+        "drone.state" => Outcome::Done(crate::drone::state(world, params)),
+        "foliage.add_force_source" => Outcome::Done(crate::foliage_blowdown::add_force_source(world, params)),
+        "foliage.remove_force_source" => {
+            Outcome::Done(crate::foliage_blowdown::remove_force_source(world, params))
+        }
+        "foliage.force_sources" => Outcome::Done(crate::foliage_blowdown::force_sources(world, params)),
+        "foliage.blowdown_state" => Outcome::Done(crate::foliage_blowdown::blowdown_state(world, params)),
+        // Multirotor audio (book/agents/rotor-audio.md, ADR-15930).
+        "audio.rotor_audio" => Outcome::Done(crate::rotor_audio::state(world, params)),
+        "audio.rotor_audio_set" => Outcome::Done(crate::rotor_audio::set(world, params)),
+        "audio.rotor_audio_probe" => Outcome::Done(crate::rotor_audio::probe(params)),
+        // High-speed trails, far flash, shock-front rings, impact sets and persistent fire (book/agents/impact-vfx.md, ADR-15935).
+        "vfx.far_flash" => Outcome::Done(crate::vfx_impact::far_flash(world, params)),
+        "vfx.attached_trail" => Outcome::Done(crate::vfx_impact::attached_trail(world, params)),
+        "vfx.shock_ring" => Outcome::Done(crate::vfx_impact::shock_ring(world, params)),
+        "vfx.impact_set" => Outcome::Done(crate::vfx_impact::impact_set(world, params)),
+        "vfx.persistent_fire" => Outcome::Done(crate::vfx_impact::persistent_fire(world, params)),
+        "vfx.impact_state" => Outcome::Done(crate::vfx_impact::impact_state(world, params)),
+        // Hair groom import and inspection (book/agents/hair-groom.md, ADR-15803).
+        "hair.groom_import" => Outcome::Done(crate::groom::groom_import(world, params)),
+        "hair.groom_get" => Outcome::Done(crate::groom::groom_get(world, params)),
         other => Outcome::Done(Err(unknown_method(other))),
     }
 }
@@ -3550,6 +3827,9 @@ fn hello(world: &World) -> Value {
 /// One audit entry per call (specs/23 § 5): method, params hash, outcome, duration, client.
 fn audit(world: &mut World, request: &Request, outcome: &Outcome, started: Instant) {
     let (call_outcome, error_code) = match outcome {
+        Outcome::Done(Ok(value)) if value.get("staged").and_then(Value::as_bool) == Some(true) => {
+            ("staged", None)
+        }
         Outcome::Done(Ok(_)) => ("ok", None),
         Outcome::Done(Err(error)) => {
             let code = error
@@ -3564,7 +3844,7 @@ fn audit(world: &mut World, request: &Request, outcome: &Outcome, started: Insta
     record_audit(world, request, call_outcome, error_code, started);
 }
 
-/// Writes one audit line with the given outcome (`ok`, `error`, `deferred`, `expired`).
+/// Writes one audit line with the given outcome (`ok`, `staged`, `error`, `deferred`, `expired`).
 fn record_audit(
     world: &mut World,
     request: &Request,
@@ -5491,6 +5771,28 @@ mod tests {
     }
 
     #[test]
+    fn golden_path_refusals_precede_seat_hooks_without_spending_budget() {
+        let mut app = app();
+        app.insert_resource(crate::seat::AssistantContext { id: 42 });
+        app.insert_resource(crate::seat::SeatHook(|_, _, _| {
+            panic!("protected paths must not reach the seat hook")
+        }));
+        let LocalReply::Done(Err(error)) = call_local(
+            app.world_mut(),
+            "nav.stream_load_cell",
+            json!({ "blob": "fixtures/goldens/cell.bin" }),
+            None,
+        ) else {
+            panic!("protected path was not refused");
+        };
+        assert_eq!(error.data.expect("reason")["reason"], "golden_path_denied");
+        let rate = app.world().resource::<RateLimit>();
+        assert!(rate.heavy.is_empty());
+        assert!(rate.admitted.is_empty());
+        assert_eq!(app.world().resource::<crate::seat::AssistantContext>().id, 42);
+    }
+
+    #[test]
     fn authored_edits_are_stamped_into_the_change_log() {
         let mut app = app();
         let spawned = call(
@@ -6576,8 +6878,22 @@ mod hosted_dispatch_tests {
     #[derive(Resource, Default)]
     struct Writes(u32);
 
+    #[derive(Resource)]
+    struct HostProject(std::path::PathBuf);
+    impl Drop for HostProject {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn host() -> App {
+        let root = regia_test_utils::unique_temp_dir("hosted-dispatch");
+        std::fs::write(root.join("Regia.toml"), "[agent]\nseat='drive'\n").expect("Drive fixture");
         let mut app = App::new();
+        app.insert_resource(crate::AgentSettings {
+            project_dir: Some(root.clone()),
+        });
+        app.insert_resource(HostProject(root));
         app.add_plugins(MinimalPlugins);
         app.init_resource::<Writes>();
         app.insert_resource(AgentSession {
@@ -6693,6 +7009,7 @@ mod hosted_dispatch_tests {
     fn hosted_dispatch_act_retains_explicit_project_review_permission() {
         let root = regia_test_utils::unique_temp_dir("hosted-review-permission");
         std::fs::create_dir_all(&root).expect("project");
+        std::fs::write(root.join("Regia.toml"), "[agent]\nseat='drive'\n").expect("Drive fixture");
         let mut app = host();
         app.insert_resource(crate::AgentSettings {
             project_dir: Some(root.clone()),

@@ -768,9 +768,14 @@ pub fn show(ui: &mut egui::Ui, world: &mut World) {
             zoom = format!("{:.1}", state.view.zoom)
         ));
         if recording {
+            let kib_status_color_1 =
+                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-                tr!("ed-trace-timeline-recording", "● recording"),
+                kib_status_color_1,
+                crate::controls::status_line(
+                    crate::theme::Tone::Error,
+                    tr!("ed-trace-timeline-recording", "● recording"),
+                ),
             );
         }
     });

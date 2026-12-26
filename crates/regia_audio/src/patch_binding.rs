@@ -224,13 +224,38 @@ fn read_resource_field(world: &World, state: &PatchBindingState, binding: &Patch
 /// same short name.
 #[tracing::instrument(target = "regia_audio", skip_all, level = "trace")]
 pub fn patch_binding_sync(world: &mut World) {
+    sync_bindings(world, false);
+}
+
+/// Reads attached patches' reflected input fields once per fixed step. Schedule model updates
+/// after this system to consume the current committed values on every catch-up tick.
+///
+/// [`crate::AudioPlugin`] does not add this system. It is exclusive, so an unordered copy would be
+/// ambiguous with every other `FixedUpdate` system. The plugin that owns the attached patches adds
+/// it between spawning them and stepping them.
+#[tracing::instrument(target = "regia_audio", skip_all, level = "trace")]
+pub fn attached_patch_binding_sync(world: &mut World) {
+    sync_bindings(world, true);
+}
+
+fn sync_bindings(world: &mut World, attached: bool) {
     if !world.contains_resource::<Audio>() {
         return;
     }
-    // No `AudioPatchSource`: nothing to bind. Return before the scratch is cleared. A run
-    // condition here would put every `PostUpdate` system on one thread.
-    let mut sources = world.query::<&AudioPatchSource>();
-    if sources.iter(world).next().is_none() {
+    // Nothing to bind: return before the scratch is cleared. A run condition here would put every
+    // system of the schedule on one thread. Attached patches carry their own source entity, so
+    // they are looked up in `Audio` and need no `AudioPatchSource`.
+    let idle = if attached {
+        world
+            .resource::<Audio>()
+            .attached_binding_sources()
+            .next()
+            .is_none()
+    } else {
+        let mut sources = world.query::<&AudioPatchSource>();
+        sources.iter(world).next().is_none()
+    };
+    if idle {
         return;
     }
     let Some(registry) = world.get_resource::<AppTypeRegistry>().cloned() else {
@@ -242,10 +267,16 @@ pub fn patch_binding_sync(world: &mut World) {
     world.resource_scope::<PatchBindingState, _>(|world, mut state| {
         let state = &mut *state;
         state.sources.clear();
-        let mut query = world.query::<(Entity, &AudioPatchSource)>();
-        state
-            .sources
-            .extend(query.iter(world).map(|(entity, source)| (entity, source.patch)));
+        if attached {
+            state
+                .sources
+                .extend(world.resource::<Audio>().attached_binding_sources());
+        } else {
+            let mut query = world.query::<(Entity, &AudioPatchSource)>();
+            state
+                .sources
+                .extend(query.iter(world).map(|(entity, source)| (entity, source.patch)));
+        }
         if state.sources.is_empty() {
             return;
         }

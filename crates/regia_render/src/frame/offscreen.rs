@@ -59,9 +59,11 @@ impl FrameRenderer {
         } else {
             scene.fov_y
         };
+        let up = self.take_view_up();
         let camera = crate::ExtractedCamera {
             eye: scene.eye,
             target: scene.target,
+            up: camera_up_vector(up).to_array(),
             fov_y,
             near: scene.near,
             far: scene.far,
@@ -76,6 +78,8 @@ impl FrameRenderer {
         }
         // Sync before installing temporary state: shader replacement can rebuild the renderer.
         self.sync_shader_epoch();
+        // The layers of the tile's own frame read the roll too.
+        self.next_view_up = Some(up);
         let previous_complete = self.complete_frames();
         self.set_complete_frames(true);
         let previous_camera = self.stereo.camera.replace(camera);

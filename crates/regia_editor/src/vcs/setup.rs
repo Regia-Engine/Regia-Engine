@@ -20,7 +20,7 @@ pub const LFS_EXTENSIONS: &[&str] = &[
     // Image sources.
     "png", "jpg", "jpeg", "tga", "bmp", "tif", "tiff", "psd", "hdr", "exr", "ktx2", "dds", "basis",
     // Model sources.
-    "glb", "fbx", "blend", // Audio, video and fonts.
+    "glb", "fbx", "blend", "spz", // Audio, video and fonts.
     "wav", "ogg", "flac", "mp3", "mp4", "webm", "ttf", "otf",
     // Binary cooked, baked and recorded formats (`docs/formats`).
     "fckd", "flmap", "fgiv", "rvm", "fmlt", "fcap", "frec", "netdemo", "r16", "raw", "bin",

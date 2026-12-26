@@ -25,8 +25,8 @@ the extension first.
 
 ## `settings.list_tabs`
 
-```json
-{}
+```text
+settings.list_tabs
 → { "game_id": "default", "active_tab": "quality", "sandbox_offered": false, "sandbox": false,
     "tabs": [ { "id": "quality", "title": "Quality", "builtin": true } ],
     "moods": [ { "id": "clear_noon", "name": "Clear noon" } ] }

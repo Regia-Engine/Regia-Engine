@@ -289,6 +289,7 @@ fn doc_or_set() -> TilesetDef {
         spacing: 0,
         margin: 0,
         tiles: Vec::new(),
+        properties: std::collections::BTreeMap::new(),
     }
 }
 
@@ -615,11 +616,13 @@ fn properties_are_added_typed_edited_and_removed() {
     screen.click("Add property");
     assert!(screen.editor().error.is_some(), "a reserved key is refused");
     assert_eq!(depth(&screen.world), 1, "and leaves no command");
+    let shown = screen
+        .editor()
+        .error
+        .as_ref()
+        .map(|e| crate::controls::status_line(crate::theme::Tone::Error, e));
     assert!(
-        screen
-            .labels()
-            .iter()
-            .any(|l| Some(l) == screen.editor().error.as_ref()),
+        screen.labels().iter().any(|l| Some(l) == shown.as_ref()),
         "the refusal is shown: {:?}",
         screen.labels()
     );

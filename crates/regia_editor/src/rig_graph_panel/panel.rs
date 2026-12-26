@@ -139,8 +139,10 @@ pub fn canvas_name(editor: &RigGraphEditor) -> String {
     format!("Rig Graph viewport, {n} controls")
 }
 
+/// One thing the user did in the panel, collected while drawing and applied after it by [`run`].
+/// `riggraph.panel` builds the same requests, so a control and the method take one path.
 #[derive(Debug, Clone, PartialEq)]
-enum Request {
+pub(super) enum Request {
     Open,
     New,
     Save,
@@ -192,7 +194,37 @@ fn toast(world: &mut World, result: Result<(), super::RigPanelError>) {
     }
 }
 
-fn apply(world: &mut World, request: Request) {
+/// Applies a panel request, showing a refusal as the panel's toast.
+pub(super) fn apply(world: &mut World, request: Request) {
+    let result = run(world, request);
+    toast(world, result);
+}
+
+/// The Clip seed's time after a Time - (`forward: false`) or Time + press: one
+/// [`CLIP_TIME_STEP`], never below zero.
+#[must_use]
+pub(super) fn stepped_clip_time(time: f32, forward: bool) -> f32 {
+    if forward {
+        time + CLIP_TIME_STEP
+    } else {
+        (time - CLIP_TIME_STEP).max(0.0)
+    }
+}
+
+/// The nudge of control `control` along rig-space direction `dir`: [`NUDGE_M`] meters for a
+/// control that translates, the direction itself for one that turns (`super::nudge` turns it by
+/// `NUDGE_RAD` about that axis).
+#[must_use]
+pub(super) fn nudge_step(editor: &RigGraphEditor, control: usize, dir: Vec3) -> Vec3 {
+    if editor.translates(control) {
+        dir * NUDGE_M
+    } else {
+        dir
+    }
+}
+
+/// Runs a panel request. A refused one changes nothing and says why.
+pub(super) fn run(world: &mut World, request: Request) -> Result<(), super::RigPanelError> {
     match request {
         Request::Open => {
             let path = world
@@ -201,8 +233,7 @@ fn apply(world: &mut World, request: Request) {
                 .path
                 .clone();
             let resolved = crate::bt_editor::resolve_path(world, path.trim());
-            let result = super::open(world, &resolved);
-            toast(world, result);
+            super::open(world, &resolved)?;
         }
         Request::New => {
             let path = world
@@ -222,32 +253,19 @@ fn apply(world: &mut World, request: Request) {
                 .trim()
                 .to_string();
             let path = (!typed.is_empty()).then(|| crate::bt_editor::resolve_path(world, &typed));
-            let mut editor = world.get_resource_or_insert_with(RigGraphEditor::default);
-            if let Err(e) = editor.save(path.as_deref()) {
-                editor.toast = e.to_string();
-            }
+            world
+                .get_resource_or_insert_with(RigGraphEditor::default)
+                .save(path.as_deref())?;
         }
         Request::Select(control) => {
             world
                 .get_resource_or_insert_with(RigGraphEditor::default)
                 .selected = Some(control);
         }
-        Request::Mode(control, mode) => {
-            let result = super::set_mode(world, control, mode);
-            toast(world, result);
-        }
-        Request::Nudge(control, delta) => {
-            let result = super::nudge(world, control, delta);
-            toast(world, result);
-        }
-        Request::Reset => {
-            let result = super::reset_pose(world);
-            toast(world, result);
-        }
-        Request::Mirror => {
-            let result = super::mirror_pose(world);
-            toast(world, result);
-        }
+        Request::Mode(control, mode) => super::set_mode(world, control, mode)?,
+        Request::Nudge(control, delta) => super::nudge(world, control, delta)?,
+        Request::Reset => super::reset_pose(world)?,
+        Request::Mirror => super::mirror_pose(world)?,
         Request::KeyPose => {
             // key_now shows its own message.
             let _ = super::gesture::key_now(world);
@@ -288,7 +306,7 @@ fn apply(world: &mut World, request: Request) {
         Request::DragTo(delta) => {
             let mut editor = world.get_resource_or_insert_with(RigGraphEditor::default);
             let (Some(view), Some(drag)) = (editor.ui.drag_view, editor.drag.as_ref()) else {
-                return;
+                return Ok(());
             };
             let target = drag.start + view.delta_to_world(delta);
             editor.drag_to(target);
@@ -304,8 +322,7 @@ fn apply(world: &mut World, request: Request) {
                 .get_resource_or_insert_with(RigGraphEditor::default)
                 .ui
                 .clip_time;
-            let result = super::seed_clip(world, &clip, time);
-            toast(world, result);
+            super::seed_clip(world, &clip, time)?;
         }
         Request::SavePreset => {
             let name = world
@@ -313,17 +330,10 @@ fn apply(world: &mut World, request: Request) {
                 .ui
                 .preset_name
                 .clone();
-            let result = super::save_preset(world, &name);
-            toast(world, result);
+            super::save_preset(world, &name)?;
         }
-        Request::ApplyPreset(name) => {
-            let result = super::apply_preset(world, &name);
-            toast(world, result);
-        }
-        Request::DeletePreset(name) => {
-            let result = super::delete_preset(world, &name);
-            toast(world, result);
-        }
+        Request::ApplyPreset(name) => super::apply_preset(world, &name)?,
+        Request::DeletePreset(name) => super::delete_preset(world, &name)?,
         Request::DragEnd => {
             super::end_drag(world);
             world
@@ -332,6 +342,7 @@ fn apply(world: &mut World, request: Request) {
                 .drag_view = None;
         }
     }
+    Ok(())
 }
 
 fn binding_text(editor: &RigGraphEditor, control: usize) -> String {
@@ -355,7 +366,7 @@ fn draw(ui: &mut egui::Ui, editor: &mut RigGraphEditor, requests: &mut Vec<Reque
     ui.horizontal_wrapped(|ui| {
         ui.label(tr!("ed-rig-graph-panel-file", "File"));
         ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.path)
+            crate::controls::floor_singleline(ui, &mut editor.ui.path)
                 .hint_text(tr!(
                     "ed-rig-graph-panel-assets-rigs-hero-riggraph-ron",
                     "assets/rigs/hero.riggraph.ron"
@@ -605,11 +616,7 @@ fn inspector(ui: &mut egui::Ui, editor: &RigGraphEditor, requests: &mut Vec<Requ
     ui.horizontal_wrapped(|ui| {
         ui.label(verb);
         for (label, axis) in NUDGES {
-            let step = if editor.translates(control) {
-                axis * NUDGE_M
-            } else {
-                axis
-            };
+            let step = nudge_step(editor, control, axis);
             if ui.button(label).clicked() {
                 requests.push(Request::Nudge(control, step));
             }
@@ -886,12 +893,7 @@ fn viewport(
                 dir -= vertical;
             }
             if dir != Vec3::ZERO {
-                let step = if editor.translates(control) {
-                    dir * NUDGE_M
-                } else {
-                    dir
-                };
-                requests.push(Request::Nudge(control, step));
+                requests.push(Request::Nudge(control, nudge_step(editor, control, dir)));
             }
         }
     }
@@ -912,7 +914,7 @@ fn source_row(ui: &mut egui::Ui, editor: &RigGraphEditor, requests: &mut Vec<Req
         ui.separator();
         let time = editor.ui.clip_time;
         if ui.button(tr!("ed-rig-graph-panel-time", "Time -")).clicked() {
-            requests.push(Request::ClipTime((time - CLIP_TIME_STEP).max(0.0)));
+            requests.push(Request::ClipTime(stepped_clip_time(time, false)));
         }
         ui.monospace(tr!(
             "ed-rig-graph-panel-s",
@@ -920,7 +922,7 @@ fn source_row(ui: &mut egui::Ui, editor: &RigGraphEditor, requests: &mut Vec<Req
             time = format!("{:.2}", time)
         ));
         if ui.button(tr!("ed-rig-graph-panel-time-2", "Time +")).clicked() {
-            requests.push(Request::ClipTime(time + CLIP_TIME_STEP));
+            requests.push(Request::ClipTime(stepped_clip_time(time, true)));
         }
         for clip in &editor.clips {
             if ui
@@ -943,7 +945,7 @@ fn presets_row(ui: &mut egui::Ui, editor: &mut RigGraphEditor, requests: &mut Ve
     ui.horizontal_wrapped(|ui| {
         ui.label(tr!("ed-rig-graph-panel-presets", "Presets"));
         ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.preset_name)
+            crate::controls::floor_singleline(ui, &mut editor.ui.preset_name)
                 .hint_text(tr!("ed-rig-graph-panel-preset-name", "preset name"))
                 .desired_width(120.0),
         );

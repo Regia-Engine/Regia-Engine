@@ -20,8 +20,8 @@
 use regia_detsim::aim::{self, AimArc, DragAim};
 use regia_detsim::ballistic::{LowG, map_g};
 use regia_detsim::projectile::{
-    self, Armor, ArmoredScan, ContactEvent, HitBox, HitPlane, HitSphere, HitTarget, Impact, LinearScanHits,
-    PenetrationParams, ProjectileParams, ProjectileState,
+    self, Armor, ArmoredScan, BounceContact, ContactEvent, HitBox, HitPlane, HitSphere, HitTarget, Impact,
+    LinearScanHits, PenetrationParams, ProjectileParams, ProjectileState,
 };
 use regia_detsim::site_physics::WorldPhysics;
 use regia_detsim::tick::TickRate;
@@ -130,6 +130,20 @@ fn projectile_params(params: &Value) -> Result<ProjectileParams, RpcError> {
             .and_then(|n| u16::try_from(n).ok())
             .ok_or_else(|| bad("max_bounces", "`max_bounces` must be an integer 0..=65535"))?,
     };
+    let contact = match map.get("contact") {
+        None | Some(Value::Null) => d.contact,
+        Some(v) => match v.as_str() {
+            Some("stop_at_contact") => BounceContact::StopAtContact,
+            Some("snap_at_tick_end") => BounceContact::SnapAtTickEnd,
+            Some("carry_remainder") => BounceContact::CarryRemainder,
+            _ => {
+                return Err(bad(
+                    "contact",
+                    "`contact` must be \"stop_at_contact\", \"snap_at_tick_end\" or \"carry_remainder\"",
+                ));
+            }
+        },
+    };
     let p = ProjectileParams {
         gravity_scale: field("gravity_scale", d.gravity_scale)?,
         drag_per_m: field("drag_per_m", d.drag_per_m)?,
@@ -143,6 +157,7 @@ fn projectile_params(params: &Value) -> Result<ProjectileParams, RpcError> {
         friction: field("friction", d.friction)?,
         max_bounces,
         stop_speed_m_s: field("stop_speed_m_s", d.stop_speed_m_s)?,
+        contact,
     };
     p.validate().map_err(|e| {
         let mut error = bad(e.field, format!("[{}] {e}", e.kind.code()));
@@ -936,5 +951,38 @@ mod tests {
                 "hint must name the method's book page, got {hint}"
             );
         }
+    }
+
+    #[test]
+    fn projectile_simulate_supports_bounce_contact_modes() {
+        let base_call = |mode: Option<&str>| {
+            let mut params = json!({
+                "gravity_scale": 0.0,
+                "drag_per_m": 0.0,
+                "restitution": 0.8,
+                "friction": 0.0,
+                "max_bounces": 4
+            });
+            if let Some(m) = mode {
+                params["contact"] = json!(m);
+            }
+            projectile_simulate(&json!({
+                "rate_hz": 10,
+                "launch": { "pos": [0.0, 0.5, 0.0], "vel": [10.0, -20.0, 0.0] },
+                "params": params,
+                "geometry": { "ground_y": 0.0 },
+                "steps": 1,
+                "sample_every": 1
+            }))
+            .expect("simulate")
+        };
+        let default_res = base_call(None);
+        let stop_res = base_call(Some("stop_at_contact"));
+        let snap_res = base_call(Some("snap_at_tick_end"));
+        let carry_res = base_call(Some("carry_remainder"));
+        assert_eq!(default_res, stop_res);
+        assert_eq!(stop_res["samples"][0]["pos"], json!([0.25_f32, 0.0_f32, 0.0_f32]));
+        assert_eq!(snap_res["samples"][0]["pos"], json!([1.0_f32, 0.0_f32, 0.0_f32]));
+        assert_eq!(carry_res["samples"][0]["pos"], json!([1.0_f32, 1.2_f32, 0.0_f32]));
     }
 }

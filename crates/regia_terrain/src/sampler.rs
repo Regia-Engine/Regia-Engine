@@ -43,8 +43,8 @@ pub enum TerrainMapError {
         /// Height in samples.
         h: u32,
     },
-    /// A grid origin must be finite and the same on X and Z ([`TerrainMap::with_grid_origin`]).
-    #[error("grid origin {0:?} must be finite and equal on X and Z")]
+    /// A grid origin must be finite on both X and Z ([`TerrainMap::with_grid_origin`]).
+    #[error("grid origin {0:?} must be finite")]
     BadGridOrigin([f32; 2]),
     /// The sample buffer does not match the declared dimensions.
     #[error("heightfield sample count mismatch: {0}")]
@@ -401,11 +401,10 @@ impl TerrainMap {
     /// patches and the GPU draw shift with it. `[0, 0]` (the default) is the map every earlier
     /// release drew, bit for bit.
     ///
-    /// The origin must be finite and the same on X and Z. A cell-spaced grid's half-sample
-    /// shift is the same on both axes when the spacing matches, so the origin stays equal
-    /// even when [`Self::with_world_depth`] sets the Z extent apart from the X extent
-    /// (ADR-8369). On a square map the draw folds the origin into `half_width` and the
-    /// depth lane holds the same numbers.
+    /// The origin must be finite on both X and Z (ADR-8179, ADR-16594). A square map with equal
+    /// X and Z origins folds the origin into `half_width` and keeps the depth lane equal; maps
+    /// with distinct X and Z origins or [`Self::with_world_depth`] use the independent Z lane in
+    /// `depth`.
     ///
     /// # Matching a cell-spaced simulation grid
     ///
@@ -437,10 +436,9 @@ impl TerrainMap {
     ///
     /// # Errors
     ///
-    /// [`TerrainMapError::BadGridOrigin`] for a non-finite origin or one that differs on X
-    /// and Z.
+    /// [`TerrainMapError::BadGridOrigin`] for a non-finite origin.
     pub fn with_grid_origin(mut self, origin: [f32; 2]) -> Result<Self, TerrainMapError> {
-        if !(origin[0].is_finite() && origin[1].is_finite()) || origin[0] != origin[1] {
+        if !(origin[0].is_finite() && origin[1].is_finite()) {
             return Err(TerrainMapError::BadGridOrigin(origin));
         }
         self.grid_origin = origin;
@@ -853,7 +851,13 @@ impl TerrainMap {
 /// `(col, row)` is `at(col, row)`, border-clamped ([`TerrainMap::sample_bilinear_grid`]; one
 /// body, so a [`HeightWindow`] answers bit for bit as the map).
 #[inline]
-fn bilinear_grid(width: u32, height: u32, u: f32, v: f32, at: impl Fn(usize, usize) -> f32) -> f32 {
+pub(crate) fn bilinear_grid(
+    width: u32,
+    height: u32,
+    u: f32,
+    v: f32,
+    at: impl Fn(usize, usize) -> f32,
+) -> f32 {
     let w = width as usize;
     let h = height as usize;
     // A NaN coordinate (a NaN query position) reads the −X/−Z border instead of poisoning

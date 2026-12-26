@@ -67,6 +67,9 @@ pub enum CookedModelError {
 pub struct CookedModelDraws {
     /// One mesh per LOD 0 part; [`LabMesh::material`] indexes [`Self::materials`].
     pub meshes: Vec<LabMesh>,
+    /// Authored second UV set (`TEXCOORD_1`) per LOD 0 part (parallel to [`Self::meshes`];
+    /// empty when the part was cooked without `TEXCOORD_1`, ADR-16579).
+    pub uv1s: Vec<Vec<[f32; 2]>>,
     /// One material per distinct cooked material (a part without one gets the default).
     pub materials: Vec<LabMaterial>,
     /// GPU bytes of the cooked texture chains the materials carry (block-compressed).
@@ -165,12 +168,13 @@ pub fn load_cooked_models(
             let Some(result) = decoded_meshes.next() else {
                 return Err(CookedModelError::Empty(id));
             };
-            let (mut mesh, source) = result?;
+            let (mut mesh, uv1, source) = result?;
             mesh.material = index;
             server.note_external_load(mesh_id, source);
             // The model's load-time row gains its parts' GPU uploads (the parts have no rows).
             crate::upload_attribution::link_mesh_upload(&mesh, id);
             draws.meshes.push(mesh);
+            draws.uv1s.push(uv1);
         }
         out.push(draws);
     }
@@ -619,7 +623,7 @@ fn texture_slot_ids(authored: &regia_asset::MaterialAssetRon) -> impl Iterator<I
     })
 }
 
-type DecodedMesh = Result<(LabMesh, AssetSource), CookedModelError>;
+type DecodedMesh = Result<(LabMesh, Vec<[f32; 2]>, AssetSource), CookedModelError>;
 
 /// A decoded texture slot and where its bytes came from (`None`: it did not load).
 type DecodedTexture = (Slot, Option<AssetSource>);
@@ -659,7 +663,7 @@ fn decode_batch(
 /// One mesh as a [`LabMesh`] (material 0): a GPU-ready payload is copied as is; a compact one is
 /// decoded and gets MikkTSpace tangents.
 fn decode_mesh(reader: &PayloadReader, id: AssetId) -> DecodedMesh {
-    decode_mesh_mapped(reader, id).map(|(mesh, source, _)| (mesh, source))
+    decode_mesh_mapped(reader, id).map(|d| (d.mesh, d.uv1, d.source))
 }
 
 /// `decode_mesh` that also returns the bytes of the entry read through a pak's memory mapping
@@ -669,13 +673,17 @@ pub(crate) fn decode_mesh_counted(
     reader: &PayloadReader,
     id: AssetId,
 ) -> Result<(LabMesh, u64), CookedModelError> {
-    decode_mesh_mapped(reader, id).map(|(mesh, _, mapped)| (mesh, mapped))
+    decode_mesh_mapped(reader, id).map(|d| (d.mesh, d.mapped))
 }
 
-fn decode_mesh_mapped(
-    reader: &PayloadReader,
-    id: AssetId,
-) -> Result<(LabMesh, AssetSource, u64), CookedModelError> {
+struct DecodedMappedMesh {
+    mesh: LabMesh,
+    uv1: Vec<[f32; 2]>,
+    source: AssetSource,
+    mapped: u64,
+}
+
+fn decode_mesh_mapped(reader: &PayloadReader, id: AssetId) -> Result<DecodedMappedMesh, CookedModelError> {
     let _span = tracing::info_span!("cooked_mesh_decode").entered();
     let err = |source: AssetLoadError| CookedModelError::Asset {
         what: "mesh",
@@ -685,18 +693,29 @@ fn decode_mesh_mapped(
     let (bytes, source) = reader.read(id).map_err(err)?;
     let mapped = if bytes.is_mapped() { bytes.len() as u64 } else { 0 };
     let (header, payload) = regia_asset::decode_cooked_file(&bytes).map_err(|e| err(e.into()))?;
-    let mesh = if header.type_tag == AssetTypeTag::gpu_mesh().0 {
-        GpuMeshView::parse(payload)
-            .and_then(|view| lab_mesh_from_gpu(&view))
-            .map_err(|e| err(e.into()))?
+    let (mesh, uv1) = if header.type_tag == AssetTypeTag::gpu_mesh().0 {
+        let view = GpuMeshView::parse(payload).map_err(|e| err(e.into()))?;
+        let uv1 = view
+            .extras
+            .as_ref()
+            .map(|e| regia_asset::unpack_uv1_f32(&e.stream_uv1))
+            .unwrap_or_default();
+        let mesh = lab_mesh_from_gpu(&view).map_err(|e| err(e.into()))?;
+        (mesh, uv1)
     } else {
         let loaded = regia_asset::load_mesh_bytes(&bytes).map_err(err)?;
-        lab_mesh(&loaded.mesh, 0)
+        let uv1 = loaded.mesh.uv1.clone();
+        (lab_mesh(&loaded.mesh, 0), uv1)
     };
     if let Some(form) = regia_asset::cooked_pack::MeshForm::of(header.type_tag) {
         reader.note_mesh_form(form, &source);
     }
-    Ok((mesh, source, mapped))
+    Ok(DecodedMappedMesh {
+        mesh,
+        uv1,
+        source,
+        mapped,
+    })
 }
 
 /// One cooked mesh by id, as a [`LabMesh`] (LOD 0), on any thread: the HLOD proxy path, which has no
@@ -706,7 +725,7 @@ fn decode_mesh_mapped(
 ///
 /// The asset does not read or decode.
 pub fn load_cooked_mesh(reader: &PayloadReader, id: AssetId) -> Result<LabMesh, CookedModelError> {
-    decode_mesh(reader, id).map(|(mesh, _)| mesh)
+    decode_mesh(reader, id).map(|(mesh, _, _)| mesh)
 }
 
 /// One cooked standard material by id with its textures decoded, on any thread: the baked HLOD
@@ -862,11 +881,16 @@ pub fn gpu_mesh_from_cooked(
 /// mesh file (same asset id, importer version and dependencies), `None` for any other payload.
 /// The pak writer runs this on every mesh of a desktop pak opted in to GPU-ready meshes.
 ///
-/// Every compact mesh converts. `COLOR_0` goes into the vertex color slot (ADR-7919). A skin
+/// A mesh with a `CURVATURE` stream is also `None`: the GPU-ready layout has no slot for it, so the
+/// file stays compact and keeps the stream (ADR-16822).
+///
+/// Every other compact mesh converts. `COLOR_0` goes into the vertex color slot (ADR-7919). A skin
 /// (joint names, both influence sets, `skin_influences`) and morph targets go into the payload's
 /// trailing block (GPU mesh layout v3, ADR-10080), so `AssetServer::load_mesh` of the entry returns
 /// them as it returns the compact file's; the vertex joint and weight slots stay zero, as the
-/// cooked draw path draws such a mesh rigid.
+/// cooked draw path draws such a mesh rigid. A `_DEFORM` channel goes into the same block (GPU
+/// mesh layout v4, ADR-15400), so the entry's `GpuMeshView::deform_weights` matches the compact
+/// file's `CookedMesh::deform_weights`.
 ///
 /// # Errors
 ///
@@ -877,13 +901,21 @@ pub fn gpu_mesh_file_from_cooked(file: &[u8]) -> Result<Option<Vec<u8>>, AssetLo
         return Ok(None);
     }
     let mesh = CookedMesh::from_postcard(payload)?;
+    if !mesh.stream_curvature.is_empty() {
+        return Ok(None);
+    }
     let (info, vertices, indices) = gpu_mesh_from_cooked(&mesh)?;
-    let extras =
-        (mesh.skin.is_some() || !mesh.morph_targets.is_empty()).then(|| regia_asset::GpuMeshExtras {
-            skin: mesh.skin.clone(),
-            skin_influences: mesh.skin_influences,
-            morph_targets: mesh.morph_targets.clone(),
-        });
+    let extras = (mesh.skin.is_some()
+        || !mesh.morph_targets.is_empty()
+        || !mesh.stream_uv1.is_empty()
+        || !mesh.deform_weights.is_empty())
+    .then(|| regia_asset::GpuMeshExtras {
+        skin: mesh.skin.clone(),
+        skin_influences: mesh.skin_influences,
+        morph_targets: mesh.morph_targets.clone(),
+        stream_uv1: mesh.stream_uv1.clone(),
+        deform_weights: mesh.deform_weights.clone(),
+    });
     let file = regia_asset::encode_gpu_mesh_file_parts(
         header.asset_id,
         header.importer_version,
@@ -899,11 +931,12 @@ pub fn gpu_mesh_file_from_cooked(file: &[u8]) -> Result<Option<Vec<u8>>, AssetLo
     Ok(Some(file))
 }
 
-/// A loaded texture slot: a cooked chain or a small RGBA8 image.
+/// A loaded texture slot: a cooked chain, a small RGBA8 image, or a 16-bit heightfield.
 #[derive(Clone)]
 enum TexturePayload {
     Compressed(CompressedTexture),
     Rgba(LabTexture),
+    Height16(crate::LabHeight16),
 }
 
 type Slot = Option<TexturePayload>;
@@ -925,6 +958,16 @@ impl TexturePayload {
                     compressed: Some(std::sync::Arc::new(t)),
                 },
             ),
+            Self::Height16(h) => {
+                let rgba = h.to_rgba8();
+                (
+                    (rgba.width, rgba.height),
+                    crate::ReloadedImage {
+                        rgba: rgba.rgba,
+                        compressed: None,
+                    },
+                )
+            }
         }
     }
 }
@@ -993,6 +1036,14 @@ fn read_texture_source(
         let chain = CompressedTexture::from_cooked(&tex).map_err(|e| CookedTextureSourceError::new(id, e))?;
         reader.note_texture(&source);
         TexturePayload::Compressed(chain)
+    } else if header.type_tag == AssetTypeTag::heightfield().0 {
+        let (_, hf) = regia_asset::load_heightfield_bytes(&bytes).map_err(asset_error)?;
+        reader.note_image(&source);
+        TexturePayload::Height16(crate::LabHeight16 {
+            width: hf.width,
+            height: hf.height,
+            samples: hf.samples,
+        })
     } else {
         let (_, img) = regia_asset::load_image_bytes(&bytes).map_err(asset_error)?;
         reader.note_image(&source);
@@ -1088,14 +1139,26 @@ fn cooked_material(
     if let Some(hs) = &authored.hard_surface {
         // Parallax height and edge-wear curvature resolve like any other slot; a
         // block-compressed slot decodes (the same rule the thin-film maps use) and the
-        // frame packs height (R) and curvature (G) into the aux texture.
+        // frame packs height (R) and curvature (G) into the aux texture. 16-bit height
+        // sources (`R16Unorm` KTX2 or `Heightfield`) stay 16-bit in `height_map_16` (ADR-15974).
         let resolved = |slot: &Option<TextureSlot>| match slot_of(slot, film_slots, &missing) {
             Some(TexturePayload::Rgba(t)) => Some(t.clone()),
             Some(TexturePayload::Compressed(t)) => t.decode_rgba8(),
+            Some(TexturePayload::Height16(h)) => Some(h.to_rgba8()),
             None => None,
         };
         if let Some(pom) = &hs.parallax {
-            material.height_map = resolved(&pom.height_map);
+            match slot_of(&pom.height_map, film_slots, &missing) {
+                Some(TexturePayload::Height16(h)) => {
+                    material.height_map_16 = Some(h.clone());
+                }
+                Some(TexturePayload::Compressed(t)) if t.format == wgpu::TextureFormat::R16Unorm => {
+                    material.height_map_16 = t.decode_r16();
+                }
+                _ => {
+                    material.height_map = resolved(&pom.height_map);
+                }
+            }
         }
         if let Some(wear) = &hs.edge_wear {
             material.curvature_map = resolved(&wear.curvature_map);
@@ -1106,6 +1169,7 @@ fn cooked_material(
         let decoded = |slot: &Option<TextureSlot>| match slot_of(slot, film_slots, &missing) {
             Some(TexturePayload::Rgba(t)) => Some(t.clone()),
             Some(TexturePayload::Compressed(t)) => t.decode_rgba8(),
+            Some(TexturePayload::Height16(h)) => Some(h.to_rgba8()),
             None => None,
         };
         let cap = crate::texture_budget::resident_cap();
@@ -1478,6 +1542,9 @@ mod tests {
             stream_color0: Vec::new(),
             morph_targets: Vec::new(),
             skin_influences: regia_asset::DEFAULT_SKIN_INFLUENCES,
+            stream_uv1: Vec::new(),
+            deform_weights: Vec::new(),
+            stream_curvature: Vec::new(),
         };
         for (p, uv) in positions.iter().zip(uvs) {
             for c in p {
@@ -1495,6 +1562,24 @@ mod tests {
             mesh.indices.extend_from_slice(&i.to_le_bytes());
         }
         mesh
+    }
+
+    /// The GPU-ready layout cannot hold a `CURVATURE` stream, so a mesh with one is not converted
+    /// (a conversion would drop the stream); the same mesh without it is.
+    #[test]
+    fn a_mesh_with_curvature_stays_compact() {
+        let mut mesh = compact_quad();
+        assert!(
+            gpu_mesh_file_from_cooked(&compact_file(&mesh))
+                .expect("convert")
+                .is_some()
+        );
+        mesh.stream_curvature = bytemuck::cast_slice(&[[2.0f32, 0.5]; 4]).to_vec();
+        assert!(
+            gpu_mesh_file_from_cooked(&compact_file(&mesh))
+                .expect("convert")
+                .is_none()
+        );
     }
 
     /// The migrator's GPU-ready mesh loads into exactly the `LabMesh` the compact form decodes
@@ -1812,6 +1897,79 @@ mod tests {
             bytemuck::cast_slice::<LabVertex, u8>(&slow_mesh.vertices)
         );
         assert_eq!(fast_rigid.indices, slow_mesh.indices);
+    }
+
+    /// ADR-16579: `stream_uv1` (`TEXCOORD_1`) survives compact -> GPU-ready conversion and is
+    /// retained by runtime cooked-model decoding (`load_cooked_model` and
+    /// `load_cooked_models_all_lods`) without disturbing `UV0`.
+    #[test]
+    fn kib_asset_cooked_lightmap_runtime_retains_uv1() {
+        let uv1 = vec![[0.125, 0.25], [0.875, 0.25], [0.875, 0.75], [0.125, 0.75]];
+        let mut quad = compact_quad();
+        quad.stream_uv1 = regia_asset::pack_uv1_f32(&uv1);
+        let compact_bytes = compact_file(&quad);
+        let gpu_bytes = gpu_mesh_file_from_cooked(&compact_bytes)
+            .expect("decode compact")
+            .expect("convert to gpu-ready");
+
+        let compact_cpu = regia_asset::load_mesh_bytes(&compact_bytes)
+            .expect("compact")
+            .mesh;
+        let gpu_cpu = regia_asset::load_mesh_bytes(&gpu_bytes).expect("gpu-ready").mesh;
+        assert_eq!(compact_cpu.uv1, uv1, "compact cooked mesh retains UV1");
+        assert_eq!(gpu_cpu.uv1, uv1, "gpu-ready cooked mesh retains UV1");
+        assert_eq!(gpu_cpu.uvs, compact_cpu.uvs, "UV0 stays identical across formats");
+
+        let root = unique_dir("cooked-model-uv1");
+        let cache = regia_asset::cooked_cache_dir(&root, &regia_asset::current_platform());
+        std::fs::create_dir_all(&cache).expect("cache dir");
+        let gltf_compact = AssetId::new_random();
+        let gltf_gpu = AssetId::new_random();
+        let mesh_compact = AssetId::new_random();
+        let mesh_gpu = AssetId::new_random();
+        put(
+            &cache,
+            mesh_compact,
+            AssetTypeTag::mesh(),
+            &quad.to_postcard().expect("compact postcard"),
+        );
+        let (_, gpu_payload) = regia_asset::decode_cooked_file(&gpu_bytes).expect("gpu wrapper");
+        put(&cache, mesh_gpu, AssetTypeTag::gpu_mesh(), gpu_payload);
+        for (gltf, mesh) in [(gltf_compact, mesh_compact), (gltf_gpu, mesh_gpu)] {
+            let model = regia_asset::CookedModel {
+                version: regia_asset::COOKED_MODEL_VERSION,
+                nodes: Vec::new(),
+                parts: vec![regia_asset::CookedModelPart {
+                    mesh,
+                    material: None,
+                    node: "Hull".into(),
+                    node_index: None,
+                }],
+            };
+            put(
+                &cache,
+                model_id(gltf),
+                AssetTypeTag::model(),
+                &model.to_postcard().expect("model"),
+            );
+        }
+
+        let mut server = open_server(&root);
+        let draws_compact = load_cooked_model(&mut server, gltf_compact).expect("load compact model");
+        let draws_gpu = load_cooked_model(&mut server, gltf_gpu).expect("load gpu model");
+        assert_eq!(draws_compact.uv1s, vec![uv1.clone()], "compact draws retain UV1");
+        assert_eq!(draws_gpu.uv1s, vec![uv1.clone()], "gpu-ready draws retain UV1");
+        assert_eq!(
+            bytemuck::cast_slice::<LabVertex, u8>(&draws_compact.meshes[0].vertices),
+            bytemuck::cast_slice::<LabVertex, u8>(&draws_gpu.meshes[0].vertices),
+            "render vertices (including UV0) stay identical"
+        );
+
+        let all_lods =
+            load_cooked_models_all_lods(&mut server, &[gltf_compact, gltf_gpu]).expect("load all lods");
+        assert_eq!(all_lods[0].parts[0].uv1, uv1, "all_lods compact retains UV1");
+        assert_eq!(all_lods[1].parts[0].uv1, uv1, "all_lods gpu-ready retains UV1");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -634,6 +634,7 @@ fn param(min: f32, max: f32, smoothing_secs: f32) -> PatchParamDef {
         max,
         smoothing_secs,
         binding: None,
+        derivative: None,
     }
 }
 

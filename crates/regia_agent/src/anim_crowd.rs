@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use regia_animation::retarget::Retargeter;
 use regia_animation::{
-    AnimationClip, Animator, AnimatorSource, CrowdAgentId, CrowdAnimation, RetargetSetup, SkinnedMesh,
+    AnimationClip, Animator, AnimatorSource, CrowdAgentId, CrowdAnimation, RetargetSetup, RetargetSolver,
+    SkinnedMesh,
 };
 use regia_app::prelude::*;
 use serde_json::{Value, json};
@@ -20,11 +21,11 @@ use crate::protocol::{self, RpcError};
 const GUIDE: &str = "see book/agents/retarget-crowds.md";
 
 /// A coded error: `data.code` is the lowercase reason, the message keeps it as a `[code]` prefix.
-fn coded(jsonrpc: i64, code: &str, message: impl std::fmt::Display) -> RpcError {
+pub(crate) fn coded(jsonrpc: i64, code: &str, message: impl std::fmt::Display) -> RpcError {
     RpcError::new(jsonrpc, code, format!("[{code}] {message}"), GUIDE)
 }
 
-fn skeleton_of(
+pub(crate) fn skeleton_of(
     world: &World,
     params: &Value,
     key: &str,
@@ -48,7 +49,7 @@ fn skeleton_of(
     Ok((entity, Arc::clone(&mesh.skeleton)))
 }
 
-fn clip_of(world: &World, entity: Entity, name: &str) -> Result<Arc<AnimationClip>, RpcError> {
+pub(crate) fn clip_of(world: &World, entity: Entity, name: &str) -> Result<Arc<AnimationClip>, RpcError> {
     let missing = || {
         coded(
             protocol::NOT_FOUND,
@@ -64,13 +65,17 @@ fn clip_of(world: &World, entity: Entity, name: &str) -> Result<Arc<AnimationCli
     }
 }
 
-/// `anim.retarget_check { source, target, clip?, setup? }`: build a retargeter from the source
-/// rig's skeleton onto the target rig's (guessed humanoid roles, or the `.retarget.ron` text in
-/// `setup`) and report the mapping and, with `clip`, the bake's quality (`RetargetReport`).
-pub fn retarget_check(world: &mut World, params: &Value) -> Result<Value, RpcError> {
-    let (source_entity, source) = skeleton_of(world, params, "source")?;
-    let (_, target) = skeleton_of(world, params, "target")?;
-    let setup = match params.get("setup") {
+pub(crate) fn solver_name(solver: RetargetSolver) -> &'static str {
+    match solver {
+        RetargetSolver::Transfer => "Transfer",
+        RetargetSolver::WholeBody => "WholeBody",
+    }
+}
+
+/// The setup of a call: the `.retarget.ron` text in `setup` (guessed humanoid roles without it),
+/// with `solver` and `foot_plant` over the text's own.
+pub(crate) fn setup_of(params: &Value) -> Result<RetargetSetup, RpcError> {
+    let mut setup = match params.get("setup") {
         None | Some(Value::Null) => RetargetSetup::default(),
         Some(Value::String(text)) => {
             RetargetSetup::from_ron_str(text).map_err(|e| coded(protocol::INVALID_PARAMS, e.code(), &e))?
@@ -83,6 +88,45 @@ pub fn retarget_check(world: &mut World, params: &Value) -> Result<Value, RpcErr
             ));
         }
     };
+    match params.get("solver") {
+        None | Some(Value::Null) => {}
+        Some(value) => {
+            setup.solver = match value.as_str() {
+                Some("Transfer") => RetargetSolver::Transfer,
+                Some("WholeBody") => RetargetSolver::WholeBody,
+                _ => {
+                    return Err(coded(
+                        protocol::INVALID_PARAMS,
+                        "bad_solver",
+                        "`solver` must be Transfer or WholeBody",
+                    ));
+                }
+            };
+        }
+    }
+    match params.get("foot_plant") {
+        None | Some(Value::Null) => {}
+        Some(value) => {
+            setup.foot_plant = value.as_bool().ok_or_else(|| {
+                coded(
+                    protocol::INVALID_PARAMS,
+                    "bad_foot_plant",
+                    "`foot_plant` must be true or false",
+                )
+            })?;
+        }
+    }
+    Ok(setup)
+}
+
+/// `anim.retarget_check { source, target, clip?, setup?, solver?, foot_plant?, compare? }`: build
+/// a retargeter from the source rig's skeleton onto the target rig's (guessed humanoid roles, or
+/// the `.retarget.ron` text in `setup`) and report the mapping and, with `clip`, the bake's quality
+/// (`RetargetReport`). `solver`, `foot_plant` or `compare` add both solvers' quality on the clip.
+pub fn retarget_check(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let (source_entity, source) = skeleton_of(world, params, "source")?;
+    let (_, target) = skeleton_of(world, params, "target")?;
+    let setup = setup_of(params)?;
     let clip = match params.get("clip") {
         None | Some(Value::Null) => None,
         Some(Value::String(name)) => Some(clip_of(world, source_entity, name)?),
@@ -101,6 +145,16 @@ pub fn retarget_check(world: &mut World, params: &Value) -> Result<Value, RpcErr
     let mut out = serde_json::to_value(&report).map_err(|e| RpcError::internal(e.to_string()))?;
     out["ok"] = json!(report.ok());
     out["mapped_joints"] = json!(rt.mapped_joints());
+    out["solver"] = json!(solver_name(rt.solver()));
+    out["foot_plant"] = json!(rt.foot_plant());
+    let given = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
+    let compare = crate::params::opt_bool(params, "compare")?;
+    out["comparison"] = match &clip {
+        Some(clip) if compare.unwrap_or(given("solver") || given("foot_plant")) => {
+            serde_json::to_value(rt.compare_solvers(clip)).map_err(|e| RpcError::internal(e.to_string()))?
+        }
+        _ => Value::Null,
+    };
     Ok(out)
 }
 
@@ -247,6 +301,48 @@ mod tests {
         .expect("checks");
         assert_eq!(report["root_motion_scale"], Value::Null);
         assert_eq!(report["clip"], Value::Null);
+        assert_eq!(report["solver"], "Transfer");
+        assert_eq!(report["comparison"], Value::Null);
+    }
+
+    #[test]
+    fn retarget_check_compares_the_solvers_when_asked() {
+        let mut world = World::new();
+        let source = rig(&mut world, RigNaming::Plain, 1.0, true);
+        let target = rig(&mut world, RigNaming::Biped, 0.8, false);
+        let mut params = json!({
+            "source": source.to_bits(), "target": target.to_bits(), "clip": "walk",
+            "solver": "WholeBody", "foot_plant": true,
+        });
+        let report = retarget_check(&mut world, &params).expect("checks");
+        assert_eq!(
+            (&report["solver"], &report["foot_plant"]),
+            (&json!("WholeBody"), &json!(true))
+        );
+        for solver in ["transfer", "whole_body"] {
+            for key in [
+                "foot_slide",
+                "joint_limit_hits",
+                "hand_reach_error_max",
+                "hand_reach_error_mean",
+                "planted_frames",
+            ] {
+                assert!(
+                    report["comparison"][solver][key].is_number(),
+                    "{solver}.{key}: {report}"
+                );
+            }
+        }
+        params["compare"] = json!(false);
+        let report = retarget_check(&mut world, &params).expect("checks");
+        assert_eq!(report["comparison"], Value::Null);
+        params["compare"] = json!("yes");
+        let err = retarget_check(&mut world, &params).expect_err("compare is a boolean");
+        assert_eq!(err.code, protocol::INVALID_PARAMS);
+        params["compare"] = Value::Null;
+        params["solver"] = json!("Other");
+        let err = retarget_check(&mut world, &params).expect_err("unknown solver");
+        assert_eq!(reason(&err), "bad_solver");
     }
 
     #[test]

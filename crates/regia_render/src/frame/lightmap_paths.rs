@@ -71,14 +71,14 @@ pub(super) struct PathPipes {
     /// Group 3 with the table in place of the draw block.
     table_bgl: Option<wgpu::BindGroupLayout>,
     instanced_layout: Option<wgpu::PipelineLayout>,
-    instanced_modules: HashMap<(bool, bool, bool, crate::ForwardExtras), ModuleCell>,
+    instanced_modules: HashMap<(bool, bool, bool, crate::ForwardExtras, u8), ModuleCell>,
     instanced: HashMap<PipelineKey, InstancedSet>,
-    lite_modules: HashMap<(ForwardLite, bool, bool), ModuleCell>,
+    lite_modules: HashMap<(ForwardLite, bool, bool, u8), ModuleCell>,
     lite: HashMap<(PipelineKey, ForwardLite), LiteSet>,
     vis_layout: Option<wgpu::PipelineLayout>,
-    vis_modules: HashMap<(bool, bool, crate::ForwardExtras), ModuleCell>,
+    vis_modules: HashMap<(bool, bool, crate::ForwardExtras, u8), ModuleCell>,
     vis: HashMap<
-        (wgpu::TextureFormat, bool, bool, crate::ForwardExtras),
+        (wgpu::TextureFormat, bool, bool, crate::ForwardExtras, u8),
         DeferredPipeline<wgpu::RenderPipeline>,
     >,
 }
@@ -152,14 +152,26 @@ impl PathPipes {
         let build = |alpha_test: bool, this: &mut Self| {
             let module = this
                 .instanced_modules
-                .entry((alpha_test, key.encode, key.sun_rt, key.extras))
+                .entry((
+                    alpha_test,
+                    key.encode,
+                    key.sun_rt,
+                    key.extras,
+                    crate::brdf_energy::module_cache_tag(key.brdf),
+                ))
                 .or_default()
                 .clone();
             let device = wgpu::Device::clone(d);
             let layout = layout.clone();
             DeferredPipeline::new("lab lightmap instanced", move || {
                 let module = module.get_or_init(|| {
-                    compile_instanced(&device, alpha_test, (key.encode, key.sun_rt), key.extras)
+                    compile_instanced(
+                        &device,
+                        alpha_test,
+                        (key.encode, key.sun_rt),
+                        key.extras,
+                        key.brdf,
+                    )
                 });
                 color_pipeline(&device, &layout, module, module, key)
             })
@@ -190,14 +202,20 @@ impl PathPipes {
         let build = |alpha_test: bool, this: &mut Self| {
             let module = this
                 .lite_modules
-                .entry((tier, alpha_test, key.encode))
+                .entry((
+                    tier,
+                    alpha_test,
+                    key.encode,
+                    crate::brdf_energy::module_cache_tag(key.brdf),
+                ))
                 .or_default()
                 .clone();
             let device = wgpu::Device::clone(d);
             let layout = layout.clone();
             let vertex = vertex.clone();
             DeferredPipeline::new("lab lightmap lite", move || {
-                let fragment = module.get_or_init(|| compile_lite(&device, tier, alpha_test, key.encode));
+                let fragment =
+                    module.get_or_init(|| compile_lite(&device, tier, alpha_test, key.encode, key.brdf));
                 // The lab vertex stage reads no per-frame block: the smallest module where variants
                 // are per frame (ADR-10861), the full one elsewhere.
                 let vertex_extras = if crate::forward_variants::per_frame() {
@@ -206,7 +224,7 @@ impl PathPipes {
                     key.extras
                 };
                 let vertex = vertex.get_or_init(|| {
-                    super::lightmap_forward::compile(&device, key.encode, key.sun_rt, vertex_extras)
+                    super::lightmap_forward::compile(&device, key.encode, key.sun_rt, vertex_extras, key.brdf)
                 });
                 color_pipeline(&device, &layout, vertex, fragment, key)
             })
@@ -220,19 +238,21 @@ impl PathPipes {
     }
 
     /// The visibility resolve's `LIGHTMAP` shade pipeline, registered for a background build.
-    /// `groups`: the view, resolve and material layouts; `extras`: the frame's per-frame blocks
-    /// (fitted for this family here, ADR-10861).
+    /// `groups`: the view, resolve and material layouts; `key.extras` is fitted for this family
+    /// here (ADR-10861).
     pub(super) fn vis_pipeline(
         &mut self,
         d: &wgpu::Device,
         groups: [&wgpu::BindGroupLayout; 3],
-        format: wgpu::TextureFormat,
-        encode: bool,
-        sun_rt: bool,
-        extras: crate::ForwardExtras,
+        key: PipelineKey,
     ) -> DeferredPipeline<wgpu::RenderPipeline> {
-        let extras = crate::family_extras(extras, crate::ForwardFamily::VisbufferLightmap).0;
-        if let Some(pipe) = self.vis.get(&(format, encode, sun_rt, extras)) {
+        let format = key.format;
+        let encode = key.encode;
+        let sun_rt = key.sun_rt;
+        let brdf = key.brdf;
+        let extras = crate::family_extras(key.extras, crate::ForwardFamily::VisbufferLightmap).0;
+        let tag = crate::brdf_energy::module_cache_tag(brdf);
+        if let Some(pipe) = self.vis.get(&(format, encode, sun_rt, extras, tag)) {
             return pipe.clone();
         }
         let bgl = self.table_bgl(d);
@@ -252,15 +272,16 @@ impl PathPipes {
             .clone();
         let module = self
             .vis_modules
-            .entry((encode, sun_rt, extras))
+            .entry((encode, sun_rt, extras, tag))
             .or_default()
             .clone();
         let device = wgpu::Device::clone(d);
         let pipe = DeferredPipeline::new("vis resolve lightmap", move || {
-            let module = module.get_or_init(|| compile_vis(&device, encode, sun_rt, extras));
+            let module = module.get_or_init(|| compile_vis(&device, encode, sun_rt, extras, brdf));
             VisBufferPass::shade_pipeline(&device, &layout, module, "vis resolve lightmap", format)
         });
-        self.vis.insert((format, encode, sun_rt, extras), pipe.clone());
+        self.vis
+            .insert((format, encode, sun_rt, extras, tag), pipe.clone());
         pipe
     }
 }
@@ -273,36 +294,47 @@ fn compile_instanced(
     alpha_test: bool,
     (encode, sun_rt): (bool, bool),
     extras: crate::ForwardExtras,
+    brdf: crate::BrdfEnergy,
 ) -> wgpu::ShaderModule {
-    let mut names = vec!["GPU_DRIVEN", "GPU_INSTANCED"];
-    if alpha_test {
-        names.push("ALPHA_TEST");
-    }
-    let mut defs = defs(&names, encode);
-    super::add_sun_rt_def(&mut defs, sun_rt);
-    crate::forward_variants::add_extras_defs(&mut defs, extras);
-    shader_module(
-        d,
-        "lab_forward_lightmap_instanced",
-        include_str!("../../shaders/lab_forward.wgsl"),
-        "lab_forward.wgsl",
-        defs,
-    )
-    .expect("instanced LIGHTMAP forward variant")
+    crate::brdf_energy::compose_with_model(brdf, || {
+        let mut names = vec!["GPU_DRIVEN", "GPU_INSTANCED"];
+        if alpha_test {
+            names.push("ALPHA_TEST");
+        }
+        let mut defs = defs(&names, encode);
+        super::add_sun_rt_def(&mut defs, sun_rt);
+        crate::forward_variants::add_extras_defs(&mut defs, extras);
+        shader_module(
+            d,
+            "lab_forward_lightmap_instanced",
+            include_str!("../../shaders/lab_forward.wgsl"),
+            "lab_forward.wgsl",
+            defs,
+        )
+        .expect("instanced LIGHTMAP forward variant")
+    })
 }
 
-fn compile_lite(d: &wgpu::Device, tier: ForwardLite, alpha_test: bool, encode: bool) -> wgpu::ShaderModule {
-    // The dry variant: a lightmap receiver on a lite tier takes no surface weather (ADR-2106).
-    let mut defs = lite_defs(tier, alpha_test, encode, false);
-    defs.insert("LIGHTMAP".to_string(), ShaderDefValue::Bool(true));
-    shader_module(
-        d,
-        "lite forward lightmap",
-        include_str!("../../shaders/forward_mobile.wgsl"),
-        FORWARD_LITE_SHADER_FILE,
-        defs,
-    )
-    .expect("lite LIGHTMAP forward variant")
+fn compile_lite(
+    d: &wgpu::Device,
+    tier: ForwardLite,
+    alpha_test: bool,
+    encode: bool,
+    brdf: crate::BrdfEnergy,
+) -> wgpu::ShaderModule {
+    crate::brdf_energy::compose_with_model(brdf, || {
+        // The dry variant: a lightmap receiver on a lite tier takes no surface weather (ADR-2106).
+        let mut defs = lite_defs(tier, alpha_test, encode, false);
+        defs.insert("LIGHTMAP".to_string(), ShaderDefValue::Bool(true));
+        shader_module(
+            d,
+            "lite forward lightmap",
+            include_str!("../../shaders/forward_mobile.wgsl"),
+            FORWARD_LITE_SHADER_FILE,
+            defs,
+        )
+        .expect("lite LIGHTMAP forward variant")
+    })
 }
 
 fn compile_vis(
@@ -310,18 +342,21 @@ fn compile_vis(
     encode: bool,
     sun_rt: bool,
     extras: crate::ForwardExtras,
+    brdf: crate::BrdfEnergy,
 ) -> wgpu::ShaderModule {
-    let mut defs = defs(&["VISBUFFER"], encode);
-    super::add_sun_rt_def(&mut defs, sun_rt);
-    crate::forward_variants::add_extras_defs(&mut defs, extras);
-    shader_module(
-        d,
-        "vis resolve lightmap",
-        crate::visbuffer::gpu::resolve_source(),
-        "vis_resolve.wgsl",
-        defs,
-    )
-    .expect("visibility resolve LIGHTMAP variant")
+    crate::brdf_energy::compose_with_model(brdf, || {
+        let mut defs = defs(&["VISBUFFER"], encode);
+        super::add_sun_rt_def(&mut defs, sun_rt);
+        crate::forward_variants::add_extras_defs(&mut defs, extras);
+        shader_module(
+            d,
+            "vis resolve lightmap",
+            crate::visbuffer::gpu::resolve_source(),
+            "vis_resolve.wgsl",
+            defs,
+        )
+        .expect("visibility resolve LIGHTMAP variant")
+    })
 }
 
 /// One table: its CPU rows, what was last written, the buffer and group 3 over it.
@@ -641,12 +676,7 @@ impl FrameRenderer {
                 && key.samples == 1
             {
                 let groups = [&pipes.view_bgl, resolve, &pipes.mat_bgl];
-                need.push(
-                    pipes
-                        .lightmap
-                        .paths
-                        .vis_pipeline(d, groups, key.format, key.encode, key.sun_rt, key.extras),
-                );
+                need.push(pipes.lightmap.paths.vis_pipeline(d, groups, key));
             }
         }
         let asked = need.len();

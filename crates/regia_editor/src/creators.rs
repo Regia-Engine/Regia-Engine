@@ -888,7 +888,11 @@ fn localization_page_ui(ui: &mut egui::Ui, world: &mut World, root: &Path, scrat
     ui.horizontal(|ui| {
         ui.label(tr!("ed-creators-source-locale", "Source locale"));
         let mut source = config.source.clone();
-        if ui.text_edit_singleline(&mut source).lost_focus() && source != config.source {
+        if ui
+            .add(crate::controls::floor_text_line(ui, &mut source))
+            .lost_focus()
+            && source != config.source
+        {
             edits.push(LocalizationEdit::Source(source));
         }
     });
@@ -896,13 +900,19 @@ fn localization_page_ui(ui: &mut egui::Ui, world: &mut World, root: &Path, scrat
     for locale in &config.locales {
         ui.horizontal(|ui| {
             ui.label(locale);
-            if ui.small_button(tr!("ed-creators-remove", "Remove")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-creators-remove", "Remove"),
+                ))
+                .clicked()
+            {
                 edits.push(LocalizationEdit::RemoveLocale(locale.clone()));
             }
         });
     }
     ui.horizontal(|ui| {
-        ui.text_edit_singleline(&mut scratch.new_locale);
+        ui.add(crate::controls::floor_text_line(ui, &mut scratch.new_locale));
         if ui.button(tr!("ed-creators-add-locale", "Add locale")).clicked() {
             edits.push(LocalizationEdit::AddLocale(scratch.new_locale.clone()));
             scratch.new_locale.clear();
@@ -949,7 +959,7 @@ fn packaging_page_ui(ui: &mut egui::Ui, state: &mut ProjectSettingsState, scratc
             ("Key password (env:VAR)", &mut page.key_password),
         ] {
             ui.label(label);
-            ui.text_edit_singleline(value);
+            ui.add(crate::controls::floor_text_line(ui, value));
             ui.end_row();
         }
         ui.label(tr!("ed-creators-linux-formats", "Linux formats"));
@@ -1124,7 +1134,7 @@ pub fn script_wizard_ui(
 ) -> Option<PathBuf> {
     ui.horizontal(|ui| {
         ui.label(tr!("ed-creators-name", "Name"));
-        ui.text_edit_singleline(&mut wizard.name);
+        ui.add(crate::controls::floor_text_line(ui, &mut wizard.name));
     });
     ui.horizontal(|ui| {
         ui.label(tr!("ed-creators-template", "Template"));
@@ -1558,7 +1568,7 @@ fn game_page_ui(ui: &mut egui::Ui, state: &mut ProjectSettingsState, scratch: &m
         );
         ui.end_row();
         ui.label(tr!("ed-creators-pause-key", "Pause key"));
-        ui.text_edit_singleline(&mut page.pause_key);
+        ui.add(crate::controls::floor_text_line(ui, &mut page.pause_key));
         ui.end_row();
         ui.label(tr!("ed-creators-pause-gamepad", "Pause gamepad"));
         egui::ComboBox::from_id_salt("game-pause-gamepad")
@@ -1570,7 +1580,7 @@ fn game_page_ui(ui: &mut egui::Ui, state: &mut ProjectSettingsState, scratch: &m
             });
         ui.end_row();
         ui.label(tr!("ed-creators-pause-screen", "Pause screen"));
-        ui.text_edit_singleline(&mut page.pause_screen);
+        ui.add(crate::controls::floor_text_line(ui, &mut page.pause_screen));
         ui.end_row();
     });
     if page != before {

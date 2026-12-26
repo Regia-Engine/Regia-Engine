@@ -228,13 +228,14 @@ fn is_scene_source(path: &str) -> bool {
 /// BMP textures, `.material.ron`; FBX, OBJ, PLY, STL and USD meshes through the converted-glTF path,
 /// ADR-1602, ADR-3244 and ADR-3235; PSD images, ADR-3244; WAV, Ogg, FLAC and MP3 sounds, measured at
 /// import, ADR-1855; Aseprite sprites and LDtk worlds into the 2D assets, ADR-3358; MaterialX `.mtlx`
-/// materials, ADR-3341: the images a document names are not copied with it). Anything else fails here
-/// with a clear message instead of a cook crash.
+/// materials, ADR-3341: the images a document names are not copied with it; SPZ splat captures,
+/// ADR-16762). Anything else fails here with a clear message instead of a cook crash.
 #[must_use]
 pub fn importable_extensions() -> &'static [&'static str] {
     &[
         "glb", "gltf", "png", "ron", "fbx", "obj", "ply", "stl", "psd", "bvh", "dds", "tga", "bmp", "exr",
         "hdr", "wav", "ogg", "flac", "mp3", "aseprite", "ase", "ldtk", "mtlx", "usd", "usda", "usdc", "usdz",
+        "spz",
     ]
 }
 
@@ -1718,7 +1719,9 @@ fn browser_search_box(ui: &mut egui::Ui, text: &mut String, label: egui::Id) -> 
     // The vocabulary is fixed (filter keys and asset types), so the per-frame draw shares one copy.
     static VOCAB: std::sync::LazyLock<crate::asset_search::CompletionVocab> =
         std::sync::LazyLock::new(crate::asset_search::CompletionVocab::content_browser);
-    let response = ui.text_edit_singleline(text).labelled_by(label);
+    let response = ui
+        .add(crate::controls::floor_text_line(ui, text))
+        .labelled_by(label);
     let vocab = &*VOCAB;
     crate::asset_search::tab_complete(ui.ctx(), &response, text, vocab);
     let candidates = crate::asset_search::active_completions(ui.ctx(), response.id, text);
@@ -2167,7 +2170,7 @@ pub fn content_browser_panel(
                     "ed-content-new-path-under-assets",
                     "New path (under assets/):"
                 ));
-                ui.add(egui::TextEdit::singleline(&mut state.rename_target).desired_width(320.0));
+                ui.add(crate::controls::floor_singleline(ui, &mut state.rename_target).desired_width(320.0));
                 ui.horizontal(|ui| {
                     for accepting in if crate::window_session::accept_first(world) {
                         [true, false]
@@ -2666,7 +2669,7 @@ fn filter_chips(ui: &mut egui::Ui, world: &mut World) {
 
 /// One chip: its text and a remove mark, named for screen readers.
 fn chip(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let response = ui.small_button(format!("{text} \u{1f5d9}"));
+    let response = ui.add(crate::controls::floor_button(ui, format!("{text} \u{1f5d9}")));
     crate::a11y_audit::name(
         response,
         egui::WidgetType::Button,
@@ -3383,7 +3386,7 @@ fn bulk_confirmations(ui: &mut egui::Ui, world: &mut World, state: &mut ContentB
                 "ed-content-into-folder-under-assets",
                 "Into folder (under assets/):"
             ));
-            ui.add(egui::TextEdit::singleline(&mut folder).desired_width(320.0))
+            ui.add(crate::controls::floor_singleline(ui, &mut folder).desired_width(320.0))
                 .labelled_by(label.id);
             ui.horizontal(|ui| {
                 for accepting in if crate::window_session::accept_first(world) {
@@ -4070,6 +4073,14 @@ pub(crate) fn drop_position(world: &World) -> (Vec3, Option<Entity>) {
     (Vec3::ZERO, None)
 }
 
+/// The file-space translation a dropped root stores for the current aim.
+///
+/// The ghost ([`drop_placement`]) stays in viewport space. The spawned root stores the same
+/// point in the active level's file meters, matching Create ▸ Shape.
+fn dropped_file_translation(world: &World) -> Vec3 {
+    crate::level_io::file_meters_of_viewport_point(world, drop_position(world).0)
+}
+
 /// The ghost of an asset being dragged from the Content Browser over a viewport pane (P-067,
 /// ADR-7769): where a release would place it, updated every frame from the same
 /// [`ViewportDropAim`] math the drop uses ([`drop_placement`]). Nothing is spawned until the
@@ -4190,7 +4201,7 @@ fn push_command(world: &mut World, command: impl EditorCommand) {
 
 fn place_mesh(world: &mut World, path: &str, full: &Path) -> String {
     let name = file_stem_name(path, "Mesh");
-    let (position, _) = drop_position(world);
+    let position = dropped_file_translation(world);
     let guid = Guid::new_random();
     match mesh_spawn_command(
         world,
@@ -4314,7 +4325,7 @@ fn assign_dropped_material(world: &mut World, path: &str) -> String {
 
 fn place_sound(world: &mut World, path: &str) -> String {
     let name = file_stem_name(path, "Sound");
-    let (position, _) = drop_position(world);
+    let position = dropped_file_translation(world);
     match sound_spawn_command(
         world,
         Guid::new_random(),
@@ -4447,6 +4458,10 @@ fn spawn_prefab_at(
             .get::<regia_scene::level::LevelMember>(parent)
             .map(|member| member.level()),
         None => crate::level_io::spawn_target_level(world),
+    };
+    let translation = match parent {
+        Some(_) => translation,
+        None => crate::level_io::file_meters_of_viewport_point(world, translation),
     };
     // The editor is not lockstep: it draws the root guid from OS entropy (a lockstep game
     // passes a guid from its sim RNG instead, so both peers derive the same member guids).

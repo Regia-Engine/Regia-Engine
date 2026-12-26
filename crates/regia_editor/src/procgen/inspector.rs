@@ -219,23 +219,28 @@ pub fn generator_inspector(ui: &mut egui::Ui, world: &mut World, e: Entity) {
                 ui.weak(tr!("ed-procgen-instance-s-prefab-s", "{ $inst ->\n    [one] { $inst } instance\n   *[other] { $inst } instances\n}, { $prefabs ->\n    [one] { $prefabs } prefab\n   *[other] { $prefabs } prefabs\n}", inst = inst, prefabs = prefabs));
             }
             if st.is_some_and(|s| s.stale) {
-                ui.colored_label(crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::from_rgb(240, 180, 60)), tr!("ed-procgen-stale", "stale"))
+                let kib_status_color_1 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::from_rgb(240, 180, 60));
+                ui.colored_label(kib_status_color_1, crate::controls::status_line(crate::theme::Tone::Warn, tr!("ed-procgen-stale", "stale")))
                     .on_hover_text(tr!("ed-procgen-an-input-changed-since-the", "an input changed since the last run (terrain, an entity, a graph file or a source generator)"));
             }
         });
         if let Some((node, code, msg)) = st.and_then(|s| s.last_error.as_ref()) {
+            let kib_status_color_2 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Error,
+                egui::Color32::from_rgb(230, 80, 70),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
+                kib_status_color_2,
+                crate::controls::status_line(
                     crate::theme::Tone::Error,
-                    egui::Color32::from_rgb(230, 80, 70),
-                ),
-                tr!(
-                    "ed-procgen-node",
-                    "node { $node }: { $code }: { $msg }",
-                    node = format!("{:?}", node),
-                    code = code,
-                    msg = msg
+                    tr!(
+                        "ed-procgen-node",
+                        "node { $node }: { $code }: { $msg }",
+                        node = format!("{:?}", node),
+                        code = code,
+                        msg = msg
+                    ),
                 ),
             );
         }
@@ -248,7 +253,7 @@ pub fn generator_inspector(ui: &mut egui::Ui, world: &mut World, e: Entity) {
                 ("Bake", Action::Bake),
                 ("Open graph", Action::Open),
             ] {
-                if ui.small_button(label).clicked() {
+                if ui.add(crate::controls::floor_button(ui, label)).clicked() {
                     actions.push(action);
                 }
             }
@@ -276,7 +281,9 @@ pub fn generator_inspector(ui: &mut egui::Ui, world: &mut World, e: Entity) {
                                 .or_else(|| r.generator.clone())
                                 .unwrap_or_default();
                             ui.horizontal(|ui| {
-                                let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(90.0));
+                                let edit = ui.add(
+                                    crate::controls::floor_singleline(ui, &mut text).desired_width(90.0),
+                                );
                                 if edit.changed() {
                                     ui.data_mut(|d| d.insert_temp(id, text.clone()));
                                 }
@@ -288,7 +295,12 @@ pub fn generator_inspector(ui: &mut egui::Ui, world: &mut World, e: Entity) {
                                     ui.data_mut(|d| d.remove::<String>(id));
                                 }
                                 if r.generator.is_some()
-                                    && ui.small_button(tr!("ed-procgen-reset", "reset")).clicked()
+                                    && ui
+                                        .add(crate::controls::floor_button(
+                                            ui,
+                                            tr!("ed-procgen-reset", "reset"),
+                                        ))
+                                        .clicked()
                                 {
                                     actions.push(Action::Set(r.name.clone(), None));
                                     ui.data_mut(|d| d.remove::<String>(id));

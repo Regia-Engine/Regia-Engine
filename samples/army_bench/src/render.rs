@@ -174,7 +174,7 @@ fn spawn_view(config: Res<crate::scene::ArmyConfigRes>, mut commands: Commands) 
         Name::new("camera"),
         Transform {
             translation: eye,
-            rotation: Quat::from_rotation_arc(Vec3::NEG_Z, forward),
+            rotation: regia_render::view_math::level_look_rotation(forward),
             ..Transform::default()
         },
         Camera {

@@ -435,6 +435,20 @@ struct Buffers {
     lod: Option<(wgpu::Buffer, u64)>,
 }
 
+/// Key of a cached visibility-buffer resolve pipeline pair: `(format, encode, sun_rt, extras, brdf_tag)`.
+type ResolvePipeKey = (wgpu::TextureFormat, bool, bool, crate::ForwardExtras, u8);
+/// Cached resolve pipelines: `(first_pass, equal_depth_pass)`.
+type ResolvePipePair = (wgpu::RenderPipeline, wgpu::RenderPipeline);
+
+/// Target and shader-model axes for building one resolve pipeline pair.
+#[derive(Clone, Copy)]
+struct ResolvePipeSpec {
+    format: wgpu::TextureFormat,
+    encode: bool,
+    sun_rt: bool,
+    brdf: crate::BrdfEnergy,
+}
+
 /// Owner of every visibility-buffer resource; lives in [`crate::FrameRenderer`].
 #[derive(Default)]
 pub(crate) struct VisBufferPass {
@@ -516,11 +530,8 @@ pub(crate) struct VisBufferPass {
     /// Keyed by (cull none, reversed list: the double-sided clusters).
     raster_pipes: HashMap<(bool, bool), wgpu::RenderPipeline>,
     resolve_layout: Option<wgpu::PipelineLayout>,
-    /// Keyed by (format, encode, sun_rt, the per-frame forward blocks: ADR-10861).
-    resolve_pipes: HashMap<
-        (wgpu::TextureFormat, bool, bool, crate::ForwardExtras),
-        (wgpu::RenderPipeline, wgpu::RenderPipeline),
-    >,
+    /// Keyed by (format, encode, sun_rt, the per-frame forward blocks: ADR-10861, BRDF model tag).
+    resolve_pipes: HashMap<ResolvePipeKey, ResolvePipePair>,
     /// The per-frame forward blocks the resolve composes from now on, fitted for its entry
     /// ([`Self::set_forward_extras`], ADR-10861); `None`: every block (the full module).
     forward_extras: Option<crate::ForwardExtras>,
@@ -1046,7 +1057,7 @@ impl VisBufferPass {
     ) -> Result<usize, RenderError> {
         let twins: Vec<_> = self.resolve_pipes.keys().copied().collect();
         let mut asked = 0;
-        for (format, encode, sun_rt, _) in twins {
+        for (format, encode, sun_rt, _, _) in twins {
             self.resolve_pipelines(device, format, encode, !sun_rt, view_bgl, mat_bgl)?;
             asked += 1;
         }
@@ -2520,14 +2531,24 @@ impl VisBufferPass {
         view_bgl: &wgpu::BindGroupLayout,
         mat_bgl: &wgpu::BindGroupLayout,
     ) -> Result<(wgpu::RenderPipeline, wgpu::RenderPipeline), RenderError> {
-        if let Some(pair) = self
-            .resolve_pipes
-            .get(&(format, encode, sun_rt, self.resolve_extras()))
-        {
+        let brdf = crate::brdf_energy::frame_brdf_energy();
+        if let Some(pair) = self.resolve_pipes.get(&(
+            format,
+            encode,
+            sun_rt,
+            self.resolve_extras(),
+            crate::brdf_energy::module_cache_tag(brdf),
+        )) {
             return Ok(pair.clone());
         }
         let before = CreateLedger::mark();
-        let out = self.build_resolve_pipelines(device, format, encode, sun_rt, view_bgl, mat_bgl);
+        let spec = ResolvePipeSpec {
+            format,
+            encode,
+            sun_rt,
+            brdf,
+        };
+        let out = self.build_resolve_pipelines(device, spec, view_bgl, mat_bgl);
         self.creates.charge(before);
         out
     }
@@ -2535,12 +2556,16 @@ impl VisBufferPass {
     fn build_resolve_pipelines(
         &mut self,
         device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-        encode: bool,
-        sun_rt: bool,
+        spec: ResolvePipeSpec,
         view_bgl: &wgpu::BindGroupLayout,
         mat_bgl: &wgpu::BindGroupLayout,
-    ) -> Result<(wgpu::RenderPipeline, wgpu::RenderPipeline), RenderError> {
+    ) -> Result<ResolvePipePair, RenderError> {
+        let ResolvePipeSpec {
+            format,
+            encode,
+            sun_rt,
+            brdf,
+        } = spec;
         let d = &TrackedDevice::observe(device);
         self.ensure_pipes(d)?;
         let pipes = self
@@ -2562,25 +2587,27 @@ impl VisBufferPass {
                 })
             })
             .clone();
-        let mut defs = HashMap::new();
-        defs.insert(
-            "VISBUFFER".to_string(),
-            naga_oil::compose::ShaderDefValue::Bool(true),
-        );
-        if !encode {
+        let extras = self.resolve_extras();
+        let naga = crate::brdf_energy::compose_with_model(brdf, || {
+            let mut defs = HashMap::new();
             defs.insert(
-                "skip_srgb_encode".to_string(),
+                "VISBUFFER".to_string(),
                 naga_oil::compose::ShaderDefValue::Bool(true),
             );
-        }
-        if sun_rt {
-            crate::hwrt::SunShadowVariant::RayQuery.add_forward_defs(&mut defs);
-        }
-        let extras = self.resolve_extras();
-        crate::forward_variants::add_extras_defs(&mut defs, extras);
-        // The material binding matches this device's material layout (`bindless`, ADR-316).
-        crate::bindless::add_material_defs(d, &mut defs);
-        let naga = compose_source(resolve_source(), "vis_resolve.wgsl", defs)?;
+            if !encode {
+                defs.insert(
+                    "skip_srgb_encode".to_string(),
+                    naga_oil::compose::ShaderDefValue::Bool(true),
+                );
+            }
+            if sun_rt {
+                crate::hwrt::SunShadowVariant::RayQuery.add_forward_defs(&mut defs);
+            }
+            crate::forward_variants::add_extras_defs(&mut defs, extras);
+            // The material binding matches this device's material layout (`bindless`, ADR-316).
+            crate::bindless::add_material_defs(d, &mut defs);
+            compose_source(resolve_source(), "vis_resolve.wgsl", defs)
+        })?;
         let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vis resolve"),
             source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(naga)),
@@ -2634,8 +2661,16 @@ impl VisBufferPass {
                 wgpu::CompareFunction::Equal,
             ),
         );
-        self.resolve_pipes
-            .insert((format, encode, sun_rt, extras), pair.clone());
+        self.resolve_pipes.insert(
+            (
+                format,
+                encode,
+                sun_rt,
+                extras,
+                crate::brdf_energy::module_cache_tag(brdf),
+            ),
+            pair.clone(),
+        );
         Ok(pair)
     }
 

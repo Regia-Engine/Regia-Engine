@@ -57,7 +57,8 @@ rules:
 The fourth rule is the iOS one: Metal refuses command buffers from an app in the background, and
 the OS may end an app that keeps trying. The windowed runner marks GPU work suspended after each
 `Suspended` it applies and allowed again before each `Resumed`; every queue submit made in between
-is counted. `audit.submits_while_suspended` in `lifecycle.get` (and `submits_while_suspended=` on
+is counted, whichever code made it: the count is taken where wgpu hands command buffers to the
+backend, so bakes, readbacks and warm-ups are in it as well as frames. `audit.submits_while_suspended` in `lifecycle.get` (and `submits_while_suspended=` on
 the `regia surface audit:` log line) must stay 0. Headless worlds never mark it, so tests that share
 a process do not see each other's suspensions.
 
@@ -74,8 +75,12 @@ Android and iOS, where the window is the whole screen.
     "audit": { "clean": true, "suspends": 20, "resumes": 21, "live": 1, "windows": 1,
                "created_total": 21, "dropped_total": 20, "violation_count": 0, "violations": [] },
     "surfaces": { "live": 1, "created_total": 21, "dropped_total": 20, "lost_streak": 0 },
-    "audio": { "live_output_streams": 1 } }
+    "audio": { "live_output_streams": 1 },
+    "bonjour": null }
 ```
+
+`bonjour` is the LAN agent listener's advertisement on an iOS device (`null` without one; see
+[UIKit scenes, text, live screen settings and Bonjour](kib-ios-lifecycle-platform.md#bonjour)).
 
 `surfaces` is `null` without the renderer. `audio.live_output_streams` counts the device audio
 output streams still alive in the process: every suspend closes the output stream (with its OS

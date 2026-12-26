@@ -100,6 +100,12 @@ fn vec3(v: [f32; 3]) -> Vec3 {
 /// stays a triangle mesh.
 #[must_use]
 pub fn shape_from_cooked(shape: &CookedCollisionShape, dynamic: bool) -> (Transform, ColliderShape, bool) {
+    scaled_shape(shape, dynamic, 1.0)
+}
+
+/// [`shape_from_cooked`] of a model drawn at the uniform `scale`.
+fn scaled_shape(shape: &CookedCollisionShape, dynamic: bool, scale: f32) -> (Transform, ColliderShape, bool) {
+    let point = |v: [f32; 3]| vec3(v) * scale;
     let rotation = Quat::from_xyzw(
         shape.rotation[0],
         shape.rotation[1],
@@ -108,34 +114,39 @@ pub fn shape_from_cooked(shape: &CookedCollisionShape, dynamic: bool) -> (Transf
     )
     .normalize();
     let pose = Transform {
-        translation: vec3(shape.translation),
+        translation: point(shape.translation),
         rotation,
         ..Transform::IDENTITY
     };
     let (collider, as_hull) = match &shape.geometry {
         CookedCollisionGeometry::Box(b) => (
             ColliderShape::Box {
-                half_extents: vec3(b.half_extents),
+                half_extents: point(b.half_extents),
             },
             false,
         ),
-        CookedCollisionGeometry::Sphere(s) => (ColliderShape::Sphere { radius: s.radius }, false),
+        CookedCollisionGeometry::Sphere(s) => (
+            ColliderShape::Sphere {
+                radius: s.radius * scale,
+            },
+            false,
+        ),
         CookedCollisionGeometry::Capsule(c) => (
             ColliderShape::Capsule {
-                half_height: c.half_height,
-                radius: c.radius,
+                half_height: c.half_height * scale,
+                radius: c.radius * scale,
                 axis: axis(c.axis),
             },
             false,
         ),
         CookedCollisionGeometry::Convex(c) => (
             ColliderShape::ConvexHull {
-                points: c.points.iter().copied().map(vec3).collect(),
+                points: c.points.iter().copied().map(point).collect(),
             },
             false,
         ),
         CookedCollisionGeometry::TriMesh(m) => {
-            let vertices: Vec<Vec3> = m.vertices.iter().copied().map(vec3).collect();
+            let vertices: Vec<Vec3> = m.vertices.iter().copied().map(point).collect();
             match dynamic.then(|| convex_hull_of_points(&vertices, 0)).flatten() {
                 Some(hull) => (hull.to_collider_shape(), true),
                 None => (
@@ -156,12 +167,28 @@ pub fn shape_from_cooked(shape: &CookedCollisionShape, dynamic: bool) -> (Transf
 /// last value counts triangle meshes turned into hulls for a `dynamic` body.
 #[must_use]
 pub fn collider_from_set(set: &CookedCollisionSet, dynamic: bool) -> Option<(Collider, usize)> {
+    collider_from_set_scaled(set, dynamic, 1.0)
+}
+
+/// [`collider_from_set`] of a model drawn at the uniform `scale`: offsets and shapes are scaled.
+/// The physics step takes no scale from an entity's [`Transform`], so a scaled instance (a tree of
+/// `regia_terrain::SceneryBake`) builds its collider here. `None` also for a `scale` that is not
+/// finite and positive.
+#[must_use]
+pub fn collider_from_set_scaled(
+    set: &CookedCollisionSet,
+    dynamic: bool,
+    scale: f32,
+) -> Option<(Collider, usize)> {
+    if !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
     let mut hulls = 0;
     let mut shapes: Vec<(Transform, ColliderShape)> = set
         .shapes
         .iter()
         .map(|shape| {
-            let (pose, collider, as_hull) = shape_from_cooked(shape, dynamic);
+            let (pose, collider, as_hull) = scaled_shape(shape, dynamic, scale);
             hulls += usize::from(as_hull);
             (pose, collider)
         })
@@ -365,6 +392,61 @@ mod tests {
         ));
         assert!(matches!(shapes[2].1, ColliderShape::TriMesh { .. }));
         assert_eq!(collider.offset, Transform::IDENTITY);
+    }
+
+    #[test]
+    fn a_scaled_set_scales_its_offsets_and_every_kind_of_shape() {
+        let kinds = [
+            CookedCollisionGeometry::Box(CollisionBox {
+                half_extents: [0.5, 1.0, 0.25],
+            }),
+            CookedCollisionGeometry::Sphere(CollisionSphere { radius: 0.5 }),
+            CookedCollisionGeometry::Capsule(CollisionCapsule {
+                half_height: 0.3,
+                radius: 0.1,
+                axis: CollisionAxis::Z,
+            }),
+            CookedCollisionGeometry::Convex(regia_asset::collision_set::CollisionConvex {
+                points: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            }),
+            tetra_mesh(),
+        ];
+        let set = CookedCollisionSet::new(kinds.map(|k| shape(k, [1.0, 2.0, 3.0])).to_vec());
+        let (collider, _) = collider_from_set_scaled(&set, false, 2.0).expect("collider");
+        let ColliderShape::Compound { shapes } = &collider.shape else {
+            panic!("expected a compound, got {:?}", collider.shape);
+        };
+        assert!(
+            shapes
+                .iter()
+                .all(|(pose, _)| pose.translation == Vec3::new(2.0, 4.0, 6.0) && pose.scale == Vec3::ONE)
+        );
+        assert_eq!(
+            shapes[0].1,
+            ColliderShape::Box {
+                half_extents: Vec3::new(1.0, 2.0, 0.5)
+            }
+        );
+        assert_eq!(shapes[1].1, ColliderShape::Sphere { radius: 1.0 });
+        assert_eq!(
+            shapes[2].1,
+            ColliderShape::Capsule {
+                half_height: 0.6,
+                radius: 0.2,
+                axis: ShapeAxis::Z
+            }
+        );
+        assert!(matches!(&shapes[3].1, ColliderShape::ConvexHull { points } if points[1] == Vec3::X * 2.0));
+        assert!(
+            matches!(&shapes[4].1, ColliderShape::TriMesh { vertices, .. } if vertices[1] == Vec3::X * 2.0)
+        );
+        assert_eq!(
+            collider_from_set_scaled(&set, false, 1.0),
+            collider_from_set(&set, false)
+        );
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(collider_from_set_scaled(&set, false, bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

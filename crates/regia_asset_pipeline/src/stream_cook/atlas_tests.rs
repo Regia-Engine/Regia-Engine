@@ -180,6 +180,37 @@ pub(super) fn rewrite_at_cooked_scene_v1(dir: &std::path::Path, level: LevelId) 
     std::fs::write(&index_path, index.to_bytes().expect("encode")).expect("write");
 }
 
+/// Rewrites every cooked mesh in `dir` as cooked mesh version 3 wrote it. Version 4 (ADR-16983) adds
+/// two blocks, both empty here, and an optional curvature block (ADR-16822) that these meshes do not
+/// have, so the result is byte-identical to a version 3 cook and older pins still apply.
+pub(super) fn rewrite_meshes_at_v3(dir: &std::path::Path) {
+    let mut meshes = 0;
+    for entry in std::fs::read_dir(dir).expect("dir") {
+        let path = entry.expect("entry").path();
+        let bytes = std::fs::read(&path).expect("file");
+        let Ok((mut header, payload)) = regia_asset::decode_cooked_file(&bytes) else {
+            continue;
+        };
+        if header.type_tag != regia_asset::AssetTypeTag::mesh().0 {
+            continue;
+        }
+        let mesh = regia_asset::CookedMesh::from_postcard(payload).expect("cooked mesh");
+        assert_eq!(mesh.format_version, regia_asset::COOKED_MESH_FORMAT_VERSION);
+        assert!(mesh.stream_uv1.is_empty() && mesh.deform_weights.is_empty());
+        assert!(
+            mesh.stream_curvature.is_empty(),
+            "this cook asks for no curvature"
+        );
+        let v3 = mesh.to_postcard_v3().expect("encode");
+        assert_eq!(v3.len() + 2, payload.len(), "only the two empty blocks go");
+        header.payload_len = v3.len() as u64;
+        let file = regia_asset::encode_cooked_file(&header, &v3).expect("encode");
+        std::fs::write(&path, file).expect("write");
+        meshes += 1;
+    }
+    assert!(meshes > 0, "the cook has proxy meshes");
+}
+
 /// The always-loaded set of the pin fixture before ADR-2483, and with `LevelStreaming`'s two atlas
 /// fields (at their defaults) in its reflected resource.
 const ALWAYS_LOADED_BEFORE: &str = "e3a19404e0985cb37cfeb481b938408877f051aea33668c2c6d7c823a80b5b35";
@@ -199,6 +230,7 @@ fn a_level_with_the_atlas_off_cooks_byte_identical_to_before() {
     .expect("cook")
     .expect("streamed");
     rewrite_at_cooked_scene_v1(&dir, lvl());
+    rewrite_meshes_at_v3(&dir);
     let index_file = cooked_file_name(world_index_id(lvl()));
     let mut hashes = atlas_pin_hashes(&dir);
     for (name, hash) in &mut hashes {

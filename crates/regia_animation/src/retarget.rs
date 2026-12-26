@@ -21,6 +21,9 @@
 //! - **IK goals** ([`RetargetOptions::ik_goals`], [`crate::retarget_goals`]): at bake, chains
 //!   named by roles put their end where the source put it (scaled), so planted feet and hands on
 //!   a prop stay put on a rig of other proportions.
+//! - **Whole-body solve** ([`RetargetSolver::WholeBody`], [`crate::retarget_solve`]) and **foot
+//!   planting** ([`RetargetOptions::foot_plant`]): optional passes of a bake
+//!   ([`Retargeter::retarget_clip`]) and of live retargeting ([`crate::retarget_live`]).
 //!
 //! Both skeletons must share Regia Engine's object-space convention (+Y up, −Z forward), which the
 //! glTF importer establishes.
@@ -40,7 +43,8 @@ use serde::{Deserialize, Serialize};
 use crate::clip::{AnimationClip, JointTrack, RootMotionTrack, TrackCurve};
 use crate::num::{det_rotation_y, det_sin_cos};
 use crate::pose::Pose;
-use crate::retarget_goals::{GoalRigs, GoalScratch, ResolvedGoal, resolve_goals};
+use crate::retarget_goals::{GoalRigs, ResolvedGoal, resolve_goals};
+use crate::retarget_passes::ClipPasses;
 use crate::skeleton::Skeleton;
 
 pub use crate::retarget_goals::{IkGoalMode, IkGoalSpec};
@@ -472,6 +476,78 @@ fn depths(skeleton: &Skeleton) -> Vec<u32> {
     depth
 }
 
+/// The turn from a target bone's bind direction to the source's, after the facing turn. `None`
+/// when either bone has no length.
+fn rest_arc(target_offset: Vec3, source_offset: Vec3, facing: Quat) -> Option<Quat> {
+    let dt = target_offset.normalize_or_zero();
+    let ds = facing * source_offset.normalize_or_zero();
+    (dt.length_squared() > 0.5 && ds.length_squared() > 0.5).then(|| Quat::from_rotation_arc(dt, ds))
+}
+
+/// Which of a joint's equally near mapped descendants (`children`, in name order, not empty) carry
+/// the body's direction, whichever side a name sorts first: a joint on the body's middle line (the
+/// neck, not a shoulder), else a left/right pair, else the first.
+fn side_neutral_children(children: &[usize], role_of: &[Option<String>]) -> (usize, Option<usize>) {
+    const MIDDLE: [HumanoidBone; 6] = [
+        HumanoidBone::Hips,
+        HumanoidBone::Spine,
+        HumanoidBone::Chest,
+        HumanoidBone::UpperChest,
+        HumanoidBone::Neck,
+        HumanoidBone::Head,
+    ];
+    let role = |c: usize| role_of.get(c).and_then(|r| r.as_deref()).unwrap_or_default();
+    let on_middle = |c: &usize| MIDDLE.iter().any(|b| b.name() == role(*c));
+    if let Some(c) = children.iter().copied().find(on_middle) {
+        return (c, None);
+    }
+    let first = children[0];
+    let split = |c: usize| {
+        let name = role(c);
+        let left = name.strip_prefix("left").map(|part| (true, part));
+        left.or_else(|| name.strip_prefix("right").map(|part| (false, part)))
+    };
+    let other = split(first).and_then(|(left, part)| {
+        children
+            .iter()
+            .copied()
+            .find(|&c| split(c) == Some((!left, part)))
+    });
+    (first, other)
+}
+
+/// The middle of two sibling joints' offsets from their parent. `None` when it lies so close to
+/// the parent, against the pair's own spread, that its direction says nothing about the body (arms
+/// attached level with the chest joint).
+fn pair_middle(a: Vec3, b: Vec3) -> Option<Vec3> {
+    let middle = (a + b) * 0.5;
+    let half_spread = (a - b).length() * 0.5;
+    (middle.length() > 0.2 * half_spread).then_some(middle)
+}
+
+/// Every joint's rest correction: its own, else the one of its nearest mapped ancestor that has
+/// one, else none. Unmapped joints get the identity.
+fn inherit_corrections(target: &Skeleton, source_of: &[Option<u32>], own: &[Option<Quat>]) -> Vec<Quat> {
+    let mut out: Vec<Quat> = own.iter().map(|q| q.unwrap_or(Quat::IDENTITY)).collect();
+    for t in 0..own.len() {
+        if source_of[t].is_some() && own[t].is_none() {
+            let mut parent = target.parents.get(t).copied().flatten();
+            // One step per joint at most: a hand-built skeleton may hold a cycle.
+            for _ in 0..own.len() {
+                let Some(p) = parent.map(|p| p as usize).filter(|p| *p < own.len()) else {
+                    break;
+                };
+                if let Some(q) = own[p] {
+                    out[t] = q;
+                    break;
+                }
+                parent = target.parents.get(p).copied().flatten();
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn is_ancestor(skeleton: &Skeleton, ancestor: u32, joint: u32) -> bool {
     let mut current = skeleton.parents.get(joint as usize).copied().flatten();
     // At most one step per joint: a hand-built skeleton may hold a parent cycle.
@@ -710,6 +786,18 @@ pub enum RootMotionScale {
     Off,
 }
 
+/// How a bake turns the source's motion into the target's pose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RetargetSolver {
+    /// Copy every mapped joint's rotation from its bind pose (default).
+    #[default]
+    Transfer,
+    /// Start from the transfer and fit the whole body at once: feet and hands reach the source's
+    /// scaled positions, elbows and knees stay near where the transfer put them, joints stay
+    /// inside their limits, and the feet keep their height ([`crate::retarget_solve`]).
+    WholeBody,
+}
+
 /// Build options of a [`Retargeter`] (the runtime side of a `.retarget.ron` setup).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RetargetOptions {
@@ -725,6 +813,11 @@ pub struct RetargetOptions {
     /// IK goals solved at bake ([`crate::retarget_goals`]); empty (the default) bakes the plain
     /// pose transfer.
     pub ik_goals: Vec<IkGoalSpec>,
+    /// The solver of a bake and of live retargeting.
+    pub solver: RetargetSolver,
+    /// Hold each foot where it lands while the source's foot is on the ground, and ease it back
+    /// to the motion when it lifts (`crate::foot_ik::plant`). Off by default.
+    pub foot_plant: bool,
 }
 
 impl Default for RetargetOptions {
@@ -735,6 +828,8 @@ impl Default for RetargetOptions {
             root_motion: RootMotionScale::Auto,
             align_facing: true,
             ik_goals: Vec::new(),
+            solver: RetargetSolver::Transfer,
+            foot_plant: false,
         }
     }
 }
@@ -751,9 +846,12 @@ pub struct Retargeter {
     /// Per target joint: the source joint driving it.
     pub(crate) source_of: Vec<Option<u32>>,
     /// Per target joint: how its translation follows the source.
-    translation: Vec<TranslationMode>,
+    pub(crate) translation: Vec<TranslationMode>,
     /// Per target joint: object-space rest correction (target bind bone dir → source's).
     correction: Vec<Quat>,
+    /// `correction` for [`RetargetSolver::WholeBody`]: a joint that branches aims along the body's
+    /// middle instead of at one side ([`side_neutral_children`]).
+    body_correction: Vec<Quat>,
     /// Per target joint: the manual rest offset (`RoleSettings::rest_offset_deg`).
     offset: Vec<Quat>,
     pub(crate) source_bind: Vec<Mat4>,
@@ -776,6 +874,18 @@ pub struct Retargeter {
     name_map: BTreeMap<String, String>,
     /// The IK goals, resolved against both rigs (`RetargetOptions::ik_goals`).
     pub(crate) goals: Vec<ResolvedGoal>,
+    /// The solver of a bake (`RetargetOptions::solver`).
+    pub(crate) solver: RetargetSolver,
+    /// Whether a bake plants the feet (`RetargetOptions::foot_plant`).
+    pub(crate) foot_plant: bool,
+}
+
+/// Reused buffers of the pose transfer.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TransferScratch {
+    /// Object-space transforms of the source pose last transferred.
+    pub(crate) source_globals: Vec<Mat4>,
+    target_globals: Vec<Mat4>,
 }
 
 pub(crate) fn rotation_of(m: Mat4) -> Quat {
@@ -1027,52 +1137,44 @@ impl Retargeter {
 
         // Rest correction per mapped joint: align the bone towards the nearest mapped
         // descendant pair; leaves inherit their nearest mapped ancestor's correction.
-        let mut correction = vec![Quat::IDENTITY; target.len()];
-        let mut has_own = vec![false; target.len()];
+        let mut correction = vec![None; target.len()];
+        let mut body_correction = vec![None; target.len()];
         let target_depth = depths(target);
         for t in 0..target.len() {
             let Some(s) = source_of[t] else { continue };
-            let child = (0..target.len())
+            let mut children: Vec<usize> = (0..target.len())
                 .filter(|&c| {
                     source_of[c].is_some_and(|sc| is_ancestor(source, s, sc))
                         && is_ancestor(target, t as u32, c as u32)
                 })
-                // Equal-depth candidates (a chest's two upper arms) tie-break by joint name, not
-                // storage order, so a legal reorder of the target skeleton keeps the rest
-                // correction (tests/retarget_joint_reindex.rs, changed_branch_rest_*).
-                .min_by(|&a, &b| {
-                    target_depth[a]
-                        .cmp(&target_depth[b])
-                        .then_with(|| target.joint_names[a].cmp(&target.joint_names[b]))
-                });
-            if let Some(c) = child {
+                .collect();
+            let nearest = children.iter().map(|&c| target_depth[c]).min();
+            children.retain(|&c| Some(target_depth[c]) == nearest);
+            // Equal-depth candidates (a chest's two upper arms) order by joint name, not storage
+            // order, so a legal reorder of the target skeleton keeps the rest correction
+            // (tests/retarget_joint_reindex.rs, changed_branch_rest_*).
+            children.sort_by(|&a, &b| target.joint_names[a].cmp(&target.joint_names[b]));
+            let Some(&first) = children.first() else { continue };
+            let source_offset = |c: usize| {
                 let sc = source_of[c].unwrap_or(s) as usize;
-                let dt = (position_of(target_bind[c]) - position_of(target_bind[t])).normalize_or_zero();
-                let ds = facing
-                    * (position_of(source_bind[sc]) - position_of(source_bind[s as usize]))
-                        .normalize_or_zero();
-                if dt.length_squared() > 0.5 && ds.length_squared() > 0.5 {
-                    correction[t] = Quat::from_rotation_arc(dt, ds);
-                    has_own[t] = true;
-                }
-            }
+                position_of(source_bind[sc]) - position_of(source_bind[s as usize])
+            };
+            let target_offset = |c: usize| position_of(target_bind[c]) - position_of(target_bind[t]);
+            let toward = |c: usize| rest_arc(target_offset(c), source_offset(c), facing);
+            correction[t] = toward(first);
+            body_correction[t] = match side_neutral_children(&children, &role_of) {
+                (c, None) => toward(c),
+                (left, Some(right)) => match (
+                    pair_middle(target_offset(left), target_offset(right)),
+                    pair_middle(source_offset(left), source_offset(right)),
+                ) {
+                    (Some(dt), Some(ds)) => rest_arc(dt, ds, facing),
+                    _ => None,
+                },
+            };
         }
-        for t in 0..target.len() {
-            if source_of[t].is_some() && !has_own[t] {
-                let mut parent = target.parents.get(t).copied().flatten();
-                // One step per joint at most: a hand-built skeleton may hold a cycle.
-                for _ in 0..target.len() {
-                    let Some(p) = parent.map(|p| p as usize).filter(|p| *p < target.len()) else {
-                        break;
-                    };
-                    if has_own[p] {
-                        correction[t] = correction[p];
-                        break;
-                    }
-                    parent = target.parents.get(p).copied().flatten();
-                }
-            }
-        }
+        let correction = inherit_corrections(target, &source_of, &correction);
+        let body_correction = inherit_corrections(target, &source_of, &body_correction);
 
         let goals = resolve_goals(
             &options.ik_goals,
@@ -1092,6 +1194,7 @@ impl Retargeter {
             source_of,
             translation,
             correction,
+            body_correction,
             offset,
             source_bind,
             target_bind,
@@ -1103,6 +1206,8 @@ impl Retargeter {
             unmatched,
             name_map,
             goals,
+            solver: options.solver,
+            foot_plant: options.foot_plant,
         })
     }
 
@@ -1149,16 +1254,38 @@ impl Retargeter {
     }
 
     /// The rest correction of target joint `target_joint` in degrees: the angle between its bind
-    /// bone direction and the source's, after the facing turn (0 for unmapped joints).
+    /// bone direction and the source's, after the facing turn (0 for unmapped joints). A joint
+    /// that branches (hips, chest) may use another bone under [`RetargetSolver::WholeBody`] than
+    /// under [`RetargetSolver::Transfer`].
     pub fn rest_correction_degrees(&self, target_joint: u32) -> f32 {
-        self.correction
+        self.rest_corrections()
             .get(target_joint as usize)
             .map_or(0.0, |q| q.normalize().angle_between(Quat::IDENTITY).to_degrees())
+    }
+
+    /// The rest corrections of the solver in use. `Transfer` aims a branching joint at its
+    /// name-first child; the whole-body solve aims it along the body's middle, so that a mirrored
+    /// rig gets the mirrored start pose.
+    fn rest_corrections(&self) -> &[Quat] {
+        match self.solver {
+            RetargetSolver::Transfer => &self.correction,
+            RetargetSolver::WholeBody => &self.body_correction,
+        }
     }
 
     /// The IK goals of this retargeter, in solve order (`RetargetOptions::ik_goals`).
     pub fn ik_goals(&self) -> impl Iterator<Item = &IkGoalSpec> {
         self.goals.iter().map(|g| &g.spec)
+    }
+
+    /// The solver of a bake.
+    pub fn solver(&self) -> RetargetSolver {
+        self.solver
+    }
+
+    /// Whether a bake plants the feet.
+    pub fn foot_plant(&self) -> bool {
+        self.foot_plant
     }
 
     /// Number of target joints driven by a source joint.
@@ -1206,7 +1333,7 @@ impl Retargeter {
         let t = self.retarget_joint(source_name)? as usize;
         let source_bind = rotation_of(*self.source_bind.get(s)?);
         let target_bind = rotation_of(*self.target_bind.get(t)?);
-        let correction = *self.correction.get(t)?;
+        let correction = *self.rest_corrections().get(t)?;
         let offset = *self.offset.get(t)?;
         let turn =
             (target_bind.inverse() * correction.inverse() * offset.inverse() * self.facing * source_bind)
@@ -1243,9 +1370,11 @@ impl Retargeter {
             .collect()
     }
 
-    /// Retarget a source local pose onto `out` (resized to the target skeleton).
+    /// Retarget a source local pose onto `out` (resized to the target skeleton): the pose transfer
+    /// alone. The whole-body solver, IK goals and foot planting carry state between frames and run
+    /// in [`Retargeter::retarget_clip`] and [`crate::retarget_live::LiveRetargeter`].
     pub fn retarget_pose(&self, source_pose: &Pose, out: &mut Pose) {
-        self.retarget_pose_scaled(source_pose, out, None);
+        self.retarget_pose_scaled(source_pose, out, None, &mut TransferScratch::default());
     }
 
     /// `retarget_pose` with the root-motion joint's travel scaled by its own factor (a baked clip
@@ -1257,19 +1386,26 @@ impl Retargeter {
         source_pose: &Pose,
         out: &mut Pose,
         joint_scale: Option<(usize, f32)>,
+        scratch: &mut TransferScratch,
     ) {
         if out.len() != self.target.len() {
             *out = self.target.bind_pose_pose();
         }
-        let source_globals = self.source.globals(source_pose, None);
+        let TransferScratch {
+            source_globals,
+            target_globals,
+        } = scratch;
+        self.source.globals_into(source_pose, None, source_globals);
         // The root-motion joint's source travel, and its factor.
         let root_travel = joint_scale.and_then(|(joint, k)| {
             let s = self.source_of.get(joint).copied().flatten()? as usize;
             let travel = position_of(*source_globals.get(s)?) - position_of(*self.source_bind.get(s)?);
             Some((joint, travel, k))
         });
-        let mut target_globals = vec![Mat4::IDENTITY; self.target.len()];
+        target_globals.clear();
+        target_globals.resize(self.target.len(), Mat4::IDENTITY);
         let facing_inverse = self.facing.inverse();
+        let corrections = self.rest_corrections();
         // A hand-built target may have shorter arrays than names; `validate` refuses those on load.
         let joints = self.target.len().min(self.target.bind_pose.len()).min(out.len());
         for t in 0..joints {
@@ -1293,8 +1429,8 @@ impl Retargeter {
                     * rotation_of(source_global)
                     * rotation_of(source_bind).inverse()
                     * facing_inverse;
-                let want = (delta * self.offset[t] * self.correction[t] * rotation_of(self.target_bind[t]))
-                    .normalize();
+                let want =
+                    (delta * self.offset[t] * corrections[t] * rotation_of(self.target_bind[t])).normalize();
                 rotation = (parent_rotation.inverse() * want).normalize();
                 match self.translation[t] {
                     TranslationMode::Bind => {}
@@ -1335,11 +1471,25 @@ impl Retargeter {
         }
     }
 
+    /// The target joint carrying `clip`'s root motion and its scale, when that differs from the
+    /// translation scale ([`RootMotionScale::Fixed`]).
+    pub(crate) fn clip_joint_scale(&self, clip: &AnimationClip) -> Option<(usize, f32)> {
+        self.joint_scale_of(clip.root_motion.as_ref()?.joint)
+    }
+
+    /// [`Retargeter::clip_joint_scale`] for root motion on the source joint `joint`.
+    pub(crate) fn joint_scale_of(&self, joint: u32) -> Option<(usize, f32)> {
+        let target = self.source_of.iter().position(|s| *s == Some(joint))?;
+        let factor = self.root_motion_scale?;
+        ((factor - self.scale).abs() > f32::EPSILON).then_some((target, factor))
+    }
+
     /// Bake `clip` (authored for the source) into a clip for the target, sampled at the clip's
     /// `sample_rate` (at least 2 keys). Notifies, curves and property tracks carry over; morph
     /// tracks are dropped (they index the source mesh's targets). Root motion moves to the
     /// target joint driven by the source's root-motion joint, scaled like translations. IK goals
-    /// ([`RetargetOptions::ik_goals`]) are solved on every baked frame after the transfer.
+    /// ([`RetargetOptions::ik_goals`]) are solved on every baked frame after the transfer (and
+    /// after the whole-body solve), and foot planting ([`RetargetOptions::foot_plant`]) runs last.
     pub fn retarget_clip(&self, clip: &AnimationClip) -> AnimationClip {
         // Malformed clips (an infinite duration or rate) bake a bounded number of frames instead
         // of overflowing the frame count.
@@ -1361,29 +1511,17 @@ impl Retargeter {
         let source_bind_pose = self.source.bind_pose_pose();
         let mut source_pose = source_bind_pose.clone();
         let mut target_pose = self.target.bind_pose_pose();
-        // The target joint carrying root motion, and its scale when it differs from the
-        // translation scale (`RootMotionScale::Fixed`).
+        // The target joint carrying root motion.
         let root_motion_target = clip
             .root_motion
             .as_ref()
             .and_then(|rm| self.source_of.iter().position(|s| *s == Some(rm.joint)));
-        let joint_scale = match (root_motion_target, self.root_motion_scale) {
-            (Some(t), Some(k)) if (k - self.scale).abs() > f32::EPSILON => Some((t, k)),
-            _ => None,
-        };
-        // IK goals: per-frame targets from the whole clip first (contacts need every frame).
-        let goal_frames = self
-            .has_active_goals()
-            .then(|| self.goal_frames(clip, &times, joint_scale));
-        let mut goal_scratch = GoalScratch::default();
-        let mut residuals = Vec::new();
+        let joint_scale = self.clip_joint_scale(clip);
+        let mut passes = ClipPasses::new(self, clip, &times, joint_scale);
         for (frame, &time) in times.iter().enumerate() {
             source_pose.copy_from(&source_bind_pose);
             clip.sample_pose(time, &mut source_pose);
-            self.retarget_pose_scaled(&source_pose, &mut target_pose, joint_scale);
-            if let Some(goals) = &goal_frames {
-                self.apply_goals(goals, frame, &mut target_pose, &mut goal_scratch, &mut residuals);
-            }
+            passes.frame(self, frame, &source_pose, &mut target_pose);
             for (k, &t) in driven.iter().enumerate() {
                 let previous = rotations[k].last().copied();
                 let mut q = target_pose.rotations[t];
@@ -1787,6 +1925,33 @@ mod tests {
         let g = target.globals(&out, None);
         let upper = (position_of(g[7]) - position_of(g[6])).length();
         assert!((upper - 0.45).abs() < 1e-4, "{upper}");
+    }
+
+    #[test]
+    fn whole_body_aims_a_branching_joint_along_the_middle() {
+        let role = |names: &[&str]| -> Vec<Option<String>> {
+            names
+                .iter()
+                .map(|n| (!n.is_empty()).then(|| (*n).to_string()))
+                .collect()
+        };
+        // The neck wins over the shoulders wherever its name sorts.
+        let chest = role(&["leftShoulder", "neck", "rightShoulder"]);
+        assert_eq!(side_neutral_children(&[0, 1, 2], &chest), (1, None));
+        // Without a middle joint the pair counts, in either name order.
+        let arms = role(&["leftUpperArm", "rightUpperArm"]);
+        assert_eq!(side_neutral_children(&[0, 1], &arms), (0, Some(1)));
+        assert_eq!(side_neutral_children(&[1, 0], &arms), (1, Some(0)));
+        // One side alone, two unlike sides or no roles: the first by name.
+        assert_eq!(side_neutral_children(&[1], &arms), (1, None));
+        let unlike = role(&["leftHand", "rightFoot", ""]);
+        assert_eq!(side_neutral_children(&[0, 1, 2], &unlike), (0, None));
+        assert_eq!(side_neutral_children(&[2, 0], &unlike), (2, None));
+
+        // A pair level with its parent has no direction of its own.
+        assert_eq!(pair_middle(Vec3::X, Vec3::NEG_X), None);
+        let up = pair_middle(Vec3::new(0.2, 0.3, 0.0), Vec3::new(-0.2, 0.3, 0.0));
+        assert_eq!(up, Some(Vec3::new(0.0, 0.3, 0.0)));
     }
 
     #[test]

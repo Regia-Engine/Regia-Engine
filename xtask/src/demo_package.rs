@@ -18,8 +18,8 @@
 //!
 //! The build fails, before anything is compiled, when:
 //!
-//! - any file name, manifest row or the scene path itself names partner content;
-//! - a scene file has no row in `asset_manifest.json` or its row has no licence;
+//! - a scene file has no row in `asset_manifest.json` or its row has no licence (ADR-15938: cleared
+//!   first-party and sibling-project scene content is allowed; paths are not refused by project name);
 //! - `[profile.shipping]` of the workspace `Cargo.toml` is not `panic = "abort"`;
 //! - `--from-windows` / `--from-linux` is given without `--git-windows` / `--git-linux` (the build id of
 //!   binaries made elsewhere is not the repository's HEAD; ADR-5002).
@@ -269,7 +269,7 @@ pub struct AssetRow {
     pub path: String,
     /// The licence id (may be empty: that is a finding).
     pub licence: String,
-    /// All row text, joined, for the content scan.
+    /// All string fields of the row, joined.
     pub text: String,
 }
 
@@ -318,48 +318,20 @@ pub fn parse_manifest(text: &str) -> Result<Vec<AssetRow>> {
     Ok(rows)
 }
 
-/// Checks a scene directory for shipping: no partner content anywhere in its path, file names or
-/// manifest rows, and every file with a manifest row that names a licence.
+/// Checks a scene directory for shipping: plain files only, a valid `asset_manifest.json`, no
+/// duplicate or orphan rows, and every file covered by a manifest row that names a licence
+/// (ADR-15938: content paths are not refused by project name).
 ///
 /// # Errors
-/// An unreadable directory, or `name_policy_missing` / `name_policy_invalid` when the required
-/// packaging policy cannot be loaded.
+/// An unreadable directory.
 pub fn check_content(scene: &Path) -> Result<ContentReport> {
     let _span = tracing::info_span!("xtask::demo_package::check_content").entered();
-    crate::partner_names::require_list()?;
-    check_content_with(scene, crate::partner_names::markers())
-}
-
-fn content_marker<'a>(text: &str, markers: &'a [String]) -> Option<&'a str> {
-    let squashed: String = text
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    markers.iter().map(String::as_str).find(|m| squashed.contains(m))
-}
-
-fn check_content_with(scene: &Path, markers: &[String]) -> Result<ContentReport> {
     let mut report = ContentReport::default();
     let canonical = scene
         .canonicalize()
         .with_context(|| format!("--scene {}", scene.display()))?;
-    if let Some(marker) = content_marker(&canonical.to_string_lossy(), markers) {
-        report.problems.push(format!(
-            "partner_content_path: the scene path {} names partner game content ({marker}); \
-             ship a scene that is not a partner game's",
-            canonical.display()
-        ));
-    }
     collect_files(&canonical, &canonical, &mut report)?;
     report.files.sort();
-    for file in &report.files {
-        if let Some(marker) = content_marker(file, markers) {
-            report.problems.push(format!(
-                "partner_content_path: {file} names partner game content ({marker})"
-            ));
-        }
-    }
     let manifest_path = canonical.join(ASSET_MANIFEST);
     let rows = match fs::read_to_string(&manifest_path) {
         Err(_) => {
@@ -382,12 +354,6 @@ fn check_content_with(scene: &Path, markers: &[String]) -> Result<ContentReport>
             report
                 .problems
                 .push(format!("asset_row_duplicate: {} has two rows", row.path));
-        }
-        if let Some(marker) = content_marker(&row.text, markers) {
-            report.problems.push(format!(
-                "partner_content_path: the row for {} names partner game content ({marker})",
-                row.path
-            ));
         }
         if EMPTY_LICENCES.contains(&row.licence.to_ascii_lowercase().as_str()) {
             report.problems.push(format!(
@@ -838,13 +804,8 @@ fn stage_payload(
 /// A failed content or profile check (listed all at once), a failed build, a bundle that fails its
 /// checks, or IO.
 pub fn run(args: &Args, root: &Path) -> Result<ExitCode> {
-    crate::partner_names::require_list()?;
-    run_with_policy(args, root, crate::partner_names::markers())
-}
-
-fn run_with_policy(args: &Args, root: &Path, markers: &[String]) -> Result<ExitCode> {
     if let Some(dir) = &args.verify {
-        return verify_package(dir, markers);
+        return verify_package(dir);
     }
     check_profile(root)?;
     let scene = if args.scene.is_absolute() {
@@ -852,7 +813,7 @@ fn run_with_policy(args: &Args, root: &Path, markers: &[String]) -> Result<ExitC
     } else {
         root.join(&args.scene)
     };
-    let report = check_content_with(&scene, markers)?;
+    let report = check_content(&scene)?;
     if !report.problems.is_empty() {
         for p in &report.problems {
             eprintln!("error: {p}");
@@ -864,7 +825,7 @@ fn run_with_policy(args: &Args, root: &Path, markers: &[String]) -> Result<ExitC
         return Ok(ExitCode::FAILURE);
     }
     println!(
-        "demo-package: {} scene file(s), every one with a licence row, none from a partner game; shipping profile aborts on panic",
+        "demo-package: {} scene file(s), every one with a licence row; shipping profile aborts on panic",
         report.files.len()
     );
     if args.check {
@@ -990,7 +951,7 @@ fn run_with_policy(args: &Args, root: &Path, markers: &[String]) -> Result<ExitC
         };
         println!("demo-package: {name}");
         // `dist::run` returns only on success (every failure is an error).
-        dist::run(&dist_args, root)?;
+        let _ = dist::run(&dist_args, root)?;
         let plan = dist::plan(&dist_args, root, &root.join("target"), std::env::consts::OS)?;
         let bundle_dir = bundles.join(&plan.bundle);
         let problems = dist::verify(&bundle_dir)?;
@@ -1069,11 +1030,7 @@ fn run_with_policy(args: &Args, root: &Path, markers: &[String]) -> Result<ExitC
         );
     }
 
-    // The final scan: no partner game name in anything produced.
     let produced = list_files(&out)?;
-    if let Some(bad) = produced.iter().find(|f| content_marker(f, markers).is_some()) {
-        bail!("partner_content_path: the package holds {bad}");
-    }
     let summary = json!({
         "kind": "regia_demo_package",
         "engine_version": version,
@@ -1092,11 +1049,11 @@ fn run_with_policy(args: &Args, root: &Path, markers: &[String]) -> Result<ExitC
         "demo-package: {} (depot/, archive/, DECK-CHECK.md, WINDOWS-CHECK.md)",
         out.display()
     );
-    verify_package(&out, markers)
+    verify_package(&out)
 }
 
 /// `--verify` reconciles the existing summary with all of the artifacts it names.
-fn verify_package(dir: &Path, markers: &[String]) -> Result<ExitCode> {
+fn verify_package(dir: &Path) -> Result<ExitCode> {
     // Inspect the whole tree before opening any artifact: never follow a link or read a FIFO.
     let produced = list_files(dir)?;
     // Keep checksum damage a reported verification failure, as before, and avoid parsing
@@ -1109,12 +1066,6 @@ fn verify_package(dir: &Path, markers: &[String]) -> Result<ExitCode> {
         return Ok(ExitCode::FAILURE);
     }
     let mut problems = Vec::new();
-    if let Some(path) = produced
-        .iter()
-        .find(|path| content_marker(path, markers).is_some())
-    {
-        problems.push(format!("partner_content_path: the package holds {path}"));
-    }
     let summary_bytes = fs::read(dir.join("demo-package.json"))
         .context("demo_package_invalid: cannot read demo-package.json")?;
     let summary: Value =
@@ -1232,7 +1183,7 @@ fn verify_package(dir: &Path, markers: &[String]) -> Result<ExitCode> {
         for path in [&bundle_dir, &depot_dir] {
             problems.extend(legal_problems(name, path));
             problems.extend(xess_problems(name, path, xess));
-            let content = check_content_with(&path.join(SCENE_DEST), markers)?;
+            let content = check_content(&path.join(SCENE_DEST))?;
             problems.extend(content.problems);
             if summary["scene_files"].as_u64() != Some(content.files.len() as u64) {
                 problems.push(format!("demo_package_inventory: {name} scene file count differs"));
@@ -1297,18 +1248,6 @@ fn check_package_text(path: &Path, expected: &str, problems: &mut Vec<String>) -
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn run(args: &Args, root: &Path) -> Result<ExitCode> {
-        run_with_policy(args, root, &["privatecontent".to_owned()])
-    }
-
-    fn verify_package(dir: &Path) -> Result<ExitCode> {
-        super::verify_package(dir, &["privatecontent".to_owned()])
-    }
-
-    fn check_content(scene: &Path) -> Result<ContentReport> {
-        check_content_with(scene, &["privatecontent".to_owned()])
-    }
 
     fn scene(files: &[(&str, &str)], manifest: Option<&str>) -> PathBuf {
         let dir = regia_test_utils::unique_temp_dir("demo_package_scene");
@@ -1390,35 +1329,48 @@ mod tests {
     }
 
     #[test]
-    fn partner_content_fails_by_file_name_row_text_and_scene_path() {
-        // A synthetic policy exercises rejection without requiring private publication data.
-        let marker = "privatecontent";
-        // A file name.
-        let name = format!("maps/{marker}_valley.ron");
-        let manifest = format!(r#"{{"assets":[{{"path":"{name}","licence":"MIT"}}]}}"#);
-        let dir = scene(&[(&name, "x")], Some(&manifest));
-        assert!(codes(&check_content(&dir).expect("check")).contains(&"partner_content_path"));
-        // A manifest row's source text.
-        let manifest =
-            format!(r#"{{"assets":[{{"path":"a","licence":"MIT","source":"exported from {marker}"}}]}}"#);
-        let dir = scene(&[("a", "x")], Some(&manifest));
-        let report = check_content(&dir).expect("check");
-        assert_eq!(codes(&report), ["partner_content_path"]);
-        assert!(report.problems[0].contains("row for a"));
-        // The scene path itself.
+    fn sibling_project_content_paths_pass_when_licensed_and_fail_without_licence() {
+        // ADR-15938: content paths are not refused by project name; every shipped asset still
+        // needs a manifest row with a valid licence.
+        let tag = "siblingproject";
+        let name = format!("maps/{tag}_valley.ron");
+        let manifest = format!(
+            r#"{{"assets":[{{"path":"{name}","title":"Valley","author":"Studio","licence":"LicenseRef-Studio-Owned","source":"exported from {tag}"}}]}}"#
+        );
         let base = scene(&[], None);
-        let inner = base.join(format!("{}_assets", marker.to_ascii_uppercase()));
-        fs::create_dir_all(&inner).expect("dir");
-        fs::write(inner.join("a"), "x").expect("write");
-        fs::write(
-            inner.join(ASSET_MANIFEST),
-            r#"{"assets":[{"path":"a","licence":"MIT"}]}"#,
-        )
-        .expect("manifest");
+        let inner = base.join(format!("{}_assets", tag.to_ascii_uppercase()));
+        fs::create_dir_all(inner.join("maps")).expect("dir");
+        fs::write(inner.join(&name), "x").expect("write");
+        fs::write(inner.join(ASSET_MANIFEST), &manifest).expect("manifest");
+        let report = check_content(&inner).expect("check");
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(report.files, [name.as_str()]);
+
+        // Staging and verifying a full package with that scene succeeds and records credits.
+        let (root, default_scene) = fixture_inputs();
+        let args = fixture_args(&root, &inner);
+        assert_eq!(run(&args, &root).expect("stage"), ExitCode::SUCCESS);
+        let credits =
+            fs::read_to_string(root.join("package/depot/content/windows/CREDITS.txt")).expect("credits");
+        assert!(credits.contains(&name), "{credits}");
+        assert!(credits.contains("LicenseRef-Studio-Owned"), "{credits}");
+        fs::remove_dir_all(&root).expect("cleanup root");
+        fs::remove_dir_all(&default_scene).expect("cleanup default scene");
+
+        // The same path without a licence or with a placeholder licence is still refused.
+        let unlicensed =
+            format!(r#"{{"assets":[{{"path":"{name}","licence":"TBD","source":"exported from {tag}"}}]}}"#);
+        fs::write(inner.join(ASSET_MANIFEST), unlicensed).expect("manifest");
         assert_eq!(
             codes(&check_content(&inner).expect("check")),
-            ["partner_content_path"]
+            ["asset_no_licence"]
         );
+        fs::remove_file(inner.join(ASSET_MANIFEST)).expect("remove manifest");
+        assert_eq!(
+            codes(&check_content(&inner).expect("check")),
+            ["asset_manifest_missing"]
+        );
+        fs::remove_dir_all(&base).expect("cleanup scene");
     }
 
     #[test]

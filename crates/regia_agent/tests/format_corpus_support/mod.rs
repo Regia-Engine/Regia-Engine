@@ -54,6 +54,7 @@ pub const COVERED_ELSEWHERE: &[&str] = &[
     "cooked-clip",
     "cooked-mesh",
     // The editor's own files (ADR-7902): crates/regia_editor/tests/format_corpus.rs.
+    "collab-session-log",
     "editor-keymap",
     "editor-layout",
     "editor-panel",
@@ -104,6 +105,13 @@ pub const COVERED_ELSEWHERE: &[&str] = &[
     "handoff-route",
     // ADR-16560: the handoff crate has no engine dependency; crates/regia_handoff/src/tests.rs.
     "regiabundle",
+    // ADR-15461: `.meshbake.ron` and `MBK1` live in the editor-side pipeline crate.
+    "meshbake",
+    "mbk1",
+    // ADR-16813: the batch manifest of the same crate.
+    "meshbakebatch",
+    // Template descriptors (`template.ron`): crates/regia_cli/tests/template_descriptor_corpus.rs.
+    "template-descriptor",
 ];
 
 /// Loaders that only parse (they accept the older layout and keep its stored version number) and whose
@@ -225,6 +233,10 @@ pub const NO_VERSION_FIELD: &[(&str, &str)] = &[
         "compressed-payload",
         "a compressed game payload frame carries no version field; the connection negotiates the version before the first frame (ADR-16964)",
     ),
+    (
+        "mbk1",
+        "MBK1 v1 stores no version word. The 16-byte header is magic, width, height and channel count. A later version adds a version word and bumps the format.",
+    ),
 ];
 
 /// Formats whose refusal of a future version can legitimately name something else first.
@@ -315,6 +327,9 @@ pub const BINARY_VERSION: &[(&str, usize, usize)] = &[
     ("range-delta", 4, 4),
     // ADR-16560: the `.regiabundle` header (`RGBNDL`, two zero bytes and a little-endian u32).
     ("regiabundle", 8, 4),
+    ("gaussian-splat", 8, 4),
+    // ADR-15606: the `.crowdbake.bin` header (`RCBK` and a little-endian u32).
+    ("crowd-bake", 4, 4),
 ];
 
 /// JSON formats whose version key is named after the format rather than `version` / `format_version`
@@ -333,6 +348,8 @@ pub const JSON_VERSION_KEY: &[(&str, &str)] = &[
 pub const TEXT_HEADER_VERSION: &[(&str, &str)] = &[
     // ADR-14443: a `.feelrec` starts `regia-feel <version>`.
     ("feel-recording", "regia-feel "),
+    // ADR-15461: a `.meshbake.ron` starts `version <n>`.
+    ("meshbake", "version "),
 ];
 
 /// The byte span of the digits right after `prefix` at the start of `text`, for [`TEXT_HEADER_VERSION`] formats.

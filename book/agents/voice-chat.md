@@ -124,11 +124,15 @@ most 256 remote speakers (`MAX_REMOTE_SPEAKERS`); a packet from a new sender pas
 `voice_chat.stats` `totals.overflow_drops`. At most 1,024 sender slots are bound to an account (`MAX_BOUND_SENDERS`);
 a new binding past that is ignored. On the server, a mute hint names a connected slot or is ignored (ADR-5870).
 
-While the audible set is full (`max_mixed_speakers` heard), a speaker outside it is neither buffered nor decoded: its
-packets only keep it `buffering` for the next ranking (every 10 frames) and count in `totals.overflow_drops`, and its
-per-speaker `received`, `played` and `concealed` stay flat. A speaker let back in starts from an empty buffer and a
-fresh decoder, so nothing of an old talk spurt is concealed. Without decoding, its energy is unknown: it is let in when
-a heard speaker falls silent or when its channel has a higher priority (ADR-7279).
+While the audible set is full (`max_mixed_speakers` heard), a speaker outside it is neither buffered into a jitter
+buffer nor decoded into a stream decoder: its packets keep it `buffering` for the next ranking (every 10 frames) and
+count in `totals.overflow_drops`, and its per-speaker `received`, `played` and `concealed` stay flat. A speaker let
+back in starts from an empty buffer and a fresh decoder, so nothing of an old talk spurt is concealed. Parked speakers
+sample their frame energy on a bounded cadence (`PARKED_ENERGY_SAMPLE_INTERVAL_FRAMES`, at least 5 frames between
+attempts for each speaker). Each voice frame allows up to 16 sample attempts, including up to 8 Opus probes. Crowded
+sessions extend the interval so earlier speakers leave capacity for later ones. Probes reuse a decoder per quality
+profile. A louder parked speaker can displace a quieter heard speaker of
+equal channel priority once it exceeds the `RANK_STAY_IN_MARGIN_DB` hysteresis margin (ADR-7279, ADR-16590).
 
 ## Events a game does not drain
 

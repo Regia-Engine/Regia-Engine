@@ -204,7 +204,7 @@ fn render_graph_lists_shadow_occlusion_inactive_on_a_device_without_gpu_objects(
 }
 
 fn scenario(device: TestDevice) {
-    let project = regia_test_utils::unique_temp_dir("agent-render-graph");
+    let project = regia_test_utils::unique_drive_project("agent-render-graph");
 
     let mut app = App::new();
     app.add_plugins((

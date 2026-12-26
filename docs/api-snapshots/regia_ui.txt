@@ -2132,8 +2132,13 @@ TextSystem.text_scale	pub text_scale: f32
 TextSystem::caret_map	pub fn caret_map(&mut self, _: &Text, _: f32, _: Option<f32>, _: &Localization) -> CaretMap
 TextSystem::default_family	pub fn default_family(&self) -> &str
 TextSystem::embedded_only	pub fn embedded_only() -> Self
+TextSystem::fallback_families_for_locale	pub fn fallback_families_for_locale(&self, _: &str) -> Vec<&'static str>
 TextSystem::glyph_image	pub fn glyph_image(&mut self, _: ct::CacheKey) -> Option<ct::SwashImage>
+TextSystem::has_script_pack	pub fn has_script_pack(&self) -> bool
 TextSystem::load_font	pub fn load_font(&mut self, _: Arc<[u8]>)
+TextSystem::load_script_pack_dir	pub fn load_script_pack_dir(&mut self, _: &std::path::Path) -> Result<Vec<String>, crate::script_pack::ScriptPackError>
+TextSystem::load_script_pack_font	pub fn load_script_pack_font(&mut self, _: &str, _: Arc<[u8]>)
+TextSystem::loaded_script_pack_families	pub fn loaded_script_pack_families(&self) -> &[String]
 TextSystem::locale	pub fn locale(&self) -> &str
 TextSystem::set_default_family	pub fn set_default_family(&mut self, _: Option<&str>) -> Result<bool, DefaultFontError>
 TextSystem::set_locale	pub fn set_locale(&mut self, _: &str) -> bool
@@ -7512,7 +7517,7 @@ scale::load_ui_settings	pub fn load_ui_settings(_: &mut World)
 scale::migrate_ui_settings_ron	pub use migrate_ui_settings_ron
 scale::parse_ui_settings_ron	pub use parse_ui_settings_ron
 scale::resolve_window_size	pub use resolve_window_size
-scale::track_window_size	pub fn track_window_size(_: ResMut<UiScales>, _: MessageReader<regia_platform::WindowResized>, _: MessageReader<regia_platform::WindowScaleFactorChanged>, _: Option<Res<regia_render::WindowSurfaces>>)
+scale::track_window_size	pub fn track_window_size(_: ResMut<UiScales>, _: MessageReader<regia_platform::WindowResized>, _: MessageReader<regia_platform::WindowScaleFactorChanged>, _: Option<Res<regia_render::WindowSurfaces>>, _: Option<Res<regia_render::VirtualUiPixels>>)
 scale::ui_settings_migration_sources	pub use ui_settings_migration_sources
 scale::ui_settings_schema_fingerprint	pub use ui_settings_schema_fingerprint
 scale::validate_scale_mode	pub use validate_scale_mode
@@ -7543,6 +7548,69 @@ screens::push_screen	pub fn push_screen(_: &mut World, _: Entity) -> Result<(), 
 screens::screen_list	pub fn screen_list(_: &World) -> Vec<ScreenInfo>
 screens::show_screen	pub fn show_screen(_: &mut World, _: Entity) -> Result<bool, ScreenError>
 screens::sync_screens	pub fn sync_screens(_: &mut World)
+script_pack	pub mod script_pack
+script_pack::EXPORTED_SCRIPT_PACK_SUBDIR	pub const EXPORTED_SCRIPT_PACK_SUBDIR: &str
+script_pack::LocaleFontCoverage	pub struct LocaleFontCoverage { pub locale: String, pub scripts: Vec<String>, pub fallback_chain: Vec<String>, pub pack_id: String, pub pack_required: bool, pub pack_installed: bool, pub required_pack_fonts: Vec<String>, pub loaded_pack_fonts: Vec<String>, pub missing_pack_fonts: Vec<String>, pub probe_text: String, pub covered: bool, pub glyph_count: usize, pub missing_glyphs: usize, pub missing_codepoints: Vec<String>, pub fonts_used: Vec<String>, pub indic_conjunct_shaped: Option<bool>, pub message: Option<String> }
+script_pack::LocaleFontCoverage impl Clone	derive(Clone)
+script_pack::LocaleFontCoverage impl Debug	derive(Debug)
+script_pack::LocaleFontCoverage impl Eq	derive(Eq)
+script_pack::LocaleFontCoverage impl PartialEq	derive(PartialEq)
+script_pack::SCRIPT_PACK_DIR_ENV	pub const SCRIPT_PACK_DIR_ENV: &str
+script_pack::SCRIPT_PACK_FORMAT_VERSION	pub const SCRIPT_PACK_FORMAT_VERSION: u32
+script_pack::SCRIPT_PACK_ID	pub const SCRIPT_PACK_ID: &str
+script_pack::SCRIPT_PACK_MANIFEST_FILE	pub const SCRIPT_PACK_MANIFEST_FILE: &str
+script_pack::ScriptFontEntry	pub struct ScriptFontEntry { pub id: String, pub file: String, pub family: String, pub scripts: Vec<String>, pub locales: Vec<String>, pub bytes: u64, pub sha256: String, pub license_file: String, pub upstream_source: String }
+script_pack::ScriptFontEntry impl Clone	derive(Clone)
+script_pack::ScriptFontEntry impl Debug	derive(Debug)
+script_pack::ScriptFontEntry impl Deserialize	derive(Deserialize)
+script_pack::ScriptFontEntry impl Eq	derive(Eq)
+script_pack::ScriptFontEntry impl PartialEq	derive(PartialEq)
+script_pack::ScriptFontEntry impl Serialize	derive(Serialize)
+script_pack::ScriptPackError	pub enum ScriptPackError { Io { path: String, source: std::io::Error }, ManifestParse(String), UnsupportedVersion { found: u32, expected: u32 }, InvalidPath(String), MissingFile(String), InvalidFont(String), ManifestEncode(String) }
+script_pack::ScriptPackError impl Debug	derive(Debug)
+script_pack::ScriptPackError impl Error	derive(Error)
+script_pack::ScriptPackExportReport	pub struct ScriptPackExportReport { pub locales_inspected: Vec<String>, pub required_fonts: Vec<String>, pub staged_files: Vec<String>, pub missing_fonts: Vec<String>, pub missing_message: Option<String> }
+script_pack::ScriptPackExportReport impl Clone	derive(Clone)
+script_pack::ScriptPackExportReport impl Debug	derive(Debug)
+script_pack::ScriptPackExportReport impl Eq	derive(Eq)
+script_pack::ScriptPackExportReport impl PartialEq	derive(PartialEq)
+script_pack::ScriptPackInstallReport	pub struct ScriptPackInstallReport { pub pack_id: String, pub install_dir: PathBuf, pub version: String, pub installed_files: Vec<String>, pub total_bytes: u64 }
+script_pack::ScriptPackInstallReport impl Clone	derive(Clone)
+script_pack::ScriptPackInstallReport impl Debug	derive(Debug)
+script_pack::ScriptPackInstallReport impl Eq	derive(Eq)
+script_pack::ScriptPackInstallReport impl PartialEq	derive(PartialEq)
+script_pack::ScriptPackManifest	pub struct ScriptPackManifest { pub format_version: u32, pub id: String, pub name: String, pub version: String, pub license: String, pub license_files: Vec<String>, pub fonts: Vec<ScriptFontEntry> }
+script_pack::ScriptPackManifest impl Clone	derive(Clone)
+script_pack::ScriptPackManifest impl Debug	derive(Debug)
+script_pack::ScriptPackManifest impl Deserialize	derive(Deserialize)
+script_pack::ScriptPackManifest impl Eq	derive(Eq)
+script_pack::ScriptPackManifest impl PartialEq	derive(PartialEq)
+script_pack::ScriptPackManifest impl Serialize	derive(Serialize)
+script_pack::ScriptPackStatus	pub struct ScriptPackStatus { pub pack_id: String, pub installed: bool, pub install_dir: Option<PathBuf>, pub version: Option<String>, pub installed_fonts: Vec<String>, pub missing_files: Vec<String>, pub message: Option<String> }
+script_pack::ScriptPackStatus impl Clone	derive(Clone)
+script_pack::ScriptPackStatus impl Debug	derive(Debug)
+script_pack::ScriptPackStatus impl Eq	derive(Eq)
+script_pack::ScriptPackStatus impl PartialEq	derive(PartialEq)
+script_pack::default_install_dir	pub fn default_install_dir() -> Option<PathBuf>
+script_pack::evaluate_locale_coverage	pub fn evaluate_locale_coverage(_: &mut TextSystem, _: &str, _: Option<&str>) -> LocaleFontCoverage
+script_pack::inspect_pack_dir	pub fn inspect_pack_dir(_: &Path) -> ScriptPackStatus
+script_pack::install_pack	pub fn install_pack(_: &Path, _: &Path) -> Result<ScriptPackInstallReport, ScriptPackError>
+script_pack::is_indic_locale	pub fn is_indic_locale(_: &str) -> bool
+script_pack::load_exported_pack_into_text_system	pub fn load_exported_pack_into_text_system(_: &mut TextSystem, _: &Path) -> Result<Vec<String>, ScriptPackError>
+script_pack::load_pack_into_text_system	pub fn load_pack_into_text_system(_: &mut TextSystem, _: &Path) -> Result<Vec<String>, ScriptPackError>
+script_pack::load_startup_script_pack	pub fn load_startup_script_pack(_: &mut regia_app::prelude::World)
+script_pack::locale_probe_text	pub fn locale_probe_text(_: &str) -> &'static str
+script_pack::missing_pack_message	pub fn missing_pack_message(_: &str, _: &[String]) -> String
+script_pack::normalize_locale	pub fn normalize_locale(_: &str) -> String
+script_pack::parse_manifest	pub fn parse_manifest(_: &str) -> Result<ScriptPackManifest, ScriptPackError>
+script_pack::read_manifest	pub fn read_manifest(_: &Path) -> Result<ScriptPackManifest, ScriptPackError>
+script_pack::read_pack_fonts_for_locale	pub fn read_pack_fonts_for_locale(_: &Path, _: &str) -> Result<Vec<(String, Vec<u8>)>, ScriptPackError>
+script_pack::required_families_for_locale	pub fn required_families_for_locale(_: &str) -> Vec<&'static str>
+script_pack::required_font_ids_for_locale	pub fn required_font_ids_for_locale(_: &str) -> Vec<&'static str>
+script_pack::required_font_ids_for_locales	pub fn required_font_ids_for_locales(_: &[String]) -> Vec<&'static str>
+script_pack::scripts_for_locale	pub fn scripts_for_locale(_: &str) -> Vec<(Script, &'static str)>
+script_pack::stage_pack_for_locales	pub fn stage_pack_for_locales(_: Option<&Path>, _: &Path, _: &[String]) -> Result<ScriptPackExportReport, ScriptPackError>
+script_pack::uninstall_pack	pub fn uninstall_pack(_: &Path) -> Result<bool, ScriptPackError>
 scroll	pub mod scroll
 scroll::ItemCount	pub use ItemCount
 scroll::ListItem	pub use ListItem

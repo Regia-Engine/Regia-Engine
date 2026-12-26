@@ -549,6 +549,11 @@ pub struct RenderProfile {
     pub reflection_probes: bool,
     /// Parallax occlusion mapping. Desktop High and Ultra only; the material scale must also be set.
     pub parallax_occlusion: bool,
+    /// Silhouette-clipped parallax occlusion (ADR-16683). On for Desktop High and Ultra,
+    /// so Medium (a High row at a lower scale) and Cinematic (an Ultra row) inherit it.
+    /// Mobile, Deck and Desktop Low stay off; a material opts in there. A runtime change
+    /// of this field moves the profile off its preset.
+    pub silhouette_pom: bool,
     /// Cheaper terrain shading for mid-range GPUs. Off in every preset (it changes pixels
     /// beyond the distances it names; ADR-041 rule); a game opts in.
     pub terrain_budget: TerrainBudget,
@@ -840,6 +845,11 @@ pub struct RenderProfile {
     /// that ships them off. A [`crate::PlanarReflectionBudget`] resource replaces this cap and
     /// the texel budget together.
     pub max_planar_reflectors: u32,
+    /// Strength of the lava heat-haze distortion (ADR-16606), 0..=4. `0` records no pass.
+    /// Mobile, Desktop Low and Deck are `0`. Desktop High and Ultra are `1`; Cinematic copies
+    /// Ultra. [`crate::RenderSettings::preset`] ignores it, so `render.set_lava_heat_haze` keeps
+    /// the preset. The pass reads this value from the profile when the water sync publishes it.
+    pub lava_heat_haze: f32,
 }
 
 /// Opt-in terrain shading cuts, each beyond a distance from the eye (measured on a partner game's maps at 1440p on an
@@ -1104,6 +1114,8 @@ impl RenderProfile {
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
                 max_planar_reflectors: 0,
+                lava_heat_haze: 0.0,
+                silhouette_pom: false,
             },
             RenderProfilePreset::MobileHigh => Self {
                 hdr_target: HdrTarget::Rg11B10,
@@ -1202,6 +1214,8 @@ impl RenderProfile {
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
                 max_planar_reflectors: 0,
+                lava_heat_haze: 0.0,
+                silhouette_pom: false,
             },
             RenderProfilePreset::DesktopLow => Self {
                 hdr_target: HdrTarget::Rgba16f,
@@ -1298,6 +1312,8 @@ impl RenderProfile {
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
                 max_planar_reflectors: 1,
+                lava_heat_haze: 0.0,
+                silhouette_pom: false,
             },
             RenderProfilePreset::DesktopHigh => Self {
                 hdr_target: HdrTarget::Rgba16f,
@@ -1395,6 +1411,8 @@ impl RenderProfile {
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
                 max_planar_reflectors: 2,
+                lava_heat_haze: 1.0,
+                silhouette_pom: true,
             },
             RenderProfilePreset::DesktopUltra => Self {
                 hdr_target: HdrTarget::Rgba16f,
@@ -1487,6 +1505,8 @@ impl RenderProfile {
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
                 max_planar_reflectors: 2,
+                lava_heat_haze: 1.0,
+                silhouette_pom: true,
             },
             RenderProfilePreset::Deck => Self {
                 hdr_target: HdrTarget::Rgba16f,
@@ -1583,6 +1603,8 @@ impl RenderProfile {
                 host_memory: crate::host_memory::HostMemoryBudget::for_preset(preset),
                 rt_reflections: RtReflectionsPlacement::for_preset(preset).row_default(),
                 max_planar_reflectors: 0,
+                lava_heat_haze: 0.0,
+                silhouette_pom: false,
             },
             RenderProfilePreset::Cinematic => crate::cinematic::cinematic_profile(),
         }
@@ -1769,6 +1791,10 @@ pub struct FrameQuality {
     ///
     /// Packed in `LabFrame::pcss.z`. `quality.w` is the PCSS noise index.
     pub parallax_occlusion: bool,
+    /// Silhouette-clipped parallax occlusion (ADR-16683). Off on the lab and editor
+    /// baselines, so existing goldens stay put. Packed in `LabFrame::interior_half.w`
+    /// bit 9 (512). Bit 8 stays the hashed-hair temporal flag.
+    pub silhouette_pom: bool,
     /// Opt-in terrain shading cuts handed to the shared draw ([`TerrainBudget`]).
     pub terrain_budget: TerrainBudget,
     /// Screen-space refraction for transmissive materials
@@ -1915,6 +1941,7 @@ impl FrameQuality {
         subsurface_kernel: crate::subsurface::SubsurfaceKernel::Screen,
 
         cluster_residency: crate::visbuffer::ClusterResidency::OFF,
+        silhouette_pom: false,
     };
 
     /// Editor viewport, material preview and prefab edit (`specs/13` § 12).
@@ -1997,6 +2024,7 @@ impl FrameQuality {
         subsurface_kernel: crate::subsurface::SubsurfaceKernel::Screen,
 
         cluster_residency: crate::visbuffer::ClusterResidency::OFF,
+        silhouette_pom: false,
     };
 
     /// The quality the render profile prescribes.
@@ -2092,6 +2120,7 @@ impl FrameQuality {
             subsurface_kernel: profile.subsurface_kernel,
 
             cluster_residency: profile.cluster_residency,
+            silhouette_pom: profile.silhouette_pom,
         }
     }
 
@@ -2555,8 +2584,10 @@ mod tests {
         assert_eq!(q.probe_budget(8), 4);
         assert!(p.paged_sun_shadows && p.ssr && p.screen_space_gi && p.reflection_probes);
         assert!(p.parallax_occlusion && q.parallax_occlusion);
+        assert!(p.silhouette_pom && q.silhouette_pom);
         const {
             assert!(!FrameQuality::LAB.parallax_occlusion);
+            assert!(!FrameQuality::LAB.silhouette_pom);
         };
         assert_eq!(p.gi, GiMode::Probes);
         assert_eq!(q.gi, GiMode::Probes);
@@ -2641,15 +2672,47 @@ mod tests {
         assert!(!p.ssr && !p.screen_space_gi && p.gi == GiMode::Ambient);
         let high = RenderProfile::from_preset(RenderProfilePreset::DesktopHigh);
         assert!(high.parallax_occlusion);
+        assert!(high.silhouette_pom);
         assert!(FrameQuality::from_profile(&high).parallax_occlusion);
+        assert!(FrameQuality::from_profile(&high).silhouette_pom);
         const {
             assert!(!FrameQuality::EDITOR.parallax_occlusion);
+            assert!(!FrameQuality::EDITOR.silhouette_pom);
         };
         let low = RenderProfile::from_preset(RenderProfilePreset::DesktopLow);
         assert_eq!(low.gi, GiMode::Ambient);
         assert!(!low.ssr && !low.reflection_probes);
         assert!(low.gpu_driven && low.paged_sun_shadows);
         assert!(!p.parallax_occlusion && !mobile.parallax_occlusion && !low.parallax_occlusion);
+        assert!(!p.silhouette_pom && !mobile.silhouette_pom && !low.silhouette_pom);
+    }
+
+    /// ADR-16683: Desktop Medium and up run silhouette POM. Medium copies the High row,
+    /// Cinematic copies Ultra. A runtime flip is not masked, so `preset()` returns none.
+    #[test]
+    fn silhouette_pom_follows_desktop_medium_and_up() {
+        use crate::quality::QualityTier;
+        for tier in [QualityTier::Medium, QualityTier::High, QualityTier::Ultra] {
+            assert!(tier.profile().silhouette_pom, "{tier:?}");
+            assert!(
+                FrameQuality::from_profile(&tier.profile()).silhouette_pom,
+                "{tier:?}"
+            );
+        }
+        assert!(RenderProfile::from_preset(RenderProfilePreset::Cinematic).silhouette_pom);
+        for tier in [
+            QualityTier::VeryLow,
+            QualityTier::Low,
+            QualityTier::MobileLow,
+            QualityTier::MobileHigh,
+            QualityTier::Deck,
+        ] {
+            assert!(!tier.profile().silhouette_pom, "{tier:?}");
+        }
+        let mut settings = crate::RenderSettings::from_profile(RenderProfilePreset::DesktopHigh);
+        assert_eq!(settings.preset(), Some(RenderProfilePreset::DesktopHigh));
+        settings.profile.silhouette_pom = false;
+        assert_eq!(settings.preset(), None);
     }
 
     #[test]

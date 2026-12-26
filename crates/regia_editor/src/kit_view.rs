@@ -569,9 +569,10 @@ fn info_column(ui: &mut egui::Ui, view: &mut KitView, world: &mut World, kit: &K
         .default_open(true)
         .show(ui, |ui| {
             for warning in &kit.warnings {
+                let kib_status_color_1 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, WARN);
                 ui.colored_label(
-                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, WARN),
-                    warning.to_string(),
+                    kib_status_color_1,
+                    crate::controls::status_line(crate::theme::Tone::Warn, warning.to_string()),
                 );
             }
         });

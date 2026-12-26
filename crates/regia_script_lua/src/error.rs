@@ -37,11 +37,14 @@ pub enum LuaErrorCode {
     /// Another mount already holds the id this mod's `luamod.ron` claims (or the mount itself):
     /// the mod is not loaded (ADR-7881).
     IdTaken,
+    /// The chunk named a dialect this build does not speak (`lua51` or `luau`). The chunk was
+    /// not run (ADR-15578).
+    Dialect,
 }
 
 impl LuaErrorCode {
     /// Every code, in protocol order.
-    pub const ALL: [LuaErrorCode; 14] = [
+    pub const ALL: [LuaErrorCode; 15] = [
         LuaErrorCode::Syntax,
         LuaErrorCode::Runtime,
         LuaErrorCode::InstructionBudget,
@@ -56,6 +59,7 @@ impl LuaErrorCode {
         LuaErrorCode::State,
         LuaErrorCode::EntityCap,
         LuaErrorCode::IdTaken,
+        LuaErrorCode::Dialect,
     ];
 
     /// The protocol string (`lua_syntax`, …).
@@ -76,6 +80,7 @@ impl LuaErrorCode {
             LuaErrorCode::State => "lua_state",
             LuaErrorCode::EntityCap => "lua_entity_cap",
             LuaErrorCode::IdTaken => "lua_id_taken",
+            LuaErrorCode::Dialect => "lua_dialect",
         }
     }
 }

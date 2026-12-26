@@ -343,7 +343,10 @@ are `STEAM_USERNAME`, `STEAM_PASSWORD`, and `STEAM_TOTP` in the environment.
 They do not belong in `Regia.toml`, a VDF, a log, or a command you commit.
 `--dry-run` prints the invocation and does not upload. `--branch default`
 publishes to the branch players get and needs `--live` plus confirmation
-(`--yes` in CI). There is no `--retries` field on this uploader.
+(`--yes` in CI). `--retries N` is how many steamcmd runs to allow, including the first
+(default 1, maximum 8). `steam_upload_retries_invalid`, `steam_upload_permanent`,
+`steam_upload_cancelled` and `steam_upload_retry_limit` are the failure codes.
+`regia release upload --retries` is a different command.
 
 Still open on Steam Input: action-set layers, more than one player on Steam
 Input controllers, Steam's per-origin glyph images, and the Deck's floating

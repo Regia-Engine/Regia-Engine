@@ -283,7 +283,8 @@ fn value_editor(ui: &mut egui::Ui, value: &mut MetadataValue, key: &str) -> bool
             ))
         }
         MetadataValue::Text(s) => {
-            let response = ui.add(egui::TextEdit::singleline(s).desired_width(ui.spacing().text_edit_width));
+            let response =
+                ui.add(crate::controls::floor_singleline(ui, s).desired_width(ui.spacing().text_edit_width));
             let response = crate::a11y_audit::name(response, egui::WidgetType::TextEdit, &name);
             response.lost_focus()
         }
@@ -348,7 +349,8 @@ pub(crate) fn section(ui: &mut egui::Ui, world: &mut World, entity: Entity) {
                     .data(|data| data.get_temp::<String>(row.with("key")))
                     .unwrap_or_else(|| entry.key.clone());
                 let response = ui.add(
-                    egui::TextEdit::singleline(&mut key).desired_width(ui.spacing().text_edit_width * 0.6),
+                    crate::controls::floor_singleline(ui, &mut key)
+                        .desired_width(ui.spacing().text_edit_width * 0.6),
                 );
                 let response = crate::a11y_audit::name(
                     response,
@@ -446,7 +448,7 @@ fn add_row(ui: &mut egui::Ui, entity: Entity, list: &[MetadataEntry]) -> Option<
     let mut action = None;
     ui.horizontal(|ui| {
         let response = ui.add(
-            egui::TextEdit::singleline(&mut key)
+            crate::controls::floor_singleline(ui, &mut key)
                 .hint_text(tr!("ed-inspector-metadata-new-key", "new key"))
                 .desired_width(ui.spacing().text_edit_width * 0.6),
         );

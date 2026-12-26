@@ -205,13 +205,24 @@ pub fn graph_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
 }
 
 /// `material.compile`: type-check and generate the surface function (and the vertex stage of a
-/// graph with a world position offset) for the declared switch defaults or the `switches`
-/// overrides. Returns the layout (parameter slots, texture slots, node types), the pipeline
-/// key, whether the compile cache hit, and the WGSL when `include_wgsl` is true. A failed
-/// compile is a successful call with `ok: false` and node-mapped `errors`.
+/// graph with a world position offset) for the declared switch defaults, the `switches`
+/// overrides, or render tier `tier`. Returns the layout (parameter slots, texture slots, node
+/// types), the pipeline key, whether the compile cache hit, and the WGSL when `include_wgsl` is
+/// true. A failed compile is a successful call with `ok: false` and node-mapped `errors`. An
+/// unknown `tier` is `invalid_params` and does not compile.
 pub fn compile(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let name = name_param(params)?;
     let include_wgsl = crate::params::opt_bool(params, "include_wgsl")?.unwrap_or(false);
+    let tier = match crate::params::opt_str(params, "tier")? {
+        Some(tier) if regia_matgraph::format::valid_switch_tier(tier) => Some(tier.to_string()),
+        Some(tier) => {
+            return Err(RpcError::invalid_params(format!(
+                "unknown render tier `{tier}` (one of {})",
+                regia_matgraph::format::SWITCH_TIER_NAMES.join(", ")
+            )));
+        }
+        None => None,
+    };
     let mut switches = std::collections::BTreeMap::new();
     if let Some(given) = crate::params::opt_object(params, "switches")? {
         for (switch, value) in given {
@@ -227,7 +238,7 @@ pub fn compile(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         .get_resource_mut::<MaterialGraphLibrary>()
         .ok_or_else(missing_library)?;
     let result = library
-        .compile_with(name, &switches)
+        .compile_for_tier(name, &switches, tier.as_deref())
         .ok_or_else(|| missing_graph(&library, name))?;
     let cache = cache_json(&library);
     Ok(match result {
@@ -257,6 +268,7 @@ pub fn compile(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             let mut out = json!({
                 "name": name,
                 "ok": true,
+                "tier": tier,
                 "key": format!("{:016x}", compiled.key),
                 "graph_hash": format!("{:016x}", compiled.graph_hash),
                 "cache_hit": hit,
@@ -289,6 +301,7 @@ pub fn compile(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         Err(errors) => json!({
             "name": name,
             "ok": false,
+            "tier": tier,
             "errors": errors_json(&errors),
             "cache": cache,
         }),
@@ -331,6 +344,44 @@ mod tests {
             compiled["wgsl"]
                 .as_str()
                 .is_some_and(|w| w.contains("material.graph[1].xyz"))
+        );
+        assert_eq!(compiled["tier"], json!(null));
+    }
+
+    /// `material.compile { tier }` compiles that render tier. An unknown tier is refused and the
+    /// stored graph still compiles at its defaults.
+    #[test]
+    fn kib_material_quality_permutations() {
+        let mut world = World::new();
+        let ron = r#"(
+            format_version: 6,
+            name: "quality",
+            switches: [(name: "detail", default: false, tiers: { "DesktopUltra": true, "DesktopHigh": true })],
+            nodes: {
+                "hi": Vec3((1.0, 0.0, 0.0)),
+                "lo": Vec3((0.0, 0.0, 1.0)),
+                "pick": Switch(switch: "detail", on: "hi", off: "lo"),
+            },
+            output: (base_color: Some("pick")),
+        )"#;
+        graph_set(&mut world, &json!({ "name": "quality", "ron": ron })).expect("set");
+        let plain = compile(&mut world, &json!({ "name": "quality" })).expect("defaults");
+        assert_eq!(plain["ok"], json!(true), "{plain}");
+        assert_eq!(plain["tier"], json!(null));
+        assert_eq!(plain["switches"]["detail"], json!(false));
+        let ultra =
+            compile(&mut world, &json!({ "name": "quality", "tier": "DesktopUltra" })).expect("ultra");
+        assert_eq!(ultra["ok"], json!(true), "{ultra}");
+        assert_eq!(ultra["tier"], json!("DesktopUltra"));
+        assert_eq!(ultra["switches"]["detail"], json!(true));
+        assert_ne!(ultra["key"], plain["key"]);
+        let err =
+            compile(&mut world, &json!({ "name": "quality", "tier": "Potato" })).expect_err("unknown tier");
+        assert!(format!("{err:?}").contains("DesktopUltra"), "{err:?}");
+        let again = compile(&mut world, &json!({ "name": "quality" })).expect("unchanged");
+        assert_eq!(
+            again["key"], plain["key"],
+            "a refused tier does not change the graph"
         );
     }
 

@@ -35,12 +35,14 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use regia_agent::protocol::{self, RpcError};
+use regia_agent::render_out_host;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_app::prelude::*;
 
 use crate::HotReloadHost;
 use crate::command::UndoStack;
 use crate::level_io::{self, OpenLevel};
+use crate::path_shot::{self, RenderJobRequest, RenderOutcome};
 use crate::pie::{PieRequests, PieSession, PlayMode};
 
 /// The error code of a view method on a headless editor without an adapter.
@@ -68,6 +70,8 @@ pub struct HeadlessOptions {
     /// End, saving like a SIGTERM, when stdin reaches its end (`--exit-on-stdin-eof`): whoever
     /// started the editor holds the pipe, and the kernel closes it however that process ends.
     pub exit_on_stdin_eof: bool,
+    /// Render this job and exit (`--render-job`, [`crate::path_shot`]). No document is saved.
+    pub render_job: Option<RenderJobRequest>,
 }
 
 impl Default for HeadlessOptions {
@@ -77,6 +81,7 @@ impl Default for HeadlessOptions {
             exit_after: None,
             frame_interval: Duration::from_millis(10),
             exit_on_stdin_eof: false,
+            render_job: None,
         }
     }
 }
@@ -315,6 +320,8 @@ enum ExitCause {
     ParentExit,
     /// `--play-on-start` presented its frames. The level and the view state are left unsaved.
     Launch,
+    /// `--render-job`: the job ended or was refused. Nothing is saved.
+    RenderJob,
 }
 
 impl ExitCause {
@@ -326,6 +333,7 @@ impl ExitCause {
             Self::Frames => "exit_after_frames",
             Self::ParentExit => "parent_exit",
             Self::Launch => "launch_timing",
+            Self::RenderJob => "render_job",
         }
     }
 }
@@ -362,6 +370,15 @@ struct Loop {
     window: Entity,
     host: Option<HotReloadHost>,
     pie: Option<PieSession>,
+    render: Option<RenderRun>,
+}
+
+/// The one job of a `--render-job` run.
+struct RenderRun {
+    request: RenderJobRequest,
+    /// The id `render.out_job` gave the running job.
+    job: Option<u64>,
+    outcome: Option<RenderOutcome>,
 }
 
 impl Loop {
@@ -383,6 +400,68 @@ impl Loop {
         });
         if let Some(current) = current {
             self.app.world_mut().insert_resource(current);
+        }
+    }
+
+    /// Opens the level of a `--render-job` run and starts its job; a refusal becomes the outcome.
+    fn start_render(&mut self) {
+        let Some(request) = self.render.as_ref().map(|run| run.request.clone()) else {
+            return;
+        };
+        let started = self.open_and_start(&request);
+        if let Some(run) = self.render.as_mut() {
+            match started {
+                Ok(job) => run.job = Some(job),
+                Err(err) => run.outcome = Some(RenderOutcome::refused(&request, &err)),
+            }
+        }
+    }
+
+    fn open_and_start(&mut self, request: &RenderJobRequest) -> Result<u64, RpcError> {
+        if let Some(err) = no_adapter_error(self.app.world()) {
+            return Err(err);
+        }
+        let root = project_root(self.app.world())?;
+        if let Some(level) = &request.level {
+            open_level(self.app.world_mut(), &json!({ "path": level }))?;
+        }
+        // The level's terrain loads in the frame's effects, after the world's update.
+        self.frame();
+        path_shot::start(self.app.world_mut(), &root, request)
+    }
+
+    /// Whether the `--render-job` run is over, taking the outcome of a job that just ended.
+    fn render_ended(&mut self) -> bool {
+        let Some(run) = self.render.as_mut() else {
+            return false;
+        };
+        let world = self.app.world_mut();
+        if run.outcome.is_none()
+            && let Some(job) = run.job
+            && !render_out_host::job_running(world)
+        {
+            run.outcome = Some(match render_out_host::progress(world, &json!({ "job": job })) {
+                Ok(progress) => RenderOutcome::finished(&run.request, &progress),
+                Err(err) => RenderOutcome::refused(&run.request, &err),
+            });
+        }
+        run.outcome.is_some()
+    }
+
+    /// Stops a job still running when the loop ends for another reason, and steps frames until its
+    /// output is closed, so the manifest lists the frames that were written.
+    fn stop_render(&mut self) {
+        if self.render_ended() {
+            return;
+        }
+        let Some(job) = self.render.as_ref().and_then(|run| run.job) else {
+            return;
+        };
+        if let Err(err) = render_out_host::cancel(self.app.world_mut(), &json!({ "job": job })) {
+            tracing::warn!(target: "regia_editor", "the render job was not cancelled: {}", err.message);
+        }
+        while !self.render_ended() {
+            self.frame();
         }
     }
 
@@ -572,9 +651,12 @@ impl Loop {
             );
             crate::pie::stop_play(session);
         }
+        self.stop_render();
+        let render = self.render.take();
         let world = self.app.world_mut();
-        // The view state's last changes (ADR-7275). A finished play-on-start run saves nothing.
-        let keep_files = crate::launch_timing::suppresses_saves(world);
+        // The view state's last changes (ADR-7275). A finished play-on-start run and a render run
+        // leave the project as it was.
+        let keep_files = crate::launch_timing::suppresses_saves(world) || render.is_some();
         if !keep_files {
             crate::view_state::flush(world);
         }
@@ -584,6 +666,16 @@ impl Loop {
         let mut summary = SaveSummary::default();
         let mut autosaved = None;
         match cause {
+            // `agent.shutdown` already saved (or was told not to).
+            ExitCause::Shutdown => {
+                summary.saved = world
+                    .get_resource::<HeadlessEditor>()
+                    .map(|h| h.shutdown_saved.clone())
+                    .unwrap_or_default();
+            }
+            // A render run changes no document.
+            _ if render.is_some() => {}
+            ExitCause::RenderJob => {}
             ExitCause::Quit => {
                 if let Some(root) = &root {
                     match crate::autosave::autosave_unsaved_level(world, root) {
@@ -592,13 +684,6 @@ impl Loop {
                         None => {}
                     }
                 }
-            }
-            // `agent.shutdown` already saved (or was told not to).
-            ExitCause::Shutdown => {
-                summary.saved = world
-                    .get_resource::<HeadlessEditor>()
-                    .map(|h| h.shutdown_saved.clone())
-                    .unwrap_or_default();
             }
             ExitCause::Signal | ExitCause::Frames | ExitCause::ParentExit => {
                 summary = save_dirty_state(world);
@@ -631,10 +716,15 @@ impl Loop {
         }
         let frames = world.get_resource::<HeadlessEditor>().map_or(0, |h| h.frames);
         if let Some(endpoint) = world.get_resource::<regia_agent::AgentEndpoint>() {
-            regia_agent::endpoint::remove(&endpoint.dir);
+            // Another app of the project may have advertised itself since: its endpoint stays.
+            regia_agent::endpoint::remove_if_advertising(&endpoint.dir, &endpoint.url);
+            regia_agent::endpoint::remove_socket_if_ours(&endpoint.dir);
         }
-        let status = i32::from(!summary.failed.is_empty());
-        print_line(&json!({
+        let outcome = render.and_then(|run| run.outcome);
+        let status = outcome
+            .as_ref()
+            .map_or_else(|| i32::from(!summary.failed.is_empty()), |outcome| outcome.status);
+        let mut line = json!({
             "event": "exit",
             "cause": cause.name(),
             "frames": frames,
@@ -642,15 +732,20 @@ impl Loop {
             "failed": summary.failed,
             "autosaved": autosaved,
             "status": status,
-        }));
+        });
+        if let Some(outcome) = outcome {
+            line["render"] = outcome.report;
+        }
+        print_line(&line);
         status
     }
 }
 
-/// Runs the headless editor until a shutdown, returning the process exit status (0 clean, 1
-/// when a dirty document could not be saved). `app` is the edit world (agent server started,
-/// see `main.rs`), `window` the entity screenshots of the editor window address, `host` the
-/// hot-reload host of `--game`.
+/// Runs the headless editor until a shutdown, or until its render job ends
+/// ([`HeadlessOptions::render_job`]), returning the process exit status (0 clean, 1 when a dirty
+/// document could not be saved, a render run's own codes in [`crate::path_shot`]). `app` is the edit
+/// world (agent server started, see `main.rs`), `window` the entity screenshots of the editor window
+/// address, `host` the hot-reload host of `--game`.
 pub fn run(mut app: App, window: Entity, host: Option<HotReloadHost>, options: &HeadlessOptions) -> i32 {
     if !app.world().contains_resource::<HeadlessEditor>() {
         prepare(app.world_mut(), options.gpu);
@@ -661,13 +756,22 @@ pub fn run(mut app: App, window: Entity, host: Option<HotReloadHost>, options: &
         window,
         host,
         pie: None,
+        render: options.render_job.clone().map(|request| RenderRun {
+            request,
+            job: None,
+            outcome: None,
+        }),
     };
     state.refresh_current_game();
     let stdin_closed = options.exit_on_stdin_eof.then(watch_stdin);
     print_line(&ready_line(state.app.world()));
     crate::launch_timing::note_ready(state.app.world_mut());
+    state.start_render();
     let mut frames = 0u64;
     let cause = loop {
+        if state.render_ended() {
+            break ExitCause::RenderJob;
+        }
         state.frame();
         frames += 1;
         if crate::launch_timing::finished(state.app.world()) {
@@ -702,8 +806,8 @@ pub fn run(mut app: App, window: Entity, host: Option<HotReloadHost>, options: &
             break ExitCause::Frames;
         }
         // The idle gap keeps an agent server from spinning. A play-on-start measurement would
-        // count that gap as launch time, so the loop does not sleep while it is still presenting.
-        if !crate::launch_timing::wants_frames(state.app.world()) {
+        // count that gap as launch time, and each frame a render job draws is work, so neither sleeps.
+        if state.render.is_none() && !crate::launch_timing::wants_frames(state.app.world()) {
             std::thread::sleep(options.frame_interval);
         }
     };

@@ -22,6 +22,7 @@ use crate::crypto::{
     ResumeFlight, ResumeHello, ResumeInit, ResumeReply, ResumeRetry, SEALED_RESERVED_HEADER_BYTES,
     SealedHeader, SealedKind, SecureLink, ServerKey,
 };
+use crate::due::{DeliveredTicks, DueTicks};
 use crate::feedback::{
     ClockFilter, ClockRateState, FEEDBACK_WINDOW_MS, InputTiming, LeadController, LeadFeedbackArgs,
     LinkFeedback, RateRegime,
@@ -142,7 +143,9 @@ pub struct ClientConfig {
     /// What [`NetClient::due_input_ticks`] does when the tick estimate jumps back to or before a
     /// tick it already returned (a server that came back from a stall). `true`, the default,
     /// restarts at the new target: some ticks are returned a second time and take a fresh input,
-    /// so inputs resume at once (ADR-16146). `false` returns each tick at most once per connection:
+    /// so inputs resume at once (ADR-16146); [`NetClient::due_ticks`] marks those repeats with
+    /// [`DueTick::redelivered`](crate::DueTick::redelivered) so the game can apply each tick once
+    /// (ADR-20133). `false` returns each tick at most once per connection:
     /// no tick is due, and no input is sent, until the target passes the last tick returned
     /// (ADR-17262). Turn it off for a game whose own input or prediction records rely on a tick
     /// coming once.
@@ -482,6 +485,10 @@ pub struct NetClient<G: NetGame, S: DatagramSocket> {
     /// The clock filter's epoch at the latest [`NetClient::due_input_ticks`] call: a re-anchor
     /// or step back since restarts the due ticks from the estimate (ADR-16146).
     due_epoch: u64,
+    /// The ticks handed out on this connection (ADR-20133).
+    delivered_ticks: DeliveredTicks,
+    /// Ticks handed out that had been before.
+    ticks_redelivered: u64,
     /// [`ClientEvent::InputsLate`] events so far.
     late_spells: u64,
     /// When the game last handed this client an input (`send_input`), for the idle check of
@@ -683,6 +690,8 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             feedback: None,
             last_due_tick: None,
             due_epoch: 0,
+            delivered_ticks: DeliveredTicks::default(),
+            ticks_redelivered: 0,
             late_spells: 0,
             last_input_ms: None,
             inputs_withheld: 0,
@@ -1211,6 +1220,7 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
     /// of after the estimate climbed back past the ticks stamped before the jump (ADR-16146).
     /// With [`ClientConfig::restamp_after_clock_step`] off they do not restart: no tick is due
     /// until the target passes the last one returned.
+    /// [`NetClient::due_ticks`] returns the same ticks and marks the repeats.
     /// Call once per frame and [`NetClient::send_input`] each tick:
     /// `for tick in client.due_input_ticks(now_ms) { client.send_input(tick, sample())?; }`.
     pub fn due_input_ticks(&mut self, now_ms: u64) -> std::ops::Range<u64> {
@@ -1257,7 +1267,43 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         if from <= target {
             self.last_due_tick = Some(target);
         }
-        from..(target + 1).max(from)
+        let ticks = from..(target + 1).max(from);
+        self.ticks_redelivered += self.delivered_ticks.insert(&ticks);
+        ticks
+    }
+
+    /// The ticks of [`NetClient::due_input_ticks`], each with whether this connection handed it
+    /// to the game before (ADR-20133), by either call. Send an input for every tick, and do what
+    /// belongs to a tick once (a local step, a one-shot action) only when it is not a repeat:
+    ///
+    /// ```
+    /// # fn frame<G: regia_net::NetGame, S: regia_net::DatagramSocket>(
+    /// #     client: &mut regia_net::NetClient<G, S>,
+    /// #     now_ms: u64,
+    /// #     step_local: impl Fn(u64),
+    /// #     sample: impl Fn() -> G::Input,
+    /// # ) -> Result<(), regia_net::SendError> {
+    /// for due in client.due_ticks(now_ms) {
+    ///     if !due.redelivered {
+    ///         step_local(due.tick);
+    ///     }
+    ///     client.send_input(due.tick, sample())?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Call this or `due_input_ticks` once per frame, not both: each hands out the ticks due.
+    pub fn due_ticks(&mut self, now_ms: u64) -> DueTicks {
+        let before = self.delivered_ticks;
+        DueTicks::new(self.due_input_ticks(now_ms), before)
+    }
+
+    /// Ticks handed out a second time on this connection because the clock stepped back
+    /// ([`redelivered`](crate::DueTick::redelivered)). Always 0 with
+    /// [`ClientConfig::restamp_after_clock_step`] off.
+    pub fn ticks_redelivered(&self) -> u64 {
+        self.ticks_redelivered
     }
 
     /// The server's last input feedback (spec 120 § 6.4): arrival margins, late, missing and
@@ -1277,6 +1323,7 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
             input_copies: self.input_copies,
             input_send_interval: self.input_cadence.interval,
             clock_reanchors: self.clock_reanchors,
+            ticks_redelivered: self.ticks_redelivered,
         })
     }
 
@@ -2835,6 +2882,8 @@ impl<G: NetGame, S: DatagramSocket> NetClient<G, S> {
         self.sent_bundles.clear();
         self.last_due_tick = None;
         self.due_epoch = 0;
+        self.delivered_ticks = DeliveredTicks::default();
+        self.ticks_redelivered = 0;
         self.last_heard_ms = self.now_ms;
         // The server dates the grace from admitting the peer, which follows the join this
         // attempt sent: anchoring here at that send keeps this end's grace inside the server's,

@@ -533,7 +533,7 @@ pub fn motiondb_inspector_ui(ui: &mut egui::Ui, world: &mut World) {
     let mut inspector = world.remove_resource::<MotionDbInspector>().unwrap_or_default();
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut inspector.path_field)
+            crate::controls::floor_singleline(ui, &mut inspector.path_field)
                 .hint_text(tr!(
                     "ed-motiondb-inspector-anim-hero-motiondb-ron",
                     "anim/hero.motiondb.ron"

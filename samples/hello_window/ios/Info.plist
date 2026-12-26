@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- hello_window on the iOS Simulator (work item ios-sim-bringup, ADR-10443). Hand-written test bring-up
-     plist; `regia package --platform ios` (spec 140 § 5.1) will generate this from Regia.toml. -->
+<!-- hello_window on the iOS Simulator, for the simulator pass and hand-made bundles.
+     `regia package` writes its own from Regia.toml (spec 140 § 5.1). -->
 <plist version="1.0">
 <dict>
 	<key>CFBundleIdentifier</key>
@@ -39,6 +39,23 @@
 		<string>arm64</string>
 		<string>metal</string>
 	</array>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>Default</string>
+					<key>UISceneDelegateClassName</key>
+					<string>RegiaWindowSceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

@@ -838,6 +838,14 @@ fn a_replay_of_an_async_run_matches_it() {
         move_to(&mut app, source, 50.0 + step as f32 * 5.0, 150.0);
         app.update();
     }
+    // On a busy machine the walk can end before a worker finished a read, and an empty world would
+    // compare nothing: stay at the last position until a cell is in, with the steps as the bound.
+    let mut ran = 200;
+    while count_members(&mut app) == 0 && ran < 10_000 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        app.update();
+        ran += 1;
+    }
     let trace = streaming(&mut app).snapshot_trace();
     let (original_hash, original_members) = (stats(&app).world_hash, count_members(&mut app));
     assert!(original_members > 0);
@@ -854,7 +862,7 @@ fn a_replay_of_an_async_run_matches_it() {
         .resource_mut::<WorldStreaming>()
         .set_timing(StreamTiming::Replay(trace));
     // The replay's sources do not matter: every decision comes from the trace.
-    steps(&mut replay, 200);
+    steps(&mut replay, ran);
     assert_eq!(stats(&replay).world_hash, original_hash);
     assert_eq!(count_members(&mut replay), original_members);
     assert_eq!(stats(&replay).lockstep_stalls, 0);
@@ -1949,6 +1957,103 @@ fn closing_one_level_drops_only_its_queued_teleports() {
         .translation
         .x;
     assert!((bx - 650.0).abs() < 1e-3, "B's teleport still fires: x = {bx}");
+}
+
+/// ADR-16585 (KI-WD-049): end-to-end overlapping open levels own a queued teleport symmetrically.
+/// Closing the lower level id leaves the move alive so it fires once the surviving higher level's
+/// cells reach `SimReady`, while an explicit `queue_move_for_level` bound to the closed level drops
+/// immediately and never moves its pawn.
+#[test]
+fn kib_stream_upgrade_concurrency_overlapping_levels_fire_in_surviving_level() {
+    let mut app = app();
+    let low_world = build(&app, 3, 1, 2, 1, settings(250.0, 300.0));
+    let high_world = build(&app, 3, 1, 2, 1, settings(250.0, 300.0));
+    let low_id = level();
+    let high_id = regia_scene::level::LevelId(regia_core::id::Guid::from_u128(0xff0d));
+    assert!(low_id < high_id);
+
+    open(&mut app, &low_world, 1);
+    regia_world::open_streamed_from(
+        app.world_mut(),
+        high_id,
+        regia_scene::level::LoadMode::Additive,
+        high_world.index.clone(),
+        &empty_scene(),
+        std::sync::Arc::new(high_world.source.clone()),
+    )
+    .expect("open overlapping high level");
+    steps(&mut app, 2);
+
+    let shared_pawn = spawn_source(&mut app, 50.0, 50.0);
+    let low_only_pawn = spawn_source(&mut app, 50.0, 50.0);
+    let shared_pin = streaming(&mut app)
+        .pin("tp-shared", [150.0, 0.0, 50.0], 1.0, 1000, None)
+        .expect("shared pin");
+    let low_only_pin = streaming(&mut app)
+        .pin("tp-low-only", [150.0, 0.0, 50.0], 1.0, 1000, None)
+        .expect("low-only pin");
+    streaming(&mut app).queue_move(
+        shared_pin,
+        shared_pawn,
+        [150.0, 0.0, 50.0],
+        Readiness::SimReady,
+        10.0,
+    );
+    streaming(&mut app)
+        .queue_move_for_level(
+            low_only_pin,
+            low_id,
+            low_only_pawn,
+            [150.0, 0.0, 50.0],
+            Readiness::SimReady,
+            10.0,
+        )
+        .expect("explicit low binding");
+
+    assert_eq!(
+        streaming(&mut app).queued_move_levels(shared_pin),
+        Some(&[low_id, high_id][..])
+    );
+    assert_eq!(
+        streaming(&mut app).queued_move_levels(low_only_pin),
+        Some(&[low_id][..])
+    );
+
+    // Close the lower level id before any move fires.
+    assert!(streaming(&mut app).close_level(low_id));
+    regia_scene::level::unload_level(app.world_mut(), low_id).expect("unload low");
+    assert_eq!(
+        streaming(&mut app).queued_move_levels(shared_pin),
+        Some(&[high_id][..]),
+        "shared overlap move survives under the higher level"
+    );
+    assert_eq!(
+        streaming(&mut app).queued_move_levels(low_only_pin),
+        None,
+        "explicit low-bound move drops when low closes"
+    );
+
+    steps(&mut app, 12);
+    let shared_x = app
+        .world()
+        .get::<Transform>(shared_pawn)
+        .expect("shared pawn")
+        .translation
+        .x;
+    assert!(
+        (shared_x - 150.0).abs() < 1e-3,
+        "shared overlap teleport must fire in surviving high level: x = {shared_x}"
+    );
+    let low_only_x = app
+        .world()
+        .get::<Transform>(low_only_pawn)
+        .expect("low-only pawn")
+        .translation
+        .x;
+    assert!(
+        (low_only_x - 50.0).abs() < 1e-3,
+        "explicit low-bound move must never fire after low closed: x = {low_only_x}"
+    );
 }
 
 /// One source with a NaN transform does not stall streaming around the good source.

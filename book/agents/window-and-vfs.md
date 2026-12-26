@@ -24,6 +24,7 @@ method answers on the frame it is called.
 | `cursor_grab_held` | `true` while `CursorRelease` (for example a system overlay) holds the cursor free regardless of `cursor_grab`. |
 | `cursor_image` | The custom cursor image set on `Window::cursor_image`, as `{ width, height, hotspot_x, hotspot_y }` in pixels, or `null` for the system's default arrow. Read-only here; a game sets it in Rust ([Input: custom cursor image](../user-guide/input.md#custom-cursor-image)). |
 | `ime_enabled` | IME text input. |
+| `mobile_screen` | `{ orientation, defer_system_edge_gestures, hide_home_indicator }`: full-screen settings of an iOS window. `window.set` changes only the fields given. `mobile_screen_applied` is what the open window has, `null` on platforms that ignore them. See [live screen settings](kib-ios-lifecycle-platform.md#live-screen-settings). |
 | `app_id` | The desktop's application id (`null` = `regia.<executable name>`). Set at window creation only. |
 | `physical_width`, `physical_height`, `scale_factor` | The current surface, kept up to date by the platform layer. |
 | `occluded` | The OS last reported the window hidden from view: minimized, on another virtual desktop, or covered where the OS tells. macOS, iOS, X11 and the web report it; Windows, Wayland and Android send no occlusion reports, so it stays `false` there. |
@@ -54,11 +55,11 @@ is not reported.
 
 ```json
 { "method": "window.get", "params": {} }
-→ { "title": "Regia Engine", "width": 1280.0, "height": 720.0, "mode": "windowed", "monitor": null, "fullscreen_monitor": null, "fullscreen_monitor_name": null, "present_mode": "vsync", "resizable": true, "decorations": true, "cursor_visible": false, "cursor_grab": "locked", "cursor_grab_effective": "confined", "cursor_grab_backend": "x11", "cursor_grab_fallback": "locked_fallback_confined", "cursor_grab_error": null, "cursor_grab_held": false, "cursor_image": null, "ime_enabled": false, "app_id": null, "physical_width": 1280, "physical_height": 720, "scale_factor": 1.0, "occluded": false, "render_frames_skipped": 0 }
+→ { "title": "Regia Engine", "width": 1280.0, "height": 720.0, "mode": "windowed", "monitor": null, "fullscreen_monitor": null, "fullscreen_monitor_name": null, "present_mode": "vsync", "resizable": true, "decorations": true, "cursor_visible": false, "cursor_grab": "locked", "cursor_grab_effective": "confined", "cursor_grab_backend": "x11", "cursor_grab_fallback": "locked_fallback_confined", "cursor_grab_error": null, "cursor_grab_held": false, "cursor_image": null, "ime_enabled": false, "app_id": null, "physical_width": 1280, "physical_height": 720, "scale_factor": 1.0, "mobile_screen": { "orientation": "all", "defer_system_edge_gestures": true, "hide_home_indicator": true }, "mobile_screen_applied": null, "occluded": false, "render_frames_skipped": 0 }
 ```
 
 `window.set` takes any of `title` (at most 4096 bytes), `width`, `height` (logical pixels, 1 through 16384), `mode`,
-`monitor`, `present_mode`, `resizable`, `decorations`, `cursor_visible`, `cursor_grab` and `ime_enabled`. `monitor` is
+`monitor`, `present_mode`, `resizable`, `decorations`, `cursor_visible`, `cursor_grab`, `ime_enabled` and `mobile_screen`. `monitor` is
 `"current"`, `"primary"`, `{ "name": "<OS name>" }` or `{ "index": <n> }` (see
 [the monitor of a borderless window](display-modes.md#the-monitor-of-a-borderless-window)); a fullscreen window moves
 to it on the next frame, and it is not saved in the user settings. It checks every given

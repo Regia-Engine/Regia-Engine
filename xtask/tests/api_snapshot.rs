@@ -951,6 +951,41 @@ fn a_crate_reexported_whole_lists_like_the_module_it_replaced() {
     assert_eq!(before, after);
 }
 
+/// ADR-15801: a facade crate that glob-re-exports its internal umbrella (`pub use host_internal::*;`,
+/// listed in `MOVED_MODULES`) keeps the same root snapshot lines as the pre-split umbrella.
+#[test]
+fn a_crate_reexported_by_glob_lists_at_the_facade_root() {
+    let as_single = unique_temp_dir("api-scan-facade-single");
+    let before = write_crate(
+        &as_single,
+        "host",
+        &[
+            ("lib.rs", "pub mod grid;\npub use self::grid::Cell as Alias;\n"),
+            ("grid.rs", DET_GRID),
+        ],
+    );
+    let as_split = unique_temp_dir("api-scan-facade-split");
+    write_crate(
+        &as_split,
+        "host_internal",
+        &[
+            ("lib.rs", "pub mod grid;\npub use crate::grid::Cell as Alias;\n"),
+            ("grid.rs", DET_GRID),
+        ],
+    );
+    let after = write_crate(
+        &as_split,
+        "host",
+        &[(
+            "lib.rs",
+            "#[cfg(feature = \"link-static\")]\npub use host_internal::*;\n",
+        )],
+    );
+    let before = scan_crate(&before).expect("scan single crate");
+    let after = scan_crate_with(&after, &["host_internal"]).expect("scan facade crate");
+    assert_eq!(before, after);
+}
+
 // ---- the repository's own snapshots (ADR-2527, ADR-12409) ----
 
 /// The committed snapshots are the compatibility baseline: every removed or changed public item of

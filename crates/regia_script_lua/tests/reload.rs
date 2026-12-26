@@ -793,7 +793,14 @@ fn many_reloads_leave_one_state_and_the_same_memory() {
     }
     let counters = mods.get("m").map(LuaMod::counters).unwrap_or_default();
     assert_eq!((counters.reloads, counters.failed_reloads), (100, 100));
-    assert!(counters.memory_bytes < 256 * 1024, "{counters:?}");
+    // One Lua 5.1 state fits in 256 KiB. One Luau state also keeps the frozen library
+    // table behind the proxy, so its ceiling is 1 MiB. Either way, 200 leaked states
+    // would sit far above the ceiling.
+    #[cfg(not(feature = "luau"))]
+    let ceiling = 256 * 1024;
+    #[cfg(feature = "luau")]
+    let ceiling = 1024 * 1024;
+    assert!(counters.memory_bytes < ceiling, "{counters:?}");
     assert_eq!(
         eval(&mut mods, &mut world, "return regia.state.count"),
         ScriptValue::Number(1.0)

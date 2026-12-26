@@ -116,6 +116,12 @@ pub enum DropTarget<'a> {
     },
     /// An effect graph mesh drop zone.
     EffectGraph,
+    /// The procedural graph canvas. A mesh becomes one `spawn.mesh` node.
+    ProceduralGraph,
+    /// The DSP graph canvas. An audio patch becomes one patch-parameter modulator.
+    DspGraph,
+    /// The animation blend-tree graph canvas. A cooked clip becomes one clip node.
+    AnimBlendGraph,
 }
 
 /// An asset that can be placed as an entity.
@@ -213,6 +219,15 @@ pub fn drop_verdict(world: &World, target: DropTarget<'_>, payload: DropPayload<
         }
         (DropTarget::EffectGraph, DropPayload::Asset(asset)) => {
             filtered_asset(asset, "mesh").map(|()| DropAction::UseAsset)
+        }
+        (DropTarget::ProceduralGraph, DropPayload::Asset(asset)) => {
+            filtered_asset(asset, "mesh").map(|()| DropAction::UseAsset)
+        }
+        (DropTarget::DspGraph, DropPayload::Asset(asset)) => {
+            filtered_asset(asset, "*.audiopatch.ron").map(|()| DropAction::UseAsset)
+        }
+        (DropTarget::AnimBlendGraph, DropPayload::Asset(asset)) => {
+            filtered_asset(asset, "*.cooked").map(|()| DropAction::UseAsset)
         }
         (DropTarget::LogicGraph { .. } | DropTarget::SequenceTimeline, DropPayload::Entity(entity)) => {
             check_entity(world, entity)?;
@@ -438,6 +453,30 @@ mod tests {
                 .expect_err("a mesh asset is required")
                 .code,
             "drop_incompatible_payload"
+        );
+        assert_eq!(
+            asset(DropTarget::ProceduralGraph, "assets/Rock.GLB"),
+            Ok(DropAction::UseAsset)
+        );
+        assert_eq!(
+            asset(DropTarget::ProceduralGraph, "assets/A.PNG")
+                .expect_err("a procedural graph takes a mesh")
+                .code,
+            "drop_asset_filter"
+        );
+        assert_eq!(
+            asset(DropTarget::DspGraph, "assets/audio/rover.audiopatch.ron"),
+            Ok(DropAction::UseAsset)
+        );
+        assert_eq!(
+            asset(DropTarget::AnimBlendGraph, "assets/anim/Walk.cooked"),
+            Ok(DropAction::UseAsset)
+        );
+        assert_eq!(
+            asset(DropTarget::AnimBlendGraph, "assets/Rock.GLB")
+                .expect_err("a blend graph takes a cooked clip")
+                .code,
+            "drop_asset_filter"
         );
     }
 }

@@ -2047,18 +2047,71 @@ mod tests {
         Ok(())
     }
 
-    /// The pinned BLAKE3 of [`a_profile_without_texture_tier_writes_the_v070_pak_bytes`]'s
-    /// `base.fpak`, the pak a profile writes without `texture_tier` (ADR-10537). It moves
-    /// only when the cooked material or pak layout moves. Re-pinned for the pak layout step
-    /// `FPAK_VERSION` 1 -> 2 (entry hashes, ADR-10539; x86-64 Linux, rustc 1.99.0; the v1 pin was
-    /// 559dc916, the v2 pre-material-v8 pin was cb8488aa) and for material v8 specular/sheen
-    /// blocks (which changed the cooked material bytes in `base.fpak`).
+    /// Plain profile, pak v2 with entry hashes, authored material v8 and cooked material v9.
     const V070_PLAIN_PROFILE_PAK_BLAKE3: &str =
         "03dd2d9ad55249e75d96c2cfb6e391ce4d98452b077dee9b09740c46804fc864";
+    /// The same pak with authored material v9 and cooked material v10 (ADR-15797, ADR-16524):
+    /// each cooked material ends in three more `None` bytes (`real_size_mm`, `card_maps`,
+    /// `mesh_blend_px`).
+    const MATERIAL_V9_PLAIN_PROFILE_PAK_BLAKE3: &str =
+        "9ad9abca592b54cca7a03fdad0514db98e86885f3628384ac643c4debff98f81";
+    /// The same pak with cooked material v11, which appends the silhouette block (ADR-16683).
+    const COOKED_MATERIAL_V11_PLAIN_PROFILE_PAK_BLAKE3: &str =
+        "c4fdaee2f014bf84ca776525cce8cec0ec1f4df04725399841ef1659dfa88a6e";
+
+    /// Repack the fixture with only the version tags and the trailing options of each older
+    /// material layout. The loader must read exactly the same material from each payload, and
+    /// each pak must have the bytes that layout wrote.
+    fn check_previous_material_paks(f: &Fixture, closure: &Closure) -> Result<()> {
+        use regia_asset::CookedStandardMaterial;
+
+        let cache = cooked_cache_dir(&f.0, "linux");
+        assert_eq!(closure.assets.len(), 2);
+        let mut cooked = Vec::new();
+        for asset in &closure.assets {
+            let path = cache.join(cooked_file_name(asset.id));
+            let file = std::fs::read(&path)?;
+            cooked.push((path, file));
+        }
+        // Cooked and authored version tags (postcard encodes each small one in one byte), the
+        // count of trailing options the layout has, and its pak.
+        for (label, tags, options, expected) in [
+            ("cooked_v10", [10, 9], 3, MATERIAL_V9_PLAIN_PROFILE_PAK_BLAKE3),
+            ("cooked_v9", [9, 8], 0, V070_PLAIN_PROFILE_PAK_BLAKE3),
+        ] {
+            for (path, file) in &cooked {
+                let (mut header, current) = regia_asset::decode_cooked_file(file)?;
+                // The four trailing options are absent physical size, card maps, mesh blend width
+                // and silhouette block.
+                let body = current
+                    .strip_prefix(&[11, 9])
+                    .and_then(|bytes| bytes.strip_suffix(&[0, 0, 0, 0]))
+                    .expect("the fixture has exactly the current version tags and empty options");
+                let mut previous = tags.to_vec();
+                previous.extend_from_slice(body);
+                previous.resize(previous.len() + options, 0);
+                assert_eq!(
+                    CookedStandardMaterial::from_postcard(&previous)?,
+                    CookedStandardMaterial::from_postcard(current)?,
+                    "{label}"
+                );
+                header.payload_len = previous.len() as u64;
+                std::fs::write(path, regia_asset::encode_cooked_file(&header, &previous)?)?;
+            }
+            let dir = profile_pak_dir(&f.0, label, "linux");
+            write_profile_pak(&f.0, "linux", closure, &dir, None)?;
+            assert_eq!(
+                regia_asset::content::hash_file(&dir.join("base.fpak"))?,
+                expected,
+                "{label}"
+            );
+        }
+        Ok(())
+    }
 
     /// Without `texture_tier` a profile writes the ordinary pak exactly as before the key existed
-    /// (ADR-10537): the materials-only fixture's `base.fpak`, with pinned asset ids, hashes to the
-    /// value the pre-`texture_tier` code writes, the diet entry point with no tier writes the same bytes, and nothing else appears.
+    /// (ADR-10537). Every material layout has an exact reference. The diet entry point with no
+    /// tier writes identical bytes and no extra files.
     #[test]
     fn a_profile_without_texture_tier_writes_the_v070_pak_bytes() -> Result<()> {
         let f = project("texture_tier_absent");
@@ -2070,7 +2123,7 @@ mod tests {
         let hash = regia_asset::content::hash_file(&dir.join("base.fpak"))?;
         assert_eq!(
             hash,
-            V070_PLAIN_PROFILE_PAK_BLAKE3,
+            COOKED_MATERIAL_V11_PLAIN_PROFILE_PAK_BLAKE3,
             "the ordinary profile pak moved ({} bytes)",
             bytes.len()
         );
@@ -2090,7 +2143,7 @@ mod tests {
             names.iter().all(|n| n.starts_with("base.")),
             "only the pak and its registry: {names:?}"
         );
-        Ok(())
+        check_previous_material_paks(&f, &c)
     }
 
     /// A level whose material uses a 2048² base color map and a 64² emissive map (ADR-10537). The
@@ -3319,6 +3372,9 @@ mod placed_bake_tests {
             stream_color0: Vec::new(),
             morph_targets: Vec::new(),
             skin_influences: regia_asset::DEFAULT_SKIN_INFLUENCES,
+            stream_uv1: Vec::new(),
+            deform_weights: Vec::new(),
+            stream_curvature: Vec::new(),
         }
     }
 

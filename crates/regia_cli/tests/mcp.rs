@@ -36,6 +36,8 @@ fn start_fake_server_with_schema(project_dir: &std::path::Path, token: &str, sch
         app: "regia-cli-test".into(),
     };
     endpoint::write(&agent_dir, &ep, token).expect("endpoint written");
+    regia_agent::endpoint::write_owner_only(&agent_dir, "assistant-token", token.as_bytes())
+        .expect("assistant fixture credential");
 
     let inbox = srv.inbox.clone();
     std::thread::Builder::new()

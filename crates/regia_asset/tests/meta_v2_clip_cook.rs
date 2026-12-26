@@ -14,9 +14,9 @@ fn meta_text(version: u32, settings: Option<&str>) -> String {
 }
 
 #[test]
-fn the_meta_format_is_v4_with_v1_v2_and_v3_migrators() {
-    assert_eq!(META_FORMAT_VERSION, 4);
-    assert_eq!(meta_migration_sources(), vec![1, 2, 3]);
+fn the_meta_format_is_v5_with_a_migrator_from_every_older_version() {
+    assert_eq!(META_FORMAT_VERSION, 5);
+    assert_eq!(meta_migration_sources(), vec![1, 2, 3, 4]);
     assert_eq!(LOSSLESS_CLIPS_KEY, "lossless_clips");
 }
 

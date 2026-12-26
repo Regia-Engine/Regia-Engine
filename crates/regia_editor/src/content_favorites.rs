@@ -971,7 +971,7 @@ pub fn folder_pane(
             }
             ui.horizontal(|ui| {
                 let field = ui.add(
-                    egui::TextEdit::singleline(&mut form.name)
+                    crate::controls::floor_singleline(ui, &mut form.name)
                         .hint_text(tr!("ed-content-favorites-new-collection", "New collection"))
                         .desired_width(90.0),
                 );
@@ -2441,7 +2441,7 @@ mod tests {
                 index.folders()
             };
             crate::canvas_keys::test_input::frame(&ctx, [600.0, 800.0], vec![], |ui| {
-                let response = ui.add(egui::TextEdit::singleline(text).id(field));
+                let response = ui.add(crate::controls::floor_singleline(ui, text).id(field));
                 if focus {
                     response.request_focus();
                 }
@@ -2477,7 +2477,7 @@ mod tests {
         let mut step = |events: Vec<egui::Event>, focus: bool, nav: &mut ContentNav| {
             let mut moved = false;
             frame(&ctx, [600.0, 400.0], events, |ui| {
-                let response = ui.add(egui::TextEdit::singleline(&mut text).id(field));
+                let response = ui.add(crate::controls::floor_singleline(ui, &mut text).id(field));
                 if focus {
                     response.request_focus();
                 }

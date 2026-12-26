@@ -698,11 +698,8 @@ impl FrameRenderer {
     /// Uploads the second UV stream of `mesh` (its [`FrameMesh::uv1`], or the first set when it
     /// has none) once, for a graph material that reads it.
     ///
-    /// The stream is its own buffer from vertex 0, and a draw's `base_vertex` offsets every
-    /// vertex buffer slot: a mesh in a vertex-arena range (`base_vertex` > 0) first gets its own
-    /// vertex buffer so both slots start at its first vertex. It keeps its arena range until the
-    /// entry drops (a belt copy into the range may still be pending this frame; freeing it now
-    /// could hand the range to a `queue.write_buffer` the copy would then overwrite).
+    /// The stream is its own buffer from vertex 0, so the mesh's vertices move out of the vertex
+    /// arena first ([`MeshEntry::start_at_vertex_zero`]).
     pub(super) fn ensure_mesh_uv1(
         &mut self,
         d: &wgpu::Device,
@@ -721,21 +718,7 @@ impl FrameRenderer {
             return;
         }
         let mark = super::upload_stats::UploadMark::now();
-        if entry.base_vertex != 0 {
-            let vertex_data: &[u8] = bytemuck::cast_slice(mesh.vertices);
-            let vb = make_buffer(
-                d,
-                "mesh vb (uv1)",
-                vertex_data.len().max(4) as u64,
-                wgpu::BufferUsages::VERTEX | crate::mesh_storage::blas_input_usage(d.features()),
-            );
-            crate::frame_stats::note_mesh_upload(vertex_data.len() as u64, 1);
-            if !vertex_data.is_empty() {
-                q.write_buffer(&vb, 0, vertex_data);
-            }
-            entry.vb = vb;
-            entry.base_vertex = 0;
-        }
+        entry.start_at_vertex_zero(d, q, mesh.vertices, "mesh vb (uv1)");
         let uvs: Vec<[f32; 2]> = if mesh.uv1.len() == mesh.vertices.len() {
             mesh.uv1.to_vec()
         } else {
@@ -1444,6 +1427,43 @@ mod rewrite_tests {
         assert!(entry.uv1.is_some());
         assert_ne!(entry.generation, generation);
         assert!(!renderer.visbuffer.has_meshlets(key));
+    }
+
+    /// The curvature stream is a buffer from vertex 0 and `base_vertex` offsets every vertex slot:
+    /// a mesh behind another one in the vertex arena has to leave it, also when it comes back to
+    /// the arena while its curvature buffer is still resident.
+    #[test]
+    fn a_curved_mesh_leaves_the_vertex_arena() {
+        let device = crate::test_device();
+        let d = &device.device;
+        let q = crate::device::TrackedQueue::observe(&device.queue);
+        let material = LabMaterial::default();
+        let [first, curved] = [0, 0].map(|joint| {
+            Arc::new(CpuMesh {
+                vertices: triangle(joint),
+                indices: vec![0, 1, 2],
+            })
+        });
+        let key = crate::mesh_key(&curved);
+        let mut renderer = FrameRenderer::new();
+        renderer.set_mesh_curvature(key, Some(Arc::new(vec![[2.0, 2.0]; 3])));
+        let first_draw = frame_mesh(crate::mesh_key(&first), &first, &material, &[]);
+        renderer
+            .ensure_mesh(d, &q, &first_draw, 0, false)
+            .expect("first mesh");
+        for upload in ["first upload", "uploaded again"] {
+            let draw = frame_mesh(key, &curved, &material, &[]);
+            renderer.ensure_mesh(d, &q, &draw, 0, false).expect(upload);
+            let base = renderer.meshes.get(&key).map(|entry| entry.base_vertex);
+            assert!(
+                base.is_some_and(|base| base > 0),
+                "{upload}: behind the first mesh"
+            );
+            assert!(renderer.ensure_curvature_buffer(d, &q, key, &curved.vertices));
+            let base = renderer.meshes.get(&key).map(|entry| entry.base_vertex);
+            assert_eq!(base, Some(0), "{upload}: both vertex slots start at vertex 0");
+            renderer.meshes.remove(&key);
+        }
     }
 
     /// A key that was never rewritten keeps its derived state across draws (no churn).

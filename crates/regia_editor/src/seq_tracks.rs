@@ -376,13 +376,15 @@ pub fn edit_track_list(
         .and_then(|(index, _)| track_name(world, panel, *index));
     let (index, command) = author(world, panel, label, |seq, _| apply_track_edit(seq, edit))?;
     push(world, command);
-    // A soloed track stays soloed under its new name.
-    if let (Some(old), Some((_, new)), Some(player)) = (old_name, renamed, player_of(world, panel))
-        && let Some(mut state) = world.get_resource_mut::<SeqAuthoring>()
-        && let Some(set) = state.solo.get_mut(&player)
-        && set.remove(&old)
-    {
-        set.insert(new);
+    // A soloed track stays soloed under its new name, and path-lane authoring follows renames.
+    if let (Some(old), Some((_, new)), Some(player)) = (old_name, renamed, player_of(world, panel)) {
+        if let Some(mut state) = world.get_resource_mut::<SeqAuthoring>()
+            && let Some(set) = state.solo.get_mut(&player)
+            && set.remove(&old)
+        {
+            set.insert(new.clone());
+        }
+        crate::seq_timeline::path_lane::on_track_renamed(world, player, &old, &new);
     }
     fix_track_selection(world, panel, (!removal).then_some(index));
     Ok(index)
@@ -1689,16 +1691,25 @@ pub fn stop_preview(world: &mut World) -> usize {
 }
 
 /// Runs `f` with the preview's values taken out of the world (put back, then re-applied after):
-/// the level save path, so previewed values never reach a saved level. A previewed video needs no
-/// lifting: its session lives in the never-saved `VideoPlayerState` and the authored `VideoPlayer`
-/// is never written (ADR-7847), so a save, an autosave, an asset-watch pass or Play does not close
-/// and re-open it.
+/// the level save path, so previewed values never reach a saved level. A player or mesh video
+/// session lives in the never-saved `VideoPlayerState` and the authored `VideoPlayer` is never
+/// written (ADR-7847). A UI image preview writes the node's image and video components, so those
+/// are put back for `f` while the stage session stays; the apply after `f` shows the picture
+/// again without opening another session.
 pub fn with_preview_lifted<R>(world: &mut World, f: impl FnOnce(&mut World) -> R) -> R {
-    let lifting = world
+    let (has_saved, ui_nodes) = world
         .get_resource::<SeqAuthoring>()
-        .is_some_and(|a| a.preview.as_ref().is_some_and(|p| !p.saved.is_empty()));
-    if !lifting {
+        .map_or((false, Vec::new()), |a| {
+            (
+                a.preview.as_ref().is_some_and(|p| !p.saved.is_empty()),
+                media::staged_ui_nodes(&a.media),
+            )
+        });
+    if !has_saved && ui_nodes.is_empty() {
         return f(world);
+    }
+    if !ui_nodes.is_empty() {
+        media::restore_staged_ui(world, &ui_nodes);
     }
     // Put back without ending the preview: take the snapshots out, restore, return them.
     let snapshots = world
@@ -1763,7 +1774,7 @@ pub fn authoring_rows(
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-seq-tracks-new-sequence", "New sequence"));
                 ui.add(
-                    egui::TextEdit::singleline(&mut state.new_path)
+                    crate::controls::floor_singleline(ui, &mut state.new_path)
                         .hint_text(tr!("ed-seq-tracks-cine-new-seq-ron", "cine/new.seq.ron")),
                 );
                 ui.add(
@@ -1805,7 +1816,7 @@ pub fn authoring_rows(
                 let hints = ["name", "binding", "property", "asset"];
                 for (field, hint) in state.new_fields.iter_mut().zip(hints) {
                     ui.add(
-                        egui::TextEdit::singleline(field)
+                        crate::controls::floor_singleline(ui, field)
                             .hint_text(hint)
                             .desired_width(90.0),
                     );
@@ -1875,7 +1886,7 @@ pub fn authoring_rows(
                     let id = ui.id().with(("seq_author_rename", player));
                     let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
                     let response = ui.add(
-                        egui::TextEdit::singleline(&mut text)
+                        crate::controls::floor_singleline(ui, &mut text)
                             .hint_text(tr!("ed-seq-tracks-new-name", "new name"))
                             .desired_width(100.0),
                     );
@@ -1935,7 +1946,7 @@ pub fn authoring_rows(
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-seq-tracks-binding", "Binding"));
                 ui.add(
-                    egui::TextEdit::singleline(&mut state.bind_name)
+                    crate::controls::floor_singleline(ui, &mut state.bind_name)
                         .hint_text(tr!("ed-seq-tracks-name", "name"))
                         .desired_width(100.0),
                 );
@@ -2000,9 +2011,11 @@ pub fn authoring_rows(
         state.error = Some(e.message);
     }
     if let Some(e) = &state.error {
+        let kib_status_color_1 =
+            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-            e,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, e),
         );
     }
     world.insert_resource(state);
@@ -2218,11 +2231,16 @@ fn rebind_track(
 /// state.
 #[must_use]
 pub fn track_row_name(track: &regia_framework::sequencer::Track, soloed: bool) -> String {
+    let kind = if crate::seq_timeline::path_lane::is_path_track(track) {
+        "path"
+    } else {
+        track.keys.kind()
+    };
     let mut text = tr!(
         "ed-seq-tracks-row-name",
         "{ $name } ({ $kind })",
         name = track.name,
-        kind = track.keys.kind()
+        kind = kind
     );
     for (on, word) in [
         (track.locked, tr!("ed-seq-tracks-status-locked", "locked")),
@@ -2279,7 +2297,8 @@ pub(crate) fn track_menu(
             .unwrap_or_else(|| track.name.clone());
         let field = ui.add_enabled(
             !track.locked,
-            egui::TextEdit::singleline(&mut text).desired_width(ui.spacing().interact_size.x * 8.0),
+            crate::controls::floor_singleline(ui, &mut text)
+                .desired_width(ui.spacing().interact_size.x * 8.0),
         );
         let field = crate::a11y_audit::name(
             field,
@@ -2388,7 +2407,8 @@ pub(crate) fn track_menu(
             .unwrap_or_else(|| binding.unwrap_or_default().to_string());
         let field = ui.add_enabled(
             !track.locked && binding.is_some(),
-            egui::TextEdit::singleline(&mut text).desired_width(ui.spacing().interact_size.x * 8.0),
+            crate::controls::floor_singleline(ui, &mut text)
+                .desired_width(ui.spacing().interact_size.x * 8.0),
         );
         let field = crate::a11y_audit::name(
             field,
@@ -2486,13 +2506,14 @@ fn event_key_rows(
                 egui::WidgetType::DragValue,
                 &tr!("ed-seq-tracks-event-key-time", "Event key time"),
             );
-            let event = ui.add(egui::TextEdit::singleline(&mut edited.event).desired_width(100.0));
+            let event = ui.add(crate::controls::floor_singleline(ui, &mut edited.event).desired_width(100.0));
             let event = crate::a11y_audit::name(
                 event,
                 egui::WidgetType::TextEdit,
                 &tr!("ed-seq-tracks-event-name", "Event name"),
             );
-            let payload = ui.add(egui::TextEdit::singleline(&mut edited.payload).desired_width(120.0));
+            let payload =
+                ui.add(crate::controls::floor_singleline(ui, &mut edited.payload).desired_width(120.0));
             let payload = crate::a11y_audit::name(
                 payload,
                 egui::WidgetType::TextEdit,
@@ -3077,38 +3098,73 @@ fn seq_track_edit(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         } else {
             match op.as_str() {
                 "add" => {
-                    let kind = TrackKind::parse(&kind).ok_or_else(|| {
-                        rpc(EditError {
-                            code: "seq_track_kind_unknown",
-                            message: format!(
-                                "`kind` `{kind}` is not one of transform, float, vec3, bool, clip, audio, spatial_audio, sub, video, fade, event, marker"
-                            ),
-                        })
-                    })?;
-                    let binding = text(params, "binding").unwrap_or_default();
-                    let name = text(params, "name")
-                        .map_or_else(|| format!("{binding}.{}", kind.name()), str::to_string);
-                    let mut spec = TrackSpec::new(kind, name, binding);
-                    spec.property = text(params, "property").unwrap_or_default().to_string();
-                    spec.asset = text(params, "asset").unwrap_or_default().to_string();
-                    spec.time = number(params, "time")?.unwrap_or(0.0);
-                    spec.end = number(params, "end")?.unwrap_or(spec.time + 1.0);
-                    if let Some(v) = vec3_value(params)? {
-                        spec.value = v;
-                    } else if spec.property == "transform.scale" {
-                        spec.value = [1.0; 3];
-                    }
-                    if let Some(event) = text(params, "event") {
-                        spec.asset = event.to_string();
-                    }
-                    let mut track = tracks::starter_track(&spec).map_err(rpc)?;
-                    if let (Channel::Event(keys), Some(payload)) = (&mut track.keys, text(params, "payload"))
-                    {
-                        for key in keys.iter_mut() {
-                            key.payload = payload.to_string();
+                    if kind == "path" {
+                        let binding = text(params, "binding").unwrap_or_default();
+                        let name = text(params, "name").map_or_else(
+                            || {
+                                if binding.is_empty() {
+                                    "path".to_string()
+                                } else {
+                                    format!("{binding}.path")
+                                }
+                            },
+                            str::to_string,
+                        );
+                        let start = number(params, "time")?.unwrap_or(0.0);
+                        let end = number(params, "end")?.unwrap_or(start + 4.0);
+                        let end_pos = vec3_value(params)?.unwrap_or([0.0, 0.0, 6.0]);
+                        crate::seq_timeline::path_lane::add_path_track(
+                            world,
+                            panel,
+                            crate::seq_timeline::path_lane::NewPathTrack {
+                                name: &name,
+                                binding,
+                                start_time: start,
+                                end_time: end,
+                                end_pos,
+                                at: index_of(params, "at")?,
+                            },
+                        )
+                        .map_err(rpc)?
+                    } else {
+                        let kind = TrackKind::parse(&kind).ok_or_else(|| {
+                            rpc(EditError {
+                                code: "seq_track_kind_unknown",
+                                message: format!(
+                                    "`kind` `{kind}` is not one of transform, float, vec3, bool, clip, audio, spatial_audio, sub, video, fade, event, marker, path"
+                                ),
+                            })
+                        })?;
+                        let binding = text(params, "binding").unwrap_or_default();
+                        let name = text(params, "name")
+                            .map_or_else(|| format!("{binding}.{}", kind.name()), str::to_string);
+                        let mut spec = TrackSpec::new(kind, name, binding);
+                        spec.property = text(params, "property").unwrap_or_default().to_string();
+                        spec.asset = text(params, "asset").unwrap_or_default().to_string();
+                        spec.time = number(params, "time")?.unwrap_or(0.0);
+                        spec.end = number(params, "end")?.unwrap_or(spec.time + 1.0);
+                        if let Some(v) = vec3_value(params)? {
+                            spec.value = v;
+                        } else if spec.property == "transform.scale" {
+                            spec.value = [1.0; 3];
                         }
+                        if let Some(event) = text(params, "event") {
+                            spec.asset = event.to_string();
+                        }
+                        let mut track = tracks::starter_track(&spec).map_err(rpc)?;
+                        if let (Channel::Event(keys), Some(payload)) =
+                            (&mut track.keys, text(params, "payload"))
+                        {
+                            for key in keys.iter_mut() {
+                                key.payload = payload.to_string();
+                            }
+                        }
+                        add_built_track(world, panel, track, index_of(params, "at")?).map_err(rpc)?
                     }
-                    add_built_track(world, panel, track, index_of(params, "at")?).map_err(rpc)?
+                }
+                "path" => {
+                    let index = track_index(world, panel, params).map_err(rpc)?;
+                    return crate::seq_timeline::path_lane::handle_path_op(world, panel, index, params);
                 }
                 "key" | "rebind" => {
                     let index = track_index(world, panel, params).map_err(rpc)?;
@@ -3496,13 +3552,13 @@ const TRACK_EDIT_PARAMS: &[ParamSchema] = &[
         "op",
         "string",
         true,
-        "add, remove, rename or move; tracks only: duplicate, lock, mute, solo (with `on`), select_keys, event_key, key, rebind.",
+        "add, remove, rename or move; tracks only: duplicate, lock, mute, solo (with `on`), select_keys, event_key, path, key, rebind.",
     ),
     param(
         "kind",
         "string",
         false,
-        "add: the track kind; `marker` edits markers for every op.",
+        "add: the track kind (`path` adds a synthesis path track on anim.synth_path); `marker` edits markers for every op.",
     ),
     param(
         "track",
@@ -3726,11 +3782,14 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 name: "editor.seq_track_edit",
                 tool: "seq_track_edit",
                 description: "Add, remove, rename or move a track of the panel's sequence (kinds transform, float, \
-                    vec3, bool, clip, audio, spatial_audio, sub, video, event; fade is refused: fades are .shots.ron \
+                    vec3, bool, clip, audio, spatial_audio, sub, video, event, path; fade is refused: fades are .shots.ron \
                     data), or with kind `marker` a marker; duplicate, lock, mute or solo a track, select its keys, \
-                    or add, set or remove an event track's keys (event_key). A locked track refuses edits of its \
-                    keys, sections, name, binding or position (seq_track_locked). Validated on a copy: a refused \
-                    edit changes nothing. One undo entry (solo and select_keys are session state).",
+                    add, set or remove an event track's keys (event_key), or author a synthesis path track (op: path, \
+                    action: state, set_speed_profile, add_speed_point, remove_speed_point, set_verb_table, set_verb, \
+                    remove_verb, reset_verbs, add_verb_cue, remove_verb_cue, set_poses, set_config, save_constraint, \
+                    load_constraint, save_verb_table, load_verb_table, preview, synthesize). A locked track refuses \
+                    edits of its keys, sections, name, binding or position (seq_track_locked). Validated on a copy: \
+                    a refused edit changes nothing. One undo entry (solo, select_keys and preview are session state).",
                 params: TRACK_EDIT_PARAMS,
                 result: "{ applied, index, player, tracks: [{ name, kind, target, property, len, locked, muted, solo, events? }], markers: [{ name, time }], spawnables, bindings, track, selected?, key? }",
                 mutating: true,
@@ -3795,11 +3854,11 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     rig with its animator suspended), sound sections play on the editor's audio output (flat, or \
                     spatial at the bound emitter, with the runtime's Doppler, occlusion and pitch-preserving \
                     stretch) and a video section shows the picture of its source time on its bound video player, \
-                    over the viewport (fullscreen) or on its mesh's material slot; stop silences the voices and \
-                    gives the players and materials back. `on: true` with no `time` reads the state. A level save \
-                    never sees previewed values.",
+                    over the viewport (fullscreen), on its mesh's material slot, or on a bound UI image; stop \
+                    silences the voices and gives the players, materials and UI images back. `on: true` with no \
+                    `time` reads the state. A level save never sees previewed values.",
                 params: PREVIEW_PARAMS,
-                result: "{ on, time?, touched?: [entity], animators?: [entity], sounds?: [{ path, track, sound, position, spatial, emitter, volume_db, pan, pitch, doppler, velocity, occlusion, cutoff_hz, stretched, playing, error }], videos?: [{ path, track, video, target, entity, source_time, frame, pts_ns, publishes?, error, message }], video_opens?, media?: { stretches: { rendered, inline, pending }, occlusion_mirror_builds }, voices: { started, stopped }, restored? }",
+                result: "{ on, time?, touched?: [entity], animators?: [entity], sounds?: [{ path, track, sound, position, spatial, emitter, volume_db, pan, pitch, doppler, velocity, occlusion, cutoff_hz, stretched, playing, error }], videos?: [{ path, track, video, target, entity, source_time, frame, pts_ns, publishes?, error, message }], video_opens?, media?: { stretches: { rendered, inline, pending }, occlusion_mirror_builds, occlusion_mirror_patched }, voices: { started, stopped }, restored? }",
                 mutating: true,
                 permission: Permission::EditScene,
             },

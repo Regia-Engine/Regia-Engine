@@ -23,6 +23,7 @@
 //! Problems panel ([`problems`]).
 
 pub mod agent;
+pub mod attach;
 pub mod binding_agent;
 pub mod bindings;
 pub mod breakpoints;
@@ -393,6 +394,58 @@ pub fn palette_tasks(world: &World) -> Vec<String> {
         }
     }
     tasks
+}
+
+/// The doc of each palette task that has one (the task registry's, falling back to the engine's
+/// own docs, `regia_ai::logic::engine_task_doc`), keyed by task path.
+#[must_use]
+pub fn palette_docs(world: &World, tasks: &[String]) -> BTreeMap<String, regia_ai::TaskDoc> {
+    let registry = world.get_resource::<BtTaskRegistry>();
+    tasks
+        .iter()
+        .filter_map(|path| {
+            let doc = match registry {
+                Some(r) => r.doc(path),
+                None => regia_ai::logic::engine_task_doc(path),
+            };
+            doc.map(|d| (path.clone(), d.clone()))
+        })
+        .collect()
+}
+
+/// The action palette grouped by doc category: categories in name order with
+/// [`regia_ai::logic::UNDOCUMENTED_CATEGORY`] ("Other", the undocumented tasks) last, each with its
+/// `(task path, label)` pairs in palette order.
+#[must_use]
+pub fn palette_groups(
+    tasks: &[String],
+    docs: &BTreeMap<String, regia_ai::TaskDoc>,
+) -> Vec<(String, Vec<(String, String)>)> {
+    let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for path in tasks {
+        let doc = docs.get(path);
+        let category = regia_ai::logic::task_category(doc).to_string();
+        let label = regia_ai::logic::task_label(path, doc).to_string();
+        groups.entry(category).or_default().push((path.clone(), label));
+    }
+    let other = groups.remove(regia_ai::logic::UNDOCUMENTED_CATEGORY);
+    let mut out: Vec<_> = groups.into_iter().collect();
+    if let Some(other) = other {
+        out.push((regia_ai::logic::UNDOCUMENTED_CATEGORY.to_string(), other));
+    }
+    out
+}
+
+/// The rule's sentence ("When **trigger_enter** and `has_key`, then **Open door**"), with task
+/// labels from the task registry's docs (or the engine's own).
+#[must_use]
+pub fn rule_sentence(world: &World, doc: &LogicGraphDoc, event: NodeId) -> Option<String> {
+    let rule = doc.rule_def(event)?;
+    let registry = world.get_resource::<BtTaskRegistry>();
+    Some(regia_ai::logic::rule_sentence(&rule, |path| match registry {
+        Some(r) => r.doc(path),
+        None => regia_ai::logic::engine_task_doc(path),
+    }))
 }
 
 /// A refused save: a stable code and a sentence.
@@ -1098,3 +1151,6 @@ mod integrations_tests;
 // LOG-11 binding catalog and COD-03 New handler (ADR-13127).
 #[cfg(test)]
 mod binding_tests;
+// Task docs: palette categories, rule sentences, set_action_param (spec 143 § 4.3).
+#[cfg(test)]
+mod docs_tests;

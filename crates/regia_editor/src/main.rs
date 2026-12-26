@@ -24,6 +24,8 @@ use regia_editor::shell::EditorShell;
 use regia_editor::viewport::ViewportSettings;
 use regia_editor::{HotReloadConfig, HotReloadHost, agent_ext};
 
+mod det_pin_order;
+
 /// Editor state: the shell, the edit world's app, the hot-reload host and the PIE session.
 struct AppState {
     shell: EditorShell,
@@ -367,6 +369,8 @@ struct WinitPlayWindow<'a> {
     event_loop: &'a ActiveEventLoop,
     device: Option<&'a regia_render::RenderDevice>,
     gpu: &'a mut Option<PlayWindowGpu>,
+    /// The editor window (its monitor is a centered play window's default).
+    editor: Option<&'a Window>,
 }
 
 impl PlayWindowPlatform for WinitPlayWindow<'_> {
@@ -439,6 +443,37 @@ impl PlayWindowPlatform for WinitPlayWindow<'_> {
     fn close(&mut self) {
         // The surface drops before the window (field order, and it holds its own clone).
         *self.gpu = None;
+    }
+
+    fn monitors(&self) -> regia_editor::play_window::MonitorLayout {
+        let handles: Vec<winit::monitor::MonitorHandle> = self.event_loop.available_monitors().collect();
+        let editor_monitor = self.editor.and_then(Window::current_monitor);
+        regia_editor::play_window::MonitorLayout {
+            monitors: handles
+                .iter()
+                .map(|handle| {
+                    let position = handle.position();
+                    let size = handle.size();
+                    regia_editor::play_window::MonitorRect {
+                        x: position.x,
+                        y: position.y,
+                        width: size.width,
+                        height: size.height,
+                    }
+                })
+                .collect(),
+            editor: editor_monitor.and_then(|current| handles.iter().position(|handle| *handle == current)),
+        }
+    }
+
+    fn set_on_top(&mut self, on_top: bool) {
+        if let Some(gpu) = self.gpu.as_ref() {
+            gpu.window.set_window_level(if on_top {
+                winit::window::WindowLevel::AlwaysOnTop
+            } else {
+                winit::window::WindowLevel::Normal
+            });
+        }
     }
 }
 
@@ -623,6 +658,7 @@ impl EditorState {
             event_loop,
             device: self.render_device.as_ref(),
             gpu: &mut self.play_gpu,
+            editor: self.window.as_deref(),
         };
         let was_captured = self.play_window.captured();
         let routed = self.play_window.on_event(
@@ -656,6 +692,7 @@ impl EditorState {
             event_loop,
             device: self.render_device.as_ref(),
             gpu: &mut self.play_gpu,
+            editor: self.window.as_deref(),
         };
         self.play_window
             .sync(self.app.app.world_mut(), self.app.pie.as_mut(), &mut platform);
@@ -687,6 +724,7 @@ impl EditorState {
             event_loop,
             device: self.render_device.as_ref(),
             gpu: &mut self.play_gpu,
+            editor: self.window.as_deref(),
         };
         let decision = self.play_window.begin_frame(
             acquire,
@@ -1209,6 +1247,8 @@ impl EditorState {
             // The requests of this pass (and egui's own follow-up frame) record the next wake.
             begin_egui_pass(&self.egui_wake);
             let egui_ctx = self.egui_ctx.clone();
+            self.drop_carry
+                .before_pass(&egui_ctx, MAIN_WINDOW_KEY, self.app.frame_count);
             let mut egui_output = {
                 let AppState {
                     shell,
@@ -1514,6 +1554,20 @@ impl EditorState {
 /// The drop carry's key of the main window (an OS window's key is its viewport id's hash).
 const MAIN_WINDOW_KEY: u64 = 0;
 
+/// An unrelated new primary gesture or Escape invalidates a pending cross-window drop.
+fn cancels_drop_carry(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            button: winit::event::MouseButton::Left,
+            ..
+        }
+    ) || matches!(event, WindowEvent::KeyboardInput { event, .. }
+        if event.state == ElementState::Pressed
+            && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape))
+}
+
 /// The release a carried drop lands with (ADR-7821).
 fn carried_release(device_id: DeviceId) -> WindowEvent {
     WindowEvent::MouseInput {
@@ -1530,17 +1584,20 @@ const MONITOR_REFRESH_FRAMES: u64 = 120;
 fn os_monitor_rects(event_loop: &ActiveEventLoop) -> Vec<[i32; 4]> {
     event_loop
         .available_monitors()
-        .map(|monitor| {
-            let at = monitor.position();
-            let size = monitor.size();
-            [
-                at.x,
-                at.y,
-                i32::try_from(size.width).unwrap_or(i32::MAX),
-                i32::try_from(size.height).unwrap_or(i32::MAX),
-            ]
-        })
+        .map(|monitor| os_monitor_rect(&monitor))
         .collect()
+}
+
+/// One monitor's bounds in physical desktop pixels.
+fn os_monitor_rect(monitor: &winit::monitor::MonitorHandle) -> [i32; 4] {
+    let at = monitor.position();
+    let size = monitor.size();
+    [
+        at.x,
+        at.y,
+        i32::try_from(size.width).unwrap_or(i32::MAX),
+        i32::try_from(size.height).unwrap_or(i32::MAX),
+    ]
 }
 
 /// A floated panel group's OS window (ADR-7821): the winit window, its egui input state and its
@@ -1573,10 +1630,19 @@ impl OsWindowGpu {
         viewport: egui::ViewportId,
         builder: &egui::ViewportBuilder,
         format: wgpu::TextureFormat,
+        main_pixels_per_point: f32,
     ) -> Result<Self, String> {
         let window = Arc::new(
             egui_winit::create_window(ctx, event_loop, builder).map_err(|e| format!("panel window: {e}"))?,
         );
+        if let Some(position) = builder.position {
+            // The saved origin uses main-window points even when this window's monitor
+            // has a different native scale. Keep the logical inner size from the builder.
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(
+                (position.x * main_pixels_per_point).round() as i32,
+                (position.y * main_pixels_per_point).round() as i32,
+            ));
+        }
         let surface = device
             .instance
             .create_surface(Arc::clone(&window))
@@ -1638,6 +1704,7 @@ struct OsFrame {
 impl EditorState {
     /// Opens a window for every child viewport the last root pass listed and closes the rest. A
     /// restored window whose monitor is gone, or one that cannot open, docks back instead.
+    #[tracing::instrument(target = "regia_editor", skip_all, name = "editor_sync_os_windows")]
     fn sync_os_windows(&mut self, event_loop: &ActiveEventLoop) {
         let _span = tracing::trace_span!(target: "regia_editor", "os_window_sync").entered();
         // Monitors come and go while the editor runs: the pinned Inspectors' placement reads this
@@ -1662,7 +1729,11 @@ impl EditorState {
             self.os_viewports = wanted;
             return;
         };
-        let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
+        let main_pixels_per_point = self
+            .window
+            .as_ref()
+            .map_or(1.0, |window| egui_winit::pixels_per_point(&self.egui_ctx, window));
+        let scale = f64::from(main_pixels_per_point);
         for (id, builder) in &wanted {
             if let Some(open) = self.os_windows.iter_mut().find(|w| w.viewport == *id) {
                 if builder.title != open.title {
@@ -1703,13 +1774,21 @@ impl EditorState {
                 && self.app.shell.os_window_restored(serial)
             {
                 if let (Some(pos), Some(size)) = (builder.position, builder.inner_size) {
-                    let px = |v: f32| (f64::from(v) * scale) as i32;
-                    let monitors = os_monitor_rects(event_loop);
-                    if !regia_editor::os_windows::visible_on_monitors(
-                        [px(pos.x), px(pos.y)],
-                        [px(size.x), px(size.y)],
-                        &monitors,
-                    ) {
+                    let px = |v: f32| (f64::from(v) * scale).round() as i32;
+                    let position = [px(pos.x), px(pos.y)];
+                    let mut monitors = event_loop.available_monitors().peekable();
+                    let visible = monitors.peek().is_none()
+                        || monitors.any(|monitor| {
+                            let window_scale =
+                                monitor.scale_factor() * f64::from(self.egui_ctx.zoom_factor());
+                            let size_px = |v: f32| (f64::from(v) * window_scale).round() as i32;
+                            regia_editor::os_windows::visible_on_monitors(
+                                position,
+                                [size_px(size.x), size_px(size.y)],
+                                &[os_monitor_rect(&monitor)],
+                            )
+                        });
+                    if !visible {
                         // Its monitor is gone: the window docks back (ADR-7821).
                         regia_editor::os_windows::OsWindowRequests::push(
                             self.app.app.world_mut(),
@@ -1720,7 +1799,15 @@ impl EditorState {
                 }
                 self.app.shell.os_window_placed(serial);
             }
-            match OsWindowGpu::open(&self.egui_ctx, event_loop, &device, *id, builder, format) {
+            match OsWindowGpu::open(
+                &self.egui_ctx,
+                event_loop,
+                &device,
+                *id,
+                builder,
+                format,
+                main_pixels_per_point,
+            ) {
                 Ok(window) => self.os_windows.push(window),
                 Err(err) => {
                     tracing::warn!(target: "regia_editor", "{err}");
@@ -1762,6 +1849,7 @@ impl EditorState {
             egui_ctx,
             render_device,
             os_viewports,
+            drop_carry,
             ..
         } = self;
         for (at, window) in os_windows.iter_mut().enumerate() {
@@ -1802,6 +1890,7 @@ impl EditorState {
                 egui::Pos2::ZERO,
                 egui::vec2(size[0] as f32 / ppp, size[1] as f32 / ppp),
             ));
+            let frame = app.frame_count;
             let AppState {
                 shell,
                 app: edit,
@@ -1811,6 +1900,7 @@ impl EditorState {
             let world = edit.world_mut();
             let mut play = pie.as_mut().map(|session| session.app.world_mut());
             let viewport = window.viewport;
+            drop_carry.before_pass(egui_ctx, window.key(), frame);
             let mut text_focused = false;
             let mut output = egui_ctx.run_ui(raw, |ui| {
                 regia_editor::last_viewport_frame::begin_presentation(egui_ctx);
@@ -1926,7 +2016,12 @@ impl EditorState {
             WindowEvent::RedrawRequested => {}
             _ => {
                 let mut carried_in = None;
+                if cancels_drop_carry(event) {
+                    self.drop_carry.cancel(&self.egui_ctx);
+                }
                 match event {
+                    WindowEvent::CursorLeft { .. } => window.cursor = Some([-1.0, -1.0]),
+                    WindowEvent::CursorEntered { .. } => window.cursor = None,
                     WindowEvent::CursorMoved { device_id, position } => {
                         window.cursor = Some([position.x, position.y]);
                         if self.drop_carry.entered(&self.egui_ctx, key, frame) {
@@ -1940,6 +2035,7 @@ impl EditorState {
                     }
                     WindowEvent::MouseInput {
                         state: ElementState::Released,
+                        button: winit::event::MouseButton::Left,
                         ..
                     } => {
                         let size = window.window.inner_size();
@@ -2251,6 +2347,7 @@ impl ApplicationHandler<Wake> for EditorState {
                 event_loop,
                 device: self.render_device.as_ref(),
                 gpu: &mut self.play_gpu,
+                editor: self.window.as_deref(),
             };
             self.play_window
                 .sync(self.app.app.world_mut(), None, &mut platform);
@@ -2327,7 +2424,12 @@ impl ApplicationHandler<Wake> for EditorState {
         // A drag that left the main window carries its payload to the window it is dropped on;
         // one carried here from another window lands (ADR-7821).
         let mut carried_in = None;
+        if cancels_drop_carry(&event) {
+            self.drop_carry.cancel(&self.egui_ctx);
+        }
         match &event {
+            WindowEvent::CursorLeft { .. } => self.main_cursor = Some([-1.0, -1.0]),
+            WindowEvent::CursorEntered { .. } => self.main_cursor = None,
             WindowEvent::CursorMoved { device_id, position } => {
                 self.main_cursor = Some([position.x, position.y]);
                 if self
@@ -2344,6 +2446,7 @@ impl ApplicationHandler<Wake> for EditorState {
             }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
+                button: winit::event::MouseButton::Left,
                 ..
             } => {
                 let size = window.inner_size();
@@ -2752,6 +2855,8 @@ struct Args {
     timing_cold: bool,
     /// `--evict-pages PATH`, repeatable. Advise the kernel to drop those pages, then exit.
     evict_pages: Vec<String>,
+    /// `--render-job` with `--level` (headless only): render the job and exit (ADR-16650).
+    render_job: Option<regia_editor::path_shot::RenderJobRequest>,
 }
 
 /// The line `--version`/`-V` prints: `regia-editor <version> (<short commit>)`.
@@ -2781,6 +2886,8 @@ Options:
   --no-gpu                      Run without a render device
   --exit-after-frames <N>       Quit after N frames
   --exit-on-stdin-eof           Quit when standard input closes
+  --render-job <FILE>           Render a .render_job.ron and exit (with --headless)
+  --level <LEVEL>               The level --render-job renders (default: the startup level)
   --safe-mode                   Start with the defaults and the agent listener off
   --normal-mode                 Start normally even after failed starts
   {language} <CODE>      Use this interface language
@@ -2802,8 +2909,47 @@ fn info_flag_output(args: impl IntoIterator<Item = String>) -> Option<String> {
     })
 }
 
+/// The `--render-job` request in `args` (the command line without the program name), `None` when
+/// neither of its flags is given.
+///
+/// # Errors
+/// A one-line message for a flag without its value, or a combination that cannot render.
+fn render_job_args(args: &[String]) -> Result<Option<regia_editor::path_shot::RenderJobRequest>, String> {
+    let value = |flag: &str| -> Result<Option<String>, String> {
+        let Some(at) = args.iter().position(|arg| arg == flag) else {
+            return Ok(None);
+        };
+        match args.get(at + 1) {
+            Some(value) if !value.is_empty() && !value.starts_with("--") => Ok(Some(value.clone())),
+            _ => Err(format!("{flag} needs a value")),
+        }
+    };
+    let has = |flag: &str| args.iter().any(|arg| arg == flag);
+    let level = value("--level")?;
+    let Some(file) = value("--render-job")? else {
+        return match level {
+            Some(_) => Err("--level needs --render-job".into()),
+            None => Ok(None),
+        };
+    };
+    if !has("--headless") {
+        return Err("--render-job needs --headless".into());
+    }
+    if has("--safe-mode") {
+        return Err("--render-job does not run in safe mode, which turns the render host off".into());
+    }
+    Ok(Some(regia_editor::path_shot::RenderJobRequest { file, level }))
+}
+
 fn parse_args() -> Args {
     let args: Vec<String> = std::env::args().collect();
+    let render_job = match render_job_args(&args[1..]) {
+        Ok(request) => request,
+        Err(message) => {
+            eprintln!("regia-editor: {message}");
+            std::process::exit(regia_editor::path_shot::EXIT_BAD_INPUT);
+        }
+    };
     let mut exit_after = None;
     let mut game = None;
     let mut project = None;
@@ -2875,6 +3021,11 @@ fn parse_args() -> Args {
             i += 2;
             continue;
         }
+        // Read by `render_job_args`; their values are not a launcher path.
+        if args[i] == "--render-job" || args[i] == "--level" {
+            i += 2;
+            continue;
+        }
         // `--editor-language <tag>` is read by `EditorLanguageHints::from_process`; its value is
         // not a launcher path.
         if args[i] == regia_editor::l10n::runtime::LANGUAGE_FLAG {
@@ -2913,6 +3064,7 @@ fn parse_args() -> Args {
         timing_stamp,
         timing_cold,
         evict_pages,
+        render_job,
     }
 }
 
@@ -2999,6 +3151,12 @@ fn edit_app(
     app.insert_resource(regia_agent::FoliageRigHook {
         auto_rig: regia_asset_pipeline::plant_dynamics::host::auto_rig_answer,
         adopt: regia_asset_pipeline::plant_dynamics::host::adopt_answer,
+    });
+    // `mesh.bake_maps` traces through the asset pipeline (ADR-15356).
+    app.insert_resource(regia_agent::MeshBakeHook {
+        bake: regia_asset_pipeline::mesh_map_bake::agent_bake,
+        batch: regia_asset_pipeline::mesh_map_bake::agent_bake_batch,
+        stale: regia_asset_pipeline::mesh_map_bake::agent_stale,
     });
     // `import.gltf` and `import.obj` in `fuzz.targets` (ADR-2084).
     regia_editor::import_fuzz::install(app.world_mut());
@@ -3138,7 +3296,12 @@ fn edit_app(
     // Revision-control status: a background `git status` when a change notification moved its key (ADR-7837).
     app.add_systems(Last, regia_editor::vcs::tick_vcs_status_system);
 
+    // Render-out jobs draw the open level: extract it while one runs (ADR-16650).
+    regia_editor::path_shot::install(&mut app);
+
     // Start the agent server (AgentPlugin::finish) and run one frame so the world settles.
+    // Pin conflicting systems to this app's single-threaded order before the first build (ADR-16559).
+    det_pin_order::install(&mut app);
     app.finish_plugins();
     app.update();
     // Classify bookkeeping entities (the window marker, protocol spawns) as editor-internal:
@@ -3409,10 +3572,12 @@ fn run_headless(
         gpu: !args.no_gpu,
         exit_after: args.exit_after,
         exit_on_stdin_eof: args.exit_on_stdin_eof,
+        render_job: args.render_job.clone(),
         ..regia_editor::headless::HeadlessOptions::default()
     };
     let status = regia_editor::headless::run(app, window_marker, host, &options);
-    if status == 0 {
+    // A render job that ends with its own code ended deliberately: it is not a crashed startup.
+    if status == 0 || args.render_job.is_some() {
         regia_editor::safe_mode::clean_exit(startup);
     }
     status
@@ -3564,6 +3729,29 @@ fn observe_main_window(window: &Window, world: &mut World) {
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
+
+    /// ADR-16650: the flags of the path-shot host, and the combinations it refuses.
+    #[test]
+    fn a_render_job_is_read_with_headless_only() {
+        let parse = |line: &str| {
+            super::render_job_args(&line.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+        };
+        let request = parse("--headless --render-job a.render_job.ron --level b.level.ron")
+            .expect("parses")
+            .expect("a request");
+        assert_eq!(request.file, "a.render_job.ron");
+        assert_eq!(request.level.as_deref(), Some("b.level.ron"));
+        assert_eq!(parse("--headless --project p"), Ok(None));
+        for line in [
+            "--render-job a.render_job.ron",
+            "--headless --render-job",
+            "--headless --render-job --level b.level.ron",
+            "--headless --level b.level.ron",
+            "--headless --safe-mode --render-job a.render_job.ron",
+        ] {
+            assert!(parse(line).is_err(), "{line}");
+        }
+    }
 
     #[test]
     fn information_flags_win_over_everything_else() {
@@ -3898,5 +4086,209 @@ mod safe_startup_tests {
         );
         drop(app);
         let _ = std::fs::remove_dir_all(project);
+    }
+}
+
+/// The editor's schedules stay eligible for `DeterministicParallel` (ADR-16559).
+///
+/// Builds `edit_app` with code hosts on (so Lua is in the schedules) and does not run a frame.
+/// A name in `CLEARED` must have no ambiguous pair. `REGIA_EDITOR_CENSUS_OUT` writes every pair
+/// and the executable system order.
+#[cfg(test)]
+mod schedule_census_tests {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    use std::path::Path;
+
+    use regia_app::prelude::*;
+    use regia_app::shuffle::AmbiguityReport;
+
+    /// Schedules whose pair list must stay empty. Added only after that schedule is fully
+    /// ordered and the per-tick hashes still match the single-threaded run.
+    const CLEARED: &[&str] = &[
+        "First",
+        "FixedUpdate",
+        "Render",
+        "Startup",
+        "Update",
+        "PreUpdate",
+        "PostUpdate",
+        "Last",
+    ];
+
+    #[test]
+    fn editor_keeps_cleared_schedules_unambiguous() {
+        let project = regia_test_utils::unique_temp_dir("editor-schedule-census");
+        let (mut app, _) = super::edit_app(
+            Some(&project),
+            None,
+            regia_editor::safe_mode::SafeMode::new(false, false),
+            false,
+        );
+        let report = app.ambiguity_report();
+        if let Ok(path) = std::env::var("REGIA_EDITOR_CENSUS_OUT") {
+            write_census(Path::new(&path), "editor", &app, &report);
+        }
+        for name in CLEARED {
+            let found = report
+                .schedules
+                .iter()
+                .find(|schedule| schedule.schedule == *name)
+                .unwrap_or_else(|| panic!("{name} is not in the ambiguity report"));
+            assert!(
+                found.pairs.is_empty(),
+                "{name} has {} ambiguous pairs again; the first is {:?}",
+                found.pairs.len(),
+                found.pairs.first()
+            );
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    /// The extraction of a render-out job replaces the frame, so whatever adds to the frame has to
+    /// run after it.
+    #[test]
+    fn a_render_out_job_extracts_before_instances_and_particle_lights_are_added() {
+        let project = regia_test_utils::unique_temp_dir("editor-render-out-order");
+        let (mut app, _) = super::edit_app(
+            Some(&project),
+            None,
+            regia_editor::safe_mode::SafeMode::new(false, false),
+            false,
+        );
+        // The report builds every schedule, which fixes the order read below.
+        let _ = app.ambiguity_report();
+        let order: Vec<String> = app
+            .world()
+            .resource::<Schedules>()
+            .get(Render)
+            .expect("the editor has a Render schedule")
+            .systems()
+            .expect("the ambiguity report built the schedule")
+            .map(|(_, system)| system.name().shortname().to_string())
+            .collect();
+        let at = |name: &str| {
+            order
+                .iter()
+                .position(|system| system == name)
+                .unwrap_or_else(|| panic!("{name} is not in Render: {order:?}"))
+        };
+        assert!(at("extract_for_render_out") < at("extract_proc_instances"));
+        assert!(at("extract_skinning") < at("push_particle_lights"));
+        drop(app);
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn editor_accepts_every_heavy_schedule_in_deterministic_parallel() {
+        const HEAVY: &[&str] = &["PreUpdate", "PostUpdate", "Last"];
+        let project = regia_test_utils::unique_temp_dir("editor-heavy-detpar");
+        let (mut app, _) = super::edit_app(
+            Some(&project),
+            None,
+            regia_editor::safe_mode::SafeMode::new(false, false),
+            false,
+        );
+        app.set_schedule_executor(regia_app::ScheduleExecutor::DeterministicParallel);
+        app.world_mut()
+            .get_resource_or_insert_with(regia_app::ScheduleExecutorSetting::default)
+            .deterministic_threads = 4;
+        app.update();
+
+        let setting = app.world().resource::<regia_app::ScheduleExecutorSetting>();
+        let rejections = setting.deterministic_rejections();
+        let refused_heavy: Vec<String> = rejections
+            .iter()
+            .filter(|r| HEAVY.contains(&r.schedule.as_str()))
+            .map(|r| {
+                format!(
+                    "deterministic_parallel refused schedule {} ({}, {} ambiguous pairs)",
+                    r.schedule,
+                    r.reason,
+                    r.pairs.len()
+                )
+            })
+            .collect();
+        assert!(
+            refused_heavy.is_empty(),
+            "editor heavy schedules refused:\n{}",
+            refused_heavy.join("\n")
+        );
+        assert!(
+            rejections.is_empty(),
+            "unexpected editor schedules refused: {rejections:?}"
+        );
+        let schedules = setting.deterministic_schedules();
+        for report in &schedules {
+            eprintln!(
+                "editor det_parallel {}: mode={} systems={} waves={} widest={} pool={}",
+                report.schedule,
+                report.status.mode.as_str(),
+                report.status.systems,
+                report.status.waves,
+                report.status.widest_wave,
+                report.status.pool_systems,
+            );
+        }
+        let accepted: std::collections::HashSet<&str> =
+            schedules.iter().map(|s| s.schedule.as_str()).collect();
+        for name in HEAVY {
+            assert!(
+                accepted.contains(name),
+                "editor heavy schedule {name} was not accepted (accepted: {accepted:?})"
+            );
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    fn write_census(path: &Path, label: &str, app: &App, report: &AmbiguityReport) {
+        let mut out = String::new();
+        let _ = writeln!(out, "# {label}");
+        let _ = writeln!(out, "{}", report.to_markdown(report.total().saturating_add(1)));
+        let _ = writeln!(out, "# pairs");
+        for schedule in &report.schedules {
+            for pair in &schedule.pairs {
+                let shared = if pair.exclusive {
+                    "whole world".to_owned()
+                } else {
+                    pair.conflicts.join(", ")
+                };
+                let _ = writeln!(out, "{}\t{}\t{}\t{}", schedule.schedule, pair.a, pair.b, shared);
+            }
+        }
+        let _ = writeln!(out, "# executable order");
+        if let Some(schedules) = app.world().get_resource::<Schedules>() {
+            let mut blocks = Vec::new();
+            for (schedule_label, schedule) in schedules.iter() {
+                let mut lines = Vec::new();
+                match schedule.systems() {
+                    Ok(systems) => {
+                        for (_, system) in systems {
+                            lines.push(system.name().shortname().to_string());
+                        }
+                    }
+                    Err(_) => lines.push("(not initialized)".to_owned()),
+                }
+                blocks.push((format!("{schedule_label:?}"), lines));
+            }
+            blocks.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, lines) in blocks {
+                let _ = writeln!(out, "## {name}");
+                for line in lines {
+                    let _ = writeln!(out, "- {line}");
+                }
+            }
+        }
+        let tmp = path.with_extension("tmp");
+        let mut file =
+            std::fs::File::create(&tmp).unwrap_or_else(|err| panic!("create {}: {err}", tmp.display()));
+        file.write_all(out.as_bytes())
+            .unwrap_or_else(|err| panic!("write {}: {err}", tmp.display()));
+        drop(file);
+        std::fs::rename(&tmp, path).unwrap_or_else(|err| {
+            panic!("rename {} -> {}: {err}", tmp.display(), path.display());
+        });
     }
 }

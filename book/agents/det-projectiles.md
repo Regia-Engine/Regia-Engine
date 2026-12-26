@@ -52,14 +52,22 @@ bounce, a rest or an end at a contact; the age; then the fuse, the lifetime and 
 | `friction` | Share of the tangential speed a bounce takes | 0 to 1 |
 | `max_bounces` | Bounces before it stops at a contact | 0 to 65535 |
 | `stop_speed_m_s` | A bounce that leaves it this slow stops it | 0 to 1e5 |
+| `contact` | Bounce contact handling (`BounceContact`, default `"stop_at_contact"`, ADR-15911) | `"stop_at_contact"`, `"snap_at_tick_end"`, or `"carry_remainder"` |
 
 `ProjectileParams::DEFAULT` is the old debris step: quadratic drag 0.002 per m, the world's gravity,
 no wind, a point, no timers, no bounces. With it the velocity is `ballistic::step_debris`'s, bit for
 bit, so a game that moves from the old call to this one keeps its replays.
 
-**Stopping.** With no bounce left (or after a bounce at or under `stop_speed_m_s`), a fused projectile
-rests where it hit and waits for its fuse; an unfused one ends with a `hit` impact. There is no rolling.
-A bounce drops the rest of that tick's travel (the projectile waits at the contact for one tick).
+**Stopping.** With no bounce left (or after a bounce that falls under the rest threshold), a fused
+projectile rests where it hit and waits for its fuse; an unfused one ends with a `hit` impact. There is
+no rolling. By default (`contact: "stop_at_contact"`), a bounce stops at the contact point, reflects
+with `restitution` and `friction`, stops when `|v'| <= stop_speed_m_s`, and drops the rest of that
+tick's travel. With `contact: "snap_at_tick_end"`, the projectile moves the full tick `p += v * dt`,
+snaps onto the contact plane if below it, reflects with zero tangential friction as
+`v' = v - n * ((1 + restitution) * (v · n))`, and rests when `v' · v' < stop_speed_m_s²`. With
+`contact: "carry_remainder"`, a bounce advances the remaining fraction `(1 - hit.t) * dt` along the
+reflected velocity within the same tick (repeating up to the bounce budget, capped at 16 sub-steps
+per tick).
 
 **Timers count ticks.** A timer of `t` seconds fires at the end of tick `ceil(t / dt)` after the launch
 (`projectile::timer_ticks`; a quotient within 1/1000 of a tick above a whole number rounds down, so

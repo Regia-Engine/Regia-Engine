@@ -1,65 +1,57 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Blank-project scaffolding for the editor (`docs/specs/19` § 6, `docs/specs/23` § 8).
 //!
-//! This is a copy of `regia_cli::new_project`. Both crates are the Tools layer, and a
-//! same-layer dependency is rejected by `cargo xtask check-layers`, so the editor cannot
-//! call the CLI crate (and the CLI cannot call the editor). Keep the two copies in step:
-//! placeholders `{{name}}`, `{{id}}`, `{{crate_name}}`, `{{engine}}`, `{{engine_line}}`, the
-//! seeded `Cargo.lock` (spec 94 § 3.2) and the file list of
-//! `crates/regia_templates/templates/blank/`.
+//! Engine discovery and the editor's unsupported-template adapter around the shared
+//! `regia_templates::create_project`. The editor never depends on the CLI crate.
 
 use std::path::{Path, PathBuf};
 
 use regia_project_upgrade::distribution::EngineSource;
 
-/// What the project browser or `editor.new_project` asked to create.
-#[derive(Debug, Clone)]
-pub(crate) struct NewProjectRequest {
-    /// Display name (`Regia.toml` `[project] name`). Also the source of the crate name.
-    pub name: String,
-    /// Template id. Same set as `regia new`: `blank`, `first_person`, `third_person`, `top_down`.
-    pub template: String,
-    /// Directory the project folder is created in.
-    pub parent: PathBuf,
-}
-
-/// A project directory the editor just wrote.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CreatedProject {
-    /// The project root (contains `Regia.toml`).
-    pub root: PathBuf,
-    /// Rust package name of the game crate.
-    pub crate_name: String,
-    /// Reverse-DNS id written into `Regia.toml`.
-    pub id: String,
-}
+/// The shared creation request.
+pub(crate) type NewProjectRequest = regia_templates::NewProjectRequest;
+/// The shared creation result.
+pub(crate) type CreatedProject = regia_templates::CreatedProject;
 
 /// Why scaffolding refused.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum NewProjectError {
     /// The template is not one the engine ships (same set as `regia new`).
     #[error(
-        "unknown template `{0}` (this engine ships `blank`, `first_person`, `third_person`, and `top_down`)"
+        "unknown template `{0}` (this engine ships `blank`, `first_person`, `third_person`, `top_down`, `net_game` and `quick`)"
     )]
     UnknownTemplate(String),
+    /// The template exists but the editor cannot create it (`quick` has no `Regia.toml` to open).
+    #[error(
+        "template `{0}` is a single-crate project with no Regia.toml; create it with `regia new --template quick`"
+    )]
+    Unavailable(String),
     /// The name cannot become a Rust package name, or it would break the TOML.
     #[error("name `{0}` is empty, not a valid crate name, or contains quotes")]
     BadName(String),
     /// The destination exists and is not an empty directory.
     #[error("project directory already exists: {0}")]
     Exists(String),
-    /// A write failed, or the engine dependencies could not be written.
+    /// A write failed, or the engine checkout could not be resolved.
     #[error("{0}")]
     Io(String),
+    /// A gameplay, starter, platform or seat choice was refused.
+    #[error("{0}")]
+    Option(#[from] regia_templates::CreationError),
 }
 
-/// The files of a template, by template id: the set `regia new` ships (`regia_templates`), minus
-/// the single-crate `quick` template, which the project browser does not offer.
-fn template_files(template: &str) -> Option<&'static [(&'static str, &'static str)]> {
-    if template == "quick" {
-        return None;
+impl NewProjectError {
+    /// The agent error code (`docs/specs/143` § 3.7), the same set `regia_cli::new_project` reports.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::UnknownTemplate(_) => "template_not_found",
+            Self::Unavailable(_) => "template_unavailable",
+            Self::BadName(_) => "name_invalid",
+            Self::Exists(_) => "target_exists",
+            Self::Io(_) => "location_not_writable",
+            Self::Option(err) => err.code(),
+        }
     }
-    regia_templates::template_files(template)
 }
 
 /// The public engine repository a project pins when the editor runs from no checkout: the
@@ -134,38 +126,43 @@ fn find_engine_checkout(
 /// `regia new` and the editor share (`regia_templates::project_crate_name`): Rust and Java
 /// reserved words and Windows device names are refused.
 pub(crate) fn crate_name_for(name: &str) -> Result<String, NewProjectError> {
-    regia_templates::project_crate_name(name).ok_or_else(|| NewProjectError::BadName(name.to_string()))
+    regia_templates::crate_name_for(name).map_err(Into::into)
 }
 
-/// Append this machine's home directory as the last path remap (ADR-10370).
-fn home_remap_config(config: &str) -> Result<String, NewProjectError> {
-    let home = regia_templates::user_home_dir().ok_or_else(|| {
-        NewProjectError::Io(
-            "HOME (or USERPROFILE) is unset, so the home path remap cannot be written (ADR-10370)".into(),
-        )
-    })?;
-    regia_templates::with_home_path_remap(config, &home).map_err(NewProjectError::Io)
-}
-
-fn substitute(text: &str, name: &str, id: &str, crate_name: &str, engine: &str) -> String {
-    text.replace("{{crate_name}}", crate_name)
-        .replace(
-            "{{engine_line}}",
-            &regia_core::engine_version::CURRENT.line().to_string(),
-        )
-        .replace("{{engine}}", engine)
-        .replace("{{name}}", name)
-        .replace("{{id}}", id)
+impl From<regia_templates::NewProjectError> for NewProjectError {
+    fn from(error: regia_templates::NewProjectError) -> Self {
+        match error {
+            regia_templates::NewProjectError::UnknownTemplate(id) => Self::UnknownTemplate(id),
+            regia_templates::NewProjectError::BadName(name) => Self::BadName(name),
+            regia_templates::NewProjectError::Exists(path) => Self::Exists(path),
+            regia_templates::NewProjectError::Io(message) => Self::Io(message),
+            regia_templates::NewProjectError::Option(error) => Self::Option(error),
+        }
+    }
 }
 
 /// Creates the project directory and returns it, against [`engine_checkout`] (see
-/// [`create_against`]).
+/// [`create_against_with_progress`]).
+///
+/// Reports nothing. [`create_with_progress`] is the same write with a callback per file.
 ///
 /// # Errors
 ///
-/// As [`create_against`].
+/// As [`create_against_with_progress`].
 pub(crate) fn create(request: &NewProjectRequest) -> Result<CreatedProject, NewProjectError> {
-    create_against(request, engine_checkout())
+    create_with_progress(request, &mut |_| {})
+}
+
+/// [`create`] that reports each file after it is on disk (spec 143 § 3.5, spec 61 § 6).
+///
+/// # Errors
+///
+/// As [`create`].
+pub(crate) fn create_with_progress(
+    request: &NewProjectRequest,
+    progress: &mut dyn FnMut(regia_templates::ProjectWriteProgress<'_>),
+) -> Result<CreatedProject, NewProjectError> {
+    create_against_with_progress(request, engine_checkout(), progress)
 }
 
 /// Creates the project directory against `checkout`, the engine folder its manifests point at.
@@ -175,74 +172,78 @@ pub(crate) fn create(request: &NewProjectRequest) -> Result<CreatedProject, NewP
 ///
 /// # Errors
 ///
-/// Unknown template, a name that is not a crate name, a destination that already exists, an
-/// engine path with a quote, a re-pin that fails (the new folder is removed), or an IO failure.
-pub(crate) fn create_against(
+/// Unknown template, a name that is not a crate name, a refused option, a destination that
+/// already exists, an engine path with a quote, a re-pin that fails (what was written is
+/// removed), or an IO failure.
+fn create_against_with_progress(
     request: &NewProjectRequest,
     checkout: Option<PathBuf>,
+    progress: &mut dyn FnMut(regia_templates::ProjectWriteProgress<'_>),
 ) -> Result<CreatedProject, NewProjectError> {
-    let files = template_files(&request.template)
-        .ok_or_else(|| NewProjectError::UnknownTemplate(request.template.clone()))?;
-    let crate_name = crate_name_for(&request.name)?;
+    let descriptor = regia_templates::validate_project_request(request).map_err(NewProjectError::from)?;
+    if descriptor.kind == regia_templates::TemplateKind::Minimal {
+        return Err(NewProjectError::Unavailable(descriptor.id.clone()));
+    }
     let source = new_project_engine(checkout);
-    let engine_text = match &source {
-        EngineSource::Path(engine) => regia_core::project_path::strip_verbatim(engine)
-            .to_string_lossy()
-            .replace('\\', "/"),
-        other => other.to_string(),
+    let (engine_text, engine_dir) = match &source {
+        EngineSource::Path(engine) => (
+            regia_core::project_path::strip_verbatim(engine)
+                .to_string_lossy()
+                .replace('\\', "/"),
+            Some(engine.as_path()),
+        ),
+        other => (other.to_string(), None),
     };
-    if engine_text.contains('"') {
+    // An empty target folder is a valid destination; a failed re-pin leaves it empty again.
+    let target_existed = request.parent.join(crate_name_for(&request.name)?).is_dir();
+    let created = regia_templates::create_project(
+        request,
+        &engine_text,
+        &regia_core::engine_version::CURRENT.line().to_string(),
+        engine_dir,
+        true,
+        progress,
+    )
+    .map_err(NewProjectError::from)?;
+    // The templates name the engine by path; the source text written into those slots is replaced
+    // here by a dependency on the repository at the tag, in every manifest.
+    if engine_dir.is_none()
+        && let Err(err) = pin_engine(&created.root, &source)
+    {
+        let _ = std::fs::remove_dir_all(&created.root);
+        if target_existed {
+            let _ = std::fs::create_dir(&created.root);
+        }
+        return Err(err);
+    }
+    // The utility panel's starter sample; a failure removes what was written, as a failed re-pin does.
+    let remove_created = || {
+        let _ = std::fs::remove_dir_all(&created.root);
+        if target_existed {
+            let _ = std::fs::create_dir(&created.root);
+        }
+    };
+    let starter = match crate::utility_panel::install_starter_files(&created.root) {
+        Ok(starter) => starter,
+        Err(err) => {
+            remove_created();
+            return Err(NewProjectError::Io(err));
+        }
+    };
+    if !starter.failed.is_empty() {
+        remove_created();
         return Err(NewProjectError::Io(format!(
-            "engine path {engine_text} cannot be written into Cargo.toml"
+            "utility panel starter: {}",
+            starter.failed.join("; ")
         )));
     }
-    let id = format!("com.regiaengine.{crate_name}");
-    let root = request.parent.join(&crate_name);
-    if !regia_templates::project_dir_is_free(&root) {
-        return Err(NewProjectError::Exists(root.display().to_string()));
-    }
-    // Every substitution is checked before the target is claimed, and a failed write removes what
-    // was written (`regia_templates::write_project_dir`, shared with `regia new`; spec 61 § 2.1).
-    let mut rendered = Vec::with_capacity(files.len());
-    for (rel, text) in files {
-        let mut body = substitute(text, request.name.trim(), &id, &crate_name, &engine_text);
-        if body.contains("{{") {
-            return Err(NewProjectError::Io(format!(
-                "template {rel} still has an unsubstituted placeholder"
-            )));
-        }
-        if *rel == ".cargo/config.toml" {
-            body = home_remap_config(&body)?;
-        }
-        rendered.push((*rel, body));
-    }
-    regia_templates::write_project_dir(&root, &rendered).map_err(|err| match err {
-        regia_templates::ProjectDirError::Exists(path) => NewProjectError::Exists(path.display().to_string()),
-        regia_templates::ProjectDirError::Io(text) => NewProjectError::Io(text),
-    })?;
-    match &source {
-        // The engine's tested dependency versions (spec 94 § 3.2): a first build resolves what the
-        // engine was tested with. `regia_cli::distribution::seed_lockfile` is the CLI's copy.
-        EngineSource::Path(engine) => {
-            let lock = engine.join("Cargo.lock");
-            if lock.is_file() {
-                let staged = root.join("Cargo.lock.tmp");
-                std::fs::copy(&lock, &staged)
-                    .and_then(|_| std::fs::rename(&staged, root.join("Cargo.lock")))
-                    .map_err(|err| NewProjectError::Io(format!("cannot seed {}: {err}", staged.display())))?;
-            }
-        }
-        // The templates name the engine by path; the source text written into those slots is
-        // replaced here by a dependency on the repository at the tag, in every manifest.
-        pinned => {
-            if let Err(err) = pin_engine(&root, pinned) {
-                let _ = std::fs::remove_dir_all(&root);
-                return Err(err);
-            }
-        }
-    }
-    tracing::info!(target: "regia_editor", "created project {} ({crate_name}) against {source}", root.display());
-    Ok(CreatedProject { root, crate_name, id })
+    tracing::info!(
+        target: "regia_editor",
+        "created project {} ({}) against {source}",
+        created.root.display(),
+        created.crate_name
+    );
+    Ok(created)
 }
 
 /// Rewrites every engine dependency of the project at `root` to `source`.
@@ -260,6 +261,41 @@ fn pin_engine(root: &Path, source: &EngineSource) -> Result<(), NewProjectError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lockfile_write_failure_rolls_back_the_whole_project() {
+        for empty_target in [false, true] {
+            let parent = regia_test_utils::unique_temp_dir("scaffold-lock-rollback");
+            let root = parent.join("lock_game");
+            if empty_target {
+                std::fs::create_dir_all(&root).expect("empty target");
+            }
+            let result = create_with_progress(
+                &NewProjectRequest {
+                    name: "Lock Game".into(),
+                    template: "blank".into(),
+                    parent: parent.clone(),
+                    ..Default::default()
+                },
+                &mut |step| {
+                    if step.done == 1 {
+                        std::fs::create_dir(root.join("Cargo.lock")).expect("block lockfile write");
+                    }
+                },
+            );
+            assert!(matches!(result, Err(NewProjectError::Io(_))), "{result:?}");
+            if empty_target {
+                assert!(root.is_dir(), "preserve the preexisting empty directory");
+                assert!(std::fs::read_dir(&root).expect("target").next().is_none());
+            } else {
+                assert!(
+                    !root.exists(),
+                    "remove the partial project after a lockfile failure"
+                );
+            }
+            std::fs::remove_dir_all(parent).expect("cleanup");
+        }
+    }
 
     /// ADR-10544: a release editor outside any checkout finds none; inside one (or with the
     /// override) it does, and a directory without `crates/regia` is never taken.
@@ -295,13 +331,15 @@ mod tests {
     #[test]
     fn a_new_project_without_a_checkout_pins_the_public_tag() {
         let parent = regia_test_utils::unique_temp_dir("scaffold-no-checkout");
-        let created = create_against(
+        let created = create_against_with_progress(
             &NewProjectRequest {
                 name: "Shelf Game".into(),
                 template: "third_person".into(),
                 parent: parent.clone(),
+                ..Default::default()
             },
             None,
+            &mut |_| {},
         )
         .expect("an editor with no checkout still creates a project");
         let tag = format!("v{}", regia_core::engine_version::CURRENT);
@@ -357,6 +395,7 @@ mod tests {
             name: "Hello {{oops}}".into(),
             template: "blank".into(),
             parent: parent.clone(),
+            ..Default::default()
         });
         assert!(matches!(result, Err(NewProjectError::Io(_))), "{result:?}");
         assert!(!parent.join("hello_oops").exists(), "nothing remains");
@@ -372,6 +411,7 @@ mod tests {
             name: "My Game".into(),
             template: "blank".into(),
             parent: parent.clone(),
+            ..Default::default()
         })
         .expect("an empty folder is free");
         assert!(created.root.join("Regia.toml").is_file());
@@ -399,6 +439,7 @@ mod tests {
             name: "My Game".into(),
             template: "blank".into(),
             parent: parent.clone(),
+            ..Default::default()
         })
         .expect("create");
         assert_eq!(created.crate_name, "my_game");
@@ -427,6 +468,7 @@ mod tests {
             name: "My Game".into(),
             template: "blank".into(),
             parent,
+            ..Default::default()
         });
         assert!(again.is_err(), "the directory exists");
         let _ = std::fs::remove_dir_all(&created.root);
@@ -439,6 +481,7 @@ mod tests {
             // `third-person` is an alias; this name is not a template.
             template: "side-scroller".into(),
             parent: std::env::temp_dir(),
+            ..Default::default()
         })
         .expect_err("tier");
         let message = err.to_string();
@@ -457,6 +500,7 @@ mod tests {
                 name: "Editor Game".into(),
                 template: template.into(),
                 parent: parent.clone(),
+                ..Default::default()
             })
             .unwrap_or_else(|err| panic!("{template}: {err}"));
             assert_eq!(created.crate_name, "editor_game", "{template}");
@@ -478,6 +522,7 @@ mod tests {
             name: "Hero Quest".into(),
             template: "third_person".into(),
             parent: parent.clone(),
+            ..Default::default()
         })
         .expect("create");
         assert_eq!(created.crate_name, "hero_quest");
@@ -490,7 +535,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&created.root);
     }
 
-    /// ADR-10370: the editor's copy of `regia new` appends this machine's home remap last.
+    /// The shared creator appends this machine's home remap last (ADR-10370).
     #[test]
     fn created_project_appends_the_home_remap_last() {
         let parent = temp_parent("editor-remap");
@@ -498,6 +543,7 @@ mod tests {
             name: "Remap Check".into(),
             template: "blank".into(),
             parent: parent.clone(),
+            ..Default::default()
         })
         .expect("create");
         let config = std::fs::read_to_string(created.root.join(".cargo/config.toml")).expect("config");
@@ -512,6 +558,40 @@ mod tests {
                 .unwrap_or("");
             assert!(last.contains(&flag), "{last}");
         }
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// A new project receives the utility-panel starter. A later install does not replace a file
+    /// the user has edited.
+    #[test]
+    fn kib_editor_utility_authoring_fresh_project_installs_starter() {
+        let parent = regia_test_utils::unique_temp_dir("scaffold-starter");
+        let created = create_against_with_progress(
+            &NewProjectRequest {
+                name: "Starter Probe".into(),
+                template: "blank".into(),
+                parent: parent.clone(),
+                ..Default::default()
+            },
+            None,
+            &mut |_| {},
+        )
+        .expect("project");
+        let dir = created.root.join("assets/starter/utility_panels");
+        for (name, text) in crate::utility_panel::STARTER_FILES {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).expect(name), *text);
+        }
+        std::fs::write(dir.join("rename_with_prefix.lua"), "user\n").expect("edit");
+        let report = crate::utility_panel::install_starter_files(&created.root).expect("again");
+        assert!(report.written.is_empty(), "{report:?}");
+        assert_eq!(
+            report.skipped_modified,
+            vec!["rename_with_prefix.lua".to_string()]
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("rename_with_prefix.lua")).expect("kept"),
+            "user\n"
+        );
         let _ = std::fs::remove_dir_all(&parent);
     }
 }

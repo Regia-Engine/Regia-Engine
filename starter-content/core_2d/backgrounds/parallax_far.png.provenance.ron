@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "backgrounds/parallax_far.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 600,
+        params_hash: "b3:5b6f5d0897e327ee0837bc8ceb4ee183feba7658104f6f8e7db35bc82b3826bd",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:a3d347c6dd2c9efed7a2e02692a86da21c1f8e588416a41ae84f701e3f6e617f",
+)

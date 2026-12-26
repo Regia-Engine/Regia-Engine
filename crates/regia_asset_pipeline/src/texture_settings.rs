@@ -18,7 +18,9 @@
 //! ```
 //!
 //! An alpha-tested texture (foliage, fences) sets `alpha_cutoff: Some(0.5)` (the material's
-//! cutoff) so its mips keep mip 0's coverage (`crate::alpha_coverage`, ADR-3090).
+//! cutoff) so its mips keep mip 0's coverage (`crate::alpha_coverage`, ADR-3090). The base color
+//! image of a glTF `MASK` material does so without it, at the material's cutoff (ADR-17182);
+//! `alpha_cutoff: Some(0.0)` turns that off.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -137,8 +139,9 @@ pub struct TextureImporterSettings {
     pub orm_channel_order: Option<OrmChannelOrderSetting>,
     /// The alpha-test cutoff (0 to 1, normally the material's `alpha_cutoff`) whose coverage every
     /// mip keeps (ADR-3090): each level is scaled so the fraction of texels at or above the cutoff
-    /// matches mip 0's. Unset (the default) leaves the mips plain box averages. Read from alpha,
-    /// or from red for a `mask` texture; a normal map ignores it.
+    /// matches mip 0's. Unset (the default) leaves the mips plain box averages, except that a glTF
+    /// `MASK` material gives its base color image its own cutoff (ADR-17182); `0` keeps the plain
+    /// averages there too. Read from alpha, or from red for a `mask` texture; a normal map ignores it.
     pub alpha_cutoff: Option<f32>,
     /// Also cook a glTF-referenced L16 image as a standalone heightfield when `true`.
     /// Unreferenced L16 images default to heightfields; `false` cooks them as textures.
@@ -351,11 +354,14 @@ impl TextureImporterSettings {
 
     /// The alpha cutoff the cook keeps coverage for, for a texture of `usage`: the setting when it
     /// is a finite value in (0, 1] and the usage has a coverage channel
-    /// ([`crate::alpha_coverage::coverage_channel`]); `None` otherwise (a value out of range is
-    /// logged and ignored).
+    /// ([`crate::alpha_coverage::coverage_channel`]); `None` otherwise (0 is the opt-out; another
+    /// value out of range is logged and ignored).
     #[must_use]
     pub fn coverage_cutoff(&self, usage: TextureCookUsage) -> Option<f32> {
         let cutoff = self.alpha_cutoff?;
+        if cutoff == 0.0 {
+            return None;
+        }
         if !(cutoff.is_finite() && cutoff > 0.0 && cutoff <= 1.0) {
             tracing::warn!(target: "regia_asset_pipeline", "texture .meta alpha_cutoff {cutoff} is not in (0, 1]; ignored");
             return None;
@@ -365,6 +371,20 @@ impl TextureImporterSettings {
             return None;
         }
         Some(cutoff)
+    }
+
+    /// Takes `cutoff`, a glTF `MASK` material's, as the `alpha_cutoff` of its base color image
+    /// (ADR-17182); whether it was taken. A cutoff the settings already hold wins, 0 included. An
+    /// uncompressed image has no mips, and a usage that does not keep alpha has nothing the
+    /// material's test reads.
+    pub(crate) fn derive_alpha_cutoff(&mut self, usage: TextureCookUsage, cutoff: f32) -> bool {
+        let taken = self.alpha_cutoff.is_none()
+            && self.compress()
+            && crate::alpha_coverage::coverage_channel(usage) == Some(3);
+        if taken {
+            self.alpha_cutoff = Some(cutoff);
+        }
+        taken
     }
 
     /// `texture` with this file's streaming choices in its metadata
@@ -404,12 +424,36 @@ impl TextureImporterSettings {
         }
         level
     }
+
+    /// `(width, height, samples)` box-filtered in 16-bit precision a level at a time until the
+    /// largest edge is at most [`Self::max_size`] (or the cook diet's cap when smaller),
+    /// preserving full 16-bit range (ADR-15974).
+    #[must_use]
+    pub fn fit_r16(&self, width: u32, height: u32, samples: Vec<u16>) -> (u32, u32, Vec<u16>) {
+        let own = self.max_size.filter(|m| *m > 0);
+        let diet = crate::cook_diet::texture_cap().filter(|m| *m > 0);
+        let max = match (own, diet) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let Some(max) = max else {
+            return (width, height, samples);
+        };
+        if width.max(height) <= max {
+            return (width, height, samples);
+        }
+        let mut level = (width, height, samples);
+        while level.0.max(level.1) > max && (level.0 > 1 || level.1 > 1) {
+            level = halve_r16(level.0, level.1, &level.2);
+        }
+        level
+    }
 }
 
 impl TextureImporterSettings {
     /// The largest edge [`Self::fit`] cooks: [`Self::max_size`], or the cook diet's cap when that
     /// is smaller; `None` when neither applies.
-    fn fit_edge(&self) -> Option<u32> {
+    pub(crate) fn fit_edge(&self) -> Option<u32> {
         let own = self.max_size.filter(|m| *m > 0);
         let diet = crate::cook_diet::texture_cap().filter(|m| *m > 0);
         match (own, diet) {
@@ -469,6 +513,27 @@ fn halve_rgba8(width: u32, height: u32, rgba: &[u8]) -> (u32, u32, Vec<u8>) {
                 }
                 out.push(((sum + n / 2) / n) as u8);
             }
+        }
+    }
+    (w, h, out)
+}
+
+/// One 2×2 box-filter step over single-channel 16-bit normalized samples with round-to-nearest.
+pub(crate) fn halve_r16(width: u32, height: u32, samples: &[u16]) -> (u32, u32, Vec<u16>) {
+    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
+    let mut out = Vec::with_capacity((w as usize).saturating_mul(h as usize));
+    for y in 0..h {
+        let (y0, y1) = box_window(y, h, height);
+        for x in 0..w {
+            let (x0, x1) = box_window(x, w, width);
+            let n = u64::from(x1 - x0) * u64::from(y1 - y0);
+            let mut sum = 0u64;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    sum += u64::from(samples.get((sy * width + sx) as usize).copied().unwrap_or(0));
+                }
+            }
+            out.push(((sum + n / 2) / n).min(u64::from(u16::MAX)) as u16);
         }
     }
     (w, h, out)

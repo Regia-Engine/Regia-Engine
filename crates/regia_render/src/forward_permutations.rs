@@ -191,8 +191,20 @@ pub const FORWARD_AXES: &[ForwardAxis] = &[
         what: "the Mobile High lite shader's extra directional light shadow lookup, behind a flag that is off; no shipped tier composes it (ADR-12692)",
     },
     ForwardAxis {
+        name: "SILHOUETTE_CURVATURE",
+        what: "the silhouette march follows the mesh's per-vertex curvature quadric, with the CURVATURE stream in vertex slot 1; only with SILHOUETTE_POM (ADR-16822)",
+    },
+    ForwardAxis {
+        name: "SILHOUETTE_POM",
+        what: "parallax occlusion that discards pixels past the displaced silhouette, in its own color and depth pipelines (ADR-16683)",
+    },
+    ForwardAxis {
         name: "FORWARD_NO_CARD_MAPS",
         what: "no baked card-map math or temporal hair alpha (ADR-15545)",
+    },
+    ForwardAxis {
+        name: "CANOPY_MEDIUM",
+        what: "canopy medium sun transmittance and far canopy shading (ADR-16450)",
     },
 ];
 

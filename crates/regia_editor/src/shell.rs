@@ -231,6 +231,11 @@ pub enum Panel {
     PhysicsRecorder,
     /// The Live Tuning dock: dials on the running game (ADR-16404).
     LiveTuning,
+    /// One out-of-process editor tool's view in its own dock tab, by tool id (ADR-15350).
+    /// Saved in layouts as `tool:<id>`; a missing tool shows a "not installed" stub.
+    ToolView(&'static str),
+    /// Tangent-space mesh maps baked from a high mesh onto a low mesh (ADR-15356).
+    MeshMaps,
 }
 
 /// The highest instance number of an instanced panel (`outliner#7`): instance 0 and seven more.
@@ -490,6 +495,8 @@ impl Panel {
             Self::TagManager => "Tag Manager",
             Self::PhysicsRecorder => "Physics Recorder",
             Self::LiveTuning => "Live Tuning",
+            Self::ToolView(id) => id,
+            Self::MeshMaps => "Mesh maps",
         }
     }
 
@@ -501,6 +508,7 @@ impl Panel {
     pub fn display_title(self) -> String {
         match self {
             Self::ExtensionPanel(_, title) | Self::UtilityPanel(_, title) => title.to_owned(),
+            Self::ToolView(id) => id.to_owned(),
             Self::GameView(role) => crate::pie_process_view::tab_title(role),
             other => {
                 // Catalog keys are immutable panel metadata, independent of language and context.
@@ -604,6 +612,9 @@ pub struct EditorShell {
     os: crate::os_windows::OsWindows,
     /// Content Browser instances and a restored layout's instance states (P-003, ADR-8105 (a)).
     instances: crate::panel_instances::ShellInstances,
+    /// Extension panel ids restored from a saved layout whose extension has not registered yet
+    /// (ADR-15350): kept in place instead of dropped on startup until the extension registers.
+    restored_extension_tabs: std::collections::BTreeSet<&'static str>,
 }
 
 /// The close prompt's line for a dirty shot list with no file (detached, or adopted from a
@@ -672,6 +683,7 @@ impl EditorShell {
             layout_naming: crate::workspaces::LayoutNaming::default(),
             os: crate::os_windows::OsWindows::default(),
             instances: crate::panel_instances::ShellInstances::default(),
+            restored_extension_tabs: std::collections::BTreeSet::new(),
         }
     }
 
@@ -1293,6 +1305,7 @@ impl EditorShell {
                 .map(|(id, state)| (id.clone(), state.clone()))
                 .collect();
         }
+        crate::editor_layout::fill_saved_view_state(&mut doc, world, self.views.saved_closed_tabs());
         doc
     }
 
@@ -1508,6 +1521,7 @@ impl EditorShell {
 
     /// Replaces the dock and republishes the snapshot on the next frame.
     fn set_layout(&mut self, dock: DockState<Panel>, source: crate::editor_layout::LayoutSource) {
+        self.os.reset_layout();
         self.dock = dock;
         self.window_rects = crate::workspaces::restored_window_rects(&self.dock);
         self.views.forget_maximize();
@@ -1578,10 +1592,13 @@ impl EditorShell {
                 // Utility panel tabs load their panels now (layout version 4).
                 let gone = crate::utility_panel::resolve_restored_tabs(world, &mut dock, &report.utility);
                 report.dropped.extend(gone);
+                self.note_restored_extension_tabs(&dock);
                 self.set_layout(dock, source);
                 self.layout_report = report;
                 // The instances' own state comes back with their tabs (ADR-8105 (a)).
-                self.instances.pending = Some(doc.instances);
+                self.instances.pending = Some(doc.instances.clone());
+                self.views.import_closed_slots(&doc.closed_tabs);
+                crate::editor_layout::apply_saved_view_state(world, &doc);
             }
             Err(err) => tracing::warn!(target: "regia_editor", "saved layout not restored: {err}"),
         }
@@ -1605,6 +1622,7 @@ impl EditorShell {
                         let gone =
                             crate::utility_panel::resolve_restored_tabs(world, &mut dock, &report.utility);
                         report.dropped.extend(gone);
+                        self.note_restored_extension_tabs(&dock);
                         let before = self
                             .views
                             .persistent_snapshot(&self.dock, &self.window_rects, world);
@@ -1613,6 +1631,8 @@ impl EditorShell {
                         self.layout_report = report;
                         // The instances' own state comes back with their tabs (ADR-8105 (a)).
                         self.instances.pending = Some(doc.instances.clone());
+                        self.views.import_closed_slots(&doc.closed_tabs);
+                        crate::editor_layout::apply_saved_view_state(world, &doc);
                     }
                     Err(err) => self.toast = format!("layout not applied: {err}"),
                 },
@@ -1820,8 +1840,8 @@ impl EditorShell {
         }
     }
 
-    /// Posts the shell's, the material editor's and the project settings' status lines to the
-    /// notification center and clears them (their level is read from the text).
+    /// Posts the shell's, the material editor's, the project settings', the XR settings' and the
+    /// physics layer matrix's status messages to the notification center and clears them.
     fn post_toasts(&mut self, world: &mut World) {
         for (source, line) in [
             ("editor", &mut self.toast),
@@ -1834,6 +1854,12 @@ impl EditorShell {
                 crate::notifications::post(world, level, source, &text);
             }
         }
+        if let Some((level, text)) = self.settings.xr.take_notification() {
+            crate::notifications::post(world, level, "xr_settings", &text);
+        }
+        for (level, text) in self.settings.physics_notifications.drain(..) {
+            crate::notifications::post(world, level, "physics_matrix", &text);
+        }
     }
 
     /// Draws one full editor frame: menus, dock area, status bar.
@@ -1843,6 +1869,13 @@ impl EditorShell {
     /// discarded on stop); the content browser and the File menu keep editing the edit world.
     #[tracing::instrument(target = "regia_editor", skip_all, name = "editor_shell_ui")]
     pub fn ui(&mut self, ui: &mut egui::Ui, world: &mut World, play: Option<&mut World>) {
+        let seat = regia_agent::seat::current(world);
+        self.settings.sync_seat(seat);
+        if seat == regia_agent::seat::Seat::Off
+            && let Some(path) = self.dock.find_tab(&Panel::Agent)
+        {
+            self.dock.remove_tab(path);
+        }
         // The viewport writes a fresh aim only while the pointer is over a pane this frame.
         world.remove_resource::<crate::content::ViewportDropAim>();
         // A held pointer button (a drag, a scrub) refuses undo and redo until its release seals
@@ -2016,6 +2049,7 @@ impl EditorShell {
         }
         self.tool_focus(world);
         self.mode2d_focus(world);
+        self.play_dock(world);
         self.sync_extension_tabs(world);
         self.sync_game_tabs(world);
         // Complete baseline initialization without discarding queued edits after a dock switch.
@@ -2231,8 +2265,18 @@ impl EditorShell {
             crate::physics_matrix::push_matrix_undo(world, command);
         }
         // Content-chunk settings saves (Regia.toml), likewise (CT-26).
+        if let Some(seat) = self.settings.seat_choice.take() {
+            match regia_agent::seat::set_owner(world, seat) {
+                Ok(_) => self.settings.sync_seat(seat),
+                Err(error) => self.settings.toast = error.message,
+            }
+        }
         for command in std::mem::take(&mut self.settings.manifest_undo) {
             crate::closure_settings::push_manifest_undo(world, command);
+        }
+        // [game2d] writes of the Project Settings 2D section, likewise.
+        for command in std::mem::take(&mut self.settings.game2d.undo) {
+            crate::project2d::push_game2d_undo(world, command);
         }
         self.window_rects = crate::editor_layout::read_window_rects(&ctx, &self.dock);
         if os_active {
@@ -2299,10 +2343,23 @@ impl EditorShell {
         self.open_panel(panel);
     }
 
+    /// Records extension panel ids placed by a restored layout so `sync_extension_tabs` preserves
+    /// their saved dock slot when the extension is not loaded yet (ADR-15350).
+    fn note_restored_extension_tabs(&mut self, dock: &DockState<Panel>) {
+        self.restored_extension_tabs.clear();
+        for (_, tab) in dock.iter_all_tabs() {
+            if let Panel::ExtensionPanel(id, _) = tab {
+                self.restored_extension_tabs.insert(*id);
+            }
+        }
+    }
+
     /// Keeps a tab for every panel an active extension registered and closes tabs whose panel
-    /// went away (a disabled or reloaded extension leaves no dead tab).
+    /// went away (a disabled or reloaded extension leaves no dead tab). Restored tabs whose
+    /// extension has not registered yet stay in their saved slot until the extension registers.
     fn sync_extension_tabs(&mut self, world: &World) {
-        let (wanted, gone) = {
+        self.refresh_extension_tab_titles(world);
+        let (wanted, mut gone) = {
             // The dock a maximized tab replaced: the one-tab dock never holds extension tabs.
             let open: Vec<&'static str> = self
                 .views
@@ -2315,7 +2372,51 @@ impl EditorShell {
                 .collect();
             crate::extension::panel::tab_changes(world, &open)
         };
+        gone.retain(|id| !self.restored_extension_tabs.contains(id));
         self.apply_extension_tabs(wanted, gone);
+    }
+
+    /// Replaces placeholder titles on restored `Panel::ExtensionPanel(id, id)` tabs in place once
+    /// the extension registers its panel, keeping the saved dock slot (ADR-15350).
+    fn refresh_extension_tab_titles(&mut self, world: &World) {
+        use regia_framework::extension::registry::RegistrationKind;
+        let Some(editor) = world.get_resource::<crate::extension::context::EditorExtensions>() else {
+            return;
+        };
+        let Some(registry) = world.get_resource::<regia_framework::extension::ExtensionRegistry>() else {
+            return;
+        };
+        let live: Vec<(String, String)> = editor
+            .panels()
+            .filter(|(owner, panel)| {
+                registry.owner_of(RegistrationKind::EditorPanel, &panel.id) == Some(*owner)
+            })
+            .map(|(_, panel)| (panel.id.clone(), panel.title_key.clone()))
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        let dock = self.views.base_dock_mut(&mut self.dock);
+        for (live_id, live_title) in &live {
+            self.restored_extension_tabs.remove(live_id.as_str());
+            let found = dock.iter_all_tabs().find_map(|(_, tab)| match tab {
+                Panel::ExtensionPanel(id, title)
+                    if *id == live_id.as_str() && *title != live_title.as_str() =>
+                {
+                    Some(*tab)
+                }
+                _ => None,
+            });
+            if let Some(old_tab) = found
+                && let Some(path) = dock.find_tab(&old_tab)
+                && let Ok(leaf) = dock.leaf_mut(path.node_path())
+                && let Some(slot) = leaf.tabs.get_mut(path.tab.0)
+            {
+                let id_static = crate::utility_panel::intern(live_id);
+                let title_static = crate::utility_panel::intern(live_title);
+                *slot = Panel::ExtensionPanel(id_static, title_static);
+            }
+        }
     }
 
     /// Adds the `wanted` extension tabs and removes the `gone` ones, in the dock a maximized tab
@@ -2383,6 +2484,18 @@ impl EditorShell {
             return;
         }
         self.open_panel(Panel::Tool);
+    }
+
+    /// A play session started or ended: bring the preferred tab forward and, on a start, empty the
+    /// Output Log when the preference asks (`crate::pie_dock`).
+    fn play_dock(&mut self, world: &mut World) {
+        let actions = crate::pie_dock::step(world);
+        if actions.clear_log {
+            self.log.clear();
+        }
+        if let Some(panel) = actions.focus {
+            self.open_panel(panel);
+        }
     }
 
     /// The 2D mode turned on without a map: focus the 2D tab (re-adding it when it was closed).
@@ -2487,12 +2600,21 @@ impl EditorShell {
                 crate::project::open_project(world, &path)
             }
             Some(crate::project::BrowserAction::Create) => {
-                let name = self.browser.name.clone();
-                let parent = std::path::PathBuf::from(&self.browser.parent);
-                // The browser's template picker; `editor.new_project` and `regia new` take the
-                // same ids.
-                let template = self.browser.template.clone();
-                let mut opened = crate::project::create_and_open(world, &name, &parent, &template);
+                // The wizard's six choices; `editor.new_project`, `project.new` and `regia new`
+                // take the same ids and option spellings.
+                let choices = self.browser.choices();
+                // Spec 143 § 3.5: Create writes through the per-file progress callback. The
+                // browser status is replaced by the open result when this returns.
+                let mut opened = crate::project::create_and_open_with_progress(world, &choices, &mut |_| {})
+                    .map_or_else(
+                        |failure| Err(failure.message),
+                        |(created, mut opened)| {
+                            if opened.warning.is_none() && !created.warnings.is_empty() {
+                                opened.warning = Some(created.warnings.join("; "));
+                            }
+                            Ok(opened)
+                        },
+                    );
                 if self.browser.revision_control
                     && let Ok(project) = &mut opened
                 {
@@ -2504,8 +2626,7 @@ impl EditorShell {
         };
         match opened {
             Ok(opened) => {
-                self.browser.status = opened.warning.unwrap_or_default();
-                self.note_project_opened(opened.root);
+                self.note_browser_project_result(world, opened);
                 if run
                     && let Err(err) =
                         crate::launch::launch(world, crate::launch::LaunchTarget::Standalone, None)
@@ -2521,6 +2642,16 @@ impl EditorShell {
                     err
                 };
             }
+        }
+    }
+
+    fn note_browser_project_result(&mut self, world: &World, opened: crate::project::OpenedProject) {
+        self.browser.status = opened.warning.unwrap_or_default();
+        if world
+            .get_resource::<crate::agent_ext::EditorProject>()
+            .is_some_and(|project| project.root.as_ref() == Some(&opened.root))
+        {
+            self.note_project_opened(opened.root);
         }
     }
 
@@ -2550,6 +2681,10 @@ impl EditorShell {
         crate::diagnostics_panel::window(ctx, world);
         // The Motion database editor window (spec 52 § 6, ADR-7740) floats over the dock.
         crate::mm_db_editor::panel::window(ctx, world);
+        let motion_open = world
+            .get_resource::<crate::mm_db_editor::MmDbEditor>()
+            .is_some_and(|editor| editor.ui.window_open);
+        crate::editor_layout::sync_motion_db_dock_tab(&mut self.dock, motion_open);
         // The Rendering Debug window (View → Rendering Debug, ADR-7770).
         crate::render_debug_panel::window(ctx, world);
         // The Asset Jobs window (View → Asset Jobs, ADR-7788); an error click filters the Output Log.
@@ -2656,14 +2791,12 @@ impl EditorShell {
         let path = mode.editing().expect("checked").display().to_string();
         egui::Panel::top("editor-prefab-mode").show(ui, |ui| {
             crate::l10n::horizontal(ui, |ui| {
-                ui.colored_label(
-                    crate::theme::tone(
+                let kib_status_color_1 = crate::theme::tone(
                         ui.ctx(),
                         crate::theme::Tone::Warn,
                         egui::Color32::from_rgb(200, 160, 60),
-                    ),
-                    tr!("ed-shell-prefab-edit-mode", "⬛ prefab edit mode"),
-                );
+                    );
+                ui.colored_label(kib_status_color_1, crate::controls::status_line(crate::theme::Tone::Warn, tr!("ed-shell-prefab-edit-mode", "⬛ prefab edit mode"),));
                 ui.weak(path);
                 if mode.read_only() {
                     ui.weak(tr!(
@@ -2990,20 +3123,18 @@ impl EditorShell {
         {
             world.insert_resource(crate::code_reload::CompileRequest(true));
         }
-        let label = code.display_label();
         match code.state {
-            Some(crate::hot_reload::CompileState::Error(_)) => {
-                ui.colored_label(tokens.accents.error_text, label);
-            }
             Some(crate::hot_reload::CompileState::Compiling(_)) => {
-                ui.colored_label(tokens.accents.unsaved, label);
+                ui.colored_label(tokens.accents.unsaved, code.display_label());
                 // The build's Cancel (ADR-9770; `editor.cancel_task { id: "game_build" }`).
                 if crate::tasks::cancel_button(ui, world, crate::tasks::GAME_BUILD) {
                     self.toast = tr!("ed-shell-cancelling-the-game-build", "cancelling the game build");
                 }
             }
             _ => {
-                ui.weak(label);
+                // A finished or failed build is reported by its notification; the toolbar rests.
+                let idle = crate::code_reload::CodeReloadStatus::default();
+                ui.weak(idle.display_label());
             }
         }
     }
@@ -3573,6 +3704,18 @@ impl EditorShell {
                         );
                         ui.close();
                     }
+                    // View ▸ 2D layout / 3D layout: the 2D scene view switch (ADR-15329). Both are drawn,
+                    // the active one greyed out, as `menus::item_enabled` answers it.
+                    let two_d = crate::mode2d::scene_view::is_active(world);
+                    for (action, to_2d) in [
+                        (&crate::agent_parity::VIEW_LAYOUT_2D, true),
+                        (&crate::agent_parity::VIEW_LAYOUT_3D, false),
+                    ] {
+                        if crate::agent_parity::action_enabled(ui, two_d != to_2d, action, None).clicked() {
+                            crate::mode2d::scene_view::set_layout(world, to_2d);
+                            ui.close();
+                        }
+                    }
                     // Workspaces, named layouts, maximize, full screen, panels and feature profiles
                     // (ADR-7753).
                     ui.separator();
@@ -3644,7 +3787,9 @@ impl EditorShell {
                         self.open_panel(Panel::UndoHistory);
                         ui.close();
                     }
-                    if crate::agent_parity::action_menu_item(ui, &crate::agent_parity::WINDOW_AGENT).clicked()
+                    if regia_agent::seat::current(world) != regia_agent::seat::Seat::Off
+                        && crate::agent_parity::action_menu_item(ui, &crate::agent_parity::WINDOW_AGENT)
+                            .clicked()
                     {
                         self.open_panel(Panel::Agent);
                         ui.close();
@@ -3730,10 +3875,18 @@ impl EditorShell {
                             .open = true;
                         ui.close();
                     }
+                    if crate::agent_parity::action_menu_item(ui, &crate::agent_parity::LIVE_TUNING_OPEN)
+                        .clicked()
+                    {
+                        self.open_panel(Panel::LiveTuning);
+                        ui.close();
+                    }
                     // Window ▸ Utility Panels (ADR-8189).
                     if let Some(message) = crate::utility_panel::window_menu(ui, world) {
                         toast = message;
                     }
+                    // Window ▸ Tools (ADR-15350): open any discovered tool in its own dock tab.
+                    crate::tools::panel::window_menu(ui, world);
                 });
                 if let Some(message) = crate::menus::windows(ctx, world) {
                     toast = message;
@@ -3977,7 +4130,7 @@ impl EditorShell {
                     );
                 }
                 let attention = crate::agent_sessions::attention_count(world);
-                if attention > 0 {
+                if attention > 0 && regia_agent::seat::current(world) != regia_agent::seat::Seat::Off {
                     ui.colored_label(
                         crate::theme::ui_tokens(ui.ctx()).accents.unsaved,
                         tr!(
@@ -4024,12 +4177,21 @@ impl EditorShell {
                         ),
                     );
                     if ui
-                        .small_button(tr!("ed-shell-reload-from-disk", "Reload from disk"))
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-shell-reload-from-disk", "Reload from disk"),
+                        ))
                         .clicked()
                     {
                         crate::asset_watch::resolve_level_reload(world, true);
                     }
-                    if ui.small_button(tr!("ed-shell-keep-mine", "Keep mine")).clicked() {
+                    if ui
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-shell-keep-mine", "Keep mine"),
+                        ))
+                        .clicked()
+                    {
                         crate::asset_watch::resolve_level_reload(world, false);
                     }
                     ui.separator();
@@ -4450,6 +4612,17 @@ impl EditorShell {
                         Err(err) => err,
                     }
                 }
+                OsWindowRequest::DockTo { panel, target } => {
+                    if !crate::os_windows::dock_to(&mut self.dock, panel, target) {
+                        continue;
+                    }
+                    tr!(
+                        "ed-shell-panel-docked-to",
+                        "{ $panel } docked beside { $target }",
+                        panel = panel.display_title(),
+                        target = target.display_title()
+                    )
+                }
                 OsWindowRequest::Dock(panel) => match crate::os_windows::dock_panel(&mut self.dock, panel) {
                     Ok(true) => tr!(
                         "ed-shell-panel-docked-back",
@@ -4639,6 +4812,7 @@ impl EditorShell {
                 if let Some(slot) = self.dock.get_surface_mut(new) {
                     *slot = surface;
                 }
+                self.os.note_detached(new, &ctx);
             }
         }
         crate::workspaces::DockGroups::refresh(world, &self.dock);
@@ -4882,6 +5056,8 @@ impl TabViewer for PanelViewer<'_> {
         if *tab == Panel::OutputLog {
             let base = self.tabs.appearance.title(*tab);
             crate::log_panel::dock_tab_title(&base, self.log).into()
+        } else if let Panel::ToolView(id) = *tab {
+            crate::tools::panel::tool_view_tab_title(self.world, id).into()
         } else {
             self.tabs.appearance.title_widget(*tab)
         }
@@ -4930,6 +5106,8 @@ impl TabViewer for PanelViewer<'_> {
     }
 
     fn on_tab_button(&mut self, tab: &mut Self::Tab, response: &egui::Response) {
+        crate::os_windows::tab_drag(*tab, response);
+        crate::os_windows::tab_drop(self.world, &response.ctx, response.rect, response.layer_id, *tab);
         crate::workspaces::tab_drag_dwell(self.world, *tab, response);
         crate::dock_targets::note_tab_drag(self.world, *tab, response);
         crate::workspaces::note_tab_rect(self.world, *tab, response);
@@ -4961,6 +5139,7 @@ impl TabViewer for PanelViewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        crate::os_windows::tab_drop(self.world, ui.ctx(), ui.max_rect(), ui.layer_id(), *tab);
         self.tabs.drawn();
         // Each dock panel is a named pane for screen readers (ADR-7746).
         let panel = *tab;
@@ -5211,12 +5390,43 @@ impl PanelViewer<'_> {
             Panel::TagManager => crate::tag_manager::tag_manager_panel(ui, self.world),
             Panel::PhysicsRecorder => crate::physics_recorder_panel::show(ui, self.world),
             Panel::LiveTuning => crate::live_tuning::show(ui, self.world),
+            Panel::ToolView(id) => crate::tools::panel::tool_view_panel(ui, self.world, id),
+            Panel::MeshMaps => crate::mesh_map_panel::mesh_map_panel(ui, self.world),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_created_project_with_an_open_warning_does_not_mark_the_browser_open() {
+        let root = regia_test_utils::unique_temp_dir("browser-open-warning");
+        let mut world = World::new();
+        let mut shell = EditorShell::new(None, None);
+        shell.note_browser_project_result(
+            &world,
+            crate::project::OpenedProject {
+                root: root.clone(),
+                warning: Some("manifest unavailable".into()),
+            },
+        );
+        assert_eq!(shell.browser.status, "manifest unavailable");
+        assert!(shell.content.project_root.is_none());
+        world.insert_resource(crate::agent_ext::EditorProject {
+            root: Some(root.clone()),
+        });
+        shell.note_browser_project_result(
+            &world,
+            crate::project::OpenedProject {
+                root: root.clone(),
+                warning: Some("startup unavailable".into()),
+            },
+        );
+        assert_eq!(shell.browser.status, "startup unavailable");
+        assert_eq!(shell.content.project_root.as_ref(), Some(&root));
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
     use super::*;
     use regia_ecs::ecs::entity::Entity;
 
@@ -5304,6 +5514,78 @@ mod tests {
         assert_eq!(shell.views.maximized(), None);
         assert!(shell.dock.find_tab(&ext).is_none(), "no dead tab");
         assert!(shell.dock.find_tab(&Panel::Viewport).is_some());
+    }
+
+    /// The panel ids each tab group of the layout shows.
+    fn shown_tabs(node: &crate::editor_layout::LayoutNode, out: &mut Vec<String>) {
+        match node {
+            crate::editor_layout::LayoutNode::Tabs { tabs, active } => {
+                out.extend(tabs.get(*active).cloned());
+            }
+            crate::editor_layout::LayoutNode::Split { first, second, .. } => {
+                shown_tabs(first, out);
+                shown_tabs(second, out);
+            }
+        }
+    }
+
+    #[test]
+    fn pie13_play_and_stop_bring_the_preferred_tabs_forward_and_clear_the_log() {
+        use crate::editor_prefs::{EditorPreferences, PrefValue};
+        let mut shell = EditorShell::new(None, None);
+        let mut world = World::new();
+        let mut prefs = EditorPreferences::default();
+        for (key, value) in [
+            (
+                crate::pie_dock::PREF_TAB_ON_PLAY,
+                PrefValue::Text("output_log".into()),
+            ),
+            (
+                crate::pie_dock::PREF_TAB_ON_STOP,
+                PrefValue::Text("content".into()),
+            ),
+            (crate::pie_dock::PREF_CLEAR_LOG_ON_PLAY, PrefValue::Bool(true)),
+        ] {
+            prefs.set(key, &value).expect("a known preference");
+        }
+        world.insert_resource(prefs);
+        world.insert_resource(crate::pie::PieStatus::default());
+        shell.log.ingest([regia_core::log::ring::LogRecord {
+            seq: 1,
+            unix_ms: 0,
+            level: "INFO".into(),
+            target: "t".into(),
+            message: "before play".into(),
+            context: Default::default(),
+            completeness: None,
+        }]);
+        shell.play_dock(&mut world);
+        let shown = |shell: &EditorShell| {
+            let mut out = Vec::new();
+            shown_tabs(&shell.layout().root, &mut out);
+            out
+        };
+        assert!(shown(&shell).contains(&"content".to_owned()));
+        assert_eq!(shell.log.kept(), 1);
+
+        world.resource_mut::<crate::pie::PieStatus>().mode = Some(crate::pie::PlayMode::Playing);
+        shell.play_dock(&mut world);
+        assert!(
+            shown(&shell).contains(&"output_log".to_owned()),
+            "{:?}",
+            shown(&shell)
+        );
+        assert_eq!(shell.log.kept(), 0, "play cleared the log");
+
+        world.resource_mut::<crate::pie::PieStatus>().mode = None;
+        shell.play_dock(&mut world);
+        assert!(
+            shown(&shell).contains(&"content".to_owned()),
+            "{:?}",
+            shown(&shell)
+        );
+        let status = world.resource::<crate::pie_dock::PieDockStatus>();
+        assert_eq!((status.starts, status.stops, status.log_clears), (1, 1, 1));
     }
 
     /// E-1 (docs/evidence/editor-a11y-2026-11.md): while paused the toolbar offers Resume, and every
@@ -5435,6 +5717,7 @@ mod tests {
             Panel::CueEditor,
             Panel::AgentChanges,
             Panel::Terrain,
+            Panel::MeshMaps,
             Panel::BehaviorTree,
             Panel::MotionMatching,
             Panel::UiInspector,

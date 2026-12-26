@@ -443,7 +443,7 @@ pub fn panel_ui(ui: &mut egui::Ui, world: &mut World) {
     ));
     ui.horizontal(|ui| {
         ui.label(tr!("ed-terrain-overview-job-output", "Output"));
-        ui.text_edit_singleline(&mut panel.output);
+        ui.add(crate::controls::floor_text_line(ui, &mut panel.output));
     });
     ui.checkbox(
         &mut panel.preserve_aspect,

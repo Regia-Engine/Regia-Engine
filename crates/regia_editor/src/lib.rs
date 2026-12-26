@@ -185,6 +185,7 @@ pub mod diagnostics_panel;
 pub mod editor_keymap;
 pub mod editor_layout;
 pub mod editor_prefs;
+mod layout_state;
 /// Prefab variants: create, register and edit `.variant.ron` files (ADR-2323).
 pub mod prefab_variant_edit;
 pub mod prefs_panel;
@@ -192,6 +193,10 @@ pub mod prefs_panel;
 pub mod profiler_advise_list;
 /// The Profiler panel: flame view, GPU passes, capture files (ADR-2323).
 pub mod profiler_panel;
+/// The `[game2d]` table of the project manifest: agent methods, the `is_2d` query (spec 86 § 15).
+pub mod project2d;
+/// Project Settings ▸ 2D: the `[game2d]` editor section (spec 86 § 15.2).
+pub mod project2d_panel;
 pub mod project_settings_ext;
 pub mod trace_timeline;
 
@@ -507,6 +512,8 @@ pub mod about;
 pub mod project_icon;
 // Launch standalone and Launch on Android device (`editor.launch`, `specs/19` § 4, ADR-8980).
 pub mod launch;
+// Run grants for the games the editor starts.
+mod launch_grant;
 // Android device screen mirroring with tap forwarding (P-299, ADR-7836).
 pub mod device_mirror;
 // The navigation preview: Show ▸ Build navigation preview, `editor.nav_preview` (ADR-7593).
@@ -531,6 +538,8 @@ pub mod capture_helper;
 pub mod asset_open;
 // Sequence ▸ Render movie…, a cancellable editor job running `render.out_job` in process (ADR-7726).
 pub mod render_out_job;
+// The path-shot host: `--headless --render-job FILE`, and the extraction render-out jobs read (ADR-16650).
+pub mod path_shot;
 // Terrain ▸ New terrain and `editor.terrain_create`: create, cook and name a terrain (ADR-7727).
 pub mod terrain_create;
 // The smart-object definition editor (`.smartobject.ron` forms, `editor.smart_object_def_*`, ADR-7736).
@@ -850,6 +859,12 @@ pub mod large_project_soak;
 pub mod nav_link_tools;
 // Entity references as text: copy a guid or hierarchy path, resolve it, paste it into a field (ADR-13232).
 pub mod entity_reference;
+// The dock tab brought forward on play and on stop, and the Output Log cleared on play (ADR-13414).
+pub mod pie_dock;
+// Where the play window opens and whether it stays on top (`editor.play_window_placement`, ADR-13414).
+pub mod play_placement;
+// IDE workspace and debug-launch files for the open project (`editor.ide_files`, ADR-13414).
+pub mod ide_files;
 // The viewport pane context menu: Play from here (ADR-13225).
 pub mod viewport_context_menu;
 // The launch bar's debug overlays: what a launched or separate-process game draws (ADR-13225).
@@ -1134,3 +1149,24 @@ pub mod live_tuning;
 pub mod tune_pins;
 // Agent focus marker, changes outline and camera follow (spec 146 § 7, ADR-16516).
 pub mod agent_presence;
+// Static-mesh attachment points in `.meta` v5, mesh viewer editing, inspector attach targets and `editor.mesh_attach_points` (ADR-16599).
+pub mod mesh_attach_points;
+
+// Regressions for editor target size, focus, names, undo feedback and curve extrapolation.
+#[cfg(test)]
+mod kib_editor_accessible_controls;
+// Out-of-process add-on manager, local update and start-on-open allowlist (ADR-15350).
+pub mod addon_manager;
+// Mesh maps: tangent-space bakes from a high mesh onto a low mesh (ADR-15356).
+pub mod mesh_map_panel;
+
+mod skin_decompose_agent;
+
+/// Typed geometry-node authoring and cached mesh evaluation.
+pub mod geometry_nodes;
+
+/// Background mesh processing operators and their agent surface.
+pub mod geometry_processing;
+
+/// Session subdivision modifier and crease preview.
+pub mod model_subdivision;

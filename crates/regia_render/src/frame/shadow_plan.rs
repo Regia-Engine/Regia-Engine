@@ -208,15 +208,22 @@ pub(super) struct PendingShadow {
 pub(super) struct ShadowJob {
     pub(super) slot: usize,
     pub(super) kind: u8,
+    /// Scissor and clear rectangle in the target (whole cascade/tile or sub-page).
     pub(super) rect: [u32; 4],
-    /// Sun page `(x, y)` of a partial cascade redraw; `None` = the whole view.
+    /// Viewport rectangle for atlas jobs (`kind == 4`: the whole tile `[x, y, size, size]`, even
+    /// when `rect` is a single dirty page). Unused for `kind < 4`.
+    pub(super) tile_rect: [u32; 4],
+    /// Sun or extra-cascade page `(x, y)` of a partial redraw; `None` = the whole view.
     pub(super) page: Option<(u32, u32)>,
-    /// Clear this rectangle to far depth before redrawing casters into it.
+    /// Clear `rect` to far depth before redrawing casters into it.
     pub(super) page_clear: bool,
     /// A dynamic-caster overlay job (ADR-10118): the live map's rectangle is copied from the
     /// static layer, then the job's casters (the overlay's) are drawn over it. These jobs follow
     /// every other job of the frame.
     pub(super) overlay: bool,
+    /// Flat extra directional cascade index (`0..MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES`) when
+    /// this atlas job draws an extra directional light cascade; `None` otherwise.
+    pub(super) extra_cascade: Option<u8>,
 }
 
 /// `(cascade, page)` key of a cached caster list. `None` page = the whole cascade.
@@ -361,6 +368,9 @@ pub(super) struct ShadowPlan {
     /// Per extra directional light slot: `(first tile, cascade count)` in [`Self::tiles`] of its
     /// cascade set (ADR-10214), nearest cascade first; `None` = unshadowed.
     pub(super) extra_dir_tiles: [Option<(usize, usize)>; crate::MAX_EXTRA_DIRECTIONAL],
+    /// Per active extra directional cascade in flat order (`0..MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES`):
+    /// `(tile_index, cascade_in_light, split_distance)` (ADR-16567).
+    pub(super) extra_tile_meta: Vec<(usize, u32, f32)>,
 }
 
 impl ShadowPlan {
@@ -379,14 +389,6 @@ impl ShadowPlan {
             out[2 * slot + 1][3] = self.extra_tile_code(slot);
         }
         out
-    }
-
-    /// Indices in [`Self::tiles`] of every extra-light cascade, in slot order.
-    pub(super) fn extra_tile_indices(&self) -> impl Iterator<Item = usize> + '_ {
-        self.extra_dir_tiles
-            .iter()
-            .flatten()
-            .flat_map(|&(first, count)| first..first + count)
     }
 }
 
@@ -560,6 +562,9 @@ pub(super) struct CascadeSticky<'s> {
     /// Per extra directional light slot: its travel direction when it gets a cascade set this
     /// frame (ADR-10214, [`crate::extra_dir_shadows`]).
     pub(super) extra_suns: [Option<[f32; 3]>; crate::MAX_EXTRA_DIRECTIONAL],
+    /// Sticky placement anchors for extra directional shadow cascades (ADR-16567).
+    pub(super) extra_anchors:
+        &'s mut [Option<crate::cascade_anchor::CascadeAnchor>; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
 }
 
 pub(super) fn plan_shadows(
@@ -867,6 +872,8 @@ pub(super) fn plan_shadows(
     // light as the sun cascades' (`cascade_back`). `bias` = (texel metres, 1 / depth extent,
     // 0 = orthographic, the slice's far view distance). After every other tile, so no index moves.
     let mut extra_dir_tiles = [None; crate::MAX_EXTRA_DIRECTIONAL];
+    let mut extra_tile_meta = Vec::with_capacity(extra_squares);
+    let anchor_extra = sticky.mask != 0 && sticky.inv_view_proj != regia_core::glam::Mat4::IDENTITY;
     if extra_rects.len() == extra_squares {
         let mut rect_iter = extra_rects.iter();
         for (slot, sun) in sticky.extra_suns.iter().enumerate() {
@@ -874,10 +881,11 @@ pub(super) fn plan_shadows(
                 continue;
             };
             let first = tiles.len();
-            for &(lo, hi) in &extra_slices[..extra_cascades] {
+            for (cascade_in_light, &(lo, hi)) in extra_slices[..extra_cascades].iter().enumerate() {
                 let Some(rect) = rect_iter.next() else {
                     break;
                 };
+                let flat_idx = extra_tile_meta.len();
                 let (centre, radius) =
                     crate::frustum_slice_sphere(eye.to_array(), forward.to_array(), lo, hi, tan_half, aspect);
                 let radius = if quality.stable_sun_cascades {
@@ -887,7 +895,27 @@ pub(super) fn plan_shadows(
                 };
                 let back = cascade_back(radius, shadow_far).max(radius);
                 let size = rect.size.max(1);
+                let centre = if anchor_extra && flat_idx < sticky.extra_anchors.len() {
+                    let receivers =
+                        crate::cascade_anchor::slice_corners(sticky.inv_view_proj, eye, forward, lo, hi);
+                    let fit = crate::cascade_anchor::CascadeFit {
+                        dir: travel,
+                        center: centre,
+                        radius,
+                        resolution: size,
+                        receivers,
+                    };
+                    crate::cascade_anchor::anchored_center(&mut sticky.extra_anchors[flat_idx], &fit, |c| {
+                        ortho_light_vp(travel, c, radius, back, size)
+                    })
+                } else {
+                    if let Some(a) = sticky.extra_anchors.get_mut(flat_idx) {
+                        *a = None;
+                    }
+                    centre
+                };
                 let scale = size as f32 / atlas_size.max(1) as f32;
+                let tile_index = tiles.len();
                 tiles.push(PlannedTile {
                     gpu: ShadowTileGpu {
                         view_proj: ortho_light_vp(travel, centre, radius, back, size),
@@ -903,14 +931,19 @@ pub(super) fn plan_shadows(
                     y: rect.y,
                     size,
                 });
+                extra_tile_meta.push((tile_index, cascade_in_light as u32, hi));
             }
             if tiles.len() > first {
                 extra_dir_tiles[slot] = Some((first, tiles.len() - first));
             }
         }
     }
+    for anchor in sticky.extra_anchors.iter_mut().skip(extra_tile_meta.len()) {
+        *anchor = None;
+    }
     ShadowPlan {
         extra_dir_tiles,
+        extra_tile_meta,
         tiles,
         light_tile,
         shadowed,

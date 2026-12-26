@@ -19,9 +19,10 @@
 use std::sync::Arc;
 
 use regia_animation::motion_matching::{
-    CandidateRow, FLAG_PASS_THROUGH, FLAG_UNINDEXED, FacingMode, FeatureGroup, FeatureWeights,
-    MotionDatabase, MotionDatabases, MotionMatchFootLocks, MotionMatchMontageScope, MotionMatching,
-    SearchFilter, SearchHit, SearchMethod, TagTable, TrajectoryPoint, TrajectoryPredictor,
+    CandidateRow, CustomFeatureQuery, CustomFeatureValue, FLAG_PASS_THROUGH, FLAG_UNINDEXED, FacingMode,
+    FeatureGroup, FeatureWeights, MAX_GROUP_WEIGHT, MotionDatabase, MotionDatabases, MotionMatchFootLocks,
+    MotionMatchMontageScope, MotionMatching, SearchFilter, SearchHit, SearchMethod, TagTable,
+    TrajectoryPoint, TrajectoryPredictor,
 };
 use regia_app::prelude::*;
 use regia_core::math::{Vec2, Vec3};
@@ -64,6 +65,129 @@ fn groups_json(database: &MotionDatabase) -> Map<String, Value> {
         .collect()
 }
 
+fn custom_channels_json(database: &MotionDatabase) -> Vec<Value> {
+    let schema = database.schema();
+    schema
+        .custom_channels
+        .iter()
+        .enumerate()
+        .filter_map(|(index, channel)| {
+            let range = schema.custom_channel_range(index)?;
+            Some(json!({
+                "name": channel.name,
+                "kind": if channel.is_vector { "vector" } else { "scalar" },
+                "dims": channel.dims,
+                "start": range.start,
+                "weight": channel.weight,
+            }))
+        })
+        .collect()
+}
+
+fn custom_value_json(value: &CustomFeatureValue) -> Value {
+    match value {
+        CustomFeatureValue::Scalar(v) => json!(v),
+        CustomFeatureValue::Vector(values) => json!(values),
+    }
+}
+
+fn custom_queries_json(items: &[CustomFeatureQuery]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|item| {
+            json!({
+                "name": item.name,
+                "value": custom_value_json(&item.value),
+                "weight": item.weight,
+            })
+        })
+        .collect()
+}
+
+/// Parse `custom_features: [{ name, value: number | [number, ...], weight?: number }]` against
+/// `database`'s schema. Returns `[bad_custom_feature]` on any malformed item, unknown/duplicate
+/// channel name, scalar/vector shape mismatch, non-finite value or out-of-range weight.
+fn custom_features_param(
+    value: &Value,
+    database: &MotionDatabase,
+) -> Result<Vec<CustomFeatureQuery>, RpcError> {
+    let bad = |msg: String| RpcError::invalid_params(format!("[bad_custom_feature] {msg}"));
+    let items = value.as_array().ok_or_else(|| {
+        bad("`custom_features` must be an array of { name, value, weight? } objects".into())
+    })?;
+    let schema = database.schema();
+    let mut out = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(bad(format!("`custom_features[{index}]` must be an object")));
+        };
+        let name = obj.get("name").and_then(Value::as_str).ok_or_else(|| {
+            bad(format!(
+                "`custom_features[{index}].name` must be a non-empty string"
+            ))
+        })?;
+        if out.iter().any(|q: &CustomFeatureQuery| q.name == name) {
+            return Err(bad(format!("duplicate custom feature channel {name:?}")));
+        }
+        let Some((_, desc, _)) = schema.custom_channel_by_name(name) else {
+            return Err(bad(format!("unknown custom feature channel {name:?}")));
+        };
+        let Some(raw_val) = obj.get("value") else {
+            return Err(bad(format!("channel {name:?}: missing `value`")));
+        };
+        let parsed_val = if desc.is_vector {
+            let Some(arr) = raw_val.as_array() else {
+                return Err(bad(format!(
+                    "channel {name:?} expects a vector of {} finite numbers",
+                    desc.dims
+                )));
+            };
+            if arr.len() != desc.dims {
+                return Err(bad(format!(
+                    "channel {name:?} expects {} vector values, got {}",
+                    desc.dims,
+                    arr.len()
+                )));
+            }
+            let mut floats = Vec::with_capacity(desc.dims);
+            for (k, entry) in arr.iter().enumerate() {
+                let v = entry
+                    .as_f64()
+                    .map(|n| n as f32)
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| bad(format!("channel {name:?}: value[{k}] must be a finite number")))?;
+                floats.push(v);
+            }
+            CustomFeatureValue::Vector(floats)
+        } else {
+            let v = raw_val
+                .as_f64()
+                .map(|n| n as f32)
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| bad(format!("channel {name:?} expects a finite scalar number")))?;
+            CustomFeatureValue::Scalar(v)
+        };
+        let weight = match obj.get("weight").filter(|v| !v.is_null()) {
+            None => desc.weight,
+            Some(w) => w
+                .as_f64()
+                .map(|n| n as f32)
+                .filter(|n| n.is_finite() && (0.0..=MAX_GROUP_WEIGHT).contains(n))
+                .ok_or_else(|| {
+                    bad(format!(
+                        "channel {name:?}: `weight` must be a finite number in 0..={MAX_GROUP_WEIGHT}"
+                    ))
+                })?,
+        };
+        out.push(CustomFeatureQuery {
+            name: name.to_string(),
+            value: parsed_val,
+            weight,
+        });
+    }
+    Ok(out)
+}
+
 fn database_json(database: &MotionDatabase) -> Value {
     let schema = database.schema();
     let kd = database.kd_stats();
@@ -102,6 +226,9 @@ fn database_json(database: &MotionDatabase) -> Value {
             "speed_off": c.speed_off,
             "phase": c.phase,
         });
+    }
+    if !schema.custom_channels.is_empty() {
+        out["custom_channels"] = json!(custom_channels_json(database));
     }
     out
 }
@@ -243,13 +370,17 @@ fn filter_json(table: &TagTable, filter: SearchFilter) -> Value {
     json!({ "require": table.names_of(filter.require), "forbid": table.names_of(filter.forbid) })
 }
 
-fn row_json(database: &MotionDatabase, row: &CandidateRow) -> Value {
+fn row_json(
+    database: &MotionDatabase,
+    matcher: &regia_animation::motion_matching::MotionMatcher,
+    row: &CandidateRow,
+) -> Value {
     let groups: Map<String, Value> = FeatureGroup::ALL
         .iter()
         .filter(|&&g| FeatureGroup::BASELINE.contains(&g) || !database.schema().group_range(g).is_empty())
         .map(|&g| (g.name().to_string(), json!(row.parts.groups[g.index()])))
         .collect();
-    json!({
+    let mut out = json!({
         "frame": row.frame,
         "clip": row.clip,
         "clip_name": database.clips().get(row.clip).map(|c| c.name.as_str()),
@@ -262,7 +393,14 @@ fn row_json(database: &MotionDatabase, row: &CandidateRow) -> Value {
         "extra_bias": row.extra_bias,
         "transition": row.transition,
         "status": row.status.name(),
-    })
+    });
+    if !database.schema().custom_channels.is_empty()
+        && let Some(costs) = matcher.custom_channel_costs(database, row.frame)
+    {
+        let map: Map<String, Value> = costs.into_iter().map(|(k, v)| (k, json!(v))).collect();
+        out["custom_channels"] = Value::Object(map);
+    }
+    out
 }
 
 fn missing_entity(entity: Entity) -> RpcError {
@@ -302,33 +440,44 @@ pub(crate) fn get(world: &mut World, params: &Value) -> Result<Value, RpcError> 
             RpcError::invalid_params("[bad_candidates] `candidates` must be an integer from 1 to 32")
         })? as usize),
     };
-    let probe = match probe_trajectory(params, &database.schema().trajectory_times)? {
-        None => Value::Null,
-        Some(trajectory) => {
-            let playing = matching.matcher.playback();
-            let query = match playing {
-                Some(p) => database
-                    .query_from_frame(p.frame, &trajectory)
-                    .map_err(|e| RpcError::internal(e.to_string()))?,
-                None => database.query_with_mean_pose(&trajectory),
-            };
-            let normalized = database
-                .normalize(&query)
-                .map_err(|e| RpcError::invalid_params(format!("[bad_trajectory] {e}")))?;
-            let outcome = database.search_detailed(
-                &normalized,
+    let probe_path = probe_trajectory(params, &database.schema().trajectory_times)?;
+    let probe_custom = match params.get("custom_features").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(custom_features_param(v, database)?),
+    };
+    let probe = if probe_path.is_none() && probe_custom.is_none() {
+        Value::Null
+    } else {
+        let trajectory = probe_path.unwrap_or_else(|| matching.trajectory.clone());
+        let playing = matching.matcher.playback();
+        let mut query = match playing {
+            Some(p) => database
+                .query_from_frame(p.frame, &trajectory)
+                .map_err(|e| RpcError::internal(e.to_string()))?,
+            None => database.query_with_mean_pose(&trajectory),
+        };
+        query.custom_features = probe_custom.unwrap_or_else(|| matching.matcher.custom_features.clone());
+        let outcome = database
+            .search_query_detailed(
+                &query,
                 regia_animation::motion_matching::Exclusion::NONE,
                 filter.unwrap_or(matching.matcher.filter),
                 matching.matcher.settings.loop_clip_bias,
                 |_| false,
                 matching.matcher.settings.method,
-            );
-            json!({
-                "best": hit_json(database, outcome.hit),
-                "continuation_cost": playing.and_then(|p| database.cost(&normalized, p.frame)),
-                "method_used": method_name(outcome.method_used),
-            })
-        }
+            )
+            .map_err(|e| RpcError::invalid_params(format!("[bad_trajectory] {e}")))?;
+        let continuation_cost = match playing {
+            Some(p) => database
+                .cost_query(&query, p.frame)
+                .map_err(|e| RpcError::invalid_params(format!("[bad_trajectory] {e}")))?,
+            None => None,
+        };
+        json!({
+            "best": hit_json(database, outcome.hit),
+            "continuation_cost": continuation_cost,
+            "method_used": method_name(outcome.method_used),
+        })
     };
     let candidates_json = candidates.map(|k| {
         let mut matcher = matching.matcher.clone();
@@ -341,7 +490,7 @@ pub(crate) fn get(world: &mut World, params: &Value) -> Result<Value, RpcError> 
                 .rows
                 .iter()
                 .chain(report.continuation.iter())
-                .map(|row| row_json(database, row))
+                .map(|row| row_json(database, &matcher, row))
                 .collect(),
         }
     });
@@ -360,6 +509,18 @@ pub(crate) fn get(world: &mut World, params: &Value) -> Result<Value, RpcError> 
             if database.schema().phase_count() > 0 {
                 out["phases"] = json!(database.phases(p.frame).unwrap_or_default());
             }
+        }
+        if !database.schema().custom_channels.is_empty() {
+            let custom_map: Map<String, Value> = database
+                .schema()
+                .custom_channels
+                .iter()
+                .filter_map(|ch| {
+                    let val = database.frame_custom_feature(p.frame, &ch.name)?;
+                    Some((ch.name.clone(), custom_value_json(&val)))
+                })
+                .collect();
+            out["custom_features"] = Value::Object(custom_map);
         }
         out
     });
@@ -406,6 +567,9 @@ pub(crate) fn get(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         "warnings": warnings,
         "probe": probe,
     });
+    if !matching.matcher.custom_features.is_empty() {
+        out["custom_features"] = json!(custom_queries_json(&matching.matcher.custom_features));
+    }
     if let Some(candidates) = candidates_json {
         out["candidates"] = candidates;
     }
@@ -629,6 +793,11 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         Some(points) => Some(trajectory_points(points, &times)?),
         None => None,
     };
+    let custom_features = match params.get("custom_features") {
+        None => None,
+        Some(Value::Null) => Some(Vec::new()),
+        Some(value) => Some(custom_features_param(value, &matching.database)?),
+    };
     let base_weights = matching
         .base_database
         .as_ref()
@@ -683,6 +852,10 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         matching.trajectory = trajectory;
         applied.push("trajectory".into());
     }
+    if let Some(custom_features) = custom_features {
+        matching.matcher.custom_features = custom_features;
+        applied.push("custom_features".into());
+    }
     if let Some(w) = overlay {
         matching
             .set_weight_overlay(Some(w))
@@ -710,6 +883,9 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     });
     if let Some(scope) = matching.matcher.scope {
         out["scope"] = filter_json(&table, scope);
+    }
+    if !matching.matcher.custom_features.is_empty() {
+        out["custom_features"] = json!(custom_queries_json(&matching.matcher.custom_features));
     }
     Ok(out)
 }
@@ -909,6 +1085,7 @@ fn database_summary(database: &MotionDatabase) -> Map<String, Value> {
         "median_jump_cost": database.median_jump_cost(),
         "warnings": warnings_json(database),
         "cooked_arrays": cooked_arrays_json(database),
+        "custom_channels": custom_channels_json(database),
     });
     match summary {
         Value::Object(map) => map,
@@ -1675,5 +1852,248 @@ mod tests {
             value.get("database").is_none(),
             "the database is not reflected: {got}"
         );
+    }
+
+    /// ADR-15976 (through the agent dispatcher): scalar and vector custom feature channels are
+    /// visible on `anim.motion_match_database` and `anim.motion_match`, probe queries respect
+    /// per-channel values and weights (weight 1 picks nearest clip; weight 0 matches baseline),
+    /// `anim.motion_match_set` updates and clears `custom_features`, and invalid items return
+    /// `[bad_custom_feature]` without mutating state.
+    #[test]
+    fn custom_feature_channels_are_visible_and_searchable_through_the_dispatcher() {
+        use regia_animation::motion_matching::{
+            CustomFeatureChannel, EntrySource, MotionDatabaseSource, NormalizationSource,
+            SampleWeightsSource, SchemaSource, WeightsSource,
+        };
+        let skeleton = Skeleton::from_local_bind(
+            vec!["root".into(), "foot_l".into(), "foot_r".into()],
+            vec![None, Some(0), Some(0)],
+            vec![
+                translated(Vec3::ZERO),
+                translated(Vec3::new(-0.1, 0.0, 0.0)),
+                translated(Vec3::new(0.1, 0.0, 0.0)),
+            ],
+        )
+        .expect("skeleton");
+        let clip_a = clip("slow", 2.0);
+        let clip_b = clip("fast", 2.0);
+        let source = MotionDatabaseSource {
+            format_version: 3,
+            skeleton: "rig.skeleton".into(),
+            schema: SchemaSource {
+                root_joint: "root".into(),
+                forward: [0.0, 0.0, 1.0],
+                feet: vec!["foot_l".into(), "foot_r".into()],
+                trajectory_times: vec![1.0 / 3.0, 2.0 / 3.0, 1.0],
+                history_times: Vec::new(),
+                sample_rate: 30.0,
+                weights: WeightsSource::default(),
+                normalization: NormalizationSource::GroupDeviation,
+                pose_joints: Vec::new(),
+                sample_weights: SampleWeightsSource::default(),
+                contacts: None,
+            },
+            tags: vec!["slow".into(), "fast".into()],
+            mirror_pairs: Vec::new(),
+            entries: vec![
+                EntrySource {
+                    clip: "slow.clip".into(),
+                    looping: true,
+                    tags: vec!["slow".into()],
+                    mirrored: false,
+                    trim: (0.0, 0.0),
+                    spans: Vec::new(),
+                    distance_matched: false,
+                    custom_features: vec![
+                        CustomFeatureChannel {
+                            name: "speed".into(),
+                            value: CustomFeatureValue::Scalar(1.0),
+                            weight: 1.0,
+                        },
+                        CustomFeatureChannel {
+                            name: "aim_dir".into(),
+                            value: CustomFeatureValue::Vector(vec![-1.0, 0.0, 0.0]),
+                            weight: 1.0,
+                        },
+                    ],
+                },
+                EntrySource {
+                    clip: "fast.clip".into(),
+                    looping: true,
+                    tags: vec!["fast".into()],
+                    mirrored: false,
+                    trim: (0.0, 0.0),
+                    spans: Vec::new(),
+                    distance_matched: false,
+                    custom_features: vec![
+                        CustomFeatureChannel {
+                            name: "speed".into(),
+                            value: CustomFeatureValue::Scalar(5.0),
+                            weight: 1.0,
+                        },
+                        CustomFeatureChannel {
+                            name: "aim_dir".into(),
+                            value: CustomFeatureValue::Vector(vec![1.0, 0.0, 0.0]),
+                            weight: 1.0,
+                        },
+                    ],
+                },
+            ],
+        };
+        let lookup = |path: &str| match path {
+            "slow.clip" => Some(&clip_a),
+            "fast.clip" => Some(&clip_b),
+            _ => None,
+        };
+        let db = source.build(&skeleton, lookup).expect("custom db");
+        let cooked =
+            MotionDatabase::from_cooked_payload(&db.to_cooked_payload().expect("cook")).expect("load");
+        let mut matching = MotionMatching::new(Arc::new(cooked), MatcherSettings::default());
+        matching.trajectory = (1..=3)
+            .map(|i| TrajectoryPoint::ahead(2.0 * i as f32 / 3.0))
+            .collect();
+        matching.step(0.0).expect("first pick");
+        let mut world = World::new();
+        let entity = world.spawn(matching).id();
+        let bits = entity.to_bits();
+
+        let call = |world: &mut World, method: &str, params: Value| {
+            crate::dispatch::call_in_process(world, method, params).expect("synchronous method")
+        };
+
+        // 1. Database summary lists both custom channels in sorted order.
+        let summary = call(
+            &mut world,
+            "anim.motion_match_database",
+            json!({ "entity": bits }),
+        )
+        .expect("summary");
+        let channels = summary["custom_channels"].as_array().expect("custom_channels");
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0]["name"], "aim_dir");
+        assert_eq!(channels[0]["kind"], "vector");
+        assert_eq!(channels[0]["dims"], 3);
+        assert_eq!(channels[1]["name"], "speed");
+        assert_eq!(channels[1]["kind"], "scalar");
+        assert_eq!(channels[1]["dims"], 1);
+
+        // 2. Get exposes database.custom_channels, playback.custom_features, and candidates.
+        let state = call(
+            &mut world,
+            "anim.motion_match",
+            json!({ "entity": bits, "candidates": 4 }),
+        )
+        .expect("get");
+        assert_eq!(
+            state["database"]["custom_channels"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(state["playback"]["clip_name"], "slow");
+        assert_eq!(state["playback"]["custom_features"]["speed"], 1.0);
+        assert!(
+            state["candidates"][0]["custom_channels"]["speed"]
+                .as_f64()
+                .is_some()
+        );
+
+        // 3. Probe with scalar `speed` weight 1 picks `fast`; weight 0 matches baseline (`slow`).
+        let probe_fast = call(
+            &mut world,
+            "anim.motion_match",
+            json!({
+                "entity": bits,
+                "custom_features": [{ "name": "speed", "value": 5.0, "weight": 1.0 }],
+            }),
+        )
+        .expect("probe fast");
+        assert_eq!(probe_fast["probe"]["best"]["clip_name"], "fast");
+
+        let probe_zero = call(
+            &mut world,
+            "anim.motion_match",
+            json!({
+                "entity": bits,
+                "custom_features": [{ "name": "speed", "value": 5.0, "weight": 0.0 }],
+            }),
+        )
+        .expect("probe zero");
+        assert_eq!(probe_zero["probe"]["best"]["clip_name"], "slow");
+
+        // 4. Probe with vector `aim_dir` weight 1 picks `fast`; weight 0 picks `slow`.
+        let probe_vec = call(
+            &mut world,
+            "anim.motion_match",
+            json!({
+                "entity": bits,
+                "custom_features": [{ "name": "aim_dir", "value": [1.0, 0.0, 0.0], "weight": 1.0 }],
+            }),
+        )
+        .expect("probe vec");
+        assert_eq!(probe_vec["probe"]["best"]["clip_name"], "fast");
+
+        let probe_vec_zero = call(
+            &mut world,
+            "anim.motion_match",
+            json!({
+                "entity": bits,
+                "custom_features": [{ "name": "aim_dir", "value": [1.0, 0.0, 0.0], "weight": 0.0 }],
+            }),
+        )
+        .expect("probe vec zero");
+        assert_eq!(probe_vec_zero["probe"]["best"]["clip_name"], "slow");
+
+        // 5. `anim.motion_match_set` sets custom_features, steps the matcher onto `fast`, and
+        //    clears back with `custom_features: null`.
+        let set_out = call(
+            &mut world,
+            "anim.motion_match_set",
+            json!({
+                "entity": bits,
+                "custom_features": [{ "name": "speed", "value": 5.0, "weight": 2.0 }],
+                "search": "now",
+            }),
+        )
+        .expect("set custom");
+        assert!(
+            set_out["applied"]
+                .as_array()
+                .expect("applied")
+                .contains(&json!("custom_features"))
+        );
+        assert_eq!(set_out["custom_features"][0]["name"], "speed");
+        {
+            let mut m = world.get_mut::<MotionMatching>(entity).expect("matcher");
+            m.step(0.3).expect("step");
+        }
+        let after = call(&mut world, "anim.motion_match", json!({ "entity": bits })).expect("after");
+        assert_eq!(after["playback"]["clip_name"], "fast");
+        assert_eq!(after["custom_features"][0]["weight"], 2.0);
+
+        let cleared = call(
+            &mut world,
+            "anim.motion_match_set",
+            json!({ "entity": bits, "custom_features": null }),
+        )
+        .expect("clear");
+        assert!(cleared.get("custom_features").is_none());
+
+        // 6. Invalid custom_features return `[bad_custom_feature]` and mutate nothing.
+        for bad in [
+            json!({ "entity": bits, "custom_features": [{ "name": "nope", "value": 1.0 }] }),
+            json!({ "entity": bits, "custom_features": [{ "name": "speed", "value": [1.0, 2.0] }] }),
+            json!({ "entity": bits, "custom_features": [{ "name": "aim_dir", "value": [1.0, 2.0] }] }),
+            json!({ "entity": bits, "custom_features": [{ "name": "speed", "value": 1.0, "weight": -1.0 }] }),
+        ] {
+            assert_eq!(
+                reason(call(&mut world, "anim.motion_match", bad.clone())),
+                "bad_custom_feature",
+                "get {bad}"
+            );
+            assert_eq!(
+                reason(call(&mut world, "anim.motion_match_set", bad.clone())),
+                "bad_custom_feature",
+                "set {bad}"
+            );
+        }
     }
 }

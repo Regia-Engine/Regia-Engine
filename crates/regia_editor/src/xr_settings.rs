@@ -26,6 +26,9 @@ pub struct XrSettings {
     pub toast: String,
     /// The simulator toggle, shown here and kept in [`crate::xr_simulator::XrSimulator`].
     pub simulator: bool,
+    load_failed: bool,
+    pending_notification: Option<(crate::notifications::NotificationLevel, String)>,
+    last_notified_toast: String,
 }
 
 /// Reads `<root>/config/xr.ron`; an absent file is the default configuration.
@@ -60,6 +63,7 @@ impl XrSettings {
     pub fn load(&mut self, root: &Path) -> Result<(), String> {
         self.config = Some(read_config(root)?);
         self.dirty = false;
+        self.load_failed = false;
         Ok(())
     }
 
@@ -94,8 +98,35 @@ impl XrSettings {
         };
         write_config(root, config)?;
         self.dirty = false;
-        self.toast = format!("saved {XR_CONFIG_PATH}");
+        self.set_notification(
+            crate::notifications::NotificationLevel::Info,
+            format!("saved {XR_CONFIG_PATH}"),
+        );
         Ok(())
+    }
+
+    fn set_notification(&mut self, level: crate::notifications::NotificationLevel, text: String) {
+        self.toast.clone_from(&text);
+        self.last_notified_toast.clone_from(&text);
+        self.pending_notification = Some((level, text));
+    }
+
+    /// Takes the next unposted XR settings status message for the shared notification center.
+    #[must_use]
+    pub fn take_notification(&mut self) -> Option<(crate::notifications::NotificationLevel, String)> {
+        if let Some(pending) = self.pending_notification.take() {
+            return Some(pending);
+        }
+        if self.toast != self.last_notified_toast {
+            self.last_notified_toast.clone_from(&self.toast);
+            if !self.toast.is_empty() {
+                return Some((
+                    crate::notifications::NotificationLevel::infer(&self.toast),
+                    self.toast.clone(),
+                ));
+            }
+        }
+        None
     }
 }
 
@@ -120,11 +151,16 @@ fn combo<T: Copy + PartialEq>(
 /// The XR section of Project Settings.
 #[tracing::instrument(target = "regia_editor", skip_all, name = "xr_settings_section")]
 pub fn xr_settings_section(ui: &mut egui::Ui, state: &mut XrSettings, root: &Path) {
-    if state.config.is_none()
-        && let Err(err) = state.load(root)
-    {
-        ui.weak(err);
-        return;
+    if state.config.is_none() {
+        if !state.load_failed
+            && let Err(err) = state.load(root)
+        {
+            state.load_failed = true;
+            state.set_notification(crate::notifications::NotificationLevel::Error, err);
+        }
+        if state.config.is_none() {
+            return;
+        }
     }
     let Some(mut config) = state.config.clone() else {
         return;
@@ -234,19 +270,17 @@ pub fn xr_settings_section(ui: &mut egui::Ui, state: &mut XrSettings, root: &Pat
             .clicked()
             && let Err(err) = state.save(root)
         {
-            state.toast = err;
+            state.set_notification(crate::notifications::NotificationLevel::Error, err);
         }
         if ui
             .button(tr!("ed-xr-settings-reload-xr-ron", "Reload xr.ron"))
             .clicked()
             && let Err(err) = state.load(root)
         {
-            state.toast = err;
+            state.load_failed = true;
+            state.set_notification(crate::notifications::NotificationLevel::Error, err);
         }
     });
-    if !state.toast.is_empty() {
-        ui.weak(&state.toast);
-    }
 }
 
 /// The play toolbar's XR line (backend, app state, runtime name), `None` when the world has no XR.

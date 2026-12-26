@@ -441,7 +441,10 @@ pub(super) fn goal_list(
                     &tr!("ed-anim-ik-goal-weight", "IK goal { $n } weight", n = i + 1),
                     f64::from(next.weight),
                 );
-                if ui.small_button(tr!("ed-anim-remove", "Remove")).clicked() {
+                if ui
+                    .add(crate::controls::floor_button(ui, tr!("ed-anim-remove", "Remove")))
+                    .clicked()
+                {
                     *edit = Some(GoalEdit::Remove(i));
                 }
                 ui.end_row();

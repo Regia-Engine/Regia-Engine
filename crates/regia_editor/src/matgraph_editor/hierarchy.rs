@@ -464,7 +464,10 @@ pub fn hierarchy_ui(ui: &mut egui::Ui, editor: &mut MatGraphEditor, out: &mut Ve
         .default_open(false)
         .show(ui, |ui| {
             let refresh = crate::a11y_audit::name(
-                ui.small_button(tr!("ed-matgraph-editor-scan-project", "Scan project")),
+                ui.add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-matgraph-editor-scan-project", "Scan project"),
+                )),
                 egui::WidgetType::Button,
                 &tr!(
                     "ed-matgraph-editor-scan-the-project-s-graphs",

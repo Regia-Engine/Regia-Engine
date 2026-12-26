@@ -120,6 +120,7 @@ impl FrameRenderer {
             studio_off,
             restir_di,
             extras,
+            brdf: crate::brdf_energy::stamp_brdf(),
         };
         // The cull-none variant of the key, for double-sided materials in a culled frame.
         let key_ds = PipelineKey {

@@ -1,0 +1,51 @@
+// Characters and pickups. Player cells are 32 px with the feet two pixels above the bottom edge; 8-direction sheets have one row per facing: s, se, e, ne, n, nw, w, sw.
+// docs/formats/atlas-ron.md v1; images are relative to this file.
+(
+    version: 1,
+    max_size: 1024,
+    padding: 1,
+    extrude: 1,
+    trim: true,
+    sprites: [
+        // idle: 4 frames, left to right, facing right
+        (name: "player_side_idle", image: "player_side_idle.png", pivot: (0.5, 0.1), grid: Some((32, 32))),
+        // run: 6 frames, left to right, facing right
+        (name: "player_side_run", image: "player_side_run.png", pivot: (0.5, 0.1), grid: Some((32, 32))),
+        // jump: 2 frames, left to right, facing right
+        (name: "player_side_jump", image: "player_side_jump.png", pivot: (0.5, 0.1), grid: Some((32, 32))),
+        // fall: 2 frames, left to right, facing right
+        (name: "player_side_fall", image: "player_side_fall.png", pivot: (0.5, 0.1), grid: Some((32, 32))),
+        // hurt: 2 frames, left to right, facing right
+        (name: "player_side_hurt", image: "player_side_hurt.png", pivot: (0.5, 0.1), grid: Some((32, 32))),
+        // attack: 4 frames, left to right, facing right
+        (name: "player_side_attack", image: "player_side_attack.png", pivot: (0.5, 0.1), grid: Some((32, 32))),
+        // idle: 4 frames per row; cell = row * 4 + frame
+        (name: "player_8dir_idle", image: "player_8dir_idle.png", pivot: (0.5, 0.1), grid: Some((32, 32))),
+        // run: 6 frames per row; cell = row * 6 + frame
+        (name: "player_8dir_run", image: "player_8dir_run.png", pivot: (0.5, 0.1), grid: Some((32, 32))),
+        // jump: 2 frames per row; cell = row * 2 + frame
+        (name: "player_8dir_jump", image: "player_8dir_jump.png", pivot: (0.5, 0.1), grid: Some((32, 32))),
+        // fall: 2 frames per row; cell = row * 2 + frame
+        (name: "player_8dir_fall", image: "player_8dir_fall.png", pivot: (0.5, 0.1), grid: Some((32, 32))),
+        // hurt: 2 frames per row; cell = row * 2 + frame
+        (name: "player_8dir_hurt", image: "player_8dir_hurt.png", pivot: (0.5, 0.1), grid: Some((32, 32))),
+        // attack: 4 frames per row; cell = row * 4 + frame
+        (name: "player_8dir_attack", image: "player_8dir_attack.png", pivot: (0.5, 0.1), grid: Some((32, 32))),
+        // slime: cells 0-3 move, 4 hurt, 5 defeated
+        (name: "enemy_slime", image: "enemy_slime.png", pivot: (0.5, 0.1), grid: Some((32, 32))),
+        // bat: cells 0-3 move, 4 hurt, 5 defeated
+        (name: "enemy_bat", image: "enemy_bat.png", pivot: (0.5, 0.1), grid: Some((32, 32))),
+        // beetle: cells 0-3 move, 4 hurt, 5 defeated
+        (name: "enemy_beetle", image: "enemy_beetle.png", pivot: (0.5, 0.1), grid: Some((32, 32))),
+        // coin: 6 frames
+        (name: "pickup_coin", image: "pickup_coin.png", pivot: (0.5, 0.0), grid: Some((16, 16))),
+        // key: 4 frames
+        (name: "pickup_key", image: "pickup_key.png", pivot: (0.5, 0.0), grid: Some((16, 16))),
+        // heart: 4 frames
+        (name: "pickup_heart", image: "pickup_heart.png", pivot: (0.5, 0.0), grid: Some((16, 16))),
+        // chest: 4 frames
+        (name: "pickup_chest", image: "pickup_chest.png", pivot: (0.5, 0.0), grid: Some((16, 16))),
+        // flag: 4 frames
+        (name: "pickup_flag", image: "pickup_flag.png", pivot: (0.5, 0.0), grid: Some((16, 16))),
+    ],
+)

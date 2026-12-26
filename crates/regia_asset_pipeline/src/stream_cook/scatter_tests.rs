@@ -309,8 +309,10 @@ fn a_world_without_scatter_cooks_exactly_as_with_no_scatter_support() {
     // The pinned hash of this cook as the base wrote it (before ADR-3253): measured on the
     // base tree (044ead045) and this branch, identical on both. It pins that ADR-3253 did
     // not change any byte a world without scatter cooks. The cook is compared at cooked scene
-    // version 1, which is what the pin was measured at (ADR-15140).
+    // version 1 and cooked mesh version 3, which is what the pin was measured at (ADR-15140,
+    // ADR-16983, ADR-16822).
     super::atlas_tests::rewrite_at_cooked_scene_v1(&a, lvl());
+    super::atlas_tests::rewrite_meshes_at_v3(&a);
     let mut hasher = blake3::Hasher::new();
     for (name, bytes) in files(&a) {
         hasher.update(name.as_bytes());

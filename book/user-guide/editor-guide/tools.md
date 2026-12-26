@@ -66,4 +66,14 @@ The tab has no shortcuts. The tool list, buttons and hyperlinks take focus with 
 - Only the program the editor started is stopped; a tool that starts children should end them when
   its connection drops.
 
+## Permission grant
+
+The first time you press **Launch** on a tool that asks for more than reading the project, the
+tab states that ask in plain words (the permissions and the method patterns) and waits for
+**Allow** or **Refuse**. The answer is stored in this project only
+(`<project>/.regia/tool-grants.toml`), not in the tool's manifest. A tool that only asks to read
+never asks. If a later version of the manifest asks for more, the tab asks again. A headless
+editor or an agent does not wait on that dialog: without a stored yes the launch is refused, and
+`editor.tool_grant` records the yes or no.
+
 See also: [Editor guide](index.md).

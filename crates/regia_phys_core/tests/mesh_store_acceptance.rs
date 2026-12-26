@@ -358,7 +358,7 @@ fn height_grid_overlap_matches_brute_force_10000() {
             origin: [-4.5, 2.25],
             spacing: 0.75,
             mirror_x: d_idx % 2 == 1,
-            height_scale: 1.0,
+            height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
             ..GridFrame::default()
         };
         let grid = HeightGrid::new(
@@ -473,7 +473,7 @@ fn height_grid_triangle_matches_base_height_bit_for_bit() {
                         origin: [-12.5, 7.25],
                         spacing: 1.5,
                         mirror_x,
-                        height_scale: 1.0,
+                        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
                         ..GridFrame::default()
                     };
                     let interp = HeightInterp::TwoTriangle {

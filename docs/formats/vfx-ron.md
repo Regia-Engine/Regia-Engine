@@ -363,16 +363,22 @@ A host that builds the structs in code adds `kill_volume: None` to an `UpdateMod
 ## Mesh particles (v8)
 
 `mode: Mesh` draws each particle as an oriented mesh scaled by its size, rotated by its rotation
-about a per-particle random axis, unlit, premultiplied over, depth-tested without depth writes and
-sorted back to front with the other mesh particles. Without `mesh` it is the built-in unit cube
+about a per-particle random axis, unlit, premultiplied over, depth-tested against the scene
+without writing it, and sorted back to front with the other mesh particles. Opaque mesh fragments
+also hide each other through a private depth target (see below); that write is not the scene depth.
+Without `mesh` it is the built-in unit cube
 (edge = size), as in v7. With `mesh: Some("name")` it draws the mesh the host registered under
 that name with `VfxLibrary::add_mesh` / `add_cpu_mesh` (the registration path of the
 `MeshSurface` and `SkinnedMesh` shapes), in its own units times the particle size, through that
 mesh's own vertex and index buffers (uploaded once, on first use). With `lit: true` a mesh asset is
 shaded by the scene sun and ambient on both faces (ADR-7261, ADR-7285): the front faces
 (counter-clockwise, as glTF winds them) with the mesh's normals, the back faces with the flipped
-normals, drawn before the front faces so a closed mesh shows its sunlit front and an open mesh
-(a leaf, a shell) seen from behind is lit too. The normals come from the registration, not from
+normals. Instances stay in back-to-front order, and each instance draws its back face before its
+front face, so a nearer instance covers a farther one, a closed mesh shows its sunlit front, and
+an open mesh (a leaf, a shell) seen from behind is lit. Opaque fragments (alpha at least 0.999)
+also resolve against each other through a private depth target, so where two opaque meshes cross
+the nearer fragment wins. That target is not the scene depth: the scene depth stays read-only,
+and a lower alpha stays in painter's order. The normals come from the registration, not from
 this file: a mesh asset with normals (`add_cpu_mesh`) uses its own, a positions-only mesh gets
 computed area-weighted vertex normals that stay apart across creases sharper than 60° (smooth
 spheres, hard cube edges), and a mesh registered with `VfxMesh::faceted` keeps flat face normals.

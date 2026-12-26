@@ -1320,6 +1320,10 @@ const THEME_FONT_KEY: &str = "theme:";
 /// Prefix of the font-table keys of the script and symbol fallbacks (`regia_ui:<file>`).
 const FALLBACK_FONT_KEY: &str = "regia_ui:";
 
+/// Prefix of the font-table keys loaded from the optional CJK/Indic script font pack
+/// (`script_pack:<family>`, ADR-15348).
+pub const SCRIPT_PACK_FONT_KEY: &str = "script_pack:";
+
 /// Prefix of the keys under which `font_inserts` re-lists a face the live table already holds
 /// (`theme:alias:<key>`): egui's `add_font` ignores a name the live table has. They start with
 /// [`THEME_FONT_KEY`], so the next-pass merge takes them out again (ADR-10680).
@@ -1407,6 +1411,96 @@ pub fn font_definitions_over(base: egui::FontDefinitions, fonts: &FontSet) -> eg
         }
     }
     defs
+}
+
+/// Inserts optional CJK/Indic script pack fonts from `pack_dir` into `defs`, ordered with
+/// `locale`'s regional fonts first (ADR-15348).
+///
+/// The pack faces are placed immediately ahead of the smaller `regia_ui:` base subsets in
+/// `Proportional`, `Monospace`, [`DISPLAY_FAMILY`], and [`PROSE_FAMILY`] so the full pack
+/// glyphs win for CJK and Indic scripts while keeping the theme's own Latin/mono primary face
+/// first. Returns how many pack faces were installed (`0` when `pack_dir` is absent or empty).
+pub fn add_script_pack_fonts(
+    defs: &mut egui::FontDefinitions,
+    pack_dir: &std::path::Path,
+    locale: &str,
+) -> usize {
+    defs.font_data
+        .retain(|key, _| !key.starts_with(SCRIPT_PACK_FONT_KEY));
+    for list in defs.families.values_mut() {
+        list.retain(|key| !key.starts_with(SCRIPT_PACK_FONT_KEY));
+    }
+    let Ok(fonts) = regia::ui::script_pack::read_pack_fonts_for_locale(pack_dir, locale) else {
+        return 0;
+    };
+    if fonts.is_empty() {
+        return 0;
+    }
+    let mut keys = Vec::with_capacity(fonts.len());
+    for (family, bytes) in fonts {
+        let key = format!("{SCRIPT_PACK_FONT_KEY}{family}");
+        defs.font_data.insert(
+            key.clone(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        keys.push(key);
+    }
+    let families = [
+        egui::FontFamily::Proportional,
+        egui::FontFamily::Monospace,
+        egui::FontFamily::Name(DISPLAY_FAMILY.into()),
+        egui::FontFamily::Name(PROSE_FAMILY.into()),
+    ];
+    for family in families {
+        let list = defs.families.entry(family).or_default();
+        let insert_at = list
+            .iter()
+            .position(|k| k.starts_with(FALLBACK_FONT_KEY))
+            .unwrap_or(list.len());
+        for (offset, key) in keys.iter().enumerate() {
+            list.insert(insert_at + offset, key.clone());
+        }
+    }
+    keys.len()
+}
+
+/// Builds the editor theme's font table over `base` with optional CJK/Indic script pack fonts
+/// from `pack_dir` prioritized for `locale` (ADR-15348).
+#[must_use]
+pub fn font_definitions_with_script_pack(
+    base: egui::FontDefinitions,
+    fonts: &FontSet,
+    pack_dir: &std::path::Path,
+    locale: &str,
+) -> egui::FontDefinitions {
+    let mut defs = font_definitions_over(base, fonts);
+    add_script_pack_fonts(&mut defs, pack_dir, locale);
+    defs
+}
+
+/// Refreshes `ctx`'s font table with the optional script font pack at `pack_dir` (or strips any
+/// previously installed `script_pack:` faces when `pack_dir` is `None`). Returns how many pack
+/// faces are active after the refresh.
+pub fn apply_script_pack_fonts(
+    ctx: &egui::Context,
+    fonts: &FontSet,
+    pack_dir: Option<&std::path::Path>,
+    locale: &str,
+) -> usize {
+    let mut defs = font_definitions_over(font_base(ctx), fonts);
+    let count = match pack_dir {
+        Some(dir) => add_script_pack_fonts(&mut defs, dir, locale),
+        None => {
+            defs.font_data
+                .retain(|key, _| !key.starts_with(SCRIPT_PACK_FONT_KEY));
+            for list in defs.families.values_mut() {
+                list.retain(|key| !key.starts_with(SCRIPT_PACK_FONT_KEY));
+            }
+            0
+        }
+    };
+    ctx.set_fonts(defs);
+    count
 }
 
 /// Id of the tokens mirrored into an egui context.
@@ -3910,7 +4004,7 @@ mod tests {
             for pass in 0..3 {
                 let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                     apply(ui.ctx(), tokens);
-                    let response = ui.add(egui::TextEdit::singleline(&mut text).id(id));
+                    let response = ui.add(crate::controls::floor_singleline(ui, &mut text).id(id));
                     if pass == 0 {
                         response.request_focus();
                     }

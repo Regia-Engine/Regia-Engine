@@ -340,6 +340,7 @@ mod tests {
             url: "https://example.invalid/p".into(),
             licence: licence.into(),
             copyright: "c".into(),
+            licence_text: None,
             commit: "0".into(),
             files_from: vec!["a".into()],
             files_to: to.iter().map(|s| (*s).to_owned()).collect(),

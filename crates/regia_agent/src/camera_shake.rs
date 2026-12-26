@@ -13,6 +13,7 @@ use regia_framework::camera::sensor::{
     NAMED_SHAKES, ShakeAxes, ShakeClock, ShakeCombine, ShakeEmit, ShakeField, ShakeKind, ShakePreset,
     ShakeReceiver, ShakeSensor, effective_sensor, named_shake,
 };
+use regia_framework::camera::shock_wave::ShockWaveProfile;
 use regia_framework::camera::{CameraRig, CinematicCamera, Shake};
 use regia_framework::ground_shock::GroundShock;
 use regia_framework::shock_shake::ShockShake;
@@ -396,7 +397,7 @@ fn preset_from(params: &Value) -> Result<(String, ShakePreset), RpcError> {
         .iter()
         .any(|field| params.get(*field).is_some_and(|v| !v.is_null()));
     let preset = match name {
-        "blast" | "ground" => {
+        "blast" | "ground" | "shock_wave" | "sonic_boom" => {
             if overridden {
                 return Err(refused(
                     "shake_override_not_noise",
@@ -408,6 +409,10 @@ fn preset_from(params: &Value) -> Result<(String, ShakePreset), RpcError> {
             }
             if name == "blast" {
                 ShakePreset::Blast(ShockShake::showcase())
+            } else if name == "shock_wave" {
+                ShakePreset::ShockWave(ShockWaveProfile::crater_blast())
+            } else if name == "sonic_boom" {
+                ShakePreset::ShockWave(ShockWaveProfile::sonic_boom())
             } else {
                 let mut ground = GroundShock::default();
                 if let Some(yield_kt) = positive(params, "yield_kt", false)? {
@@ -421,7 +426,7 @@ fn preset_from(params: &Value) -> Result<(String, ShakePreset), RpcError> {
                 return Err(refused(
                     "shake_unknown_preset",
                     format!("unknown preset {name:?}"),
-                    "use bump, impact, rumble, explosion, blast or ground",
+                    "use bump, impact, rumble, explosion, blast, ground, shock_wave or sonic_boom",
                 ));
             };
             if let Some(amplitude) = positive(params, "amplitude", true)? {
@@ -561,6 +566,7 @@ pub fn camera_shake(world: &mut World, params: &Value) -> Result<Value, RpcError
         ShakePreset::Noise(_) => "noise",
         ShakePreset::Blast(_) => "blast",
         ShakePreset::Ground(_) => "ground",
+        ShakePreset::ShockWave(_) => "shock_wave",
     };
     let noise: Option<Shake> = match preset {
         ShakePreset::Noise(shake) => Some(shake),

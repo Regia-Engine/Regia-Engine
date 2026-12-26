@@ -1,4 +1,4 @@
-# `.retarget.ron` — retarget setup (format v2)
+# `.retarget.ron` — retarget setup (format v3)
 
 Loader: `regia_animation::RetargetSetup::from_ron_str`. A setup saves how animation authored for one skeleton plays on
 another:
@@ -7,20 +7,21 @@ another:
 - per-role settings;
 - the translation and root-motion scale rules;
 - facing alignment;
-- the IK goals solved at bake (v2, ADR-8476).
+- the IK goals solved at bake (v2, ADR-8476);
+- the solver and foot planting of a bake (v3, ADR-16900).
 
 `RetargetSetup::build(&source, &target)` returns the `Retargeter`. Spec: `docs/specs/85-retarget-crowds.md` § 2.3
 (ADR-1857).
 
 Frozen like every content format (`docs/specs/12-assets.md` § 4a):
 
-- The loader reads version 2 and migrates version 1 (no IK goals). It refuses any other `format_version`.
+- The loader reads version 3 and migrates versions 1 (no IK goals) and 2. It refuses any other `format_version`.
 - `cargo xtask check-formats` hashes the serde shape (`retarget` in `docs/formats/format-hashes.ron`).
-- `regia upgrade-project` rewrites version 1 files at version 2 (`regia_animation::migrate_retarget`).
+- `regia upgrade-project` rewrites version 1 and 2 files at version 3 (`regia_animation::migrate_retarget`).
 
 ```ron
 (
-    format_version: 2,
+    format_version: 3,
     name: "mixamo-to-guard",
     // How each side's roles are found: Guess (default) | ByName | Profile("generic-humanoid" | "vrm")
     // | Explicit({ role: joint }). `overrides` replace single roles afterwards.
@@ -35,16 +36,18 @@ Frozen like every content format (`docs/specs/12-assets.md` § 4a):
     translation_scale: HipHeight,   // HipHeight (default) | Fixed(f32 > 0)
     root_motion: Auto,              // Auto (default: the translation scale) | Fixed(f32 >= 0) | Off
     align_facing: true,             // default true: turn the source by the 90°-snapped facing yaw
-    // IK goals solved at bake (v2): [upper, lower, end] roles, ScaledWorld (default) | Contacts, weight 0..=1.
+    // IK goals solved at bake: [upper, lower, end] roles, ScaledWorld (default) | Contacts, weight 0..=1.
     ik_goals: [
         (roles: ("leftUpperLeg", "leftLowerLeg", "leftFoot"), mode: Contacts),
         (roles: ("rightUpperLeg", "rightLowerLeg", "rightFoot"), mode: Contacts),
         (roles: ("rightUpperArm", "rightLowerArm", "rightHand"), mode: ScaledWorld, weight: 0.5),
     ],
+    solver: WholeBody,              // Transfer (default) | WholeBody
+    foot_plant: true,               // default false: hold the feet where they land
 )
 ```
 
-Every field except `format_version` has a default, so `(format_version: 2)` is a valid setup that guesses both sides.
+Every field except `format_version` has a default, so `(format_version: 3)` is a valid setup that guesses both sides.
 
 ## Fields
 
@@ -91,8 +94,18 @@ Every field except `format_version` has a default, so `(format_version: 2)` is a
     for `Contacts` goals, the planted slide (`goal_unreached`, `goal_slide`).
   - With no goals, or only weight-0 goals, the bake is bit for bit the v1 bake.
 
+- **`solver`** (v3, optional). `Transfer` (default) copies bone directions, joint by joint. `WholeBody` starts from
+  that pose and solves the hips and every mapped humanoid joint together, so the hands and feet reach the source's
+  scaled positions and no joint leaves its range (specs/85 § 2.6).
+- **`foot_plant`** (v3, optional, default `false`). Each foot is held where it lands while the source's foot is on the
+  ground, and eases back to the motion after it lifts. It changes feet along the ground only.
+- The writer leaves `solver` and `foot_plant` out at their defaults. Either one set in a file whose `format_version` is
+  below 3 is refused (`bad_setup`): an engine of that version would skip it and bake something else.
+
 ## Migration
 
 - **v1 → v2** adds `ik_goals`, empty. The setup then bakes exactly what it baked before. `RetargetSetup::from_ron_str`
-  loads a v1 file as v2. `regia upgrade-project` (and `regia_animation::migrate_retarget`) rewrites it at version 2.
-- Version 3 and later are refused (`bad_setup`).
+  loads a v1 file with no goals.
+- **v2 → v3** changes the version number only. The two new fields are optional and default to what a v2 bake did.
+- `regia upgrade-project` (and `regia_animation::migrate_retarget`) rewrites both at version 3.
+- Version 4 and later are refused (`bad_setup`).

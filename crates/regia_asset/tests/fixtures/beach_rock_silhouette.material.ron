@@ -1,0 +1,24 @@
+(
+    format_version: 9,
+    name: "BeachRock",
+    shader: standard,
+    base: (
+        base_color: (0.45, 0.42, 0.38, 1.0),
+        metallic: 0.0,
+        roughness: 0.82,
+    ),
+    hard_surface: (
+        parallax: (
+            height_map: "textures/beach_rock_height.png",
+            scale: 0.04,
+            min_steps: 8,
+            max_steps: 16,
+        ),
+    ),
+    silhouette_pom: (
+        fade_start: 12.0,
+        fade_end: 24.0,
+        opt_in: true,
+        clip_mask: true,
+    ),
+)

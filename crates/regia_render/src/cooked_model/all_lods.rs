@@ -103,6 +103,9 @@ pub struct CookedModelLodPart {
     /// [`Self::vertices`]. Empty unless the load set [`CookedModelLodsOptions::morph_targets`],
     /// and empty for a mesh without targets. [`Self::morph_set`] packs them for drawing.
     pub morph_targets: Vec<regia_asset::CpuMorphTarget>,
+    /// Authored second UV set (`TEXCOORD_1`) from the compact mesh or GPU-ready v4 trailing block
+    /// (empty when absent, ADR-16579).
+    pub uv1: Vec<[f32; 2]>,
 }
 
 impl CookedModelLodPart {
@@ -567,7 +570,7 @@ fn decode_lods(reader: &PayloadReader, id: AssetId, options: CookedModelLodsOpti
     let (bytes, source) = reader.read(id).map_err(err)?;
     let (header, payload) = regia_asset::decode_cooked_file(&bytes).map_err(|e| err(e.into()))?;
     let gpu_ready = header.type_tag == AssetTypeTag::gpu_mesh().0;
-    let (vertices, indices, mut lods, skin, morph_targets) = if gpu_ready {
+    let (vertices, indices, mut lods, skin, morph_targets, uv1) = if gpu_ready {
         let view = GpuMeshView::parse(payload).map_err(|e| err(e.into()))?;
         // Skin from the v3 trailing block, the same unpack `CpuMesh::from_cooked` reads.
         // Vertex joint slots in the payload stay zero; influences are written below.
@@ -577,6 +580,11 @@ fn decode_lods(reader: &PayloadReader, id: AssetId, options: CookedModelLodsOpti
         } else {
             Vec::new()
         };
+        let uv1 = view
+            .extras
+            .as_ref()
+            .map(|e| regia_asset::unpack_uv1_f32(&e.stream_uv1))
+            .unwrap_or_default();
         let indices: Vec<u32> = view
             .indices
             .as_chunks::<4>()
@@ -585,7 +593,7 @@ fn decode_lods(reader: &PayloadReader, id: AssetId, options: CookedModelLodsOpti
             .map(|chunk| u32::from_le_bytes(*chunk))
             .collect();
         let vertices: Vec<LabVertex> = bytemuck::pod_collect_to_vec(view.vertices);
-        (vertices, indices, view.info.lods.clone(), skin, morphs)
+        (vertices, indices, view.info.lods.clone(), skin, morphs, uv1)
     } else if header.type_tag == AssetTypeTag::mesh().0 {
         // The legacy decode, once: MikkTSpace over LOD 0 for the one vertex array every
         // generated LOD shares, and the compact mesh's own LOD table. The skin is the
@@ -597,15 +605,17 @@ fn decode_lods(reader: &PayloadReader, id: AssetId, options: CookedModelLodsOpti
         } else {
             Vec::new()
         };
+        let uv1 = regia_asset::unpack_uv1_f32(&mesh.stream_uv1);
         // `gpu_mesh_from_cooked` writes `COLOR_0` (or white) into the color slot, as the
         // GPU-ready form stores it.
         let (info, vertices, indices) = gpu_mesh_from_cooked(&mesh).map_err(|e| err(e.into()))?;
-        (vertices, indices, info.lods, skin, morphs)
+        (vertices, indices, info.lods, skin, morphs, uv1)
     } else {
         // A legacy `CpuMesh` entry has no LOD table; anything else is the legacy type error.
         // That postcard form does not carry a skin (`CpuMesh::from_postcard` leaves it empty).
         let loaded = regia_asset::load_mesh_bytes(&bytes).map_err(err)?;
         let skin = loaded.mesh.skin.clone();
+        let uv1 = loaded.mesh.uv1.clone();
         let mut mesh = lab_mesh(&loaded.mesh, 0);
         // `load_mesh_bytes` validated the stream: one color per vertex, or none.
         for (v, c) in mesh.vertices.iter_mut().zip(&loaded.mesh.colors) {
@@ -616,7 +626,7 @@ fn decode_lods(reader: &PayloadReader, id: AssetId, options: CookedModelLodsOpti
         } else {
             Vec::new()
         };
-        (mesh.vertices, mesh.indices, Vec::new(), skin, morphs)
+        (mesh.vertices, mesh.indices, Vec::new(), skin, morphs, uv1)
     };
     // Every form carries `COLOR_0` (or white) in the color slot (ADR-7919). The default
     // cooked draw writes white like `lab_mesh_from_gpu` and the legacy loader (`specs/13` § 8),
@@ -667,6 +677,7 @@ fn decode_lods(reader: &PayloadReader, id: AssetId, options: CookedModelLodsOpti
         index_lods: lods,
         skin,
         morph_targets,
+        uv1,
     };
     if let Some(form) = regia_asset::cooked_pack::MeshForm::of(header.type_tag) {
         reader.note_mesh_form(form, &source);

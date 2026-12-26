@@ -34,9 +34,8 @@ Ask only what the user has not said yet.
 3. Branch by template again:
    - `quick`: run it once with `cargo run`. Do not tell the user to use `regia run` or `regia editor`; quick apps do
      not create an editor project or the MCP project file.
-   - `net_game`: `regia run` needs a launcher crate, which this template does not have: start the server and a
-     client with the `cargo run -p <snake_case name>_server` and `cargo run -p <snake_case name>_client` lines of
-     its `README.md`. Then open the editor with `regia editor`.
+   - `net_game`: this template has a client crate instead of a launcher crate: start the server with the
+     `cargo run -p <snake_case name>_server` line of its `README.md`, then a client with `regia run`. Then open the editor with `regia editor`.
    - `blank`, `first_person`, `third_person`, `top_down`: run it once with `regia run` in the project. A window
      opens; the user closes it. Then open the editor with `regia editor`.
 

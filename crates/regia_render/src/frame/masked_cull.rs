@@ -605,6 +605,7 @@ mod tests {
             subsurface: false,
             detail_uv1: false,
             canopy_outside: false,
+            silhouette_pom: false,
             src,
         }
     }

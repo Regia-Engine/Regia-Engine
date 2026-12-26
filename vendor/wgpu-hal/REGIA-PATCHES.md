@@ -121,7 +121,7 @@ on `x86_64-pc-windows-msvc`). `Cargo.toml` now declares `links = "regia_wgpu_hal
 `cargo:api=1`; Cargo passes that to the build scripts of direct dependents as `DEP_REGIA_WGPU_HAL_API`. Upstream
 wgpu-hal has no `links` key, so the variable is absent there. `regia_render` depends on wgpu-hal directly (no new crate
 in the graph) only to read it, and sets `cfg(regia_vendored_wgpu_hal)` when the level is 1 or more; the DX12 disk cache
-calls compile only under that cfg. Level 2 adds the pipeline descriptor observer. Level 3 adds Vulkan present id and present wait (ADR-14604). Level 1 is the DXIL disk cache API (ADR-10973, ADR-11044); a patch that adds API
+calls compile only under that cfg. Level 2 adds the pipeline descriptor observer. Level 3 adds Vulkan present id and present wait (ADR-14604). Level 4 adds the queue submission observer. Level 1 is the DXIL disk cache API (ADR-10973, ADR-11044); a patch that adds API
 a dependent calls raises the level. At the next wgpu bump drop the key with the patches it describes.
 
 ## Pipeline descriptor observation (ADR-13206)
@@ -154,3 +154,7 @@ swapchain consumes the request once. It uses zero nanoseconds for both the previ
 fence and `vkAcquireNextImageKHR`. A busy image may return `VK_NOT_READY` for a zero timeout.
 The HAL reports a timeout and keeps the acquire semaphore index for the next attempt. Revisit
 this patch when wgpu exposes a per-call timeout on its safe surface API.
+
+## Queue submission observer (spec 140 § 4 rule 1)
+
+iOS ends an app that submits GPU work in the background, so the engine counts submits made while it is suspended. The renderer's own queue wrapper cannot see a bake or a readback that submits on the `wgpu::Queue` directly. `src/submit_observer.rs` (original Regia code) holds one process-wide `fn()`, and the blanket `DynQueue::submit` in `src/dynamic/queue.rs`, which wgpu-core calls for every submission of every native backend, calls it first. `regia_render` installs the counter when it creates an instance. The API level is 5. Test: `cargo test -p regia_render --test kib_ios_lifecycle_platform_submits`. At the next wgpu bump: re-apply it unless wgpu offers a submission callback.

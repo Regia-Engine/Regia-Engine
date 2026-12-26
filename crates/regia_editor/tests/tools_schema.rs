@@ -89,14 +89,19 @@ fn has_any_type(schema: &Value) -> bool {
     }
 }
 
-const TOOL_METHODS: [&str; 11] = [
+const TOOL_METHODS: [&str; 16] = [
     "editor.tool_list",
     "editor.tool_status",
+    "editor.tool_health",
     "editor.tool_methods",
     "editor.tool_launch",
     "editor.tool_stop",
     "editor.tool_click",
+    "editor.tool_change",
+    "editor.tool_confirm",
     "editor.tool_panel",
+    "editor.tool_grant",
+    "editor.tool_grants",
     "editor.tool_progress",
     "editor.tool_reply",
     "editor.tool_set_view",
@@ -135,6 +140,25 @@ fn the_tool_methods_are_in_agent_schema_with_no_any() {
 }
 
 #[test]
+fn changing_a_tool_control_requires_tools_permission() {
+    let mut agent = Agent::new();
+    let error = agent
+        .call(
+            "editor.tool_change",
+            json!({"tool":"example","item":"search","value":"query"}),
+        )
+        .expect_err("tools permission");
+    assert_eq!(error.data.as_ref().expect("data")["code"], "F0012");
+    let error = agent
+        .call(
+            "editor.tool_confirm",
+            json!({"tool":"example","item":"remove","accept":true}),
+        )
+        .expect_err("tools permission");
+    assert_eq!(error.data.as_ref().expect("data")["code"], "F0012");
+}
+
+#[test]
 fn the_view_item_schema_matches_the_parser() {
     let mut agent = Agent::new();
     let entry = agent.method_schema("editor.tool_set_view");
@@ -158,7 +182,13 @@ fn the_view_item_schema_matches_the_parser() {
             "progress",
             "button",
             "link",
-            "separator"
+            "separator",
+            "image",
+            "text_input",
+            "number_input",
+            "toggle",
+            "choice",
+            "row"
         ]
     );
 
@@ -172,6 +202,12 @@ fn the_view_item_schema_matches_the_parser() {
         json!({ "kind": "button", "id": "approve", "label": "Approve" }),
         json!({ "kind": "link", "label": "Pick page", "url": "http://127.0.0.1:8765/" }),
         json!({ "kind": "separator" }),
+        json!({"kind":"image", "path":"thumb.png", "width":128.0}),
+        json!({"kind":"text_input", "id":"search", "label":"Search", "value":""}),
+        json!({"kind":"number_input", "id":"size", "label":"Size", "value":2.0, "min":0.0, "max":10.0, "step":0.5}),
+        json!({"kind":"toggle", "id":"enabled", "label":"Enabled", "value":false}),
+        json!({"kind":"choice", "id":"preset", "label":"Preset", "options":["A","B"], "value":"A"}),
+        json!({"kind":"row", "cells":["Job", "Ready"], "buttons":[{"id":"rerun", "label":"Rerun", "confirm":true}]}),
     ];
     for (example, alternative) in examples.iter().zip(alternatives) {
         let parsed = ViewItem::parse(example).expect("the documented item parses");

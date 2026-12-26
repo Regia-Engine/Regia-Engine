@@ -904,6 +904,9 @@ fn splat_packs(xz: vec2<f32>, footprint_m: f32) -> SplatPacks {
         return SplatPacks(vec4<f32>(1.0), vec4<f32>(1.0));
     }
     var map_uv = (xz + vec2<f32>(terrain.half_width)) / terrain.world_width;
+    if (terrain.depth.y != terrain.world_width || terrain.depth.x != terrain.half_width) {
+        map_uv = (xz + vec2<f32>(terrain.half_width, terrain.depth.x)) / vec2<f32>(terrain.world_width, terrain.depth.y);
+    }
     if (layers.count.w < 0.0) {
         // Authored samples, like height samples, include both map endpoints.
         let dims = vec2<f32>(textureDimensions(splat_weights, 0));
@@ -1307,8 +1310,9 @@ fn hf_vertex_normal0(i: vec2<i32>) -> vec3<f32> {
     let lo = max(i - vec2<i32>(1), vec2<i32>(0));
     let hi = min(i + vec2<i32>(1), dims - vec2<i32>(1));
     let t = texel_m();
+    let tz = select(t, texel_z_m(), terrain.depth.y != terrain.world_width || terrain.sample_max.y != terrain.sample_max.x);
     let dx = (height_at0(vec2<i32>(hi.x, i.y)) - height_at0(vec2<i32>(lo.x, i.y))) / (f32(max(hi.x - lo.x, 1)) * t);
-    let dz = (height_at0(vec2<i32>(i.x, hi.y)) - height_at0(vec2<i32>(i.x, lo.y))) / (f32(max(hi.y - lo.y, 1)) * t);
+    let dz = (height_at0(vec2<i32>(i.x, hi.y)) - height_at0(vec2<i32>(i.x, lo.y))) / (f32(max(hi.y - lo.y, 1)) * tz);
     return normalize(vec3<f32>(-dx, 1.0, -dz));
 }
 
@@ -1332,11 +1336,12 @@ fn hf_terminator_start(xz: vec2<f32>) -> HfSmooth {
     let i = vec2<i32>(floor(s));
     let f = s - vec2<f32>(i);
     let t = texel_m();
-    // Square maps place both axes from the X lane. A rectangular map (ADR-8369) places Z
-    // from the depth lane; equal spacing then keeps the terminator on the samples.
+    // Square equal-origin maps place both axes from the X lane. A rectangular or off-center
+    // map (ADR-8369, ADR-16594) places Z from the depth lane and steps Z by its own spacing.
     var origin = vec2<f32>(i) * t - vec2<f32>(terrain.half_width);
-    if (terrain.depth.y != terrain.world_width) {
-        let tz = terrain.depth.y / max(terrain.sample_max.y, 1.0);
+    var tz = t;
+    if (terrain.depth.y != terrain.world_width || terrain.depth.x != terrain.half_width || terrain.sample_max.y != terrain.sample_max.x) {
+        tz = texel_z_m();
         origin = vec2<f32>(f32(i.x) * t - terrain.half_width, f32(i.y) * tz - terrain.depth.x);
     }
     // Corners and barycentrics of the cell's triangle that holds `xz` (the (1,0)–(0,1) split).
@@ -1348,9 +1353,9 @@ fn hf_terminator_start(xz: vec2<f32>) -> HfSmooth {
         c0 = i + vec2<i32>(1, 1);
         b = vec3<f32>(f.x + f.y - 1.0, 1.0 - f.y, 1.0 - f.x);
     }
-    let p0 = vec3<f32>(origin.x + f32(c0.x - i.x) * t, height_at0(c0), origin.y + f32(c0.y - i.y) * t);
-    let p1 = vec3<f32>(origin.x + f32(c1.x - i.x) * t, height_at0(c1), origin.y + f32(c1.y - i.y) * t);
-    let p2 = vec3<f32>(origin.x + f32(c2.x - i.x) * t, height_at0(c2), origin.y + f32(c2.y - i.y) * t);
+    let p0 = vec3<f32>(origin.x + f32(c0.x - i.x) * t, height_at0(c0), origin.y + f32(c0.y - i.y) * tz);
+    let p1 = vec3<f32>(origin.x + f32(c1.x - i.x) * t, height_at0(c1), origin.y + f32(c1.y - i.y) * tz);
+    let p2 = vec3<f32>(origin.x + f32(c2.x - i.x) * t, height_at0(c2), origin.y + f32(c2.y - i.y) * tz);
     let p = p0 * b.x + p1 * b.y + p2 * b.z;
     let n0 = hf_vertex_normal0(c0);
     let n1 = hf_vertex_normal0(c1);
@@ -1377,10 +1382,10 @@ fn height_mip(s: vec2<f32>, m: f32) -> f32 {
 }
 
 fn sample_coord(xz: vec2<f32>) -> vec2<f32> {
-    // Square maps (depth.y == world_width) keep the historical expression, bit for bit.
-    // A rectangular map (ADR-8369) maps Z through the depth lane.
+    // Square equal-origin maps keep the historical expression, bit for bit.
+    // A rectangular or off-center map (ADR-8369, ADR-16594) maps Z through the depth lane.
     var s = (xz + vec2<f32>(terrain.half_width)) / terrain.world_width * terrain.sample_max;
-    if (terrain.depth.y != terrain.world_width) {
+    if (terrain.depth.y != terrain.world_width || terrain.depth.x != terrain.half_width) {
         s = (xz + vec2<f32>(terrain.half_width, terrain.depth.x)) / vec2<f32>(terrain.world_width, terrain.depth.y) * terrain.sample_max;
     }
     return s;
@@ -1391,9 +1396,14 @@ fn height_w_mip(xz: vec2<f32>, m: f32) -> f32 {
     return height_mip(sample_coord(xz), m);
 }
 
-// Heightfield sample spacing, metres.
+// Heightfield sample spacing along X, metres.
 fn texel_m() -> f32 {
     return terrain.world_width / max(terrain.sample_max.x, 1.0);
+}
+
+// Heightfield sample spacing along Z, metres.
+fn texel_z_m() -> f32 {
+    return terrain.depth.y / max(terrain.sample_max.y, 1.0);
 }
 
 // World-space pixel footprint, height included (on a cliff the XZ derivatives alone shrink
@@ -1450,19 +1460,33 @@ fn footprint_mip(size_m: f32) -> f32 {
 // Central-difference normal at one integer pyramid level (four bilinear taps).
 fn normal_level(xz: vec2<f32>, k: u32) -> vec3<f32> {
     let level = min(k, height_levels() - 1u);
-    let step = texel_m() * f32(1u << level);
+    let scale = f32(1u << level);
+    let step = texel_m() * scale;
     let s = sample_coord(xz);
     let ds = step / texel_m();
     let h_l = height_level(s - vec2<f32>(ds, 0.0), level);
     let h_r = height_level(s + vec2<f32>(ds, 0.0), level);
     let h_d = height_level(s - vec2<f32>(0.0, ds), level);
     let h_u = height_level(s + vec2<f32>(0.0, ds), level);
+    if (terrain.depth.y != terrain.world_width || terrain.sample_max.y != terrain.sample_max.x) {
+        let step_z = texel_z_m() * scale;
+        return normalize(vec3<f32>((h_l - h_r) * step_z, 2.0 * step * step_z, (h_d - h_u) * step));
+    }
     return normalize(vec3<f32>(h_l - h_r, 2.0 * step, h_d - h_u));
 }
 
 // Central-difference normal of the pyramid surface at level `m`, one level-`m` texel each way.
 fn normal_mip(xz: vec2<f32>, m: f32) -> vec3<f32> {
-    let step = texel_m() * exp2(m);
+    let scale = exp2(m);
+    let step = texel_m() * scale;
+    if (terrain.depth.y != terrain.world_width || terrain.sample_max.y != terrain.sample_max.x) {
+        let step_z = texel_z_m() * scale;
+        let h_l = height_w_mip(xz - vec2<f32>(step, 0.0), m);
+        let h_r = height_w_mip(xz + vec2<f32>(step, 0.0), m);
+        let h_d = height_w_mip(xz - vec2<f32>(0.0, step_z), m);
+        let h_u = height_w_mip(xz + vec2<f32>(0.0, step_z), m);
+        return normalize(vec3<f32>((h_l - h_r) * step_z, 2.0 * step * step_z, (h_d - h_u) * step));
+    }
     let h_l = height_w_mip(xz - vec2<f32>(step, 0.0), m);
     let h_r = height_w_mip(xz + vec2<f32>(step, 0.0), m);
     let h_d = height_w_mip(xz - vec2<f32>(0.0, step), m);
@@ -5086,7 +5110,10 @@ fn surface_rest(lay: SurfLayers, in_world: vec3<f32>, footprint: f32, dist: f32,
     // Whole-map macro variation from the tiled mip-chained bake (with the coarse
     // fallback for tiles outside the streaming residency mask).
     if (material.params0.y > 0.0 && !cost_off(89.0)) {
-        let uv_m = (in_world.xz + vec2<f32>(terrain.half_width)) / material.params0.y;
+        var uv_m = (in_world.xz + vec2<f32>(terrain.half_width)) / material.params0.y;
+        if (terrain.depth.x != terrain.half_width) {
+            uv_m = (in_world.xz + vec2<f32>(terrain.half_width, terrain.depth.x)) / material.params0.y;
+        }
         let tvec = uv_m * material.tiles.x;
         let tile = clamp(vec2<i32>(floor(tvec)), vec2<i32>(0), vec2<i32>(i32(material.tiles.x) - 1));
         let in_tile = fract(tvec);
@@ -5259,16 +5286,25 @@ struct VtPage {
     uv: vec2<f32>,
 };
 
+// Negated minimum corner of the quadtree square (`[half_quad - ox, half_quad - oz]`).
+// Square equal-origin maps keep `[half_width, half_width]` bit for bit (ADR-8369, ADR-16594).
+fn vt_quad_half() -> vec2<f32> {
+    if (terrain.depth.y == terrain.world_width && terrain.depth.x == terrain.half_width) {
+        return vec2<f32>(terrain.half_width);
+    }
+    if (terrain.depth.y > terrain.world_width) {
+        let pad = 0.5 * (terrain.depth.y - terrain.world_width);
+        return vec2<f32>(terrain.half_width + pad, terrain.depth.x);
+    }
+    let pad = 0.5 * (terrain.world_width - terrain.depth.y);
+    return vec2<f32>(terrain.half_width, terrain.depth.x + pad);
+}
+
 fn vt_page(lod: u32, xz: vec2<f32>) -> VtPage {
     let texel_m = vt.dims.x * f32(1u << lod);
     let page_m = texel_m * vt.dims.y;
     let side = max(u32(vt.info.y) >> lod, 1u);
-    var rel = xz + vec2<f32>(terrain.half_width);
-    // A map deeper than it is wide covers a quadtree of side `depth.y` (ADR-8369). Square
-    // maps and wider maps keep the X lane, which is that quadtree's corner.
-    if (terrain.depth.y > terrain.world_width) {
-        rel = xz + vec2<f32>(terrain.depth.x);
-    }
+    let rel = xz + vt_quad_half();
     let pc = clamp(floor(rel / page_m), vec2<f32>(0.0), vec2<f32>(f32(side - 1u)));
     let entry = vt_pages[vt_lod_offset(lod) + u32(pc.y) * side + u32(pc.x)];
     let local = clamp(rel / texel_m - pc * vt.dims.y, vec2<f32>(0.0), vec2<f32>(vt.dims.y));
@@ -5340,10 +5376,7 @@ fn vt_lookup(in: VOut) -> VtHit {
     let frame_i = u32(vt.view.w);
     let side0 = u32(vt.info.y);
     if ((pix.x % 4u) + 4u * (pix.y % 4u) == frame_i % 16u) {
-        var page_xz = p.xz + vec2<f32>(terrain.half_width);
-        if (terrain.depth.y > terrain.world_width) {
-            page_xz = p.xz + vec2<f32>(terrain.depth.x);
-        }
+        let page_xz = p.xz + vt_quad_half();
         let pc = clamp(
             vec2<i32>(floor(page_xz / (vt.dims.x * vt.dims.y))),
             vec2<i32>(0),
@@ -5512,10 +5545,7 @@ fn vt_vertex_n(xz: vec2<f32>, m: f32) -> vec3<f32> {
 fn vt_geo(xz: vec2<f32>) -> VtGeo {
     let none = VtGeo(0.0, 0.0, 0.0, vec3<f32>(0.0, 1.0, 0.0), 1.0, false);
     let cells = u32(vt_bake.atlas.y);
-    var cell_xz = xz + vec2<f32>(terrain.half_width);
-    if (terrain.depth.y > terrain.world_width) {
-        cell_xz = xz + vec2<f32>(terrain.depth.x);
-    }
+    let cell_xz = xz + vt_quad_half();
     let cell = vec2<i32>(floor(cell_xz / vt_bake.atlas.z));
     if (any(cell < vec2<i32>(0)) || any(cell >= vec2<i32>(i32(cells)))) {
         return none;
@@ -5659,7 +5689,8 @@ fn vt_bake_at(gid: vec3<u32>) -> VtBakeAt {
     let lod = job.x;
     let texel_m = vt_bake.dims.x * f32(1u << lod);
     let page_m = texel_m * vt_bake.dims.y;
-    var origin = vec2<f32>(f32(job.y), f32(job.z)) * page_m - vec2<f32>(terrain.half_width);
+    let quad_half = vt_quad_half();
+    let origin = vec2<f32>(f32(job.y), f32(job.z)) * page_m - quad_half;
     // Texels past the map's edge (a page's border, the last pages' overhang) bake the edge's
     // surface: baked as "no surface" (normal −1000, relief shadow 0), the bilinear filter
     // blended them into the last real texels, a thin dark line along the terrain's silhouette
@@ -5668,13 +5699,12 @@ fn vt_bake_at(gid: vec3<u32>) -> VtBakeAt {
     // very large maps.)
     // The quadtree spans `-half_width .. world_width - half_width` (its grid origin folded into
     // `half_width`, ADR-8179); for a map on the world origin both ends are `±half_width` exactly.
-    // A map deeper than it is wide uses the depth lane for that square (ADR-8369).
+    // A rectangular or off-center map clamps to its own X/Z bounds (ADR-8369, ADR-16594).
     var edge_lo = vec2<f32>(-terrain.half_width + 0.25 * texel_m);
     var edge_hi = vec2<f32>((terrain.world_width - terrain.half_width) - 0.25 * texel_m);
-    if (terrain.depth.y > terrain.world_width) {
-        origin = vec2<f32>(f32(job.y), f32(job.z)) * page_m - vec2<f32>(terrain.depth.x);
-        edge_lo = vec2<f32>(-terrain.depth.x + 0.25 * texel_m);
-        edge_hi = vec2<f32>((terrain.depth.y - terrain.depth.x) - 0.25 * texel_m);
+    if (terrain.depth.y != terrain.world_width || terrain.depth.x != terrain.half_width) {
+        edge_lo = vec2<f32>(-terrain.half_width, -terrain.depth.x) + vec2<f32>(0.25 * texel_m);
+        edge_hi = vec2<f32>(terrain.world_width - terrain.half_width, terrain.depth.y - terrain.depth.x) - vec2<f32>(0.25 * texel_m);
     }
     let xz = clamp(origin + (vec2<f32>(gid.xy) - vec2<f32>(vt_bake.dims.z) + vec2<f32>(0.5)) * texel_m, edge_lo, edge_hi);
     let slots = u32(vt_bake.atlas.x);
@@ -7772,10 +7802,14 @@ fn fs_receiver(in: VOut) -> @location(0) vec4<f32> {
     if (hole_cut && in_hole(in.base.xz, in.ref_xz)) {
         discard;
     }
+    if (underside_pass && !underside_kept(in.base.xz, in.ref_xz)) {
+        discard;
+    }
     // Same footprint and geometry mip as the colour pass (see `shade`), so the
     // receiver normal is the one the decals' receiver test compares against.
     let footprint = pixel_footprint(in.world);
-    let n = fragment_normal(in.base.xz, footprint, in.geo_mip);
+    let n_raw = fragment_normal(in.base.xz, footprint, in.geo_mip);
+    let n = select(n_raw, -n_raw, underside_pass);
     let enc = n * 0.5 + vec3<f32>(0.5);
     return vec4<f32>(0.0, enc);
 }

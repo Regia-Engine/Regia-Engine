@@ -1647,7 +1647,7 @@ pub(crate) fn open_offer(world: &mut World, changed: usize) {
 #[must_use]
 pub(crate) fn offer_message(changed: usize) -> String {
     tr!(
-        "ed-live-tuning-stop-offer",
+        "ed-tune-pins-stop-offer",
         "{ $count } tuning change(s). Keep them, or stop again to discard.",
         count = changed
     )

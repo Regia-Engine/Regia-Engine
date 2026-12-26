@@ -1,6 +1,6 @@
 // The example of docs/formats/retarget-ron.md.
 (
-    format_version: 2,
+    format_version: 3,
     name: "mixamo-to-guard",
     // How each side's roles are found: Guess (default) | ByName | Profile("generic-humanoid" | "vrm")
     // | Explicit({ role: joint }). `overrides` replace single roles afterwards.
@@ -15,10 +15,12 @@
     translation_scale: HipHeight,   // HipHeight (default) | Fixed(f32 > 0)
     root_motion: Auto,              // Auto (default: the translation scale) | Fixed(f32 >= 0) | Off
     align_facing: true,             // default true: turn the source by the 90°-snapped facing yaw
-    // IK goals solved at bake (v2): [upper, lower, end] roles, ScaledWorld (default) | Contacts, weight 0..=1.
+    // IK goals solved at bake: [upper, lower, end] roles, ScaledWorld (default) | Contacts, weight 0..=1.
     ik_goals: [
         (roles: ("leftUpperLeg", "leftLowerLeg", "leftFoot"), mode: Contacts),
         (roles: ("rightUpperLeg", "rightLowerLeg", "rightFoot"), mode: Contacts),
         (roles: ("rightUpperArm", "rightLowerArm", "rightHand"), mode: ScaledWorld, weight: 0.5),
     ],
+    solver: WholeBody,              // Transfer (default) | WholeBody
+    foot_plant: true,               // default false: hold the feet where they land
 )

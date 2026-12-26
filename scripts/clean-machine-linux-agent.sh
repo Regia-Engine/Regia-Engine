@@ -504,6 +504,16 @@ if [ "$DRY" != 1 ]; then
     record grant_build "$GRANT" 0 0
 fi
 
+# agents/agent-seat.md: the default seat refuses the build permission, so the project's owner gives the
+# agent the drive seat.
+say "== step: give the agent the drive seat (agents/agent-seat.md)"
+say "\$ regia project seat drive --project \"\$PWD\""
+if [ "$DRY" != 1 ]; then
+    regia project seat drive --project "$PROJECT" >>"$LOG" 2>&1 </dev/null ||
+        fail clean_machine_step_failed "regia project seat drive"
+    record drive_seat "regia project seat drive" 0 0
+fi
+
 # agents/headless-editor.md: start the editor and wait for its ready line, never a timer.
 say "== step: headless editor (agents/headless-editor.md)"
 say "\$ regia editor --headless --project \"\$PWD\" > editor.out &"
@@ -576,8 +586,8 @@ build "{\"profile\": \"$PROFILE\"}"
 rc=$?
 [ "$rc" = 2 ] && fail clean_machine_build_timeout "the build job ran past $BUILD_TIMEOUT s"
 if [ "$rc" != 0 ]; then
-    # The default is offline; a project whose dependencies the engine build did not fetch needs the
-    # network once (agents/code.md, `offline`).
+    # The default is offline; `regia new` fetches the project's crates, and a project whose fetch
+    # failed needs the network once (agents/code.md, `offline`).
     say "   the offline build failed; once more with \"offline\": false"
     OFFLINE_RETRY=true
     build "{\"profile\": \"$PROFILE\", \"offline\": false}"

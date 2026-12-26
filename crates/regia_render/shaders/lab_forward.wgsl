@@ -80,6 +80,7 @@ struct LabFrame {
     // SSR runs this frame, so opaque draws write its surface code into the HDR alpha; bit 2 =
     // fitted area lights carry the emitters (emissive-local); bit 3 = reflection occlusion
     // (`fs_transmit_add`). Bit 7 = the frame clock is live (`graph_clock`, ADR-5160).
+    // Bit 8 = hashed hair alpha on TAA. Bit 9 (512) = silhouette POM (ADR-16683).
     interior_center: vec4<f32>,
     interior_half: vec4<f32>,
     // Planet-shine fill: xyz toward the sky body (w = 1 when on), and colour · lux.
@@ -213,7 +214,8 @@ struct LabMaterial {
     shading_c: vec4<f32>,
     sheen: vec4<f32>,
     // Hair cards (`hair.rs`); all zero unless the material enables hair, except `hair_a.x`, which
-    // holds the transmission roughness of a material without hair (`rough_transmission.rs`).
+    // holds the transmission roughness of a material without hair (`rough_transmission.rs`), and
+    // `hair_a.yzw` and `hair_b.x`, its silhouette-POM fade start, fade end, opt-in and clip mask.
     // x = primary shift, y = secondary shift, z = primary exponent, w = secondary exponent
     hair_a: vec4<f32>,
     // x = primary strength, y = secondary strength, z = transmission, w = alpha strategy
@@ -225,6 +227,9 @@ struct LabMaterial {
     hair_d: vec4<f32>,
     // rgb = root color multiplier, w = strands across the card's u
     hair_e: vec4<f32>,
+    // Multi-tile (1001-based UDIM) grid (`crate::uv_tiles`): x = cols, y = rows, z = slot_mask.
+    // All zero on a single-tile material.
+    uv_tile: vec4<f32>,
 #ifdef TEXTURE_TABLE
     // Texture table indices (`regia_render::texture_table`, ADR-863): two 16-bit indices per
     // word in slot order (base colour, normal, ORM, emissive, detail, detail normal, aux).
@@ -257,6 +262,11 @@ struct VertexInput {
     // A lightmap receiver's entry-local UV2 (`lightmap::receiver_mesh`): its own vertex stream
     // (buffer slot 1). Never with a material graph.
     @location(7) uv2: vec2<f32>,
+#endif
+#ifdef SILHOUETTE_CURVATURE
+    // Per-vertex directional curvatures (k_t, k_b) in 1/m, object space (buffer slot 1; ADR-16822).
+    // Never combined with MATERIAL_GRAPH_UV1, LIGHTMAP or DETAIL_UV1, which use the same slot.
+    @location(7) curvature: vec2<f32>,
 #endif
 #ifdef DETAIL_UV1
     // The mesh's second UV set for `DetailUv::MeshUv1` detail maps (`frame::detail_uv1`): its own
@@ -292,6 +302,10 @@ struct VertexOutput {
     // The forward decals' receiver layer (`forward_decals`, ADR-3255): 1 a rigid mesh, 2 a skinned
     // one (the decal receiver stamp's default layers).
     @location(11) @interpolate(flat) decal_layer: u32,
+#endif
+#ifdef SILHOUETTE_CURVATURE
+    // World-scaled directional normal curvatures (k_t, k_b) in 1/m (ADR-16822).
+    @location(12) curvature: vec2<f32>,
 #endif
 #ifdef DETAIL_UV1
     // The second UV set the detail maps read (`DetailUv::MeshUv1`, ADR-16444).
@@ -2973,6 +2987,82 @@ fn sample_material(t: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
 #endif
 }
 
+#ifndef FORWARD_TRIM
+// Neutral fallback when a multi-tile UV lies outside the populated UDIM grid: flat tangent
+// normal for slot 1, white for base colour (0), ORM (2) and emissive (3).
+fn multi_tile_fallback(slot: u32) -> vec4<f32> {
+    if (slot == 1u) {
+        return vec4<f32>(0.5, 0.5, 1.0, 1.0);
+    }
+    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+}
+
+// True when `slot` (0 albedo, 1 normal, 2 ORM, 3 emissive) carries a packed 1001-based UDIM atlas.
+fn is_multi_tile_slot(slot: u32) -> bool {
+    let cols = material.uv_tile.x;
+    let rows = material.uv_tile.y;
+    let mask = u32(material.uv_tile.z + 0.5);
+    return cols > 0.0 && rows > 0.0 && ((mask >> slot) & 1u) != 0u;
+}
+
+// Where a multi-tile UV reads its atlas: the remapped UV, its gradients, and whether the tile is
+// inside the grid.
+struct MultiTileSample {
+    uv: vec2<f32>,
+    dx: vec2<f32>,
+    dy: vec2<f32>,
+    in_bounds: bool,
+}
+
+// Maps `uv` into a packed `cols x rows` 1001-based UDIM atlas of `tex_size` texels, with half-texel
+// inset clamping inside each tile cell and continuous gradients scaled by `1 / grid` (ADR-16593).
+// The caller samples: an element of `texture_table` passed to a function stays a SPIR-V image
+// parameter (`handle_args` only replaces whole globals), which drivers fail to compile, and its
+// index loses the non-uniform decoration.
+fn multi_tile_sample(tex_size: vec2<f32>, uv: vec2<f32>, raw_dx: vec2<f32>, raw_dy: vec2<f32>) -> MultiTileSample {
+    let grid = max(material.uv_tile.xy, vec2<f32>(1.0));
+    let tile = floor(uv);
+    let cell_px = max(tex_size / grid, vec2<f32>(1.0));
+    let inset = vec2<f32>(0.5) / cell_px;
+    let clamped_local = clamp(uv - tile, inset, vec2<f32>(1.0) - inset);
+    let safe_tile = clamp(tile, vec2<f32>(0.0), grid - vec2<f32>(1.0));
+    let k = exp2(frame.fill_color.w);
+    var out: MultiTileSample;
+    out.uv = (safe_tile + clamped_local) / grid;
+    out.dx = raw_dx * k / grid;
+    out.dy = raw_dy * k / grid;
+    out.in_bounds = tile.x >= 0.0 && tile.x < grid.x && tile.y >= 0.0 && tile.y < grid.y;
+    let min_lod = material.detail.w;
+    if (min_lod > 0.0) {
+        let lod = log2(max(max(length(out.dx * tex_size), length(out.dy * tex_size)), 1e-8));
+        let stretch = exp2(max(min_lod - lod, 0.0));
+        out.dx = out.dx * stretch;
+        out.dy = out.dy * stretch;
+    }
+    return out;
+}
+
+// `sample_material` with 1001-based multi-tile UDIM remapping when `slot` (0..3) is multi-tile.
+// Not compiled for Adreno (`FORWARD_TRIM`): neither the remap nor the extra call fits that compiler's
+// forward shader (ADR-10754), so the callers sample directly there and a multi-tile material shows
+// its packed atlas unmapped.
+fn sample_material_uv_slot(t: texture_2d<f32>, slot: u32, uv: vec2<f32>) -> vec4<f32> {
+#ifdef VISBUFFER
+    let raw_dx = vis_uv_ddx;
+    let raw_dy = vis_uv_ddy;
+#else
+    let raw_dx = dpdx(uv);
+    let raw_dy = dpdy(uv);
+#endif
+    if (is_multi_tile_slot(slot)) {
+        let at = multi_tile_sample(vec2<f32>(textureDimensions(t, 0)), uv, raw_dx, raw_dy);
+        let sampled = textureSampleGrad(t, tex_samp, at.uv, at.dx, at.dy);
+        return select(multi_tile_fallback(slot), sampled, at.in_bounds);
+    }
+    return sample_material(t, uv);
+}
+#endif
+
 // The forward path's biased sample (ADR-10116). With a bias it samples as the visibility
 // resolve and the masked prepass must, through gradients times `2^bias`: an anisotropic filter
 // may treat a LOD bias and scaled gradients differently (an RX 7900 does at ADR-5670's 0.25), so
@@ -3000,6 +3090,21 @@ fn sample_material_slot(slot: u32, uv: vec2<f32>) -> vec4<f32> {
     return sample_slot_with(slot, tex_samp, uv);
 }
 fn sample_slot_with(slot: u32, samp: sampler, uv: vec2<f32>) -> vec4<f32> {
+#ifndef FORWARD_TRIM
+    if (slot < 4u && is_multi_tile_slot(slot)) {
+#ifdef VISBUFFER
+        let raw_dx = vis_uv_ddx;
+        let raw_dy = vis_uv_ddy;
+#else
+        let raw_dx = dpdx(uv);
+        let raw_dy = dpdy(uv);
+#endif
+        let tex_size = vec2<f32>(textureDimensions(texture_table[table_index(slot)], 0));
+        let at = multi_tile_sample(tex_size, uv, raw_dx, raw_dy);
+        let sampled = textureSampleGrad(texture_table[table_index(slot)], samp, at.uv, at.dx, at.dy);
+        return select(multi_tile_fallback(slot), sampled, at.in_bounds);
+    }
+#endif
     let min_lod = material.detail.w;
     let bias = frame.fill_color.w;
 #ifdef VISBUFFER
@@ -3267,6 +3372,18 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     }
 #endif
 #endif
+#ifdef SILHOUETTE_CURVATURE
+    // Object-space curvature (1/m) scales to world space as k_t * S_n / S_t^2 and k_b * S_n / S_b^2
+    // (reducing to k / S under uniform scale S).
+    let s_t = max(length(tan), 1e-5);
+    let b_obj = cross(skinned.nrm, skinned.tan) * in.tangent.w;
+    let s_b = max(length((object.model * vec4<f32>(b_obj, 0.0)).xyz), 1e-5);
+    let s_n = max(length(nrm), 1e-5);
+    let world_curvature = vec2<f32>(
+        in.curvature.x * s_n / (s_t * s_t),
+        in.curvature.y * s_n / (s_b * s_b),
+    );
+#endif
     return VertexOutput(
         frame.view_proj * vec4<f32>(world, 1.0),
         world,
@@ -3290,6 +3407,9 @@ fn vs_main(in: VertexInput) -> VertexOutput {
 #endif
 #ifdef FRAME_FORWARD_DECALS
         select(1u, 2u, in.weights.x + in.weights.y + in.weights.z + in.weights.w >= 1e-5),
+#endif
+#ifdef SILHOUETTE_CURVATURE
+        world_curvature,
 #endif
 #ifdef DETAIL_UV1
         in.detail_uv1,
@@ -3507,7 +3627,305 @@ fn eye_view_ts(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     return vec4<f32>(dot(view, t), dot(view, b), dot(view, geo), 1.0);
 }
 
+// Height map for silhouette POM. R is height (1 = geometric surface). G is the
+// optional silhouette mask. The old march in `parallax_uv` keeps its own samples.
+fn pom_height_sample(uv: vec2<f32>) -> vec4<f32> {
+#ifdef TEXTURE_TABLE
+    return textureSampleLevel(texture_table[table_index(6u)], tex_samp, uv, 0.0);
+#else
+    return textureSampleLevel(aux_tex, tex_samp, uv, 0.0);
+#endif
+}
+
+struct SilhouettePomHit {
+    uv: vec2<f32>,
+    inset: f32,
+    ray_dist: f32,
+    clipped: f32,
+}
+
+#ifdef SILHOUETTE_POM
+// Cached fragment hit so `fs_main` and `fs_depth` march once, derivatives run before `discard`
+// (ADR-265), and shadow lookups in `shade_forward` use the displaced world point.
+var<private> pom_frag_uv: vec2<f32> = vec2<f32>(0.0);
+var<private> pom_frag_inset: f32 = 0.0;
+var<private> pom_frag_ray_dist: f32 = 0.0;
+var<private> pom_frag_clipped: f32 = 0.0;
+var<private> pom_frag_valid: f32 = 0.0;
+#endif
+
+// Profile bit 9, or a per-material opt-in in `hair_a.w` when hair is off.
+fn silhouette_active() -> bool {
+    let flags = u32(frame.interior_half.w + 0.5);
+    let profile_on = (flags & 512u) != 0u;
+    let hair_off = material.hair_b.w < 0.5;
+    let opt_in = hair_off && material.hair_a.w > 0.5;
+    return (profile_on || opt_in) && material.response.z > 1e-5 && hair_off;
+}
+
+fn silhouette_distance_weight(distance_m: f32) -> f32 {
+    var fade_start = material.hair_a.y;
+    var fade_end = material.hair_a.z;
+    if (fade_start == 0.0 && fade_end == 0.0) {
+        fade_start = 12.0;
+        fade_end = 24.0;
+    }
+    if (fade_end < 0.0) {
+        return 1.0;
+    }
+    if (fade_end > fade_start) {
+        let t = clamp((distance_m - fade_start) / (fade_end - fade_start), 0.0, 1.0);
+        let eased = t * t * (3.0 - 2.0 * t);
+        return 1.0 - eased;
+    }
+    return select(0.0, 1.0, distance_m < fade_start);
+}
+
+// CPU reference: `silhouette_pom::evaluate`. Part A flat silhouette POM.
+// A clipped ray sets `clipped = 1.0` so the `SILHOUETTE_POM` pipelines discard the fragment.
+fn silhouette_pom_hit(uv: vec2<f32>, view_ts: vec3<f32>, distance_m: f32) -> SilhouettePomHit {
+    let ndotv = abs(view_ts.z);
+    let swim = clamp((ndotv - 0.15) / (0.35 - 0.15), 0.0, 1.0);
+    let weight = silhouette_distance_weight(distance_m) * swim;
+    if (weight <= 0.0) {
+        return SilhouettePomHit(uv, 0.0, 0.0, 0.0);
+    }
+    let scale = material.response.z;
+    let vz = max(ndotv, 1e-4);
+    let facing = clamp(ndotv, 0.0, 1.0);
+    let max_steps = clamp(material.response.w, 1.0, 16.0);
+    let min_steps = clamp(material.pom.x, 1.0, max_steps);
+    let steps_f = clamp(mix(max_steps, min_steps, facing), 1.0, 16.0);
+    let steps = u32(steps_f + 0.5);
+    let count = f32(steps);
+    let layer = 1.0 / count;
+    var delta = view_ts.xy / vz * scale / count;
+    let travel = length(delta * count);
+    if (travel > scale) {
+        delta = delta * (scale / travel);
+    }
+    var current_uv = uv;
+    var current_depth = 0.0;
+    var prev_uv = uv;
+    var prev_depth = 0.0;
+    var hit = 0.0;
+    for (var i: u32 = 0u; i < 16u; i = i + 1u) {
+        if (i < steps && hit < 0.5) {
+            let h = pom_height_sample(current_uv).r;
+            if (h >= 1.0 - current_depth) {
+                hit = 1.0;
+            } else {
+                prev_uv = current_uv;
+                prev_depth = current_depth;
+                current_uv = current_uv - delta;
+                current_depth = current_depth + layer;
+            }
+        }
+    }
+    var marched = current_uv;
+    var hit_height = 0.0;
+    if (hit >= 0.5) {
+        let h_after = pom_height_sample(current_uv).r;
+        let h_before = pom_height_sample(prev_uv).r;
+        let da = prev_depth - (1.0 - h_before);
+        let db = current_depth - (1.0 - h_after);
+        let denom = da - db;
+        var t = 0.0;
+        if (abs(denom) > 1e-5) {
+            t = clamp(da / denom, 0.0, 1.0);
+        }
+        marched = mix(prev_uv, current_uv, t);
+        hit_height = clamp(1.0 - mix(prev_depth, current_depth, t), 0.0, 1.0);
+    }
+    if (marched.x < 0.0 || marched.y < 0.0 || marched.x > 1.0 || marched.y > 1.0) {
+        return SilhouettePomHit(uv, 0.0, 0.0, 1.0);
+    }
+    if (material.hair_b.x > 0.5 && pom_height_sample(marched).g < 0.5) {
+        return SilhouettePomHit(uv, 0.0, 0.0, 1.0);
+    }
+    let blended = mix(1.0, hit_height, weight);
+    let inset = (1.0 - blended) * scale;
+    return SilhouettePomHit(mix(uv, marched, weight), inset, inset / vz, 0.0);
+}
+
+#ifdef SILHOUETTE_CURVATURE
+// CPU reference: `silhouette_pom::evaluate_curved` (Oliveira & Policarpo 2005, UFRGS RP-351; ADR-16822).
+// Marches against the local quadric z(u, v) = -0.5 * (k_t u^2 + k_b v^2). When curvature is zero,
+// delegates directly to `silhouette_pom_hit` (Part A).
+fn silhouette_pom_hit_curved(
+    uv: vec2<f32>,
+    view_ts: vec3<f32>,
+    distance_m: f32,
+    curvature: vec2<f32>,
+) -> SilhouettePomHit {
+    if (abs(curvature.x) < 1e-6 && abs(curvature.y) < 1e-6) {
+        return silhouette_pom_hit(uv, view_ts, distance_m);
+    }
+    let vt = view_ts.x;
+    let vb = view_ts.y;
+    let ndotv = abs(view_ts.z);
+    let kv = curvature.x * vt * vt + curvature.y * vb * vb;
+    let flat_swim = clamp((ndotv - 0.15) / (0.35 - 0.15), 0.0, 1.0);
+    let convex_t = clamp(kv / 1e-2, 0.0, 1.0);
+    let swim = mix(flat_swim, 1.0, convex_t);
+    let weight = silhouette_distance_weight(distance_m) * swim;
+    if (weight <= 0.0) {
+        return SilhouettePomHit(uv, 0.0, 0.0, 0.0);
+    }
+    let scale = material.response.z;
+    let disc = ndotv * ndotv - 2.0 * kv * scale;
+    var r_max = 0.0;
+    var exits_shell = false;
+    if (disc >= 0.0) {
+        let denom = ndotv + sqrt(disc);
+        if (denom > 1e-5) {
+            r_max = 2.0 * scale / denom;
+        } else {
+            r_max = scale * 16.0;
+        }
+    } else {
+        r_max = max(2.0 * ndotv / kv, 0.0);
+        exits_shell = true;
+    }
+    if (kv <= 0.0) {
+        let horiz = length(view_ts.xy);
+        if (horiz * r_max > scale && horiz > 1e-5) {
+            r_max = scale / horiz;
+        }
+    } else {
+        r_max = min(r_max, scale * 16.0);
+    }
+    if (r_max <= 1e-6) {
+        let h0 = pom_height_sample(uv).r;
+        if (exits_shell && h0 < 1.0 - 1e-4) {
+            return SilhouettePomHit(uv, 0.0, 0.0, 1.0);
+        }
+        return SilhouettePomHit(uv, 0.0, 0.0, 0.0);
+    }
+    let facing = clamp(ndotv, 0.0, 1.0);
+    let max_steps = clamp(material.response.w, 1.0, 16.0);
+    let min_steps = clamp(material.pom.x, 1.0, max_steps);
+    let steps_f = clamp(mix(max_steps, min_steps, facing), 1.0, 16.0);
+    let steps = u32(steps_f + 0.5);
+    let count = f32(steps);
+    let dr = r_max / count;
+
+    var prev_r = 0.0;
+    var prev_depth = 0.0;
+    var prev_uv = uv;
+    var cur_r = 0.0;
+    var cur_depth = 0.0;
+    var cur_uv = uv;
+    var hit = 0.0;
+    for (var i: u32 = 0u; i <= 16u; i = i + 1u) {
+        if (i <= steps && hit < 0.5) {
+            let r = f32(i) * dr;
+            let depth = clamp((ndotv * r - 0.5 * kv * r * r) / scale, 0.0, 1.0);
+            let step_uv = uv - view_ts.xy * r;
+            let h = pom_height_sample(step_uv).r;
+            if (h >= 1.0 - depth) {
+                cur_r = r;
+                cur_depth = depth;
+                cur_uv = step_uv;
+                hit = 1.0;
+            } else {
+                prev_r = r;
+                prev_depth = depth;
+                prev_uv = step_uv;
+                cur_r = r;
+                cur_depth = depth;
+                cur_uv = step_uv;
+            }
+        }
+    }
+    if (hit < 0.5) {
+        if (exits_shell) {
+            return SilhouettePomHit(uv, 0.0, 0.0, 1.0);
+        }
+        let keep = 1.0 - weight;
+        return SilhouettePomHit(mix(uv, cur_uv, weight), (1.0 - keep) * scale, cur_r * weight, 0.0);
+    }
+    var marched = cur_uv;
+    var hit_height = 1.0;
+    var hit_r = 0.0;
+    if (cur_r > 1e-6) {
+        let h_after = pom_height_sample(cur_uv).r;
+        let h_before = pom_height_sample(prev_uv).r;
+        let da = prev_depth - (1.0 - h_before);
+        let db = cur_depth - (1.0 - h_after);
+        let denom = da - db;
+        var t = 0.0;
+        if (abs(denom) > 1e-5) {
+            t = clamp(da / denom, 0.0, 1.0);
+        }
+        hit_r = mix(prev_r, cur_r, t);
+        let depth = clamp((ndotv * hit_r - 0.5 * kv * hit_r * hit_r) / scale, 0.0, 1.0);
+        marched = mix(prev_uv, cur_uv, t);
+        hit_height = clamp(1.0 - depth, 0.0, 1.0);
+    }
+    if (material.hair_b.x > 0.5 && pom_height_sample(marched).g < 0.5) {
+        return SilhouettePomHit(uv, 0.0, 0.0, 1.0);
+    }
+    let blended = mix(1.0, hit_height, weight);
+    return SilhouettePomHit(mix(uv, marched, weight), (1.0 - blended) * scale, hit_r * weight, 0.0);
+}
+#endif
+
+fn eval_silhouette_pom(in: VertexOutput, front_facing: bool) -> SilhouettePomHit {
+    var geo = normalize(in.world_normal);
+    if !front_facing {
+        geo = -geo;
+    }
+    let raw = in.world_tangent.xyz;
+    if (length(raw) < 1e-5) {
+        return SilhouettePomHit(in.uv, 0.0, 0.0, 0.0);
+    }
+    let t_raw = raw - geo * dot(geo, raw);
+    if (length(t_raw) < 1e-5) {
+        return SilhouettePomHit(in.uv, 0.0, 0.0, 0.0);
+    }
+    let t = normalize(t_raw);
+    let b = cross(geo, t) * in.world_tangent.w;
+    let to_eye = frame.camera_pos.xyz - in.world_position;
+    let dist = length(to_eye);
+    let view = to_eye / max(dist, 1e-5);
+    let view_ts = vec3<f32>(dot(view, t), dot(view, b), dot(view, geo));
+#ifdef SILHOUETTE_CURVATURE
+    return silhouette_pom_hit_curved(in.uv, view_ts, dist, in.curvature);
+#else
+    return silhouette_pom_hit(in.uv, view_ts, dist);
+#endif
+}
+
+fn pom_displaced_world(in: VertexOutput, front_facing: bool, inset: f32, ray_dist: f32) -> vec3<f32> {
+#ifdef SILHOUETTE_CURVATURE
+    if (ray_dist > 0.0) {
+        let to_eye = frame.camera_pos.xyz - in.world_position;
+        let dist = length(to_eye);
+        let view = to_eye / max(dist, 1e-5);
+        return in.world_position - view * ray_dist;
+    }
+#endif
+    var geo = normalize(in.world_normal);
+    if !front_facing {
+        geo = -geo;
+    }
+    return in.world_position - geo * inset;
+}
+
 fn surface_uv(in: VertexOutput, front_facing: bool) -> vec2<f32> {
+#ifdef SILHOUETTE_POM
+    if (pom_frag_valid > 0.5) {
+        return pom_frag_uv;
+    }
+#endif
+#ifndef FORWARD_TRIM
+    // The silhouette march adds about 370 expressions to every fragment entry, past the size
+    // that links on Adreno. There the draw keeps the offset march below.
+    if (silhouette_active()) {
+        return eval_silhouette_pom(in, front_facing).uv;
+    }
+#endif
     // `pcss.z` is the profile gate. `quality.w` is the PCSS noise index.
     if (frame.pcss.z <= 0.5 || material.response.z <= 1e-5) {
         return in.uv;
@@ -3857,14 +4275,24 @@ fn hair_specular(t: vec3<f32>, n: vec3<f32>, h: vec3<f32>, hair_color: vec3<f32>
     return vec3<f32>(primary) + hair_color * secondary;
 }
 
+#ifdef SILHOUETTE_POM
+// Discards clipped silhouette fragments and writes the displaced point's clip z/w.
+// Compiling this entry disables early-Z for the pipeline, so only materials with
+// silhouette POM bind it.
 @fragment
-fn fs_depth(in: VertexOutput, @builtin(front_facing) front_facing: bool) {
-    // `discard` disables early-Z for the whole pipeline. Opaque draws compile
-    // this out (`ALPHA_TEST` is set on the mask and CPU modules only).
+fn fs_depth(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @builtin(frag_depth) f32 {
+    var pom = SilhouettePomHit(in.uv, 0.0, 0.0, 0.0);
+    if (silhouette_active()) {
+        pom = eval_silhouette_pom(in, front_facing);
+    }
+    pom_frag_uv = pom.uv;
+    pom_frag_inset = pom.inset;
+    pom_frag_ray_dist = pom.ray_dist;
+    pom_frag_clipped = pom.clipped;
+    pom_frag_valid = 1.0;
 #ifdef ALPHA_TEST
 #ifdef MATERIAL_GRAPH
     let graph = material_surface(graph_surface_input(in, front_facing));
-    // A graph has no single alpha texture: the hard cutoff (still resolved by TSR's jitter).
     let mode = u32(material.alpha.x + 0.5);
     if (mode == 1u && alpha_rejects(graph.alpha * hair_alpha_mul(in.uv), material.alpha.y, hair_minified(0.0), in.clip_position.xy)) || lod_dither_discard(in.lod_dither, in.clip_position.xy) {
         discard;
@@ -3884,7 +4312,50 @@ fn fs_depth(in: VertexOutput, @builtin(front_facing) front_facing: bool) {
     }
 #endif
 #endif
+    if (pom.clipped > 0.5) {
+        discard;
+    }
+    let displaced = pom_displaced_world(in, front_facing, pom.inset, pom.ray_dist);
+    let clip = frame.view_proj * vec4<f32>(displaced, 1.0);
+    var w = clip.w;
+    // Keep the sign. A point behind the camera has a negative w, and a zero w is positive.
+    if (abs(w) < 1e-6) {
+        w = select(-1e-6, 1e-6, w >= 0.0);
+    }
+    return clip.z / w;
 }
+#else
+@fragment
+fn fs_depth(in: VertexOutput, @builtin(front_facing) front_facing: bool) {
+    // `discard` disables early-Z for the whole pipeline. Opaque draws compile
+    // this out (`ALPHA_TEST` is set on the mask and CPU modules only).
+#ifdef ALPHA_TEST
+#ifdef MATERIAL_GRAPH
+    let graph = material_surface(graph_surface_input(in, front_facing));
+    // A graph has no single alpha texture: the hard cutoff (still resolved by TSR's jitter).
+    let mode = u32(material.alpha.x + 0.5);
+    if (mode == 1u && alpha_rejects(graph.alpha * hair_alpha_mul(in.uv), material.alpha.y, hair_minified(0.0), in.clip_position.xy)) || lod_dither_discard(in.lod_dither, in.clip_position.xy) {
+        discard;
+    }
+#else
+    let uv = surface_uv(in, front_facing);
+    #ifdef TEXTURE_TABLE
+    let alb = sample_material_slot(0u, uv);
+    #else ifdef FORWARD_TRIM
+    let alb = sample_material(albedo_tex, uv);
+    #else
+    let alb = sample_material_uv_slot(albedo_tex, 0u, uv);
+    #endif
+    let alpha = alb.a * material.base_color.a * in.color.a * hair_alpha_mul(in.uv);
+    let alpha_minified = hair_minified(alpha_minification(uv));
+    let mode = u32(material.alpha.x + 0.5);
+    if (mode == 1u && alpha_rejects(alpha, material.alpha.y, alpha_minified, in.clip_position.xy)) || lod_dither_discard(in.lod_dither, in.clip_position.xy) {
+        discard;
+    }
+#endif
+#endif
+}
+#endif
 
 // Transmission, first of two blends (`frame.rs` `transmit_mul`): what is behind the surface
 // times the light that crosses it. The surface transmits `transmission · (1 − F)` (Schlick, the
@@ -3902,13 +4373,11 @@ fn fs_transmit(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @
 #else
     let uv = surface_uv(in, front_facing);
     #ifdef TEXTURE_TABLE
-    let alb = table_sample_bias(0u, uv, frame.fill_color.w);
-    #else
-#ifdef FORWARD_TRIM
+    let alb = sample_material_slot(0u, uv);
+    #else ifdef FORWARD_TRIM
     let alb = textureSampleBias(albedo_tex, tex_samp, uv, frame.fill_color.w);
-#else
-    let alb = sample_bias_as_grad(albedo_tex, tex_samp, uv, frame.fill_color.w);
-#endif
+    #else
+    let alb = sample_material_uv_slot(albedo_tex, 0u, uv);
     #endif
     let base = alb.rgb * material.base_color.rgb * in.color.rgb;
 #endif
@@ -4303,6 +4772,36 @@ fn ambient_volume_irradiance(p: vec3<f32>) -> vec3<f32> {
     }
     return e;
 }
+
+#ifndef FORWARD_NO_DEBUG_VIEWS
+// Exact IEC 61966-2-1 linear-to-sRGB transfer function for direct-LDR matcap output on non-sRGB
+// targets (ADR-15975): matches hardware Rgba8UnormSrgb decode within 0/255.
+fn matcap_linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = clamped * 12.92;
+    let hi = 1.055 * pow(max(clamped, vec3<f32>(1e-10)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return clamp(select(hi, lo, clamped <= vec3<f32>(0.0031308)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Material-capture (matcap) shading (Sloan et al. 2001, ADR-15975): maps the view-space shading
+// normal (with normal maps applied) to the unit disk in [0, 1]^2 and samples the active matcap
+// bound at `irradiance_tex` (binding 11) with `ibl_samp` (binding 14), bypassing lights, exposure
+// and tonemapping.
+fn matcap_display_color(world_n: vec3<f32>) -> vec3<f32> {
+    let view_n = normalize((frame.view * vec4<f32>(world_n, 0.0)).xyz);
+    let uv = clamp(
+        vec2<f32>(view_n.x * 0.5 + 0.5, -view_n.y * 0.5 + 0.5),
+        vec2<f32>(0.0),
+        vec2<f32>(1.0),
+    );
+    let sample_lin = textureSampleLevel(irradiance_tex, ibl_samp, uv, 0.0).rgb;
+#ifdef skip_srgb_encode
+    return sample_lin;
+#else
+    return matcap_linear_to_srgb(sample_lin);
+#endif
+}
+#endif
 
 // A blue → cyan → green → yellow → red ramp over t in [0, 1] (the heat views, ADR-7211).
 fn debug_view_heat(t_in: f32) -> vec3<f32> {
@@ -4799,8 +5298,10 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     #endif
     #ifdef TEXTURE_TABLE
     var alb = sample_material_slot(0u, uv);
-    #else
+    #else ifdef FORWARD_TRIM
     var alb = sample_material(albedo_tex, uv);
+    #else
+    var alb = sample_material_uv_slot(albedo_tex, 0u, uv);
     #endif
     // Eye (shading model 2): the iris seen through the refracting cornea, the limbal ring.
     if (u32(material.shading.x + 0.5) == 2u) {
@@ -4867,8 +5368,10 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         let t = back_face_tangent(t_front, front_facing);
         #ifdef TEXTURE_TABLE
         let ts = decode_normal_sample(sample_material_slot(1u, uv));
-        #else
+        #else ifdef FORWARD_TRIM
         let ts = decode_normal_sample(sample_material(normal_tex, uv));
+        #else
+        let ts = decode_normal_sample(sample_material_uv_slot(normal_tex, 1u, uv));
         #endif
         // Source (glTF) RGBA8 maps keep the filtered length for the Toksvig term. A cooked normal
         // map (`alpha.z` bit 3) has its variance baked into the cooked ORM mips instead: BC5 / EAC
@@ -4882,8 +5385,10 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 
     #ifdef TEXTURE_TABLE
     let orm = sample_material_slot(2u, uv);
-    #else
+    #else ifdef FORWARD_TRIM
     let orm = sample_material(occlusion_tex, uv);
+    #else
+    let orm = sample_material_uv_slot(occlusion_tex, 2u, uv);
     #endif
     let ao = orm.r;
     // A packed ORM (`alpha.w` bit 0; bit 1 is the per-vertex occlusion flag): G and B are the glTF metallic-roughness channels and scale
@@ -4899,7 +5404,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #ifndef FORWARD_NO_CARD_MAPS
     if (card_flags() == 0u && material.wear.x > 1e-5 && material.wear.w > 0.5) {
 #else
-    if (material.wear.x > 1e-5 && material.wear.w > 0.5) {
+    if ((material.wear.x > 1e-5) & (material.wear.w > 0.5)) {
 #endif
         var wear_sample = 0.5;
         let source = u32(material.wear.w + 0.5);
@@ -4918,7 +5423,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         metallic = regia::utils::saturate(metallic + material.wear.z * wear);
     }
     // Detail maps. All three strengths at 0 skip the samples so a lab material stays bit-identical.
-    if (material.detail.x > 1e-5 || material.detail.y > 1e-5 || material.detail.z > 1e-5) {
+    if (any(material.detail.xyz > vec3<f32>(1e-5))) {
         let dist = length(frame.camera_pos.xyz - in.world_position);
         // Fade distances live in `detail_fade.zw` in every mode, including WorldXz (ADR-16444).
         // `end <= start` leaves the weight at 1.
@@ -5161,8 +5666,10 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     // Sampled with the other material textures, before the alpha-test `discard`.
     #ifdef TEXTURE_TABLE
     let emissive_tex_rgb = sample_material_slot(3u, uv).rgb;
-    #else
+    #else ifdef FORWARD_TRIM
     let emissive_tex_rgb = sample_material(emissive_tex, uv).rgb;
+    #else
+    let emissive_tex_rgb = sample_material_uv_slot(emissive_tex, 3u, uv).rgb;
     #endif
 #ifdef THIN_FILM
     // The film's coverage (R) and thickness (G): before the alpha-test `discard`, like the rest.
@@ -5275,6 +5782,14 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     base = mix(base, glass.scatter.rgb, regia::utils::saturate(gf.m.r + gf.m.g * glass.shade.y));
     let glass_spec = glass.view.y;
 #endif
+#ifndef FORWARD_NO_DEBUG_VIEWS
+    // Material-capture viewport mode (code 16, ADR-15975): shade directly from view-space normal
+    // (including normal maps) and bypass weather, lighting, emission, fog, exposure and tonemap.
+    if (u32(frame.view_mode.x + 0.5) == 16u) {
+        let matcap_alpha = alpha * override_tint(in.overrides).a;
+        return vec4<f32>(matcap_display_color(n), matcap_alpha);
+    }
+#endif
     // Surface weather (spec 99 § 6.5), after the surface stage and before lighting: a uniform
     // branch, so a dry frame runs none of it. Not on Adreno (`FORWARD_TRIM`, ADR-3145): the
     // surfaces of the full shader stay dry there (the lite shader has its own weather).
@@ -5370,7 +5885,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     // Skin's second specular lobe (`shading_b.xy`), direct light only.
     let rough2 = max(material.shading_b.x * material.shading_b.x, regia::pbr::lighting::MIN_ALPHA);
     // Fabric sheen (`shading.y`): colour, α = roughness², the base layer's share at n·v.
-    let sheen_on = material.shading.y > 0.5 && shading_model != 2u;
+    let sheen_on = (material.shading.y > 0.5) & (shading_model != 2u);
     let sheen_alpha = material.sheen.w * material.sheen.w;
     var sheen_base_v = 1.0;
     if (sheen_on) {
@@ -5485,7 +6000,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         // over the disc (`disc_lobe_scale`, at that lobe's own alpha); an anisotropic lobe keeps
         // the point sun.
         let sun_disc = bitcast<f32>(dir_light._pad0);
-        let disc_on = sun_disc > 0.0 && sun_disc <= 0.2;
+        let disc_on = (sun_disc > 0.0) & (sun_disc <= 0.2);
         if (disc_on) {
             lobe_spec *= regia::pbr::lighting::disc_lobe_scale(no_h, lo_h, rough, sun_disc);
         }
@@ -5499,7 +6014,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             lobe_spec = da * va * iso.fresnel * spec_w;
 #endif
         }
-        if (shading_model == 1u && material.shading_b.y > 0.0) {
+        if ((shading_model == 1u) & (material.shading_b.y > 0.0)) {
             // The second lobe carries the same film as the first.
 #ifdef THIN_FILM
             let iso2 = regia::pbr::brdf::isotropic_lobes_film(no_v, no_l, no_h, lo_h, diffuse_color, film_base, rough2, film_cover, film_ior, film_nm);
@@ -5522,7 +6037,16 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #ifdef BRDF_ENERGY_COMPENSATED
         {
             let dfg_l = brdf_lut_w(vec2<f32>(max(no_l, 0.0), perceptual), spec_w);
+#ifdef THIN_FILM
+#ifdef FORWARD_TRIM
+            let film_base_f0 = film_base;
+#else
+            let film_base_f0 = film_base * spec_w;
+#endif
+            let cm = regia::pbr::brdf::with_film_compensation(regia::pbr::brdf::BrdfLobes(lobe_diff, lobe_spec, iso.fresnel, lobe_att), film_base_f0, diffuse_color, perceptual, dfg_o, dfg_l, ms_on, no_v, max(no_l, 0.0), film_cover, film_ior, film_nm);
+#else
             let cm = regia::pbr::brdf::with_compensation(regia::pbr::brdf::BrdfLobes(lobe_diff, lobe_spec, iso.fresnel, lobe_att), f0, diffuse_color, perceptual, dfg_o, dfg_l, ms_on);
+#endif
             lobe_diff = cm.diffuse;
             lobe_spec = cm.specular;
         }
@@ -5576,6 +6100,15 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #endif
         // The sun's visibility here (shadow map × contact), also used for the enclosure a
         // blocked reflection sees (below).
+#ifdef SILHOUETTE_POM
+        let shadow_world = select(
+            in.world_position,
+            pom_displaced_world(in, front_facing, pom_frag_inset, pom_frag_ray_dist),
+            pom_frag_valid > 0.5,
+        );
+#else
+        let shadow_world = in.world_position;
+#endif
         var sun_visibility = 1.0;
         if (frame.extra.x > 0.5) {
             // Not `csm`: that name is the cascade uniform read below.
@@ -5590,12 +6123,12 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 && material.pom.z <= 0.0
                 && (in.overrides.y & 9u) != 9u;
             let csm_vis = select(
-                sample_csm(in.world_position, shadow_n, l, in.clip_position.xy),
+                sample_csm(shadow_world, shadow_n, l, in.clip_position.xy),
                 1.0,
                 sun_traced,
             );
 #else
-            let csm_vis = sample_csm(in.world_position, shadow_n, l, in.clip_position.xy);
+            let csm_vis = sample_csm(shadow_world, shadow_n, l, in.clip_position.xy);
 #endif
             sun *= csm_vis;
 #ifdef SUBSURFACE
@@ -5695,7 +6228,16 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #ifdef BRDF_ENERGY_COMPENSATED
             {
                 let x_dfg_l = brdf_lut_w(vec2<f32>(x_no_l, perceptual), spec_w);
+#ifdef THIN_FILM
+#ifdef FORWARD_TRIM
+                let x_film_base_f0 = film_base;
+#else
+                let x_film_base_f0 = film_base * spec_w;
+#endif
+                let x_cm = regia::pbr::brdf::with_film_compensation(regia::pbr::brdf::BrdfLobes(x_diff, x_spec, x_iso.fresnel, x_att), x_film_base_f0, diffuse_color, perceptual, dfg_o, x_dfg_l, ms_on, no_v, x_no_l, film_cover, film_ior, film_nm);
+#else
                 let x_cm = regia::pbr::brdf::with_compensation(regia::pbr::brdf::BrdfLobes(x_diff, x_spec, x_iso.fresnel, x_att), f0, diffuse_color, perceptual, dfg_o, x_dfg_l, ms_on);
+#endif
                 x_diff = x_cm.diffuse;
                 x_spec = x_cm.specular;
             }
@@ -5732,7 +6274,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 #endif
         }
 #endif
-        if (shading_model == 1u && material.shading_a.w > 0.0) {
+        if ((shading_model == 1u) & (material.shading_a.w > 0.0)) {
             // Thin skin lit from behind (not shadowed: the caster is the skin itself).
             lit += skin_transmitted(skin_radius) * diffuse_color * (1.0 / regia::pbr::lighting::PI) * dir_light.color * dir_light.illuminance
                 * regia::pbr::shading_models::skin_back_light(dot(skin_geo, l));
@@ -5913,7 +6455,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                         if (kind == 1u) {
                             sphere_tile = sphere_tile + cube_face(in.world_position - lp);
                         }
-                        sphere_shadow = vec3<f32>(sample_atlas_tile(sphere_tile, in.world_position, n, ldir, pix));
+                        sphere_shadow = vec3<f32>(sample_atlas_tile(sphere_tile, shadow_world, n, ldir, pix));
                         if (sphere_shadow.x <= 0.0) {
                             continue;
                         }
@@ -5951,7 +6493,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             // Hair wraps n·l for light through the strands (never negative); skin keeps the signed
             // cosine for its wrap past the terminator.
             let nol_signed = select(dot(n, ldir), hair_light_cos(dot(n, ldir)), hair_on());
-            if (shading_model == 1u && material.shading_a.w > 0.0) {
+            if ((shading_model == 1u) & (material.shading_a.w > 0.0)) {
                 // Thin skin lit from behind, before the shadow test (the caster is the skin).
 #ifdef RESTIR_DI
                 let lc_t = lights[li].color_intensity.rgb * (lights[li].color_intensity.w * rs_w);
@@ -5978,7 +6520,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 if (kind == 1u) {
                     tile_index = tile_index + cube_face(in.world_position - lp);
                 }
-                local_shadow = sample_atlas_tile(tile_index, in.world_position, n, ldir, pix);
+                local_shadow = sample_atlas_tile(tile_index, shadow_world, n, ldir, pix);
                 if (local_shadow <= 0.0) {
                     continue;
                 }
@@ -6027,7 +6569,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 spec_l = da * va * iso_l.fresnel * spec_w;
 #endif
             }
-            if (shading_model == 1u && material.shading_b.y > 0.0) {
+            if ((shading_model == 1u) & (material.shading_b.y > 0.0)) {
 #ifdef THIN_FILM
                 let iso2 = regia::pbr::brdf::isotropic_lobes_film(no_v, nol_spec, noh, loh, diffuse_color, film_base, rough2, film_cover, film_ior, film_nm);
 #else
@@ -6065,7 +6607,16 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             {
                 // The diffuse coupling at the light's centre (as the 1 − F(l·h) form above).
                 let dfg_l = brdf_lut_w(vec2<f32>(max(nol, 0.0), perceptual), spec_w);
+#ifdef THIN_FILM
+#ifdef FORWARD_TRIM
+                let film_base_f0 = film_base;
+#else
+                let film_base_f0 = film_base * spec_w;
+#endif
+                let cm = regia::pbr::brdf::with_film_compensation(regia::pbr::brdf::BrdfLobes(diff_l, spec_l, iso_l.fresnel, att_l), film_base_f0, diffuse_color, perceptual, dfg_o, dfg_l, ms_on, no_v, max(nol, 0.0), film_cover, film_ior, film_nm);
+#else
                 let cm = regia::pbr::brdf::with_compensation(regia::pbr::brdf::BrdfLobes(diff_l, spec_l, iso_l.fresnel, att_l), f0, diffuse_color, perceptual, dfg_o, dfg_l, ms_on);
+#endif
                 diff_l = cm.diffuse;
                 spec_l = cm.specular;
             }
@@ -6272,8 +6823,11 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         // Surfaces on the box's faces (a fitted tunnel's walls) are inside: `INTERIOR_FACE_MARGIN_M`.
         let in_box = in_interior_volume(in.world_position);
         let interior_view = frame.camera_pos.w > 0.5;
-        let interior_w = select(0.0, 1.0, interior_view && (frame.interior_center.w < 0.5 || in_box));
-        if (frame.extra.z > 0.5 && interior_w < 1.0) {
+        // `&` and `|` here and in other uniform tests of this function: a short-circuit operator adds a
+        // local variable and up to three expressions each, and the trimmed forward is at its Adreno
+        // ceiling (ADR-10754).
+        let interior_w = f32(interior_view & ((frame.interior_center.w < 0.5) | in_box));
+        if ((frame.extra.z > 0.5) & (interior_w < 1.0)) {
             // The procedural-sky maps are display-referred (≈0..1); `post_exposure.z` scales
             // them into physical sky radiance (cd/m²) so they survive EV100 exposure.
             ibl_scale = frame.post_exposure.z;
@@ -6323,7 +6877,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
                 pref = pref * (1.0 - capture.a) + capture.rgb * ibl_scale;
             }
 #endif
-            if (ground_bounce[2].w > 0.5 && refl.y > 0.0) {
+            if ((ground_bounce[2].w > 0.5) & (refl.y > 0.0)) {
                 // Below the horizon a reflection sees the wall: its bounce, not the sky.
                 pref = mix(ground_bounce_at(in.world_position), pref, terrain_reflection_visibility(in.world_position, refl));
             }
@@ -6371,7 +6925,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         var canopy_probe_a = 0.0;
 #endif
         // Uniform branch: quality.y is 0 on the lab baseline.
-        if (frame.quality.y > 1.5 && gi_grid.dims.w > 0u) {
+        if ((frame.quality.y > 1.5) & (gi_grid.dims.w > 0u)) {
             // In an interior view the field covers its volume up to the faces (the
             // outermost probes sit up to a cell inside them) and fades over the next
             // cell: outside an open face the exterior then starts from the probe light
@@ -6637,7 +7191,7 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
         // shadowed trench floor gets what the floor gets from the sunlit walls).
         // Under glass the sky and the ground reach the receiver through it (`glass_enclosure`).
         var glass_enc = vec3<f32>(1.0);
-        if (frame.extra.x > 0.5 && csm.count.y > 0.5) {
+        if ((frame.extra.x > 0.5) & (csm.count.y > 0.5)) {
             glass_enc = glass_enclosure(in.world_position, shadow_n, l);
         }
         let probe_diffuse_indirect = (mix(exterior_diffuse, interior_diffuse, interior_w)
@@ -7091,27 +7645,32 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     // to black under EV100 ~14.
     // A material with its fog off (`alpha.z` bit 4, ADR-10908) keeps its colour whatever the media.
     let media_on = (u32(material.alpha.z + 0.5) & MATERIAL_NO_FOG) == 0u;
+    // fog_color.a < 0: authored fog the outdoor composite applies to lit surfaces.
+    // Lit media skip it so they are not fogged twice. view_media (UnlitFog) still
+    // apply_fog, which reads only color.rgb.
+    let fog_mode = frame.fog_color.a;
+    let lit_media = media_on & (fog_mode >= 0.0);
     // Additive blending adds only transmitted source radiance: the destination already
     // contains the fog's in-scatter (ADR-11038). Not on Adreno (`FORWARD_TRIM`,
     // ADR-12073): an additive surface takes the full fog there, as before ADR-11038.
 #ifdef FORWARD_TRIM
-    if (media_on & (frame.fog_color.a > 0.5)) {
+    if (lit_media & (fog_mode > 0.5)) {
 #else
     let extinction_only = u32(material.alpha.x + 0.5) == 4u;
-    if (media_on & extinction_only) {
+    if (lit_media & extinction_only) {
         let dist = length(in.world_position - frame.camera_pos.xyz);
         if (regia::fog::fog_is_underwater(frame.fog_params)) {
             scene_color *= regia::fog::underwater_transmittance(dist, frame.fog_params);
         } else {
             var transmittance = 1.0 - regia::fog::fog_factor(dist, in.world_position.y, frame.fog_params);
-            if (frame.fog_color.a > 0.5 && frame.fog_params.w > 0.5) {
+            if (fog_mode > 0.5 && frame.fog_params.w > 0.5) {
                 // `fog_transmittance` honors the linear band (ADR-11644).
                 transmittance = regia::aerial::fog_transmittance(
                     frame.camera_pos.xyz, in.world_position, frame.fog_params);
             }
             scene_color *= transmittance;
         }
-    } else if (media_on & (frame.fog_color.a > 0.5)) {
+    } else if (lit_media & (fog_mode > 0.5)) {
 #endif
         // Aerial perspective (the default): in-scatter the horizon sky radiance, so
         // distance recedes into the sky the frame shows. `color` only tints it.
@@ -7142,12 +7701,12 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
             );
         }
 #ifdef FORWARD_TRIM
-    } else if (media_on) {
+    } else if (lit_media) {
 #else
-    } else if (media_on & !extinction_only) {
+    } else if (lit_media & !extinction_only) {
 #endif
         let exposure = max(frame.post_exposure.y, 1e-8);
-        let fog_radiance = vec4<f32>(frame.fog_color.rgb / exposure, frame.fog_color.a);
+        let fog_radiance = vec4<f32>(frame.fog_color.rgb / exposure, fog_mode);
         scene_color = regia::fog::apply_fog(
             scene_color,
             in.world_position,
@@ -7196,7 +7755,13 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     var sss_scatter = vec3<f32>(0.0);
     if (frame.env_view.x < 0.5 && frame.post_exposure.x > 0.0) {
         let scatters = max(sss_diffuse, vec3<f32>(0.0)) * material.shading_c.yzw;
-        let rest = view_media(max(sss_total - scatters, vec3<f32>(0.0)), in.world_position);
+        let rest_in = max(sss_total - scatters, vec3<f32>(0.0));
+        // fog_color.a < 0 is authored fog the outdoor composite applies. This remainder
+        // must not take it a second time.
+        var rest = rest_in;
+        if (fog_mode >= 0.0) {
+            rest = view_media(rest_in, in.world_position);
+        }
         sss_scatter = regia::utils::finite_or_zero(max(scene_color - rest, vec3<f32>(0.0)));
         scene_color = rest;
     }
@@ -7275,10 +7840,41 @@ fn shade_forward(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 }
 
 #ifndef VISBUFFER
+#ifdef SILHOUETTE_POM
+struct SilhouetteColorOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+}
+
+@fragment
+fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> SilhouetteColorOut {
+    var pom = SilhouettePomHit(in.uv, 0.0, 0.0, 0.0);
+    if (silhouette_active()) {
+        pom = eval_silhouette_pom(in, front_facing);
+    }
+    pom_frag_uv = pom.uv;
+    pom_frag_inset = pom.inset;
+    pom_frag_ray_dist = pom.ray_dist;
+    pom_frag_clipped = pom.clipped;
+    pom_frag_valid = 1.0;
+    let color = shade_forward(in, front_facing);
+    if (pom.clipped > 0.5) {
+        discard;
+    }
+    let displaced = pom_displaced_world(in, front_facing, pom.inset, pom.ray_dist);
+    let clip = frame.view_proj * vec4<f32>(displaced, 1.0);
+    var w = clip.w;
+    if (abs(w) < 1e-6) {
+        w = select(-1e-6, 1e-6, w >= 0.0);
+    }
+    return SilhouetteColorOut(color, clip.z / w);
+}
+#else
 @fragment
 fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     return shade_forward(in, front_facing);
 }
+#endif
 
 #ifdef SUBSURFACE
 struct SubsurfaceTargets {
@@ -7769,8 +8365,10 @@ fn shade_canopy(in: VertexOutput, front_facing: bool, drop_layer: bool) -> vec4<
     let uv = surface_uv(in, front_facing);
     #ifdef TEXTURE_TABLE
     let alb = sample_material_slot(0u, uv);
-    #else
+    #else ifdef FORWARD_TRIM
     let alb = sample_material(albedo_tex, uv);
+    #else
+    let alb = sample_material_uv_slot(albedo_tex, 0u, uv);
     #endif
     var base = alb.rgb * material.base_color.rgb * in.color.rgb;
     let alpha = alb.a * material.base_color.a * in.color.a;
@@ -7794,8 +8392,10 @@ fn shade_canopy(in: VertexOutput, front_facing: bool, drop_layer: bool) -> vec4<
         let t = back_face_tangent(t_front, front_facing);
         #ifdef TEXTURE_TABLE
         let ts = decode_normal_sample(sample_material_slot(1u, uv));
-        #else
+        #else ifdef FORWARD_TRIM
         let ts = decode_normal_sample(sample_material(normal_tex, uv));
+        #else
+        let ts = decode_normal_sample(sample_material_uv_slot(normal_tex, 1u, uv));
         #endif
         if ((u32(material.alpha.z + 0.5) & 8u) == 0u) {
             normal_length = length(ts);
@@ -7805,8 +8405,10 @@ fn shade_canopy(in: VertexOutput, front_facing: bool, drop_layer: bool) -> vec4<
     }
     #ifdef TEXTURE_TABLE
     let orm = sample_material_slot(2u, uv);
-    #else
+    #else ifdef FORWARD_TRIM
     let orm = sample_material(occlusion_tex, uv);
+    #else
+    let orm = sample_material_uv_slot(occlusion_tex, 2u, uv);
     #endif
     var mr_scale = vec2<f32>(1.0, 1.0);
     if ((u32(material.alpha.w + 0.5) & 1u) != 0u) {
@@ -7821,8 +8423,10 @@ fn shade_canopy(in: VertexOutput, front_facing: bool, drop_layer: bool) -> vec4<
     let shadow_n = csm_geometric_normal(in.world_position, n);
     #ifdef TEXTURE_TABLE
     let emissive_tex_rgb = sample_material_slot(3u, uv).rgb;
-    #else
+    #else ifdef FORWARD_TRIM
     let emissive_tex_rgb = sample_material(emissive_tex, uv).rgb;
+    #else
+    let emissive_tex_rgb = sample_material_uv_slot(emissive_tex, 3u, uv).rgb;
     #endif
     let v_dir = normalize(frame.camera_pos.xyz - in.world_position);
     // Explicit page levels (no derivatives).
@@ -7832,6 +8436,11 @@ fn shade_canopy(in: VertexOutput, front_facing: bool, drop_layer: bool) -> vec4<
         discard;
     }
     n = gf.n;
+#ifndef FORWARD_NO_DEBUG_VIEWS
+    if (u32(frame.view_mode.x + 0.5) == 16u) {
+        return vec4<f32>(matcap_display_color(n), alpha);
+    }
+#endif
     perceptual = mix(perceptual, max(perceptual, glass.shade.z), regia::utils::saturate(gf.m.g * 1.5));
     perceptual = mix(perceptual, max(perceptual, glass.shade.x), gf.m.r);
     base = mix(base, glass.scatter.rgb, regia::utils::saturate(gf.m.r + gf.m.g * glass.shade.y));

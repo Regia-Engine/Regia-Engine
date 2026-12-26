@@ -1062,7 +1062,7 @@ fn value_ui(
         }
         Value::String(text) => {
             let mut text = text.clone();
-            let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(180.0));
+            let response = ui.add(crate::controls::floor_singleline(ui, &mut text).desired_width(180.0));
             let response = crate::a11y_audit::name(response, egui::WidgetType::TextEdit, &spoken);
             if response.lost_focus() {
                 *seal = true;

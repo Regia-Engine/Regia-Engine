@@ -602,6 +602,10 @@ pub struct FootApply<'w, 's> {
     >,
     /// Per-rig secondary-motion dynamics layers (ADR-14316), applied right after the ragdoll blend.
     dynamics: Query<'w, 's, &'static mut crate::dynamics_layer::DynamicsLayers>,
+    /// Per-rig first-person weapon additive layer and hand IK (ADR-16614).
+    fps_layers: Query<'w, 's, &'static crate::fps_layer::FpsWeaponAnimLayer>,
+    /// Reusable forward-kinematics scratch buffer for [`Self::fps_layers`].
+    fps_globals: Local<'s, Vec<Mat4>>,
 }
 
 /// Write the evaluated pose to joint entities, then publish the skin palette, joint globals,
@@ -636,8 +640,9 @@ pub fn apply_animation(
             continue; // not yet evaluated (added this frame or gated off)
         }
         // The evaluator did not write a new pose (LOD or visibility gate). Leave the joints
-        // and the skin palette where the last evaluation put them.
-        if !animator.pose_dirty {
+        // and the skin palette where the last evaluation put them, unless a timeline driver
+        // solved seek-deterministic spring bones this frame (ADR-15347).
+        if !animator.pose_dirty && !springs.as_ref().is_some_and(|s| s.has_seek_override()) {
             continue;
         }
         // Morph weights: the clip's tracks, then the morph layers, then the rig drivers add theirs.
@@ -663,10 +668,15 @@ pub fn apply_animation(
             .dynamics
             .get(entity)
             .is_ok_and(crate::dynamics_layer::DynamicsLayers::has_enabled);
+        let has_fps_layer = feet
+            .fps_layers
+            .get(entity)
+            .is_ok_and(crate::fps_layer::FpsWeaponAnimLayer::is_active);
         let springy = springs.filter(|s| s.enabled);
         let walker = feet.gait_rigs.contains(entity);
         let pose = if ragdolled.is_some()
             || has_dynamics
+            || has_fps_layer
             || springy.is_some()
             || rig_drivers.is_some()
             || gaze.is_some()
@@ -807,20 +817,36 @@ pub fn apply_animation(
                 let RigDrivers { rig, state } = &mut *drivers;
                 rig.evaluate(&mut blended, &animator.parameters, &mut morphs, state);
             }
+            // First-person weapon additive offset and two-bone hand IK (ADR-16614).
+            if has_fps_layer && let Ok(fps_layer) = feet.fps_layers.get(entity) {
+                crate::fps_layer::apply_fps_weapon_layer(
+                    &binding.skeleton,
+                    &mut blended,
+                    fps_layer,
+                    &mut feet.fps_globals,
+                );
+            }
             // Secondary motion runs last: after the animation, any ragdoll blend and the rig
             // drivers, before the pose reaches the joint entities and the skin palette.
             if let Some(mut springs) = springy {
                 let rig = rig_transform.copied().unwrap_or_default();
-                let distance = lod_camera.as_ref().map(|c| rig.translation.distance(c.position));
-                // The spring covers exactly the animation time the clip just consumed (0 on a
-                // gated frame), never a different span than the pose it hangs from.
-                springs.update(
-                    &binding.skeleton,
-                    &mut blended,
-                    &rig,
-                    animator.last_eval_delta,
-                    distance,
-                );
+                if springs.take_seek_override() {
+                    // A timeline driver (sequencer or render-out) already evaluated the
+                    // seek-deterministic spring state for this frame; apply its rotations without
+                    // stepping the real-time accumulator (ADR-15347).
+                    springs.apply_current_state(&binding.skeleton, &mut blended, &rig);
+                } else {
+                    let distance = lod_camera.as_ref().map(|c| rig.translation.distance(c.position));
+                    // The spring covers exactly the animation time the clip just consumed (0 on a
+                    // gated frame), never a different span than the pose it hangs from.
+                    springs.update(
+                        &binding.skeleton,
+                        &mut blended,
+                        &rig,
+                        animator.last_eval_delta,
+                        distance,
+                    );
+                }
             }
             &*blended
         } else {

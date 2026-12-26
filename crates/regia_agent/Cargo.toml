@@ -32,6 +32,11 @@ dcc-feed = []
 # Mesh, texture and clip items on top of `dcc-feed` (on in the editor, spec 60 § 9.2); a runtime build
 # with `dcc-feed` alone answers `kind_not_supported` for them.
 dcc-feed-assets = ["dcc-feed"]
+# Compact agent surface: look, query, act and undo over a prototype scene (ADR-15789).
+# Off by default. The four methods exist only after `install_compact_surface`.
+compact-surface = []
+# Non-authoritative tier-1 GPU physics (`gpu_physics.*` live backend; spec 146, ADR-15690). Off by default.
+experimental_gpu_physics = ["dep:regia_phys_gpu", "regia_phys_gpu/experimental_gpu_physics"]
 
 [dependencies]
 regia_core = { workspace = true }
@@ -82,6 +87,7 @@ regia_matgraph = { workspace = true }
 regia_procgen = { workspace = true, features = ["pipeline"] }
 # `gen.mesh`: procedural mesh recipes (spec 23 § 6, ADR-7240).
 regia_gen = { workspace = true }
+regia_sculpt = { path = "../regia_sculpt" }
 # `fluid.*` (book/agents/fluid.md, ADR-2441): the particle liquid's simulations and bakes.
 regia_fluid = { workspace = true, features = ["physics"] }
 # The reference path tracer behind `seeing.reference_trace` / `seeing.compare` (specs/27 § 5);
@@ -114,6 +120,8 @@ regia_detsim = { workspace = true, features = ["serde"] }
 # The `collision_model` fuzz target reads the convex collision model codec (`regia_phys_core::geom`,
 # ADR-14206), and `detsim.mount_step` steps the deterministic articulated mount (ADR-14257).
 regia_phys_core = { workspace = true }
+# Non-authoritative tier-1 GPU physics (`gpu_physics.*`, spec 146, ADR-15690); optional, off by default.
+regia_phys_gpu = { workspace = true, optional = true }
 
 # `bake_export`: the input hash of a level's bake (ADR-310) and the `.bake.ron` writer.
 blake3 = { workspace = true }

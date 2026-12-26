@@ -90,7 +90,9 @@ A signed DLC entry is `<build_id>/<chunk>.chunk.ron` plus `<chunk>.chunk.ron.sig
 than the manifest (`regia-content-chunk-entry-v1`) so a manifest signature cannot be replayed as an entry.
 `ContentManager::adopt_signed_dlc_from_host` writes those exact bytes under the install directory before it adds the
 entry, and the next open checks the signature before it lists the chunk (agent: `content.adopt_dlc`). Replacing an
-`install` chunk inside the package is still not built.
+`install` chunk inside a package directory runs outside active readers through
+`regia_update::content_replace::replace_install_chunks`
+([Install-chunk replacement and pack upgrades](kib-asset-pack-upgrade.md)).
 
 ## Agent methods
 
@@ -165,8 +167,10 @@ machine. Details on [Shared cook cache](cook-cache.md).
 
 ## Not built yet
 
-- Replacing an `install` chunk inside the package (ADR-1876's open question). A manifest that changes the mounted
-  `base` chunk is refused with `chunk_in_use` (base cannot be unmounted): a new base ships as a new package.
+- Hot-replacing the mounted `base` chunk while an active reader holds it open: `content.update` refuses a live
+  change to mounted `base` with `chunk_in_use`. Replacing `install` chunks inside the package directory runs
+  outside active readers via `regia_update::content_replace::replace_install_chunks` (ADR-16592,
+  [Install-chunk replacement and pack upgrades](kib-asset-pack-upgrade.md)).
 - A private certificate authority for the `https://` cook cache (web PKI roots only).
 
 <!-- example-calls (ADR-12468) -->

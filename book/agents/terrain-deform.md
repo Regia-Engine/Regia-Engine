@@ -71,7 +71,7 @@ When a `CaveBoundary` (extracted from `regia_world_geom::WorldGeom` via
 Every commit reports `cave_clamped_samples` so callers can inspect how many sample updates were
 constrained by cave geometry.
 
-## terrain.deform_begin
+## `terrain.deform_begin`
 
 Opens a deformation transaction clipped to `region` (default `{ "kind": "full" }`).
 
@@ -83,7 +83,7 @@ Opens a deformation transaction clipped to `region` (default `{ "kind": "full" }
 
 Reply: `{ tx_id, journal_len, journal_seq, region }`.
 
-## terrain.deform_submit
+## `terrain.deform_submit`
 
 Queues one brush op into the open transaction.
 
@@ -116,7 +116,7 @@ Parameters:
 
 Reply: `{ tx_id, queued_ops }`.
 
-## terrain.deform_commit
+## `terrain.deform_commit`
 
 Applies all queued ops atomically onto the first `Terrain`.
 
@@ -130,7 +130,7 @@ Applies all queued ops atomically onto the first `Terrain`.
 
 Reply: `{ tx_id, seq, journal_len, samples_changed, cave_clamped_samples, dirty_rect, volume: { removed_m3, added_m3, net_m3, removed_mm3, added_mm3 }, chunks_rebuilt, digest }`.
 
-## terrain.deform_restore
+## `terrain.deform_restore`
 
 Rolls the terrain and journal back to sequence `point` (`0` restores the unedited base terrain).
 
@@ -144,18 +144,18 @@ Rolls the terrain and journal back to sequence `point` (`0` restores the unedite
 
 Reply: `{ point, journal_len, entries_rolled_back, samples_changed, dirty_rect, remaining_volume, chunks_rebuilt, digest }`.
 
-## terrain.deform_state
+## `terrain.deform_state`
 
 Read-only inspection of the deformation controller, journal length, last commit volume, cumulative
 volume, attached cave boundary summary, and canonical state digest.
 
-```json
-{}
+```text
+terrain.deform_state
 ```
 
 Reply: `{ has_terrain, open_tx, queued_ops, journal_len, journal_seq, baseline_seq, override_count, last_commit_volume, total_volume, cave_boundaries, digest }`.
 
-## terrain.deform_save
+## `terrain.deform_save`
 
 Atomically saves either the full edit journal (`mode: "journal"`, `RGTD` v1) or a compacted net
 override snapshot (`mode: "snapshot"`, `RGTS` v1) under the project root.
@@ -169,7 +169,7 @@ override snapshot (`mode: "snapshot"`, `RGTS` v1) under the project root.
 
 Reply: `{ path, mode, bytes, journal_len, journal_seq, override_count, digest }`.
 
-## terrain.deform_load
+## `terrain.deform_load`
 
 Loads a saved `RGTD` v1 journal (replaying every commit deterministically) or `RGTS` v1 compacted
 snapshot (writing final net millimeter overrides directly) onto the first `Terrain` so late-joining

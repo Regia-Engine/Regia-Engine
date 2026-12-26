@@ -102,7 +102,7 @@ pub fn hermite(p0: f32, p1: f32, m0: f32, m1: f32, t: f32) -> f32 {
 
 /// Interpolates the segment `left → right` at normalised `t`; `span` is the segment length in
 /// seconds (scales slopes into the normalised parameter).
-fn interpolate(left: &CurveKey, right: &CurveKey, t: f32, span: f32) -> f32 {
+pub(crate) fn interpolate(left: &CurveKey, right: &CurveKey, t: f32, span: f32) -> f32 {
     match (left.kind, right.kind) {
         (CurveKeyKind::Constant, _) => {
             if t >= 1.0 {
@@ -376,7 +376,7 @@ impl Curve {
         interpolate(left, right, (location - left.location) / span, span)
     }
 
-    fn boundary_slopes(&self) -> (f32, f32) {
+    fn boundary_slopes(&self, kind: impl Fn(usize) -> CurveKeyKind) -> (f32, f32) {
         if self.keys.len() < 2 {
             return (0.0, 0.0);
         }
@@ -384,7 +384,7 @@ impl Curve {
             let a = &self.keys[0];
             let b = &self.keys[1];
             let span = b.location - a.location;
-            match a.kind {
+            match kind(0) {
                 CurveKeyKind::Constant => 0.0,
                 CurveKeyKind::Linear => {
                     if span > 0.0 {
@@ -401,7 +401,7 @@ impl Curve {
             let a = &self.keys[n - 2];
             let b = &self.keys[n - 1];
             let span = b.location - a.location;
-            match (a.kind, b.kind) {
+            match (kind(n - 2), kind(n - 1)) {
                 (CurveKeyKind::Constant, _) => 0.0,
                 (CurveKeyKind::Linear, _) => {
                     if span > 0.0 {
@@ -442,10 +442,16 @@ impl Curve {
     /// empty).
     #[must_use]
     pub fn ends(&self) -> CurveEnds {
+        self.ends_with_kinds(|i| self.keys[i].kind)
+    }
+
+    /// Resolve just the boundary kinds so authored samples outside the keyed range can
+    /// extrapolate without copying the entire curve for each pixel.
+    pub(crate) fn ends_with_kinds(&self, kind: impl Fn(usize) -> CurveKeyKind) -> CurveEnds {
         let (Some(first), Some(last)) = (self.keys.first(), self.keys.last()) else {
             return CurveEnds::default();
         };
-        let (first_slope, last_slope) = self.boundary_slopes();
+        let (first_slope, last_slope) = self.boundary_slopes(kind);
         CurveEnds {
             first_time: first.location,
             last_time: last.location,

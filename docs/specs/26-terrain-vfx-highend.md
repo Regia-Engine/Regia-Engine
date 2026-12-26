@@ -342,7 +342,9 @@ a ring at fixed world XZ that samples the height; skirts alone; an exact-polygon
 - **Baked GI (probe volumes, lightmap scene, AO).** `collect_statics` (`bake_export.rs:165`) adds every layer chunk
   at LOD 0, each open mouth's band and its collar as static meshes in the existing mesh list. The bake description
   does not change shape. The GI the tunnel interior receives is the probe volume of the partner-tunnel-interior-gi lane.
-  Lightmaps on layer chunks need stable entry keys (`meshlayer:<layer>/<x>_<z>`); they are a follow-up (§ 2a.13).
+  Lightmaps on layer chunks use stable entry keys (`meshlayer:<layer>/<x>_<z>`) through bake, load and runtime
+  attachment (ADR-16579): LOD 0 chunks spawn `LayerChunkLightmapKey` and bind by key without aliasing reordered or
+  renamed layers; coarser LODs (`lod > 0`) stay on probes.
   DDGI voxelizes the chunk entities as meshes.
 - **Pick.** Chunk entities are `MeshRenderer`s with the layer's `MapLayer`, so `world_pick_layers` filters them with
   no change. The terrain branch of `regia_pick` (`world.rs:718-747`) uses the lattice test for filled holes. It also
@@ -512,9 +514,9 @@ per passage) and the mouth cut quads. Still v1 while unshipped; the fingerprint 
 
 ### 2a.13 Not in this design
 
-Layer-to-layer seams; lightmaps on layer chunks (stable entry keys `meshlayer:<layer>/<x>_<z>`, a follow-up once a
-map needs them); the dithered LOD cross-fade; deformable layers (the D2 voxel core, behind spec 121's blocker and edit
+Layer-to-layer seams; the dithered LOD cross-fade; deformable layers (the D2 voxel core, behind spec 121's blocker and edit
 calls); exact curved cuts (the cut is on the seam lattice, within one lattice diagonal of the named hole's shape).
+Lightmaps on layer chunks are built with stable entry keys `meshlayer:<layer>/<x>_<z>` (ADR-16579).
 
 ### 2a.14 Cliff shells as layers (ADR-8597, plan W-32)
 

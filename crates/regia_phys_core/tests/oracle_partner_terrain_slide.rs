@@ -332,7 +332,7 @@ fn cliff_grid(rng: &mut Rng) -> (HeightGrid, Vec<Wall>) {
         origin: [0.0, 0.0],
         spacing: SPACING,
         mirror_x: false,
-        height_scale: 1.0,
+        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
         ..GridFrame::default()
     };
     let grid = HeightGrid::new(frame, HeightInterp::Bilinear, COLS, COLS, samples).expect("cliff grid");

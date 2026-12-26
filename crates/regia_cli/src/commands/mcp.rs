@@ -235,7 +235,9 @@ struct ManagedEditor {
 impl ManagedEditor {
     /// Attaches when an app of `project` answers (`Ok(None)`), else starts a headless editor.
     fn ensure(args: &McpArgs, project: &Path) -> Result<Option<Self>> {
-        if Client::connect_project(project).is_ok() {
+        regia_agent::endpoint::read_assistant_token(&regia_agent::endpoint::agent_dir(project))
+            .context("No assistant credential; run regia setup connect before starting MCP")?;
+        if Client::connect_assistant(project).is_ok() {
             note("a running app answers; attaching to it");
             return Ok(None);
         }
@@ -259,6 +261,8 @@ impl ManagedEditor {
             exit_after_play_frames: None,
             timing_stamp: None,
             timing_cold: false,
+            render_job: None,
+            level: None,
             editor_bin: None,
         };
         let mut argv = super::editor::editor_argv(&editor_args, project);
@@ -474,26 +478,24 @@ fn fetch_host_tools(conn: &Mutex<AppConnection>) -> Option<Vec<(Tool, String)>> 
     }
 }
 
-/// Tools whose result carries a PNG under this key answer with an image content block.
-fn png_key_of_tool(tool: &str) -> Option<&'static str> {
-    match tool {
-        "screenshot" | "capture_sequence" | "contact_sheet" => Some("png_base64"),
-        "compare_images" => Some("diff_png_base64"),
-        _ => None,
+/// The MCP content for a successful tool call. Image tools, and `call_tool` of an image tool,
+/// become an image block plus a caption. A retired or unknown image target is an error.
+fn tool_success_blocks(
+    tool_name: &str,
+    arguments: &Value,
+    call_result: &Value,
+) -> Result<Vec<ContentBlock>, String> {
+    match regia_agent::mcp_content::image_content_blocks(tool_name, Some(arguments), call_result) {
+        regia_agent::mcp_content::ImageContent::NotImage => {
+            let text =
+                serde_json::to_string_pretty(call_result).unwrap_or_else(|_| format!("{call_result:?}"));
+            Ok(vec![ContentBlock::text(text)])
+        }
+        regia_agent::mcp_content::ImageContent::Blocks(blocks) => content_blocks_from_json(&blocks),
+        regia_agent::mcp_content::ImageContent::Refused { code, message } => {
+            Err(format!("{code}: {message}"))
+        }
     }
-}
-
-/// The base64 image of an image tool's result and its MIME type: `jpeg_base64` (`image/jpeg`)
-/// when the call asked for `format: "jpeg"` (ADR-16282), else the tool's PNG key (`image/png`).
-fn image_of_result<'a>(tool: &str, result: &'a Value) -> Option<(&'a str, &'static str)> {
-    let png_key = png_key_of_tool(tool)?;
-    if let Some(b64) = result.get("jpeg_base64").and_then(Value::as_str) {
-        return Some((b64, "image/jpeg"));
-    }
-    result
-        .get(png_key)
-        .and_then(Value::as_str)
-        .map(|b64| (b64, "image/png"))
 }
 
 /// The images inside a `steps` result, in step order, and the result with each image's base64
@@ -523,25 +525,28 @@ fn split_step_images(result: &Value) -> (Vec<(String, &'static str)>, Value) {
     (images, text)
 }
 
-/// `Screenshot: WxH`, plus the format when it is not PNG and the captured size when `max_width`
-/// downscaled it.
-fn screenshot_caption(result: &Value, width: u64, height: u64) -> String {
-    let mut caption = format!("Screenshot: {width}x{height}");
-    if result.get("jpeg_base64").is_some() {
-        caption.push_str(" JPEG");
+fn content_blocks_from_json(blocks: &[Value]) -> Result<Vec<ContentBlock>, String> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("image") => {
+                let Some(data) = block.get("data").and_then(Value::as_str) else {
+                    return Err("image block has no data".to_string());
+                };
+                let mime = block
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("image/png");
+                out.push(ContentBlock::image(data, mime));
+            }
+            Some("text") => {
+                let text = block.get("text").and_then(Value::as_str).unwrap_or("");
+                out.push(ContentBlock::text(text));
+            }
+            _ => return Err("image proxy returned an unknown content block".to_string()),
+        }
     }
-    if let Some([w, h]) = result
-        .get("scaled_from")
-        .and_then(Value::as_array)
-        .and_then(|pair| <&[Value; 2]>::try_from(pair.as_slice()).ok())
-    {
-        caption.push_str(&format!(
-            " (scaled from {}x{})",
-            w.as_u64().unwrap_or(0),
-            h.as_u64().unwrap_or(0)
-        ));
-    }
-    caption
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -706,7 +711,7 @@ impl AppConnection {
     pub(crate) fn call(&mut self, method: &str, params: &Value) -> Result<Value, CallFailure> {
         for attempt in 0..2 {
             if self.client.is_none() {
-                match Client::connect_project(&self.project_dir) {
+                match Client::connect_assistant(&self.project_dir) {
                     Ok(c) => self.client = Some(c),
                     Err(e) => return Err(CallFailure::NoApp(e.to_string())),
                 }
@@ -1163,6 +1168,7 @@ impl ServerHandler for McpServer {
                 return Err(McpError::method_not_found::<rmcp::model::CallToolRequestMethod>());
             };
             let params: Value = arguments.map(Value::Object).unwrap_or(Value::Null);
+            let image_arguments = params.clone();
             let lookup = tool_name.clone();
             if lookup == "toolsets" || lookup == "find_methods" {
                 let conn = conn.clone();
@@ -1300,35 +1306,6 @@ impl ServerHandler for McpServer {
                 }
             };
 
-            // Image tools answer with an image content block plus a short caption.
-            if let Some((b64, mime)) = image_of_result(&tool_name, &call_result) {
-                let width = call_result.get("width").and_then(Value::as_u64).unwrap_or(0);
-                let height = call_result.get("height").and_then(Value::as_u64).unwrap_or(0);
-                let mut blocks = vec![ContentBlock::image(b64, mime)];
-                let caption = match tool_name.as_str() {
-                    "screenshot" => screenshot_caption(&call_result, width, height),
-                    "capture_sequence" => format!(
-                        "Sequence strip: {} frames, {width}x{height}",
-                        call_result.get("frames").and_then(Value::as_u64).unwrap_or(0)
-                    ),
-                    "contact_sheet" => format!(
-                        "Contact sheet: {} views, {width}x{height}",
-                        call_result.get("angles").and_then(Value::as_u64).unwrap_or(0)
-                    ),
-                    "compare_images" => format!(
-                        "SSIM {}, max channel diff {} (difference image; {width}x{height})",
-                        call_result.get("ssim").and_then(Value::as_f64).unwrap_or(1.0),
-                        call_result
-                            .get("max_channel_diff")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                    ),
-                    other => other.to_string(),
-                };
-                blocks.push(ContentBlock::text(caption));
-                return Ok(CallToolResponse::Complete(CallToolResult::success(blocks)));
-            }
-
             // A step list answers with each step's image, then the list result as text; a list
             // that stopped at a failing step is a tool error.
             if tool_name == "steps" {
@@ -1349,11 +1326,12 @@ impl ServerHandler for McpServer {
                 return Ok(CallToolResponse::Complete(result));
             }
 
-            let text =
-                serde_json::to_string_pretty(&call_result).unwrap_or_else(|_| format!("{call_result:?}"));
-            Ok(CallToolResponse::Complete(CallToolResult::success(vec![
-                ContentBlock::text(text),
-            ])))
+            match tool_success_blocks(&tool_name, &image_arguments, &call_result) {
+                Ok(blocks) => Ok(CallToolResponse::Complete(CallToolResult::success(blocks))),
+                Err(message) => Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text(message),
+                ]))),
+            }
         }
     }
 }
@@ -1457,6 +1435,8 @@ mod tests {
             app: "test".into(),
         };
         regia_agent::endpoint::write(&agent_dir, &endpoint, &token).expect("endpoint");
+        regia_agent::endpoint::write_owner_only(&agent_dir, "assistant-token", token.as_bytes())
+            .expect("assistant fixture credential");
         let inbox = server.inbox.clone();
         let answered = std::thread::spawn(move || {
             let mut n = 0;
@@ -1596,14 +1576,55 @@ mod tests {
 
     #[test]
     fn image_tools_carry_a_png_key() {
+        use regia_agent::mcp_content::png_key_of_tool;
         assert_eq!(png_key_of_tool("screenshot"), Some("png_base64"));
         assert_eq!(png_key_of_tool("compare_images"), Some("diff_png_base64"));
         assert_eq!(png_key_of_tool("hello"), None);
         assert_eq!(png_key_of_tool("telemetry_screenshot_mark"), None);
+        assert_eq!(png_key_of_tool("call_tool"), None);
+    }
+
+    /// `call_tool` of an image tool is an image content block. An unknown target that carries a
+    /// PNG field is refused, and a known non-image tool stays JSON text.
+    #[test]
+    fn kib_agent_discovery_contracts_call_tool_image_wire() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let result = json!({"png_base64": png, "width": 1, "height": 1});
+        let blocks =
+            tool_success_blocks("call_tool", &json!({"name": "screenshot"}), &result).expect("image wire");
+        assert!(
+            blocks.iter().any(|block| matches!(block, ContentBlock::Image(_))),
+            "call_tool screenshot is an image block: {blocks:?}"
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Text(text) if text.text.contains("Screenshot"))),
+            "caption names the screenshot: {blocks:?}"
+        );
+        let refused = tool_success_blocks("call_tool", &json!({"name": "no_such_tool"}), &result);
+        let message = refused.expect_err("unknown image target");
+        assert!(message.contains("unknown_method"), "{message}");
+        let retired = tool_success_blocks("call_tool", &json!({"name": "agent.lifecycle_retired"}), &result);
+        let message = retired.expect_err("retired image target");
+        assert!(message.contains("retired_method"), "{message}");
+        let hello =
+            tool_success_blocks("call_tool", &json!({"name": "hello"}), &json!({"ok": true})).expect("text");
+        assert!(
+            hello.iter().all(|block| matches!(block, ContentBlock::Text(_))),
+            "a known non-image tool stays text: {hello:?}"
+        );
+        let saved = tool_success_blocks("call_tool", &json!({"name": "save_level"}), &json!({"ok": true}))
+            .expect("editor json");
+        assert!(
+            saved.iter().all(|block| matches!(block, ContentBlock::Text(_))),
+            "an editor host tool stays text: {saved:?}"
+        );
     }
 
     #[test]
     fn a_jpeg_screenshot_answers_an_image_jpeg_block() {
+        use regia_agent::mcp_content::{image_of_result, screenshot_caption};
         let png = json!({ "width": 4, "height": 2, "mime": "image/png", "png_base64": "iVBO" });
         assert_eq!(image_of_result("screenshot", &png), Some(("iVBO", "image/png")));
         assert_eq!(screenshot_caption(&png, 4, 2), "Screenshot: 4x2");

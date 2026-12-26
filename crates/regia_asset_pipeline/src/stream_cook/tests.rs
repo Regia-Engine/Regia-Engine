@@ -2352,3 +2352,198 @@ fn cook_review_notes_never_reach_streamed_cells() {
             .sum::<usize>();
     assert_eq!(count, 1, "review marker must be stripped before cooking");
 }
+
+/// The mesh-own material lookup: what a bake returns for any path, including `embedded:`.
+struct MeshOwnMaterial;
+
+impl StreamAssets for MeshOwnMaterial {
+    fn cost(&self, _id: AssetId) -> Option<AssetCost> {
+        None
+    }
+
+    fn bake_material(&self, _path: &str) -> Option<Arc<BakeMaterial>> {
+        Some(Arc::new(BakeMaterial {
+            base_color: [0.2, 0.2, 0.2, 1.0],
+            ..BakeMaterial::default()
+        }))
+    }
+}
+
+fn embedded_scene(red: f32, blue: f32) -> SceneFile {
+    let material = |name: &str, channel: f32| {
+        let mut authored = regia_asset::MaterialAssetRon::default_standard();
+        authored.name = Some(name.to_owned());
+        authored.base.base_color = [channel, 0.1, 0.1, 1.0];
+        authored.to_ron_string().expect("material")
+    };
+    let embedded = |text: String| {
+        format!(
+            "(assets: [(name: \"rock.material.ron\", text: {})])",
+            ron::to_string(&text).expect("quoted")
+        )
+    };
+    let text = format!(
+        r#"SceneFile(format_version: 1, entities: [
+            (guid: "{a}", name: "Red", components: {{
+                "regia_render::runtime::MeshSource": (mesh: "builtin:cube", material: "embedded:rock.material.ron"),
+                "regia_scene::entity_data::EmbeddedAssets": {red_doc},
+            }}),
+            (guid: "{b}", name: "Blue", components: {{
+                "regia_render::runtime::MeshSource": (mesh: "builtin:cube", material: "embedded:rock.material.ron"),
+                "regia_scene::entity_data::EmbeddedAssets": {blue_doc},
+            }}),
+            (guid: "{c}", name: "Lost", components: {{
+                "regia_render::runtime::MeshSource": (mesh: "builtin:cube", material: "embedded:gone.material.ron"),
+            }}),
+        ])"#,
+        a = guid(1),
+        b = guid(2),
+        c = guid(3),
+        red_doc = embedded(material("RedRock", red)),
+        blue_doc = embedded(material("BlueRock", blue)),
+    );
+    SceneFile::from_ron_str(&text).expect("scene")
+}
+
+fn bake_entity(entity: &SceneEntity, cache: &mut MeshCache) -> Option<Arc<MeshSoup>> {
+    let registry = registry();
+    let mut codec = ReflectCodec::new(&registry);
+    entity_mesh(entity, &mut codec, &registry, &MeshOwnMaterial, cache)
+}
+
+/// An embedded `.material.ron` is the bake's material. A missing name does not look up the
+/// `embedded:` string. Two entities that share a MeshSource but not the document do not share
+/// a cache entry; the same document does.
+#[test]
+fn kib_asset_cook_cache_hlod_embedded_material_is_baked() {
+    let scene = embedded_scene(0.91, 0.11);
+    let mut cache = MeshCache {
+        bake: true,
+        ..MeshCache::default()
+    };
+    let red = bake_entity(&scene.entities[0], &mut cache).expect("red soup");
+    let color = red.material.as_ref().map(|m| m.base_color);
+    assert_eq!(
+        color,
+        Some([0.91, 0.1, 0.1, 1.0]),
+        "the embedded document's color is baked, not the mesh-own lookup"
+    );
+    let blue = bake_entity(&scene.entities[1], &mut cache).expect("blue soup");
+    assert_eq!(
+        blue.material.as_ref().map(|m| m.base_color),
+        Some([0.11, 0.1, 0.1, 1.0]),
+        "a different embedded document is not the first entity's material"
+    );
+    assert!(
+        !Arc::ptr_eq(&red, &blue),
+        "different embedded text must not share one soup"
+    );
+    let red_again = bake_entity(&scene.entities[0], &mut cache).expect("red again");
+    assert!(
+        Arc::ptr_eq(&red, &red_again),
+        "the same embedded document stays cached"
+    );
+    let lost = bake_entity(&scene.entities[2], &mut cache).expect("lost soup");
+    assert!(
+        lost.material.is_none(),
+        "a missing embedded name is not looked up as a cooked path"
+    );
+}
+
+/// Reads one PNG the embedded material names as `spot.png`.
+struct SpotFile {
+    path: std::path::PathBuf,
+}
+
+impl StreamAssets for SpotFile {
+    fn cost(&self, _id: AssetId) -> Option<AssetCost> {
+        None
+    }
+
+    fn file_digest(&self, path: &str) -> Option<[u8; 32]> {
+        if path != "spot.png" {
+            return None;
+        }
+        let bytes = std::fs::read(&self.path).ok()?;
+        Some(*blake3::hash(&bytes).as_bytes())
+    }
+
+    fn bake_image_at(&self, path: &str) -> Option<Arc<BakeImage>> {
+        if path != "spot.png" {
+            return None;
+        }
+        let image = image::load_from_memory(&std::fs::read(&self.path).ok()?)
+            .ok()?
+            .into_rgba8();
+        BakeImage::new(image.width(), image.height(), image.into_raw()).map(Arc::new)
+    }
+}
+
+fn spot_scene(channel: f32) -> SceneFile {
+    let mut authored = regia_asset::MaterialAssetRon::default_standard();
+    authored.base.base_color = [channel, 0.1, 0.1, 1.0];
+    authored.base.base_color_map = Some(regia_asset::TextureSlot::Path("spot.png".into()));
+    let text = authored.to_ron_string().expect("material");
+    let embedded = format!(
+        "(assets: [(name: \"rock.material.ron\", text: {})])",
+        ron::to_string(&text).expect("quoted")
+    );
+    let scene = format!(
+        r#"SceneFile(format_version: 1, entities: [
+            (guid: "{a}", name: "Red", components: {{
+                "regia_render::runtime::MeshSource": (mesh: "builtin:cube", material: "embedded:rock.material.ron"),
+                "regia_scene::entity_data::EmbeddedAssets": {embedded},
+            }}),
+        ])"#,
+        a = guid(1),
+    );
+    SceneFile::from_ron_str(&scene).expect("scene")
+}
+
+fn write_spot(path: &std::path::Path, pixel: [u8; 4]) {
+    let image = image::RgbaImage::from_raw(1, 1, pixel.to_vec()).expect("1x1");
+    image.save(path).expect("png");
+}
+
+/// A same-size edit of an embedded material's texture misses the mesh cache. Identical bytes reuse it.
+#[test]
+fn kib_asset_cook_cache_hlod_embedded_texture_digest_invalidates() {
+    let root = unique_temp_dir("kib-hlod-tex");
+    let png = root.join("spot.png");
+    write_spot(&png, [10, 20, 30, 255]);
+    let scene = spot_scene(0.91);
+    let assets = SpotFile { path: png.clone() };
+    let mut cache = MeshCache {
+        bake: true,
+        ..MeshCache::default()
+    };
+    let bake = |cache: &mut MeshCache, assets: &SpotFile| {
+        let registry = registry();
+        let mut codec = ReflectCodec::new(&registry);
+        entity_mesh(&scene.entities[0], &mut codec, &registry, assets, cache).expect("soup")
+    };
+    let first = bake(&mut cache, &assets);
+    let pixel = |soup: &MeshSoup| {
+        soup.material
+            .as_ref()
+            .and_then(|m| m.base_color_map.as_ref())
+            .map(|image| image.rgba.clone())
+    };
+    assert_eq!(pixel(&first).as_deref(), Some(&[10, 20, 30, 255][..]));
+    assert_eq!(
+        first.material.as_ref().map(|m| m.base_color),
+        Some([0.91, 0.1, 0.1, 1.0])
+    );
+    write_spot(&png, [11, 20, 30, 255]);
+    let second = bake(&mut cache, &assets);
+    assert!(
+        !Arc::ptr_eq(&first, &second),
+        "a changed texture must miss the cache"
+    );
+    assert_eq!(pixel(&second).as_deref(), Some(&[11, 20, 30, 255][..]));
+    let third = bake(&mut cache, &assets);
+    assert!(
+        Arc::ptr_eq(&second, &third),
+        "identical texture bytes stay cached"
+    );
+}

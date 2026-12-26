@@ -286,11 +286,12 @@ fn debug_view_name(mode: regia_render::DebugViewMode) -> &'static str {
         M::ShadowBiasCheck => "shadow_bias_check",
         M::ShadowPages => "shadow_pages",
         M::ShadowDepth => "shadow_depth",
+        M::Matcap => "matcap",
     }
 }
 
 /// The names `render.set_debug_view` takes.
-const DEBUG_VIEWS: [&str; 32] = [
+const DEBUG_VIEWS: &[&str] = &[
     "lit",
     "wireframe",
     "uv_checker",
@@ -322,6 +323,7 @@ const DEBUG_VIEWS: [&str; 32] = [
     "shadow_bias_check",
     "shadow_pages",
     "shadow_depth",
+    "matcap",
     // ADR-10992: lit shading plus the crowd-LOD overlay (`regia_framework::crowd_promotion`).
     "crowd_lod",
     // ADR-16494: lit shading plus scatter instances colored by mesh LOD, fade, or impostor.
@@ -442,6 +444,171 @@ pub(crate) fn set_debug_view(world: &mut World, params: &Value) -> Result<Value,
     set_crowd_lod(world, false);
     set_scatter_lod(world, false);
     Ok(json!({ "mode": name }))
+}
+
+fn decode_png_matcap(bytes: &[u8]) -> Result<regia_render::MatcapImage, String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|err| format!("cannot decode PNG matcap: {err}"))?;
+    let info = reader.info();
+    let (width, height) = (info.width, info.height);
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "matcap dimensions must be non-zero (got {width}x{height})"
+        ));
+    }
+    if width > regia_render::MAX_MATCAP_SIZE || height > regia_render::MAX_MATCAP_SIZE {
+        return Err(format!(
+            "matcap dimensions {width}x{height} exceed the {}px limit",
+            regia_render::MAX_MATCAP_SIZE
+        ));
+    }
+    let output_len = reader
+        .output_buffer_size()
+        .ok_or_else(|| "matcap PNG buffer size overflow".to_owned())?;
+    let mut buf = vec![0u8; output_len];
+    let out_info = reader
+        .next_frame(&mut buf)
+        .map_err(|err| format!("cannot read PNG matcap frame: {err}"))?;
+    let data = &buf[..out_info.buffer_size()];
+    let pixels = (out_info.width as usize)
+        .checked_mul(out_info.height as usize)
+        .ok_or_else(|| "matcap pixel count overflow".to_owned())?;
+    let mut rgba8 = Vec::with_capacity(pixels * 4);
+    match out_info.color_type {
+        png::ColorType::Rgba => rgba8.extend_from_slice(data),
+        png::ColorType::Rgb => {
+            for px in data.as_chunks::<3>().0 {
+                rgba8.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for px in data.as_chunks::<2>().0 {
+                rgba8.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in data {
+                rgba8.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        other => {
+            return Err(format!("unsupported PNG color type {other:?}"));
+        }
+    }
+    regia_render::MatcapImage::new(out_info.width, out_info.height, rgba8).map_err(|e| e.to_string())
+}
+
+fn matcap_json(world: &World) -> Result<Value, RpcError> {
+    let view = world.get_resource::<DebugView>().ok_or_else(no_debug_view)?;
+    let mode = if view.mode == regia_render::DebugViewMode::Lit && crowd_lod_on(world) {
+        CROWD_LOD
+    } else {
+        debug_view_name(view.mode)
+    };
+    let source = world
+        .get_resource::<regia_render::MatcapSettings>()
+        .map(|m| m.source.clone())
+        .unwrap_or_default();
+    let img = source.image();
+    Ok(json!({
+        "active": view.mode == regia_render::DebugViewMode::Matcap,
+        "mode": mode,
+        "matcap": {
+            "kind": source.kind_name(),
+            "preset": source.preset().map(regia_render::MatcapPreset::name),
+            "label": source.label(),
+            "width": img.width,
+            "height": img.height,
+        },
+        "presets": regia_render::MatcapPreset::NAMES,
+    }))
+}
+
+/// `render.get_matcap` (ADR-15975).
+pub(crate) fn get_matcap(world: &mut World) -> Result<Value, RpcError> {
+    matcap_json(world)
+}
+
+/// `render.set_matcap { enabled?, preset?, path?, png_base64?, label? }` (ADR-15975).
+pub(crate) fn set_matcap(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    if !world.contains_resource::<DebugView>() {
+        return Err(no_debug_view());
+    }
+    let preset_name = crate::params::opt_str(params, "preset")?;
+    let path_str = crate::params::opt_str(params, "path")?;
+    let b64_str = crate::params::opt_str(params, "png_base64")?;
+    let source_count =
+        usize::from(preset_name.is_some()) + usize::from(path_str.is_some()) + usize::from(b64_str.is_some());
+    if source_count > 1 {
+        return Err(RpcError::invalid_params(
+            "pass at most one of `preset`, `path` or `png_base64`",
+        ));
+    }
+    let enabled = crate::params::opt_bool(params, "enabled")?;
+    let label_param = crate::params::opt_str(params, "label")?;
+
+    let new_source = if let Some(name) = preset_name {
+        let preset = regia_render::MatcapPreset::from_name(name).ok_or_else(|| {
+            RpcError::invalid_params(format!(
+                "unknown matcap preset `{name}`: use {}",
+                regia_render::MatcapPreset::NAMES.join(", ")
+            ))
+        })?;
+        Some(regia_render::MatcapSource::Builtin(preset))
+    } else if let Some(text) = b64_str {
+        let bytes = crate::image::base64_decode(text).map_err(RpcError::invalid_params)?;
+        let image = decode_png_matcap(&bytes).map_err(RpcError::invalid_params)?;
+        Some(regia_render::MatcapSource::custom(
+            label_param.unwrap_or("custom"),
+            std::sync::Arc::new(image),
+        ))
+    } else if let Some(path) = path_str {
+        let bytes = std::fs::read(path)
+            .map_err(|err| RpcError::invalid_params(format!("cannot read `{path}`: {err}")))?;
+        let image = decode_png_matcap(&bytes).map_err(RpcError::invalid_params)?;
+        let label = label_param
+            .map(str::to_owned)
+            .or_else(|| {
+                std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "custom".to_owned());
+        Some(regia_render::MatcapSource::custom(
+            label,
+            std::sync::Arc::new(image),
+        ))
+    } else {
+        None
+    };
+
+    if let Some(source) = new_source {
+        if let Some(mut runtime) = world.get_resource_mut::<RuntimeRenderer>() {
+            runtime.0.set_matcap_source_deferred(&source);
+        }
+        world
+            .get_resource_or_insert_with(regia_render::MatcapSettings::default)
+            .source = source;
+    }
+
+    let switch = match enabled {
+        Some(true) => Some(regia_render::DebugViewMode::Matcap),
+        Some(false) => Some(regia_render::DebugViewMode::Lit),
+        None if source_count > 0 => Some(regia_render::DebugViewMode::Matcap),
+        None => None,
+    };
+    if let Some(mode) = switch {
+        world
+            .get_resource_mut::<DebugView>()
+            .ok_or_else(no_debug_view)?
+            .mode = mode;
+        set_crowd_lod(world, false);
+    }
+    matcap_json(world)
 }
 
 fn capture_json(info: &LocalCaptureInfo) -> Value {

@@ -89,11 +89,22 @@ fn history_markers(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(regia_editor::history_markers::markers_to_text(&read)?.into_bytes())
 }
 
+fn collab_session_log(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use regia_editor::collab::coedit::files::{format_export, parse_export};
+    let (header, rows) = parse_export(text(bytes)?)?;
+    Ok(format_export(&header, &rows).into_bytes())
+}
+
 /// `(format, current version, loader)` for every editor format.
 type Row = (&'static str, u32, format_corpus_support::Loader<'static>);
 
 fn formats() -> Vec<Row> {
-    let rows: [Row; 13] = [
+    let rows: [Row; 14] = [
+        (
+            "collab-session-log",
+            regia_editor::collab::coedit::files::COLLAB_SESSION_LOG_FORMAT_VERSION,
+            &collab_session_log,
+        ),
         ("editor-prefs", EDITOR_PREFS_FORMAT_VERSION, &prefs),
         ("editor-keymap", EDITOR_KEYMAP_FORMAT_VERSION, &keymap),
         ("editor-layout", EDITOR_LAYOUT_FORMAT_VERSION, &layout),

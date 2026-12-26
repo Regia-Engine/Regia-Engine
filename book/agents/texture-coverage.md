@@ -10,23 +10,42 @@ material's cutoff. Each mip box-filters the level above, so opaque leaves averag
 between them and fall under the cutoff: every smaller mip passes fewer texels, and a far canopy
 thins out until it disappears.
 
-Set the cutoff in the texture's `.meta` `settings`:
+The cook corrects this when it knows the cutoff. It takes the cutoff from the first of these that
+gives one:
+
+1. `alpha_cutoff` in the image's `.meta` `settings`. It always wins.
+2. The glTF material: the base color image of an `alphaMode: MASK` material uses the material's
+   `alphaCutoff`, or 0.5 when the file gives none (ADR-17182). Nothing needs to be written.
+
+Set it by hand for an image no glTF `MASK` material uses, or to override the material:
 
 ```ron
 (alpha_cutoff: Some(0.5))
 ```
 
-Use the material's `alpha_cutoff` (0.5 for a glTF `MASK` material without one). The cook then scales
-each mip's alpha so the fraction of texels at or above the cutoff matches mip 0's (Castano,
-"Computing Alpha Mipmaps", 2010): within 2 % on every level of 8×8 texels or more, and as close as
-one texel allows on the smallest ones. The scaling runs before compression, so BC7, BC3, ASTC and
-ETC2 / EAC all get the corrected chain. The setting reads alpha, or red for a texture cooked as
-`usage: Some(mask)`; a normal map ignores it.
+`alpha_cutoff: Some(0.0)` turns the correction off and keeps the plain box-filtered chain.
+
+When `MASK` materials in one glTF use the same image with different cutoffs, the lowest one is used,
+because it keeps the most texels, and the import warns `mask_cutoff_conflict` with the names of the
+materials. Set `alpha_cutoff` in the image's `.meta` to choose the value yourself.
+
+With a cutoff, the cook scales each mip's alpha so the fraction of texels at or above the cutoff
+matches mip 0's (Castano, "Computing Alpha Mipmaps", 2010): within 2 % on every level of 8×8 texels
+or more, and as close as one texel allows on the smallest ones. The scaling runs before compression,
+so BC7, BC3, ASTC and ETC2 / EAC all get the corrected chain. The setting reads alpha, or red for a
+texture cooked as `usage: Some(mask)`; a normal map ignores it.
 
 It works on standalone images (PNG, JPEG, TGA, BMP), on images a glTF references (the image's own
-`.meta`), and on `.texpack.ron` outputs. Without the setting nothing changes: every existing texture
-cooks to the same bytes. The setting is part of the cook key, so changing it recooks the texture
-(and the glTF that uses it), and changing nothing does not.
+`.meta`), and on `.texpack.ron` outputs. An image with no setting that no `MASK` material uses as its
+base color cooks to the same bytes as without this feature, and so do the images of `OPAQUE` and
+`BLEND` materials. The cutoff is part of the cook key, so changing it recooks the texture (and the
+glTF that uses it), and changing nothing does not.
+
+A cutoff that comes from a material belongs to that model's cook of the image. If the image's `.meta`
+gives no `alpha_cutoff`, the masked cook gets a `#gltf_texture/<settings hash>` variant path and id,
+and an opaque model of the same image keeps the image's own. When only `MASK` models use the image, its
+own id has no cooked file: an asset that reads the image directly gets the cook warning
+`shared_texture_unowned`. Set `alpha_cutoff` in the `.meta` to put the cook back on the image's own id.
 
 HLOD proxy atlases with holes opt in on their own: their base colour cooks with the proxy's cutout
 cutoff (0.5).
@@ -49,10 +68,11 @@ settings, and every source is a cook input: editing one recooks the recipe, live
 
 Decodes every mip of a cooked texture with the runtime's CPU decoders and reports the fraction of
 texels at or above the cutoff. Params: `asset` (path or id, required), `cutoff` (in (0, 1]; default
-the `.meta`'s `alpha_cutoff`, else 0.5), `channel` (`a` or `r`; default alpha, red for a mask).
+the `.meta`'s `alpha_cutoff`, else the lowest cutoff of the cooked `MASK` materials that use the
+texture as their base color, else 0.5), `channel` (`a` or `r`; default alpha, red for a mask).
 The `.meta` read is capped: a sidecar larger than 1 MiB counts as setting no cutoff (the call is
 read-scoped, so a huge planted sidecar is never read whole), and `cutoff_source` then reports
-`param` or `default`.
+`param`, `material` or `default`.
 
 For shared external glTF images, pass the image path (for example `assets/trees/oak_leaves.png`),
 its `#gltf_texture/<settings hash>` variant path, or the current texture id from a material slot or
@@ -61,10 +81,13 @@ for private images (embedded images or external sources outside the project). Re
 
 The answer: `levels: [{ level, width, height, coverage, mean }]`, `mip0_coverage`, `max_drop` (the
 largest difference from mip 0 among levels of 64 texels or more), `preserved` (`max_drop` within
-2 %), `cutoff`, `cutoff_source` (`param`, `meta` or `default`), `usage`, `format`, `channel`.
+2 %), `cutoff`, `cutoff_source` (`param`, `meta`,
+`material` or `default`), `usage`, `format`, `channel`.
 
-A texture with `preserved: false` and a falling coverage is a canopy that will thin out at distance:
-add `alpha_cutoff` to its `.meta` and recook.
+A texture with `preserved: false` and a falling coverage is a canopy that will thin out at distance.
+Recook a model that an older version cooked; otherwise add `alpha_cutoff` to the image's `.meta` and
+recook. With `alpha_cutoff: Some(0.0)` and a `MASK` material, `cutoff_source` is `material` (the cutoff
+the shader tests) and `preserved: false` is expected.
 
 Error codes:
 

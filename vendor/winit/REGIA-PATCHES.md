@@ -35,7 +35,7 @@ in the 0.30.13 tag.
 | W22 | `0816871e624411b3216fc309a905da2ae37b4a91` | macOS: replacement ranges, text typed without a composition, and teardown that does not panic when the window is already gone. | Not in 0.30.13. Ported onto the 0.30.13 view. The fork's earlier macOS commit-flow, startup-retry and window-drag patches were not carried, so `insertText` still commits while marked text is present, and the document is updated only in the arms that deliver text. |
 | W22 | `063cfe9e542302bb31c2e48be1b0ccee31cf2dd2` | `insertText` does not change the IME document when the text is dropped. | Follow-up of W22. Resolved the same way. |
 | W23 | `c8cd8aa1497789978f77548794b0b7819ed15d72` | macOS names a key pressed with Command from the layout's Command table. | Not in 0.30.13. Applied cleanly. |
-| W24 | `4b5bc5a03a3f9ce2f11503a02713f6030b882820` | `Window::reset_ime` on X11, Wayland, Windows and macOS. Android, iOS, web and orbital get an empty method so the shared API compiles. | Not in 0.30.13. Applied cleanly. |
+| W24 | `4b5bc5a03a3f9ce2f11503a02713f6030b882820` | `Window::reset_ime` on X11, Wayland, Windows and macOS. Android, web and orbital get an empty method so the shared API compiles; iOS got one too, which RE2 below replaces. | Not in 0.30.13. Applied cleanly. |
 | W24 | `953f5e9b97f3a134d63b512f1cfbfcc27995590b` | Windows `reset_ime` drops the preedit without committing it. | Follow-up. Applied cleanly. |
 | W24 | `e63d567116973abfb253e4403097569c0d3db58a` | Wayland `reset_ime` docs: an input method may commit on focus-out. | Follow-up. Applied cleanly. |
 | W25 | `eb4007da9efdc4aeac157a92b06865ab3021b526` | X11 and Wayland report the Latin-layout key of a key on a non-Latin layout. | Not in 0.30.13. Applied cleanly. |
@@ -50,6 +50,17 @@ in the 0.30.13 tag.
 | W53 | `4eb1c70c14f5a962a91883a7becfd84a269f0d08` | macOS undoes a fullscreen change whose transition never started, and applies a change asked for in the meantime. | Not in 0.30.13. |
 | W54 | `590cca1b6a7fd6c0a5d56336f3db6074e1902e53` | Closing a macOS window in exclusive fullscreen releases the display. | Not in 0.30.13. Applied cleanly. |
 | W55 | `9707361beb38b0de10443ab031013f7b20173b15` | A maximize asked for while macOS fullscreen is entered is applied when the window is windowed again. | Not in 0.30.13. |
+
+## Written for this copy
+
+These are not from the fork. They were written here against Apple's UIKit documentation.
+
+| Id | Files under `src/platform_impl/ios/` | What | Upstream |
+|---|---|---|---|
+| RE1 | `scene.rs`, `scene_state.rs`, `app_state.rs`, `event_loop.rs`, `window.rs`, `view_controller.rs` | UIKit scene life cycle: `RegiaWindowSceneDelegate` (a `UIWindowSceneDelegate` the app's `UIApplicationSceneManifest` names) attaches the windows to the scene and turns scene activation, backgrounding and disconnection into the same `Resumed` / `Suspended` events the application delegate gives. An app without the manifest keeps the application life cycle. | Not in 0.30.13. |
+| RE2 | `text_input.rs`, `marked_text.rs`, `view.rs`, `window.rs` | Marked text: the keyboard's first responder is a view that implements `UITextInput`, so input methods that compose send `Ime::Preedit` and `Ime::Commit`; uncomposed text stays `KeyboardInput`. `set_ime_cursor_area` places the candidate list, and `Window::reset_ime` drops the composition without committing it. | Not in 0.30.13. |
+
+RE1 and RE2 add objc2-ui-kit and objc2-foundation features to `Cargo.toml` for the iOS targets.
 
 `Cargo.toml` also enables rustix features `event`, `fs` and `pipe` on the Unix target. The bounded clipboard reads pipes through those features.
 

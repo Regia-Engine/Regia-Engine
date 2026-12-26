@@ -29,6 +29,8 @@ pub struct ExtensionsPanelState {
     sample_frame: u64,
     /// The frame whose New extension Create click was already applied.
     create_frame: u64,
+    /// Local directory or archive path entered for the Update button (no network / no marketplace).
+    update_source: String,
 }
 
 /// What a click asks for; applied after drawing (the handlers need the world).
@@ -37,6 +39,9 @@ enum Action {
     Select(String),
     Enable(String, Vec<String>),
     Disable(String),
+    AddonSetEnabled(String, bool),
+    AddonUpdate(String, String),
+    AddonToggleStartOnOpen(String, bool),
     Reload(String),
     /// Copy a bundled sample (its `editor.samples` id) into the Samples folder and open the copy.
     OpenSample(String),
@@ -67,16 +72,18 @@ pub fn extensions_panel(ui: &mut egui::Ui, world: &mut World) {
     let warn = ui.visuals().warn_fg_color;
     ui.colored_label(warn, TRUST_BANNER.text());
     ui.separator();
-    let Some(list) = world
+    let list = world
         .get_resource::<ExtensionRegistry>()
-        .map(|registry| registry.list_json(None))
-    else {
+        .map(|registry| registry.list_json(None));
+    let managed = crate::addon_manager::list_managed_addons(world);
+    if list.is_none() && managed.is_empty() {
         ui.weak(tr!(
             "ed-extension-open-a-project-to-see",
             "(open a project to see its extensions)"
         ));
         return;
-    };
+    }
+    let list = list.unwrap_or_else(|| json!({ "extensions": [], "restart_required": [] }));
     let selected = world
         .get_resource_or_insert_with(ExtensionsPanelState::default)
         .selected
@@ -86,6 +93,14 @@ pub fn extensions_panel(ui: &mut egui::Ui, world: &mut World) {
             .get_resource::<ExtensionRegistry>()
             .and_then(|registry| registry.info_json(id))
     });
+    let selected_addon = selected
+        .as_deref()
+        .and_then(|id| managed.iter().find(|addon| addon.id == id))
+        .cloned();
+    let mut update_source = world
+        .get_resource_or_insert_with(ExtensionsPanelState::default)
+        .update_source
+        .clone();
     let mut actions = Vec::new();
     // The samples the selected extension bundles (`<extension>/samples/<name>/`).
     let samples = match (&selected, &info) {
@@ -123,16 +138,25 @@ pub fn extensions_panel(ui: &mut egui::Ui, world: &mut World) {
     let create = super::new_dialog::new_extension_form(ui, world);
     ui.separator();
     ui.columns(2, |columns| {
-        draw_list(&mut columns[0], &list, selected.as_deref(), &mut actions);
+        draw_list(
+            &mut columns[0],
+            &list,
+            &managed,
+            selected.as_deref(),
+            &mut actions,
+        );
         let ui = &mut columns[1];
         if !message.is_empty() {
             ui.label(&message);
             ui.separator();
         }
-        match &info {
-            Some(info) => {
+        match (&info, &selected_addon) {
+            (Some(info), addon) => {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     draw_info(ui, info, &mut actions);
+                    if let Some(addon) = addon {
+                        draw_addon_extras(ui, addon, &mut update_source, &mut actions);
+                    }
                     if let Some(id) =
                         crate::samples_browser::extension_samples_section(ui, &mut folder, &samples)
                     {
@@ -140,11 +164,17 @@ pub fn extensions_panel(ui: &mut egui::Ui, world: &mut World) {
                     }
                 });
             }
-            None => {
+            (None, Some(addon)) => {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    draw_installed_addon_info(ui, addon, &mut update_source, &mut actions);
+                });
+            }
+            (None, None) => {
                 ui.weak(tr!("ed-extension-select-an-extension", "(select an extension)"));
             }
         }
     });
+    world.resource_mut::<ExtensionsPanelState>().update_source = update_source;
     world
         .resource_mut::<crate::samples_browser::SamplesWindow>()
         .folder = folder;
@@ -174,30 +204,90 @@ pub fn extensions_panel(ui: &mut egui::Ui, world: &mut World) {
 
 fn state_color(ui: &egui::Ui, state: &str) -> egui::Color32 {
     match state {
-        "active" => crate::theme::ui_tokens(ui.ctx()).accents.ok,
-        "failed" => crate::theme::ui_tokens(ui.ctx()).accents.error_text,
+        "active" | "enabled" => crate::theme::ui_tokens(ui.ctx()).accents.ok,
+        "failed" | "incompatible" => crate::theme::ui_tokens(ui.ctx()).accents.error_text,
         _ => ui.visuals().weak_text_color(),
     }
 }
 
-fn draw_list(ui: &mut egui::Ui, list: &Value, selected: Option<&str>, actions: &mut Vec<Action>) {
-    let rows = list["extensions"].as_array().map_or(&[][..], Vec::as_slice);
-    if rows.is_empty() {
-        ui.weak(tr!("ed-extension-no-extensions-found", "(no extensions found)"));
-    }
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        for row in rows {
-            let id = row["id"].as_str().unwrap_or_default();
-            let state = row["state"].as_str().unwrap_or_default();
-            ui.horizontal(|ui| {
-                ui.colored_label(state_color(ui, state), "●").on_hover_text(state);
-                let text = format!("{id} {}", row["version"].as_str().unwrap_or_default());
-                if ui.selectable_label(selected == Some(id), text).clicked() {
-                    actions.push(Action::Select(id.to_owned()));
-                }
-            });
+fn version_check_badge(ui: &mut egui::Ui, check: &crate::addon_manager::VersionCheck) {
+    use crate::addon_manager::VersionCheckStatus;
+    match check.status {
+        VersionCheckStatus::Compatible => {
+            ui.colored_label(crate::theme::ui_tokens(ui.ctx()).accents.ok, "✓")
+                .on_hover_text(tr!(
+                    "ed-extension-version-compatible",
+                    "Compatible with this editor version"
+                ));
         }
-    });
+        VersionCheckStatus::Incompatible => {
+            let reason = check
+                .reason
+                .as_deref()
+                .unwrap_or("Outside declared Regia version range");
+            ui.colored_label(
+                crate::theme::ui_tokens(ui.ctx()).accents.error_text,
+                tr!("ed-extension-version-incompatible-badge", "incompatible"),
+            )
+            .on_hover_text(reason);
+        }
+        VersionCheckStatus::Unchecked => {}
+    }
+}
+
+fn draw_list(
+    ui: &mut egui::Ui,
+    list: &Value,
+    managed: &[crate::addon_manager::ManagedAddon],
+    selected: Option<&str>,
+    actions: &mut Vec<Action>,
+) {
+    if managed.is_empty() {
+        let rows = list["extensions"].as_array().map_or(&[][..], Vec::as_slice);
+        if rows.is_empty() {
+            ui.weak(tr!("ed-extension-no-extensions-found", "(no extensions found)"));
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for row in rows {
+                let id = row["id"].as_str().unwrap_or_default();
+                let state = row["state"].as_str().unwrap_or_default();
+                let publisher = row["publisher"].as_str().unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.colored_label(state_color(ui, state), "●").on_hover_text(state);
+                    let version = row["version"].as_str().unwrap_or_default();
+                    let text = if publisher.is_empty() {
+                        format!("{id} {version}")
+                    } else {
+                        format!("{id} {version} · {publisher}")
+                    };
+                    if ui.selectable_label(selected == Some(id), text).clicked() {
+                        actions.push(Action::Select(id.to_owned()));
+                    }
+                });
+            }
+        });
+    } else {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for addon in managed {
+                ui.horizontal(|ui| {
+                    ui.colored_label(state_color(ui, &addon.state), "●")
+                        .on_hover_text(&addon.state);
+                    let text = if addon.publisher.is_empty() {
+                        format!("{} {}", addon.id, addon.version)
+                    } else {
+                        format!("{} {} · {}", addon.id, addon.version, addon.publisher)
+                    };
+                    if ui
+                        .selectable_label(selected == Some(addon.id.as_str()), text)
+                        .clicked()
+                    {
+                        actions.push(Action::Select(addon.id.clone()));
+                    }
+                    version_check_badge(ui, &addon.version_check);
+                });
+            }
+        });
+    }
     let pending = list["restart_required"].as_array().map_or(0, Vec::len);
     if pending > 0 {
         ui.separator();
@@ -210,6 +300,150 @@ fn draw_list(ui: &mut egui::Ui, list: &Value, selected: Option<&str>, actions: &
             ),
         );
     }
+}
+
+fn draw_version_check_row(ui: &mut egui::Ui, check: &crate::addon_manager::VersionCheck) {
+    use crate::addon_manager::VersionCheckStatus;
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(tr!("ed-extension-version-check-label", "Version check"));
+        match check.status {
+            VersionCheckStatus::Compatible => {
+                ui.colored_label(
+                    crate::theme::ui_tokens(ui.ctx()).accents.ok,
+                    tr!("ed-extension-version-check-compatible", "Compatible"),
+                );
+            }
+            VersionCheckStatus::Incompatible => {
+                let text = match &check.reason {
+                    Some(reason) => format!("Incompatible: {reason}"),
+                    None => "Incompatible".to_owned(),
+                };
+                ui.colored_label(crate::theme::ui_tokens(ui.ctx()).accents.error_text, text);
+            }
+            VersionCheckStatus::Unchecked => {
+                ui.weak(tr!("ed-extension-version-check-unchecked", "Unchecked"));
+            }
+        }
+    });
+}
+
+fn draw_addon_extras(
+    ui: &mut egui::Ui,
+    addon: &crate::addon_manager::ManagedAddon,
+    update_source: &mut String,
+    actions: &mut Vec<Action>,
+) {
+    ui.separator();
+    draw_version_check_row(ui, &addon.version_check);
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(tr!("ed-extension-source-label", "Source"));
+        ui.label(addon.source.as_str());
+    });
+    if !addon.editor_tools.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(tr!("ed-extension-editor-tools-label", "Editor tools"));
+            ui.label(addon.editor_tools.join(", "));
+        });
+    }
+    if addon.source == crate::addon_manager::AddonSource::Installed {
+        let mut starts = addon.start_on_open;
+        if ui
+            .checkbox(
+                &mut starts,
+                tr!("ed-extension-start-on-open", "Start on project open"),
+            )
+            .changed()
+        {
+            actions.push(Action::AddonToggleStartOnOpen(addon.id.clone(), starts));
+        }
+        draw_update_controls(ui, &addon.id, update_source, actions);
+    }
+}
+
+fn draw_installed_addon_info(
+    ui: &mut egui::Ui,
+    addon: &crate::addon_manager::ManagedAddon,
+    update_source: &mut String,
+    actions: &mut Vec<Action>,
+) {
+    ui.strong(&addon.name);
+    for (label, value) in [
+        ("Version", addon.version.as_str()),
+        ("State", addon.state.as_str()),
+        ("Source", addon.source.as_str()),
+        ("Publisher", addon.publisher.as_str()),
+        ("License", addon.licence.as_str()),
+        ("Description", addon.description.as_str()),
+    ] {
+        if !value.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(label);
+                ui.label(value);
+            });
+        }
+    }
+    draw_version_check_row(ui, &addon.version_check);
+    if !addon.editor_tools.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(tr!("ed-extension-editor-tools-label", "Editor tools"));
+            ui.label(addon.editor_tools.join(", "));
+        });
+    }
+    ui.separator();
+    let incompatible = addon.version_check.status == crate::addon_manager::VersionCheckStatus::Incompatible;
+    ui.horizontal(|ui| {
+        if addon.enabled {
+            if ui.button(tr!("ed-extension-disable", "Disable")).clicked() {
+                actions.push(Action::AddonSetEnabled(addon.id.clone(), false));
+            }
+        } else if ui
+            .add_enabled(
+                !incompatible,
+                egui::Button::new(tr!("ed-extension-enable", "Enable")),
+            )
+            .clicked()
+        {
+            actions.push(Action::AddonSetEnabled(addon.id.clone(), true));
+        }
+    });
+    let mut starts = addon.start_on_open;
+    if ui
+        .add_enabled(
+            !incompatible,
+            egui::Checkbox::new(
+                &mut starts,
+                tr!("ed-extension-start-on-open", "Start on project open"),
+            ),
+        )
+        .changed()
+    {
+        actions.push(Action::AddonToggleStartOnOpen(addon.id.clone(), starts));
+    }
+    draw_update_controls(ui, &addon.id, update_source, actions);
+}
+
+fn draw_update_controls(ui: &mut egui::Ui, id: &str, update_source: &mut String, actions: &mut Vec<Action>) {
+    ui.separator();
+    ui.strong(tr!("ed-extension-update-heading", "Local update"));
+    ui.horizontal(|ui| {
+        ui.add(
+            crate::controls::floor_singleline(ui, update_source)
+                .hint_text(tr!(
+                    "ed-extension-update-hint",
+                    "Local package directory or archive path"
+                ))
+                .desired_width(220.0),
+        );
+        if ui
+            .add_enabled(
+                !update_source.trim().is_empty(),
+                egui::Button::new(tr!("ed-extension-update", "Update")),
+            )
+            .clicked()
+        {
+            actions.push(Action::AddonUpdate(id.to_owned(), update_source.clone()));
+        }
+    });
 }
 
 fn line(ui: &mut egui::Ui, label: &str, value: &Value) {
@@ -359,6 +593,56 @@ fn apply(world: &mut World, action: Action) {
             &json!({ "id": id, "grant": grant }),
         )),
         Action::Disable(id) => outcome(regia_agent::plugins::disable(world, &json!({ "id": id }))),
+        Action::AddonSetEnabled(id, enabled) => {
+            outcome(crate::addon_manager::set_addon_enabled(world, &id, enabled))
+        }
+        Action::AddonUpdate(id, source) => match crate::addon_manager::update_addon(world, &id, &source) {
+            Ok(updated) => {
+                if updated.warnings.is_empty() {
+                    format!(
+                        "Updated {id} ({} -> {}).",
+                        updated.old_version, updated.new_version
+                    )
+                } else {
+                    format!(
+                        "Updated {id} ({} -> {}); warnings: {}.",
+                        updated.old_version,
+                        updated.new_version,
+                        updated.warnings.join(", ")
+                    )
+                }
+            }
+            Err(error) => format!("{}: {}", error.code, error.message),
+        },
+        Action::AddonToggleStartOnOpen(id, start) => {
+            let project = world
+                .get_resource::<crate::agent_ext::EditorProject>()
+                .and_then(|p| p.root.clone());
+            match project {
+                None => "Open a project to edit start_on_open in Regia.toml.".to_owned(),
+                Some(root) => {
+                    let (mut ids, _) =
+                        crate::addon_manager::read_project_start_on_open(&root).unwrap_or_default();
+                    if start {
+                        if !ids.contains(&id) {
+                            ids.push(id.clone());
+                        }
+                    } else {
+                        ids.retain(|entry| entry != &id);
+                    }
+                    match crate::addon_manager::write_project_start_on_open(&root, &ids) {
+                        Ok(()) => {
+                            if start {
+                                format!("Added `{id}` to start_on_open.")
+                            } else {
+                                format!("Removed `{id}` from start_on_open.")
+                            }
+                        }
+                        Err(error) => format!("{}: {}", error.code, error.message),
+                    }
+                }
+            }
+        }
         Action::Reload(id) => outcome(super::host::reload(world, &json!({ "id": id }))),
         Action::OpenSample(id) => open_sample(world, &id),
     };

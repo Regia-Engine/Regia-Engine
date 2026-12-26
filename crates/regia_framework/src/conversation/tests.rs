@@ -719,6 +719,77 @@ fn the_engine_voice_starts_on_the_sample_clock_and_at_its_position() {
     assert_eq!(positions, [None, Some(at)]);
 }
 
+/// KIF-2334: `AudioVoicePlayer::play_from` seeks into the clip for in-bounds offsets and returns
+/// `VoiceSeekResult::PastEnd` without starting when the offset meets or exceeds clip duration.
+#[test]
+fn kib_media_voice_lifecycle_audio_voice_player_seek_and_past_end() {
+    let dir = regia_test_utils::unique_temp_dir("voice-seek");
+    // 4800 samples at 48 kHz = 100 ms (100_000 us).
+    write_wav(&dir.join("line.wav"), 4_800, 48_000);
+    let mut audio = regia_audio::Audio::new(&regia_audio::AudioSettings {
+        headless: true,
+        sample_rate: 48_000,
+        ..regia_audio::AudioSettings::default()
+    });
+    let mut player = AudioVoicePlayer {
+        audio: &mut audio,
+        assets_dir: &dir,
+        vfs: None,
+        clock_us: 0,
+        device: CaptionDeviceClock::default(),
+    };
+    assert!(player.supports_seek());
+
+    let VoiceSeekResult::Started(mid) = player.play_from("line.wav", None, 40_000) else {
+        panic!("expected mid-clip start");
+    };
+    assert_eq!(mid.duration_us, Some(60_000));
+    assert!(player.playing(mid.handle));
+    player.stop(mid.handle, 0);
+
+    // At or past the actual WAV duration (100_000 us), even when caller passes duration_us = None.
+    assert_eq!(
+        player.play_from("line.wav", None, 100_000),
+        VoiceSeekResult::PastEnd
+    );
+    assert_eq!(
+        player.play_from("line.wav", None, 150_000),
+        VoiceSeekResult::PastEnd
+    );
+    // Past caller-supplied duration short-circuits without starting.
+    assert_eq!(
+        player.play_from("line.wav", Some(50_000), 60_000),
+        VoiceSeekResult::PastEnd
+    );
+    assert_eq!(audio.played().len(), 1, "only the in-bounds seek started a voice");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn kib_media_voice_lifecycle_seek_reports_remaining_asset_length() {
+    let dir = regia_test_utils::unique_temp_dir("voice-seek-length");
+    write_wav(&dir.join("line.wav"), 4_800, 48_000);
+    let mut audio = regia_audio::Audio::new(&regia_audio::AudioSettings {
+        headless: true,
+        sample_rate: 48_000,
+        ..regia_audio::AudioSettings::default()
+    });
+    let mut player = AudioVoicePlayer {
+        audio: &mut audio,
+        assets_dir: &dir,
+        vfs: None,
+        clock_us: 0,
+        device: CaptionDeviceClock::default(),
+    };
+    let outcome = player.play_from("line.wav", Some(150_000), 40_000);
+    drop(audio);
+    let _ = std::fs::remove_dir_all(&dir);
+    let VoiceSeekResult::Started(start) = outcome else {
+        panic!("expected mid-clip start");
+    };
+    assert_eq!(start.duration_us, Some(60_000));
+}
+
 fn cue_offsets(env: &mut Env) -> Vec<u64> {
     let mut runner = ConversationRunner::default();
     let mut ids = CaptionIds::default();

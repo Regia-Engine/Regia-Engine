@@ -70,9 +70,9 @@ and on a failed agent check. The output includes the PNGs and one `summary.json`
 cleanup under `apps`. Without `--out`, each functional pass gets a timestamped directory
 under `target/ios-sim-pass/`. `--no-build` reuses an already-built Simulator executable.
 
-The default `--legacy-sdk-stamp 26.0` is the **test-only** UIKit compatibility workaround from
-ADR-10753. The runner applies it solely to its copied Simulator executable. It cannot produce
-a device or distribution package. L3's production packaging command is still independent.
+The executable keeps the SDK it was linked with. `summary.json` records it as `linked_sdk`, read back with
+`xcrun vtool -show-build`, so a run shows which SDK's UIKit rules the app met. The bundle's `Info.plist` declares
+the scene delegate those rules ask for ([UIKit scenes](kib-ios-lifecycle-platform.md#uikit-scenes)).
 
 Acceptance is stricter than the earlier bring-up demo: hello_window intentionally clears to a
 single color, so the harness enables the existing UI software cursor at physical pixel (96, 96).

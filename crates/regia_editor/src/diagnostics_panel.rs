@@ -309,12 +309,17 @@ fn gpu_tab(ui: &mut egui::Ui, world: &mut World, panel: &mut DiagnosticsPanel) {
             });
             ui.monospace(tr!("ed-diagnostics-panel-submitted-completed-in-flight-acknowledged", "submitted { $submitted }   completed { $completed }   in flight { $in_flight }   acknowledged frame { $acknowledged_frame }", submitted = g.submitted, completed = g.completed, in_flight = g.in_flight, acknowledged_frame = g.acknowledged_frame));
             if !g.suspects.is_empty() {
+                let kib_status_color_1 =
+                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
                 ui.colored_label(
-                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-                    tr!(
-                        "ed-diagnostics-panel-suspects",
-                        "suspects: { $n }",
-                        n = g.suspects.join(", ")
+                    kib_status_color_1,
+                    crate::controls::status_line(
+                        crate::theme::Tone::Error,
+                        tr!(
+                            "ed-diagnostics-panel-suspects",
+                            "suspects: { $n }",
+                            n = g.suspects.join(", ")
+                        ),
                     ),
                 );
             }

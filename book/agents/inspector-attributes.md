@@ -28,10 +28,12 @@ Tab to the disclosure and press Enter to toggle it. Property search and **Modifi
 matching fields without changing the disclosure. A field pinned to the top remains accessible there.
 Use **Preferences → Inspector → Always show advanced fields** to show them inline.
 
-`@EditorStatus` and `@VectorHandle` expose metadata for the badge and viewport features. Read all
-three through `EditorAttrs` in Rust. In `types.describe { type }`, the component status is
-`attrs.editor_status`. Field schemas carry `x-advanced`, `x-editor-status`, and `x-vector-handle`
-when those attributes are present. Status values are `experimental` and `deprecated`.
+`@EditorStatus` and `@VectorHandle` drive the Inspector lifecycle banners/tags (in both single- and
+multi-selection), API Reference badges, and Viewport vector-field grab handles
+([Handles and snap targets](handles.md#editorvector_handles)). Read all three through `EditorAttrs`
+in Rust. In `types.describe { type }`, the component status is `attrs.editor_status`. Field schemas
+carry `x-advanced`, `x-editor-status`, and `x-vector-handle` when those attributes are present. Status
+values are `experimental` and `deprecated`.
 
 ## Status banners and the manual button
 

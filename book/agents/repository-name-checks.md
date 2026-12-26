@@ -29,11 +29,11 @@ absent, as it is in a public snapshot; this is not a publication verdict. A malf
 an error. The public command requires policy and fails on loading or filesystem errors.
 The `xtask/partner-names.toml` policy
 is private and excluded from public snapshots. A public checkout cannot claim a name-policy
-pass until the publisher supplies that policy through its authorized private build environment.
-`demo-package` also requires it: missing policy is `name_policy_missing`, unreadable or
-malformed policy is `name_policy_invalid`; packaging stops before examining or building content.
-The packaging marker subset covers the content project configured by that private policy,
-not every project covered by the text scanner.
+pass until the publisher supplies that policy through its authorized private build environment
+(missing policy is `name_policy_missing`, unreadable or malformed policy is
+`name_policy_invalid`). `demo-package` does not depend on that name-policy file; it allows
+cleared first-party and sibling-project scene paths while enforcing asset licences, manifests,
+the EULA and third-party notices (ADR-15938).
 
 Frozen replay fixtures may be exported as whitespace-separated hex bytes with a `.hex` suffix.
 The tests decode them, then verify the original lengths and hashes and call the real reader.

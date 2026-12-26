@@ -79,7 +79,7 @@ fn scatter_world(vi: u32, pos_yaw: vec4<f32>, scale_pad: vec4<f32>, normal: vec4
     // (the mix is zero) or an up axis along ±Z (a north/south cliff at full tilt: its cross
     // with −Z is zero) would make every vertex NaN and the instance vanish. Each fallback only
     // applies where the plain expression is NaN or near it, so ordinary instances are unchanged.
-    let up = vec3<f32>(0.0, 1.0, 0.0);
+    let up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, -1.0, 0.0), normal.y < 0.0);
     let n_len2 = dot(normal.xyz, normal.xyz);
     let n_unit = select(up, normalize(normal.xyz), n_len2 > 1.0e-12);
     let tilted = mix(up, n_unit, params.align_tilt);

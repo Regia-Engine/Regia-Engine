@@ -92,7 +92,8 @@ impl FrameRenderer {
             aspect,
             scene.near,
             scene.far,
-        );
+        )
+        .with_up(self.view_up);
         let selection = self.light_warnings.select_visible_lights(
             scene.local_lights,
             &light_view,
@@ -169,6 +170,7 @@ impl FrameRenderer {
                 csm_splits: self.csm_splits,
                 precip,
                 extra_suns,
+                extra_anchors: &mut self.extra_anchors,
             },
             &self.light_warnings,
         );

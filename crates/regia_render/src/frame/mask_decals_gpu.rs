@@ -43,8 +43,8 @@ pub(super) struct MaskPipes {
     /// The layout and a process-unique id: an entry built against another layout rebinds.
     bgl: Option<(wgpu::BindGroupLayout, u64)>,
     layout: Option<wgpu::PipelineLayout>,
-    /// `(encode, sun_rt)` → the module, composed by the first variant built (on a warm worker or in a warm).
-    modules: HashMap<(bool, bool, crate::ForwardExtras), Arc<OnceLock<wgpu::ShaderModule>>>,
+    /// `(encode, sun_rt, per-frame blocks, BRDF model tag)` → the module.
+    modules: HashMap<(bool, bool, crate::ForwardExtras, u8), Arc<OnceLock<wgpu::ShaderModule>>>,
     sets: HashMap<PipelineKey, MaskSet>,
 }
 
@@ -132,7 +132,12 @@ impl MaskPipes {
             .clone();
         let module = self
             .modules
-            .entry((key.encode, key.sun_rt, key.extras))
+            .entry((
+                key.encode,
+                key.sun_rt,
+                key.extras,
+                crate::brdf_energy::module_cache_tag(key.brdf),
+            ))
             .or_default()
             .clone();
         let multisample = wgpu::MultisampleState {
@@ -143,7 +148,8 @@ impl MaskPipes {
         let variant = |label: &'static str, blend: Option<wgpu::BlendState>, depth_write: bool| {
             let (device, layout, module) = (wgpu::Device::clone(d), layout.clone(), module.clone());
             DeferredPipeline::new(label, move || {
-                let module = module.get_or_init(|| compile(&device, key.encode, key.sun_rt, key.extras));
+                let module =
+                    module.get_or_init(|| compile(&device, key.encode, key.sun_rt, key.extras, key.brdf));
                 lab_color_pipeline_entry(
                     &device,
                     &layout,
@@ -173,25 +179,33 @@ impl MaskPipes {
 
 /// The `MASK_DECALS` forward module (alpha test compiled in, like the CPU-path forward module) with
 /// the per-frame blocks `extras` (ADR-10861).
-fn compile(d: &wgpu::Device, encode: bool, sun_rt: bool, extras: crate::ForwardExtras) -> wgpu::ShaderModule {
-    let mut defs = HashMap::new();
-    defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
-    defs.insert("MASK_DECALS".to_string(), ShaderDefValue::Bool(true));
-    if !encode {
-        defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
-    }
-    super::add_sun_rt_def(&mut defs, sun_rt);
-    crate::forward_variants::add_extras_defs(&mut defs, extras);
-    // The engine's own shader with a fixed define set: `shader_check` validates this combination,
-    // so a failure here is a build defect, as for the other forward variants.
-    shader_module(
-        d,
-        "lab_forward_mask_decals",
-        include_str!("../../shaders/lab_forward.wgsl"),
-        "lab_forward.wgsl",
-        defs,
-    )
-    .expect("MASK_DECALS forward variant")
+fn compile(
+    d: &wgpu::Device,
+    encode: bool,
+    sun_rt: bool,
+    extras: crate::ForwardExtras,
+    brdf: crate::BrdfEnergy,
+) -> wgpu::ShaderModule {
+    crate::brdf_energy::compose_with_model(brdf, || {
+        let mut defs = HashMap::new();
+        defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
+        defs.insert("MASK_DECALS".to_string(), ShaderDefValue::Bool(true));
+        if !encode {
+            defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
+        }
+        super::add_sun_rt_def(&mut defs, sun_rt);
+        crate::forward_variants::add_extras_defs(&mut defs, extras);
+        // The engine's own shader with a fixed define set: `shader_check` validates this combination,
+        // so a failure here is a build defect, as for the other forward variants.
+        shader_module(
+            d,
+            "lab_forward_mask_decals",
+            include_str!("../../shaders/lab_forward.wgsl"),
+            "lab_forward.wgsl",
+            defs,
+        )
+        .expect("MASK_DECALS forward variant")
+    })
 }
 
 /// One instance's GPU state.

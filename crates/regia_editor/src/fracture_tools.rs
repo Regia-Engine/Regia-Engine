@@ -1941,13 +1941,17 @@ pub fn inspector_section(ui: &mut egui::Ui, world: &mut World, entity: Entity) {
             ));
         }
         Err(e) => {
+            let kib_status_color_1 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Error,
+                egui::Color32::from_rgb(230, 90, 90),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
+                kib_status_color_1,
+                crate::controls::status_line(
                     crate::theme::Tone::Error,
-                    egui::Color32::from_rgb(230, 90, 90),
+                    crate::data_panels::sentence(&e.message),
                 ),
-                crate::data_panels::sentence(&e.message),
             )
             .on_hover_text(tr!(
                 "ed-fracture-tools-agent-error-code",

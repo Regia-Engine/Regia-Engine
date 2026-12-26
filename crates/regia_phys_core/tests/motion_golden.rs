@@ -142,7 +142,7 @@ fn rough_grid(rng: &mut Rng) -> HeightGrid {
         origin: [0.0, 0.0],
         spacing: 4.0,
         mirror_x: false,
-        height_scale: 1.0,
+        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
         ..GridFrame::default()
     };
     HeightGrid::new(frame, HeightInterp::Bilinear, COLS, COLS, samples).expect("grid")

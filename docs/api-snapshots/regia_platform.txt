@@ -602,7 +602,16 @@ MobileScreen impl Debug	derive(Debug)
 MobileScreen impl Default	impl Default for MobileScreen
 MobileScreen impl Eq	derive(Eq)
 MobileScreen impl PartialEq	derive(PartialEq)
+MobileScreen impl Reflect	derive(Reflect)
 MobileScreen impl Resource	derive(Resource)
+MobileScreenApplied	pub struct MobileScreenApplied(pub Option<MobileScreen>);
+MobileScreenApplied impl Clone	derive(Clone)
+MobileScreenApplied impl Copy	derive(Copy)
+MobileScreenApplied impl Debug	derive(Debug)
+MobileScreenApplied impl Default	derive(Default)
+MobileScreenApplied impl Eq	derive(Eq)
+MobileScreenApplied impl PartialEq	derive(PartialEq)
+MobileScreenApplied impl Resource	derive(Resource)
 MonitorExtent	pub struct MonitorExtent { pub physical_size: (u32, u32), pub scale_factor: f64 }
 MonitorExtent impl Clone	derive(Clone)
 MonitorExtent impl Copy	derive(Copy)
@@ -868,6 +877,7 @@ ScreenOrientation impl Debug	derive(Debug)
 ScreenOrientation impl Default	derive(Default)
 ScreenOrientation impl Eq	derive(Eq)
 ScreenOrientation impl PartialEq	derive(PartialEq)
+ScreenOrientation impl Reflect	derive(Reflect)
 ScreenOrientation::as_str	pub fn as_str(self) -> &'static str
 ScreenOrientation::parse	pub fn parse(_: &str) -> Result<Self, &'static str>
 ServiceError	pub enum ServiceError { Unsupported(&'static str), InvalidUrl { url: String, reason: String }, Os { operation: &'static str, message: String } }
@@ -1110,10 +1120,10 @@ WINDOW_SIZE_FIXED	pub const WINDOW_SIZE_FIXED: &str
 WINDOW_SIZE_INVALID	pub const WINDOW_SIZE_INVALID: &str
 WINDOW_SIZE_TOO_SMALL	pub const WINDOW_SIZE_TOO_SMALL: &str
 WORLD_REST_DROP	#[cfg(has_window)] pub const WORLD_REST_DROP: &str
-WaylandPhysicalKeyboard	#[cfg(target_os = "linux")] #[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))] pub struct WaylandPhysicalKeyboard { .. }
-WaylandPhysicalKeyboard impl Drop	#[cfg(target_os = "linux")] #[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))] impl Drop for WaylandPhysicalKeyboard
-WaylandPhysicalKeyboard::connect	#[cfg(target_os = "linux")] #[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))] pub fn connect(_: &Path, _: &Path) -> io::Result<Self>
-WaylandPhysicalKeyboard::key	#[cfg(target_os = "linux")] #[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))] pub fn key(&mut self, _: u32, _: bool) -> io::Result<()>
+WaylandPhysicalKeyboard	#[cfg(target_os = "linux")] #[cfg(any(target_os = "linux", target_os = "freebsd"))] pub struct WaylandPhysicalKeyboard { .. }
+WaylandPhysicalKeyboard impl Drop	#[cfg(target_os = "linux")] #[cfg(any(target_os = "linux", target_os = "freebsd"))] impl Drop for WaylandPhysicalKeyboard
+WaylandPhysicalKeyboard::connect	#[cfg(target_os = "linux")] #[cfg(any(target_os = "linux", target_os = "freebsd"))] pub fn connect(_: &Path, _: &Path) -> io::Result<Self>
+WaylandPhysicalKeyboard::key	#[cfg(target_os = "linux")] #[cfg(any(target_os = "linux", target_os = "freebsd"))] pub fn key(&mut self, _: u32, _: bool) -> io::Result<()>
 WheelUnit	pub enum WheelUnit { Line, Pixel }
 WheelUnit impl Clone	derive(Clone)
 WheelUnit impl Copy	derive(Copy)
@@ -1127,6 +1137,7 @@ Window impl Debug	derive(Debug)
 Window impl Default	impl Default for Window
 Window impl FullscreenWindow	impl FullscreenWindow for winit::window::Window
 Window impl HideableWindow	impl HideableWindow for winit::window::Window
+Window impl MobileScreenTarget	#[cfg(target_os = "ios")] impl MobileScreenTarget for winit::window::Window
 Window impl Reflect	derive(Reflect)
 WindowCloseRequested	pub struct WindowCloseRequested { pub window: Entity }
 WindowCloseRequested impl Clone	derive(Clone)
@@ -1378,6 +1389,32 @@ background::raise_frame_thread_priority	pub fn raise_frame_thread_priority() -> 
 background::raise_render_thread_priority	pub fn raise_render_thread_priority() -> FrameThreadPriority
 background::render_thread_priority	pub fn render_thread_priority() -> FrameThreadPriority
 begin_deliberate_exit	pub fn begin_deliberate_exit(_: i32) -> bool
+bonjour	pub mod bonjour
+bonjour::AGENT_SERVICE	pub const AGENT_SERVICE: &str
+bonjour::BONJOUR_INVALID	pub const BONJOUR_INVALID: &str
+bonjour::BONJOUR_REFUSED	pub const BONJOUR_REFUSED: &str
+bonjour::BONJOUR_UNSUPPORTED	pub const BONJOUR_UNSUPPORTED: &str
+bonjour::Registrar	pub trait Registrar: Send + Sync { fn register(&self, _: &ServiceAdvert) -> Result<Box<dyn Registration>, &'static str>; .. }
+bonjour::Registration	pub trait Registration: Send + Sync { .. }
+bonjour::Registration::error	fn error(&self) -> Option<&'static str> { .. }
+bonjour::ServiceAdvert	pub struct ServiceAdvert { pub service: String, pub name: String, pub port: u16, pub txt: Vec<(String, String)> }
+bonjour::ServiceAdvert impl Clone	derive(Clone)
+bonjour::ServiceAdvert impl Debug	derive(Debug)
+bonjour::ServiceAdvert impl Eq	derive(Eq)
+bonjour::ServiceAdvert impl PartialEq	derive(PartialEq)
+bonjour::ServiceAdvert::agent	pub fn agent(_: &str, _: u16) -> Result<Self, &'static str>
+bonjour::ServiceAdvert::txt_record	pub fn txt_record(&self) -> Result<Vec<u8>, &'static str>
+bonjour::ServiceAdvertiser	pub struct ServiceAdvertiser { .. }
+bonjour::ServiceAdvertiser impl Resource	derive(Resource)
+bonjour::ServiceAdvertiser::advert	pub fn advert(&self) -> &ServiceAdvert
+bonjour::ServiceAdvertiser::advertised	pub fn advertised(&self) -> bool
+bonjour::ServiceAdvertiser::error	pub fn error(&self) -> Option<&'static str>
+bonjour::ServiceAdvertiser::new	pub fn new(_: ServiceAdvert, _: Box<dyn Registrar>) -> Self
+bonjour::ServiceAdvertiser::on_lifecycle	pub fn on_lifecycle(&mut self, _: crate::LifecycleEvent)
+bonjour::bundle_id	pub fn bundle_id() -> Option<String>
+bonjour::find_service	pub fn find_service(_: &str, _: &str, _: Duration) -> Result<Vec<SocketAddr>, &'static str>
+bonjour::parse_txt	pub fn parse_txt(_: &[u8]) -> Vec<(String, String)>
+bonjour::system_registrar	pub fn system_registrar() -> Box<dyn Registrar>
 cache_cap	pub mod cache_cap
 cache_cap::CapSource	pub enum CapSource { EnvBytes, EnvGib, Setting, Default }
 cache_cap::CapSource impl Clone	derive(Clone)
@@ -1419,12 +1456,22 @@ child_bind::ChildGroup	pub struct ChildGroup { .. }
 child_bind::ChildGroup impl Debug	impl Debug for ChildGroup
 child_bind::ChildGroup impl Default	impl Default for ChildGroup
 child_bind::ChildGroup::add	pub fn add(&self, _: &Child) -> std::io::Result<()>
+child_bind::ChildGroup::limit	pub fn limit(&self, _: &mut Command, _: ProcessLimits) -> std::io::Result<bool>
 child_bind::ChildGroup::new	pub fn new() -> Self
 child_bind::ChildGroup::os_bound	pub fn os_bound(&self) -> bool
 child_bind::ChildGroup::spawn	pub fn spawn(&self, _: &mut Command) -> std::io::Result<Spawned>
+child_bind::ProcessLimits	pub struct ProcessLimits { pub memory_bytes: Option<u64>, pub cpu: Option<std::time::Duration> }
+child_bind::ProcessLimits impl Clone	derive(Clone)
+child_bind::ProcessLimits impl Copy	derive(Copy)
+child_bind::ProcessLimits impl Debug	derive(Debug)
+child_bind::ProcessLimits impl Default	derive(Default)
+child_bind::ProcessLimits impl Eq	derive(Eq)
+child_bind::ProcessLimits impl PartialEq	derive(PartialEq)
+child_bind::ProcessLimits::is_empty	pub fn is_empty(&self) -> bool
 child_bind::Spawned	pub struct Spawned { pub child: Child, pub outside: Option<std::io::Error> }
 child_bind::Spawned impl Debug	derive(Debug)
 child_bind::bind_to_parent	pub fn bind_to_parent(_: &mut Command)
+child_bind::exited_unreaped	pub fn exited_unreaped(_: &Child) -> Option<bool>
 child_bind::kill_process_group	pub fn kill_process_group(_: u32) -> std::io::Result<()>
 child_bind::process_group_has_live_members	pub fn process_group_has_live_members(_: u32) -> bool
 child_bind::shutdown_listener	pub fn shutdown_listener(_: &std::net::TcpListener) -> std::io::Result<()>
@@ -1509,6 +1556,43 @@ display_luminance	pub fn display_luminance() -> DisplayLuminance
 enumerate_gamepads	#[cfg(not(any(target_os = "android", target_arch = "wasm32")))] pub fn enumerate_gamepads() -> Vec<GamepadDeviceInfo>
 enumerate_gamepads	#[cfg(target_arch = "wasm32")] pub fn enumerate_gamepads() -> Vec<GamepadDeviceInfo>
 enumerate_gamepads	#[cfg(target_os = "android")] pub fn enumerate_gamepads() -> Vec<GamepadDeviceInfo>
+evdev	pub mod evdev
+evdev::ABS_X	pub const ABS_X: u16
+evdev::ABS_Y	pub const ABS_Y: u16
+evdev::BTN_GAMEPAD	pub const BTN_GAMEPAD: u16
+evdev::BTN_JOYSTICK	pub const BTN_JOYSTICK: u16
+evdev::EvdevAbsRange	pub struct EvdevAbsRange { pub minimum: i32, pub maximum: i32, pub flat: i32, pub fuzz: i32 }
+evdev::EvdevAbsRange impl Clone	derive(Clone)
+evdev::EvdevAbsRange impl Copy	derive(Copy)
+evdev::EvdevAbsRange impl Debug	derive(Debug)
+evdev::EvdevAbsRange impl Eq	derive(Eq)
+evdev::EvdevAbsRange impl PartialEq	derive(PartialEq)
+evdev::EvdevAbsRange::signed	pub fn signed(self, _: i32) -> f32
+evdev::EvdevAbsRange::unit	pub fn unit(self, _: i32) -> f32
+evdev::EvdevDeviceId	pub struct EvdevDeviceId { pub bus: u16, pub vendor: u16, pub product: u16, pub version: u16 }
+evdev::EvdevDeviceId impl Clone	derive(Clone)
+evdev::EvdevDeviceId impl Copy	derive(Copy)
+evdev::EvdevDeviceId impl Debug	derive(Debug)
+evdev::EvdevDeviceId impl Eq	derive(Eq)
+evdev::EvdevDeviceId impl Hash	derive(Hash)
+evdev::EvdevDeviceId impl PartialEq	derive(PartialEq)
+evdev::EvdevDeviceInfo	pub struct EvdevDeviceInfo { pub device: u32, pub name: String, pub id: EvdevDeviceId, pub keys: Vec<u16>, pub axes: Vec<(u16, EvdevAbsRange)>, pub rumble: bool }
+evdev::EvdevDeviceInfo impl Clone	derive(Clone)
+evdev::EvdevDeviceInfo impl Debug	derive(Debug)
+evdev::EvdevDeviceInfo impl Eq	derive(Eq)
+evdev::EvdevDeviceInfo impl PartialEq	derive(PartialEq)
+evdev::EvdevEvent	pub enum EvdevEvent { Connected(EvdevDeviceInfo), Disconnected { device: u32 }, Key { device: u32, code: u16, pressed: bool }, Abs { device: u32, code: u16, value: i32 }, Resynced { device: u32 } }
+evdev::EvdevEvent impl Clone	derive(Clone)
+evdev::EvdevEvent impl Debug	derive(Debug)
+evdev::EvdevEvent impl Eq	derive(Eq)
+evdev::EvdevEvent impl PartialEq	derive(PartialEq)
+evdev::EvdevGamepads	pub struct EvdevGamepads { .. }
+evdev::EvdevGamepads impl Debug	derive(Debug)
+evdev::EvdevGamepads::DEVICE_DIR	pub const DEVICE_DIR: &'static str
+evdev::EvdevGamepads::open	pub fn open() -> Result<Self, ServiceError>
+evdev::EvdevGamepads::poll	pub fn poll(&mut self, _: &mut Vec<EvdevEvent>)
+evdev::EvdevGamepads::rumble	pub fn rumble(&mut self, _: u32, _: f32, _: f32, _: Duration) -> Result<(), ServiceError>
+evdev::is_game_controller	pub fn is_game_controller(_: &[u16], _: &[u16]) -> bool
 exclusive_yields_on_focus_loss	pub fn exclusive_yields_on_focus_loss(_: bool) -> bool
 exit_mode	#[cfg(has_window)] pub fn exit_mode(_: &World) -> ExitMode
 exit_process	#[cfg(target_os = "android")] pub fn exit_process(_: i32) -> !
@@ -1906,7 +1990,7 @@ native_crash::attach	#[cfg(target_os = "macos")] pub fn attach(_: &Path, _: &cra
 native_crash::attach	#[cfg(windows)] pub fn attach(_: impl Fn(&CrashContext) + Send + Sync + 'static, _: Option<u32>, _: u32) -> Result<(), NativeCrashError>
 native_crash::crash_info	#[cfg(windows)] pub fn crash_info(_: &CrashContext) -> CrashInfo
 native_crash::dump_in_progress	#[cfg(windows)] pub fn dump_in_progress(_: bool)
-native_crash::is_attached	#[cfg(not(any(target_os = "linux", windows, target_os = "android", target_os = "macos")))] pub fn is_attached() -> bool
+native_crash::is_attached	#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", windows)))] pub fn is_attached() -> bool
 native_crash::is_attached	#[cfg(target_os = "android")] pub fn is_attached() -> bool
 native_crash::is_attached	#[cfg(target_os = "linux")] pub fn is_attached() -> bool
 native_crash::is_attached	#[cfg(target_os = "macos")] pub fn is_attached() -> bool

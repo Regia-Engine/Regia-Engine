@@ -49,6 +49,9 @@ pub mod flags {
     pub const RECTS: u32 = 1 << 8;
     /// A particle material replaces the built-in shading.
     pub const MATERIAL: u32 = 1 << 9;
+    /// The refraction card bends the background along the outward radial direction of a shock
+    /// front instead of by turbulent noise. Independent of the other bits.
+    pub const SHOCK_FRONT: u32 = 1 << 10;
 }
 
 /// Errors from registering or resolving particle art.

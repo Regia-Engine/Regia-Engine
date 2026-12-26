@@ -199,7 +199,11 @@ impl GraphMaterials {
         }
         let cooked = CookedMaterialGraph::from_postcard(payload).map_err(|e| bad(e.to_string()))?;
         let mut images = BTreeMap::new();
-        for texture in &cooked.textures {
+        let bound = cooked
+            .active_permutation()
+            .map(|perm| perm.textures.as_slice())
+            .unwrap_or(&cooked.textures);
+        for texture in bound {
             let Some(image_id) = texture.image else {
                 continue;
             };
@@ -219,7 +223,7 @@ impl GraphMaterials {
                 },
             );
         }
-        Ok(Arc::new(cooked.to_material(&images)))
+        Ok(Arc::new(cooked.to_active_material(&images)))
     }
 
     /// The loaded material for `path` (no IO).
@@ -705,6 +709,9 @@ mod uncooked_path_tests {
             textures: textures.to_vec(),
             shading: Shading::default(),
             switches: BTreeMap::new(),
+            permutations: Vec::new(),
+            level_branches: BTreeMap::new(),
+            selected_level: "high".into(),
         }
         .to_postcard()
         .expect("graph postcard")

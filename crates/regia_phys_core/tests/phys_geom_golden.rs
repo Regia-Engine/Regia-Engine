@@ -14,7 +14,7 @@ use regia_phys_core::field::{
 use regia_phys_core::geom::TerrainHeight;
 use regia_phys_core::geom::height::{
     Diagonal, DiagonalTie, DisplacedGrid, GridConvention, GridFrame, HeightGrid, HeightInterp, PeakBound,
-    TriangleForm, normal,
+    Scale, TriangleForm, normal,
 };
 use regia_phys_core::hash::Mix;
 use regia_phys_core::{DetMath, PortableTrig};
@@ -39,7 +39,7 @@ fn grid(interp: HeightInterp, mirror_x: bool, convention: GridConvention) -> Hei
         origin: [-40.0, 17.5],
         spacing: 2.5,
         mirror_x,
-        height_scale: 1.0,
+        height_scale: Scale::IDENTITY,
         convention,
     };
     let g = match HeightGrid::new(frame, interp, cols, rows, samples) {
@@ -53,6 +53,7 @@ fn grid(interp: HeightInterp, mirror_x: bool, convention: GridConvention) -> Hei
             pad_cells: 1,
             relative: 3e-5,
             absolute: 2e-4,
+            ..PeakBound::REGIA
         }),
     }
 }

@@ -84,7 +84,7 @@ Build a tinted vertex-color material:
 
 ## Compile, preview, save
 
-- `editor.matgraph_compile { include_wgsl?, switches?, tier? }` compiles with full validation (the code is
+- `editor.matgraph_compile { include_wgsl?, switches?, tier?, level?, preview?, quality? }` compiles with full validation (the code is
   composed into the forward shader) and answers `{ ok, key, graph_hash, switches, params: [{ name,
   slot, type }], textures: [{ name, slot, color_space }], uses_time, uses_uv1, vertex_offset,
   permutations, policy, errors, wgsl? }`. `switches` picks one permutation (`{ "weathered": false }`);
@@ -94,6 +94,11 @@ Build a tinted vertex-color material:
   tier, else its `default`; the answer's `switches` are the values used. Another name is refused
   (invalid params). Set a switch's tier values with the `switches` edit:
   `{ "op": "switches", "switches": [{ "name": "detail", "default": false, "tiers": { "DesktopUltra": true } }] }`.
+  `level` (`high`, `medium`, `low`, `lowest`) compiles the tier that level names in the saved quality scheme.
+  If `tier` and `level` name different tiers, the call is refused and nothing is compiled. `preview: true`
+  adds `preview_levels`: each level, its tier and its pipeline key. `quality` is `{ selected?, high?,
+  medium?, low?, lowest? }` and replaces the scheme only after the result validates; a refusal leaves the
+  previous scheme.
 - `editor.matgraph_preview { width?, height? }` renders the preview sphere (64–1024 px, default
   256) and answers `{ width, height, png, mean_rgb, center_rgb, coverage }`: `png` is base64,
   `mean_rgb` the sphere's mean color (0..1), `coverage` its share of the image. Parameters are
@@ -325,7 +330,7 @@ match, best first (fuzzy: `lrp` finds `Lerp`), filtered to those that can take t
 needs an input; into an input or a surface output any kind works. With `add` it adds that kind at `pos`, wired, and
 answers `added` (the panel's Space / Tab search and the menu of a wire dropped on empty canvas do the same).
 
-The read-only twin is `editor.matgraph_find { query, from? | to + slot? | output? }` (rev-claude-47-k finding 3):
+The read-only twin is `editor.matgraph_find { query, from? | to + slot? | output? }`:
 the same listing — identical `kinds` for the same parameters — with no `add` and no `pos`, registered
 non-mutating (`Permission::Read`), so an agent whose profile withholds `edit_scene` can still list search results.
 Passing `add` to it is refused with `F0002` and a message pointing at `editor.matgraph_search`; the mutating method

@@ -27,6 +27,21 @@ pub const CONTRACT_QUERIES: [(f32, f32); 3] = [(35.710, 65.720), (45.495, 47.018
 /// default).
 pub const QUERY_RADIUS: f32 = 60.0;
 
+/// The goal picker every script starts with: a uniform point of the battle disc by rejection
+/// sampling from the square around it. `draw` returns the next number in `[0, 1)`: `math.random`,
+/// or the stream the contract VMs share ([`goal_random_preamble`]).
+///
+/// It uses only multiplication, addition and a comparison, so the goals depend on no
+/// transcendental function and every platform computes the same ones.
+const GOAL_POINT: &str = r#"
+local function goal_point(draw)
+  while true do
+    local x, z = 2 * draw() - 1, 2 * draw() - 1
+    if x * x + z * z <= 1 then return x * RADIUS, z * RADIUS end
+  end
+end
+"#;
+
 /// The squad script. `FIRST`, `STEP` and `COUNT` pick the mod's units; `RADIUS` bounds the patrol.
 const SQUAD: &str = r#"
 local units = {}
@@ -52,8 +67,8 @@ function on_tick(dt)
   age = age + 1
   local dx, dz = goal_x - cx, goal_z - cz
   if age > 1200 or dx * dx + dz * dz < 900 then
-    local a, r = math.random() * 2 * math.pi, RADIUS * math.sqrt(math.random())
-    goal_x, goal_z, age = math.cos(a) * r, math.sin(a) * r, 0
+    goal_x, goal_z = goal_point(math.random)
+    age = 0
   end
 
   for i = 1, n do
@@ -118,8 +133,7 @@ function on_tick(dt)
     if cn[g] > 0 then
       local dx, dz = goals[g][1] - cx[g] / cn[g], goals[g][2] - cz[g] / cn[g]
       if ages[g] > 1200 or dx * dx + dz * dz < 900 then
-        local a, r = next_rand() * 2 * math.pi, RADIUS * math.sqrt(next_rand())
-        goals[g], ages[g] = {math.cos(a) * r, math.sin(a) * r}, 0
+        goals[g], ages[g] = {goal_point(next_rand)}, 0
       end
     end
   end
@@ -221,8 +235,7 @@ function on_tick(dt)
     if cn[g] > 0 then
       local dx, dz = goals[g][1] - cx[g] / cn[g], goals[g][2] - cz[g] / cn[g]
       if ages[g] > 1200 or dx * dx + dz * dz < 900 then
-        local a, r = next_rand() * 2 * math.pi, RADIUS * math.sqrt(next_rand())
-        goals[g], ages[g] = {math.cos(a) * r, math.sin(a) * r}, 0
+        goals[g], ages[g] = {goal_point(next_rand)}, 0
       end
     end
   end
@@ -309,8 +322,7 @@ function on_tick(dt)
     if cn > 0 then
       local dx, dz = goals[g][1] - sx / cn, goals[g][2] - sz / cn
       if ages[g] > 1200 or dx * dx + dz * dz < 900 then
-        local a, r = next_rand() * 2 * math.pi, RADIUS * math.sqrt(next_rand())
-        goals[g], ages[g] = {math.cos(a) * r, math.sin(a) * r}, 0
+        goals[g], ages[g] = {goal_point(next_rand)}, 0
       end
     end
   end
@@ -409,7 +421,7 @@ pub fn plugin(config: &ArmyConfig) -> LuaModsPlugin {
                 format!(
                     "local COUNT, GROUPS, RADIUS = {}, {}, {BATTLE_RADIUS}\n\
                      local VM, VMS = {vm}, {vms}\n\
-                     local Q_OBJECT, Q_ENEMY, Q_RADIUS, QUERY_R = {:?}, {:?}, {:?}, {QUERY_RADIUS:?}\n{}{}",
+                     local Q_OBJECT, Q_ENEMY, Q_RADIUS, QUERY_R = {:?}, {:?}, {:?}, {QUERY_RADIUS:?}\n{GOAL_POINT}{}{}",
                     config.units,
                     groups(config),
                     vm_rates[0],
@@ -424,7 +436,7 @@ pub fn plugin(config: &ArmyConfig) -> LuaModsPlugin {
                 )
             } else {
                 format!(
-                    "local FIRST, STEP, COUNT, RADIUS = {vm}, {vms}, {}, {BATTLE_RADIUS}\n{SQUAD}",
+                    "local FIRST, STEP, COUNT, RADIUS = {vm}, {vms}, {}, {BATTLE_RADIUS}\n{GOAL_POINT}{SQUAD}",
                     config.units
                 )
             };

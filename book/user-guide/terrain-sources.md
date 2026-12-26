@@ -71,10 +71,11 @@ terrain. A `heightfield.json` without `schema` keeps working exactly as before.
 
 Before you cook, preview the result:
 `terrain.inspect_source { path: "…/heightfield.png", png: {…}, mapping: "…/heightfield.json" }`
-reports the world bounds (`world_min`, `world_max`) and `runtime_map.loadable`. A
-level loads a square grid whose center is the same number on X and Z; a
-rectangular grid or an off-diagonal center cooks exactly but is refused at load with
-`level_terrain_mapping`, rather than being stretched or resampled.
+reports the world bounds (`world_min`, `world_max`) and `runtime_map.loadable`. Rectangular
+grids, off-center origins with distinct X and Z centers, unequal X/Z spacing and masked
+rasters with `missing_data: "holes"` all cook and load directly without stretching or
+resampling (ADR-16594); only an inexact coordinate/count round-trip or missing samples
+under `missing_data: "refuse"` is refused.
 
 Older cooked terrain indexes (version 1) still load. `regia upgrade-project --write`
 rewrites them as version 2 with no mapping and keeps a `.bak`; a run that fails on
@@ -121,11 +122,12 @@ instead; remove an old `heightfield.png` and `heightfield.json` from that folder
 
 Schema-2 JSON assumes one cell size, row 0 at the south edge, column 0 at the west
 edge, sample-center placement and that every count is real data. When your raster
-differs, describe it with a raster descriptor instead of editing the counts:
+differs, describe it with a v2 raster descriptor (ADR-16594) instead of editing the counts:
 
 ```json
-{"raster_descriptor": 1, "spacing_m": [2.0, 0.5], "row0": "north",
- "registration": "edge", "origin_m": [100.0, -40.0], "nodata_counts": 65535}
+{"raster_descriptor": 2, "spacing_m": [2.0, 0.5], "row0": "north",
+ "registration": "edge", "origin_m": [100.0, -40.0], "nodata_counts": 65535,
+ "missing_data": "holes"}
 ```
 
 - `spacing_m` gives X and Z their own spacing.
@@ -135,19 +137,25 @@ differs, describe it with a raster descriptor instead of editing the counts:
   position, `edge` when it is the corner of the cell around it (exports that treat a
   pixel as an area). With `edge`, every sample sits half a spacing inside.
 - `nodata_counts` and `valid_mask` mark samples that hold no data.
+- `missing_data` chooses the cook and runtime policy: `"refuse"` (the default, and what
+  v1 descriptors migrate to) refuses missing samples at cook and load; `"holes"` stores
+  the valid mask in `TerrainIndex` v3 and cuts a runtime raster hole without inventing
+  heights.
 
 Preview with `terrain.inspect_source { path, raster }` (a file path or the object
 itself) and `terrain.bake_overview { path, raster, output }`. Missing samples show as
 magenta pixels in the overview, are listed in the report and never become heights.
-A runtime terrain refuses missing samples unless the host explicitly asks for holes
-over them; fill the gaps in your source or cut holes on purpose. Rotated or sheared
-rasters are refused: rectify them to north-up axes before import.
+A runtime terrain refuses missing samples unless the descriptor selects
+`missing_data: "holes"` (or the host explicitly asks for holes over them). Rotated or
+sheared rasters are refused: rectify them to north-up axes before import.
 
 To cook such a raster, put the descriptor beside the terrain's `heightfield.png` as
 `heightfield.raster.json` and keep the schema-2 `heightfield.json` for the datum and
-scale. `regia cook` reorders north-first or east-first counts exactly and stores the
-registered first sample. It refuses unequal X/Z spacing and missing samples for now
-(a later terrain index version will hold them); editing the descriptor recooks.
+scale. `regia cook` reorders north-first or east-first counts exactly, stores the
+registered first sample, persists unequal X/Z spacing (`source_spacing_z_m`) and
+accepted masks (`source_valid_mask`) in `TerrainIndex` v3, and refuses missing samples
+under `missing_data: "refuse"`; editing the descriptor recooks. Older v1 descriptors
+still load and `regia upgrade-project --write` rewrites them to v2.
 
 ## Large heightfields in several files (ADR-8595)
 

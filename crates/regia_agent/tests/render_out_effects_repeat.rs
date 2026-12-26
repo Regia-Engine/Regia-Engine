@@ -285,7 +285,7 @@ fn job(client: &mut Client, out: &Path, frames: u32) -> (Value, Value) {
 
 #[test]
 fn two_jobs_repeat_their_color_with_an_unseeded_effect_after_an_earlier_one() {
-    let project = regia_test_utils::unique_temp_dir("render-out-effects-repeat");
+    let project = regia_test_utils::unique_drive_project("render-out-effects-repeat");
     let library = project.join("effects");
     std::fs::create_dir_all(&library).expect("library dir");
     std::fs::write(library.join("repeat_puff.vfx.ron"), PUFF).expect("effect");
@@ -324,7 +324,7 @@ fn two_jobs_repeat_their_color_with_an_unseeded_effect_after_an_earlier_one() {
 #[test]
 fn short_jobs_repeat_their_color_with_two_effects_that_retire_in_turn() {
     const LONGER: &str = "repeat_puff_longer";
-    let project = regia_test_utils::unique_temp_dir("render-out-effects-repeat-short");
+    let project = regia_test_utils::unique_drive_project("render-out-effects-repeat-short");
     let library = project.join("effects");
     std::fs::create_dir_all(&library).expect("library dir");
     std::fs::write(library.join("repeat_puff.vfx.ron"), PUFF).expect("effect");

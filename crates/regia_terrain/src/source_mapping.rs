@@ -11,7 +11,8 @@
 use regia_asset::Heightfield;
 use serde::{Deserialize, Serialize};
 
-use super::{SourceError, invalid};
+use super::{SourceError, ValidMask, invalid};
+use crate::holes::{HoleRaster, HoleShape};
 use crate::sampler::TerrainMap;
 
 /// Exact datum, scale, cell size and registration of a rectangular count grid.
@@ -55,6 +56,10 @@ impl CountMapping {
     /// # Errors
     /// A message naming the field.
     pub fn validate(&self) -> Result<(), SourceError> {
+        self.validate_spacing(self.cell_m)
+    }
+
+    fn validate_spacing(&self, spacing_z_m: f32) -> Result<(), SourceError> {
         if self.cols < 2 || self.rows < 2 {
             return Err(invalid("grid must be at least 2x2"));
         }
@@ -68,10 +73,12 @@ impl CountMapping {
         if !cell.is_finite() || cell <= 0.0 || self.sample0_m.iter().any(|v| !v.is_finite()) {
             return Err(invalid("cell_m must be positive and placement finite"));
         }
-        for (axis, dimension) in [self.cols, self.rows].into_iter().enumerate() {
-            let origin = self.sample0_m[axis];
-            let end = origin + (dimension - 1) as f32 * cell;
-            let exact = self.sample_axis(axis, dimension - 1);
+        for (origin, dimension, spacing) in [
+            (self.sample0_m[0], self.cols, cell),
+            (self.sample0_m[1], self.rows, spacing_z_m),
+        ] {
+            let end = origin + (dimension - 1) as f32 * spacing;
+            let exact = (f64::from(origin) + f64::from(dimension - 1) * f64::from(spacing)) as f32;
             if !end.is_finite() || end <= origin || !exact.is_finite() || exact <= origin {
                 return Err(invalid("sample extent must be finite and representable"));
             }
@@ -225,9 +232,8 @@ impl CountMapping {
     /// rearranged: every height is [`Self::height_m`] of its count, bit for bit, and every
     /// sample's world position must equal [`Self::sample_world`] bit for bit.
     ///
-    /// The runtime map is square in world space with one grid origin on X and Z
-    /// ([`TerrainMap::with_grid_origin`], ADR-8179), so the source must be square (`cols ==
-    /// rows`) and its center must be the same number on X and Z. The map's `height_scale` and
+    /// Rectangular grids use [`TerrainMap::with_world_depth`] (ADR-8369) and arbitrary 2D centers
+    /// use [`TerrainMap::with_grid_origin`] (ADR-8179, ADR-16594). The map's `height_scale` and
     /// `height_offset` are `65535 * meters_per_count` and `-zero_counts * meters_per_count`, so
     /// [`TerrainMap::to_heightfield`] gives the source counts back; that is checked too.
     ///
@@ -235,8 +241,44 @@ impl CountMapping {
     /// `terrain_mapping_size: ...` when the heightfield is not the mapping's grid;
     /// `terrain_mapping_unrepresentable: ...` (agent code `level_terrain_mapping`) otherwise.
     pub fn terrain_map(&self, heightfield: &Heightfield) -> Result<TerrainMap, SourceError> {
+        self.terrain_map_with_source_grid(heightfield, self.cell_m, None)
+            .map(|(map, _)| map)
+    }
+
+    /// Builds the runtime [`TerrainMap`] and optional missing-data [`HoleShape::Raster`] for
+    /// `heightfield`'s counts with independent Z spacing (`spacing_z_m`) and an optional canonical
+    /// valid-data mask (`valid_mask`) (ADR-16594).
+    ///
+    /// Missing samples are stored at the datum (`zero_counts`, height `0.0`) and covered by a
+    /// `HoleShape::Raster` (one texel per sample, coverage `255` where missing, `0` where valid),
+    /// so nodata sentinels never become terrain heights and collision/queries cut them. Every
+    /// column X and row Z position is verified bit-for-bit against
+    /// `(sample0 + i * spacing)` in `f64` rounded once to `f32`, and every valid sample's exported
+    /// count is verified bit-for-bit.
+    ///
+    /// # Errors
+    /// `terrain_mapping_size: ...` when the heightfield is not the mapping's grid;
+    /// `terrain_raster_mask: ...` when `valid_mask` disagrees with the grid or leaves no valid
+    /// sample; `terrain_mapping_unrepresentable: ...` when the spacing or extent cannot be held
+    /// bit-for-bit by [`TerrainMap`].
+    pub fn terrain_map_with_source_grid(
+        &self,
+        heightfield: &Heightfield,
+        spacing_z_m: f32,
+        valid_mask: Option<&ValidMask>,
+    ) -> Result<(TerrainMap, Option<HoleShape>), SourceError> {
         let _span = tracing::info_span!(target: "regia_terrain", "terrain.count_mapping_map").entered();
-        self.validate()?;
+        let unrepresentable = |why: String| {
+            invalid(format!(
+                "terrain_mapping_unrepresentable: {why}; nothing was resampled"
+            ))
+        };
+        if !spacing_z_m.is_finite() || spacing_z_m <= 0.0 {
+            return Err(unrepresentable(format!(
+                "Z spacing {spacing_z_m} must be positive and finite"
+            )));
+        }
+        self.validate_spacing(spacing_z_m)?;
         let expected = u64::from(self.cols) * u64::from(self.rows);
         if [heightfield.width, heightfield.height] != [self.cols, self.rows]
             || heightfield.samples.len() as u64 != expected
@@ -250,61 +292,105 @@ impl CountMapping {
                 self.rows
             )));
         }
-        let unrepresentable = |why: String| {
-            invalid(format!(
-                "terrain_mapping_unrepresentable: {why}; nothing was resampled"
-            ))
-        };
-        if self.cols != self.rows {
-            return Err(unrepresentable(format!(
-                "a {}x{} grid needs a world depth separate from its width",
-                self.cols, self.rows
-            )));
+        if let Some(mask) = valid_mask {
+            if mask.dimensions() != [self.cols, self.rows] {
+                return Err(invalid(format!(
+                    "terrain_raster_mask: the mask is {}x{} but the mapping is {}x{}",
+                    mask.dimensions()[0],
+                    mask.dimensions()[1],
+                    self.cols,
+                    self.rows
+                )));
+            }
+            if mask.invalid_count() as u64 >= expected {
+                return Err(invalid("terrain_raster_missing_data: no sample holds data"));
+            }
         }
-        let n = self.cols;
-        let last = n - 1;
-        let world_width = (f64::from(last) * f64::from(self.cell_m)) as f32;
-        let center = |axis: usize| {
-            (f64::from(self.sample0_m[axis]) + 0.5 * f64::from(last) * f64::from(self.cell_m)) as f32
+        let last_x = self.cols - 1;
+        let last_z = self.rows - 1;
+        let world_width = (f64::from(last_x) * f64::from(self.cell_m)) as f32;
+        let world_depth = (f64::from(last_z) * f64::from(spacing_z_m)) as f32;
+        let origin = [
+            (f64::from(self.sample0_m[0]) + 0.5 * f64::from(last_x) * f64::from(self.cell_m)) as f32,
+            (f64::from(self.sample0_m[1]) + 0.5 * f64::from(last_z) * f64::from(spacing_z_m)) as f32,
+        ];
+        let mut hole = None;
+        let heights: Vec<f32> = if let Some(mask) = valid_mask.filter(|m| m.invalid_count() > 0) {
+            let mut coverage = Vec::with_capacity(heightfield.samples.len());
+            let mut out = Vec::with_capacity(heightfield.samples.len());
+            let w = self.cols as usize;
+            for (i, &c) in heightfield.samples.iter().enumerate() {
+                let valid = mask.is_valid((i % w) as u32, (i / w) as u32);
+                if valid {
+                    out.push(self.height_m(c));
+                    coverage.push(0);
+                } else {
+                    out.push(self.height_m(self.zero_counts));
+                    coverage.push(255);
+                }
+            }
+            hole = Some(HoleShape::Raster(HoleRaster {
+                center: origin,
+                half_extents: [
+                    (0.5 * f64::from(self.cols) * f64::from(self.cell_m)) as f32,
+                    (0.5 * f64::from(self.rows) * f64::from(spacing_z_m)) as f32,
+                ],
+                rotation_radians: 0.0,
+                width: self.cols,
+                height: self.rows,
+                coverage,
+            }));
+            out
+        } else {
+            heightfield.samples.iter().map(|&c| self.height_m(c)).collect()
         };
-        let origin = [center(0), center(1)];
-        if origin[0].to_bits() != origin[1].to_bits() {
-            return Err(unrepresentable(format!(
-                "the grid center {origin:?} differs on X and Z"
-            )));
-        }
-        let heights: Vec<f32> = heightfield.samples.iter().map(|&c| self.height_m(c)).collect();
         let scale = 65535.0 * self.meters_per_count;
         let offset = -(f32::from(self.zero_counts) * self.meters_per_count);
-        let mut map = TerrainMap::from_heights(n, n, heights, world_width, scale, offset)
+        let mut map = TerrainMap::from_heights(self.cols, self.rows, heights, world_width, scale, offset)
             .map_err(|e| unrepresentable(e.to_string()))?;
-        if origin[0] != 0.0 {
+        if world_depth.to_bits() != world_width.to_bits() {
+            map = map
+                .with_world_depth(world_depth)
+                .map_err(|e| unrepresentable(e.to_string()))?;
+        }
+        if origin[0] != 0.0 || origin[1] != 0.0 {
             map = map
                 .with_grid_origin(origin)
                 .map_err(|e| unrepresentable(e.to_string()))?;
         }
-        for i in 0..n {
-            let got = map.sample_to_world(i, i);
-            let want = self.sample_world(i, i);
-            if got[0].to_bits() != want[0].to_bits() || got[1].to_bits() != want[1].to_bits() {
+        for col in 0..self.cols {
+            let got = map.sample_to_world(col, 0)[0];
+            let want = (f64::from(self.sample0_m[0]) + f64::from(col) * f64::from(self.cell_m)) as f32;
+            if got.to_bits() != want.to_bits() {
                 return Err(unrepresentable(format!(
-                    "sample {i} would sit at {got:?}, the source places it at {want:?}"
+                    "sample column {col} would sit at X={got}, the source places it at X={want}"
+                )));
+            }
+        }
+        for row in 0..self.rows {
+            let got = map.sample_to_world(0, row)[1];
+            let want = (f64::from(self.sample0_m[1]) + f64::from(row) * f64::from(spacing_z_m)) as f32;
+            if got.to_bits() != want.to_bits() {
+                return Err(unrepresentable(format!(
+                    "sample row {row} would sit at Z={got}, the source places it at Z={want}"
                 )));
             }
         }
         let back = map.to_heightfield();
-        if let Some(i) = back
-            .samples
-            .iter()
-            .zip(&heightfield.samples)
-            .position(|(a, b)| a != b)
-        {
-            return Err(unrepresentable(format!(
-                "count {} at sample {i} would export as {}",
-                heightfield.samples[i], back.samples[i]
-            )));
+        let w = self.cols as usize;
+        for (i, (&a, &b)) in back.samples.iter().zip(&heightfield.samples).enumerate() {
+            let expected_count = if valid_mask.is_some_and(|m| !m.is_valid((i % w) as u32, (i / w) as u32)) {
+                self.zero_counts
+            } else {
+                b
+            };
+            if a != expected_count {
+                return Err(unrepresentable(format!(
+                    "count {expected_count} at sample {i} would export as {a}"
+                )));
+            }
         }
-        Ok(map)
+        Ok((map, hole))
     }
 }
 
@@ -364,6 +450,28 @@ mod tests {
     }
 
     #[test]
+    fn source_grid_validates_the_actual_row_spacing_at_large_origins() {
+        let grid = CountMapping {
+            rows: 3,
+            cell_m: 0.5,
+            sample0_m: [0.0, 16_777_216.0],
+            ..mapping()
+        };
+        let hf = Heightfield {
+            width: 5,
+            height: 3,
+            samples: vec![1000; 15],
+        };
+        // At 2^24 one f32 step is two meters. Only the Z spacing advances a row here.
+        assert!(grid.terrain_map(&hf).is_err());
+        let (map, _) = grid
+            .terrain_map_with_source_grid(&hf, 2.0, None)
+            .expect("exact rows");
+        assert_eq!(map.sample_to_world(4, 1), [2.0, 16_777_218.0]);
+        assert_eq!(map.sample_to_world(4, 2), [2.0, 16_777_220.0]);
+    }
+
+    #[test]
     fn the_runtime_map_holds_the_counts_and_positions_exactly() {
         let m = mapping();
         let samples: Vec<u16> = (0..25).map(|i| 990 + i as u16 * 3).collect();
@@ -389,14 +497,63 @@ mod tests {
 
     #[test]
     fn unrepresentable_grids_are_refused_not_resampled() {
-        let rect = CountMapping { rows: 3, ..mapping() };
         let hf = Heightfield {
             width: 5,
             height: 3,
             samples: vec![1000; 15],
         };
-        let err = rect.terrain_map(&hf).expect_err("rectangular");
+        let err = mapping().terrain_map(&hf).expect_err("wrong grid");
+        assert!(err.0.starts_with("terrain_mapping_size"), "{err}");
+        // Non-representable spacing / precision drift is still refused, never resampled.
+        let far = CountMapping {
+            cols: 5,
+            rows: 5,
+            meters_per_count: 0.125,
+            zero_counts: 1000,
+            cell_m: 0.3,
+            sample0_m: [1_000_000.0, 1_000_000.0],
+        };
+        let square = Heightfield {
+            width: 5,
+            height: 5,
+            samples: vec![1000; 25],
+        };
+        let err = far
+            .terrain_map(&square)
+            .expect_err("precision-drifting placement");
         assert!(err.0.contains("terrain_mapping_unrepresentable"), "{err}");
+    }
+
+    #[test]
+    fn kib_terrain_import_spacing_rectangular_and_off_center_mapping_loads_and_collides() {
+        let rect = CountMapping {
+            cols: 9,
+            rows: 5,
+            meters_per_count: 0.125,
+            zero_counts: 1000,
+            cell_m: 2.5,
+            sample0_m: [-101.5, 640.0],
+        };
+        let samples: Vec<u16> = (0..45).map(|i| 990 + i as u16 * 2).collect();
+        let hf = Heightfield {
+            width: 9,
+            height: 5,
+            samples: samples.clone(),
+        };
+        let map = rect
+            .terrain_map(&hf)
+            .expect("rectangular off-center mapping loads");
+        assert_eq!((map.width(), map.height()), (9, 5));
+        assert_eq!(map.world_width().to_bits(), 20.0f32.to_bits());
+        assert_eq!(map.world_depth().to_bits(), 10.0f32.to_bits());
+        assert_eq!(map.grid_origin(), [-91.5, 645.0]);
+        for row in 0..5u32 {
+            for col in 0..9u32 {
+                assert_eq!(map.sample_to_world(col, row), rect.sample_world(col, row));
+            }
+        }
+        assert_eq!(map.to_heightfield().samples, samples);
+
         let skew = CountMapping {
             sample0_m: [30.0, 31.0],
             ..mapping()
@@ -406,9 +563,9 @@ mod tests {
             height: 5,
             samples: vec![1000; 25],
         };
-        let err = skew.terrain_map(&square).expect_err("unequal center");
-        assert!(err.0.contains("differs on X and Z"), "{err}");
-        let err = mapping().terrain_map(&hf).expect_err("wrong grid");
-        assert!(err.0.starts_with("terrain_mapping_size"), "{err}");
+        let smap = skew.terrain_map(&square).expect("unequal X/Z center loads");
+        assert_eq!(smap.grid_origin(), [34.0, 35.0]);
+        assert_eq!(smap.sample_to_world(0, 0), [30.0, 31.0]);
+        assert_eq!(smap.sample_to_world(4, 4), [38.0, 39.0]);
     }
 }

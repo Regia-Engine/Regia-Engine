@@ -28,6 +28,8 @@ pub fn render_contract_rows() -> Vec<ContractRow> {
     rows.extend(crate::display_stage::contract_rows());
     rows.extend(crate::hwrt::sun_trace::contract_rows());
     rows.extend(crate::hwrt::shadow::contract_rows());
+    rows.extend(crate::hwrt::hit_attr::contract_rows());
+    rows.extend(crate::restir_gi::contract_rows());
     rows.extend(crate::shadow_occlusion::contract_rows());
     rows.extend(crate::contact_shadows::contract_rows());
     rows.extend(crate::gpu_driven::contract_rows());
@@ -74,6 +76,9 @@ pub fn render_contract_rows() -> Vec<ContractRow> {
     rows.extend(crate::underwater_medium::contract_rows());
     rows.extend(crate::canopy_medium::gpu::contract_rows());
     rows.extend(crate::mesh_blend::contract_rows());
+    rows.extend(crate::lava_haze::contract_rows());
+    rows.extend(crate::pose_instanced::contract_rows());
+    rows.extend(crate::gaussian_splats::gpu::contract_rows());
     rows
 }
 

@@ -1176,7 +1176,7 @@ impl FrameDrawCounts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrawTargetSlot {
     /// The public extension slot immediately before this draw's pass (`None` before
-    /// `after_opaque`).
+    /// `before_blended`).
     pub after_slot: Option<&'static str>,
     /// The public extension slot immediately after this draw's pass (`None` after `overlay`).
     pub before_slot: Option<&'static str>,
@@ -2528,8 +2528,13 @@ mod draw_record_tests {
                 ..Default::default()
             };
             let slot = rec.target_slot();
-            assert_eq!(slot.after_slot, None, "{pass}");
-            assert_eq!(slot.before_slot, Some("after_opaque"), "{pass}");
+            // `before_blended` splits the opaque draws from the transparency accumulation.
+            let span = if pass == "oit_accum" {
+                (Some("before_blended"), Some("after_opaque"))
+            } else {
+                (None, Some("before_blended"))
+            };
+            assert_eq!((slot.after_slot, slot.before_slot), span, "{pass}");
             assert_eq!(slot.intermediate, intermediate, "{pass} {target}");
         }
     }
@@ -2581,7 +2586,7 @@ mod draw_record_tests {
                 "{d:?}"
             );
             assert!(d.target_slot().intermediate, "{d:?}");
-            assert_eq!(d.target_slot().before_slot, Some("after_opaque"), "{d:?}");
+            assert_eq!(d.target_slot().before_slot, Some("before_blended"), "{d:?}");
             assert!(!d.targets.is_empty(), "{d:?}");
         }
         let forward: Vec<_> = c1.draws.iter().filter(|d| d.pass == "forward").collect();

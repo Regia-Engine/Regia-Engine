@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sfx/death.wav",
+    origin: Generated(
+        generator: "regia_templates:audiogen",
+        seed: 905,
+        params_hash: "b3:410689701788703521886606fc2762bbe82be53542fd03402fdbd1c86ca4e5ca",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:3f5bcc6bc0cf19f6af2c1ecfb22e0d7a8c7568387b9eb03b1fc10cfbdcce7500",
+)

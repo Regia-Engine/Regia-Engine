@@ -20,6 +20,9 @@ spatial-query-probe = []
 # Connectionless server bots: the behaviour-tree adapter for `regia_framework::net_bots`.
 net = ["regia_framework/net", "dep:regia_net"]
 
+# Compiled metadata for Pipeline tooling; generated runtime modules do not need this.
+logic-eject = []
+
 [dependencies]
 regia_core = { workspace = true }
 regia_ecs = { workspace = true }

@@ -88,19 +88,55 @@ joint returns `F0003`.
 For out-of-process authoring tools writing `.spring.ron` files and cooking them through the asset
 pipeline, see [Authoring spring-bone setups](../how-to/create/spring-bones-authoring.md).
 
+## Seek-deterministic scrubbing and render-out
+
+When driven by a timeline (`SpringBones::evaluate_at_time`, `SpringBones::evaluate_clip_at_time`,
+`SpringBones::bake_range`, `SequencePlayer` timeline scrubbing, or render-out jobs), spring state at time `t` is
+a pure function of time:
+
+- Simulation runs in fixed internal substeps (`step_hz`) in simulation time, with zero frame-delta dependence and
+  deterministic slice/`BTreeMap` iteration order.
+- State checkpoints are cached every `checkpoint_interval` steps (default `30`, i.e., 0.5 s at 60 Hz) per timeline
+  or clip key within a hard byte ceiling (`max_cache_bytes`, default 4 MiB; configured via
+  `SpringBones::set_seek_config`). When the budget is reached, older timelines evict first, then interior
+  checkpoints thin uniformly across the active timeline so memory never exceeds the ceiling.
+- Seeking forward or scrubbing backwards restores the nearest earlier checkpoint and resimulates only the remaining
+  substeps. Playing forward to `t`, seeking directly to `t`, reverse-scrubbing back to `t`, and stepping at 30, 60
+  or 144 fps produce bit-identical joint rotations and chain positions on the same platform.
+- Editing chain parameters (`setup_mut`, `anim.spring_set`), swapping the skeleton, or calling `reset` /
+  `anim.spring_reset` invalidates stale checkpoints automatically.
+
+`anim.spring_bake_report` inspects the checkpoint cache and last seek statistics for one rig (`entity`) or every
+rig with `SpringBones` (when `entity` is omitted):
+
+```json
+{ "entity": 4294967310 }
+→ { "entity": 4294967310, "enabled": true, "step_hz": 60.0, "checkpoint_interval": 30,
+    "max_cache_bytes": 4194304, "cached_bytes": 1680, "timeline_count": 1, "checkpoint_count": 5,
+    "evictions": 0, "active_timeline": 1039481209348, "current_step": 75, "current_sim_time": 1.25,
+    "last_restored_step": 60, "last_resim_steps": 15, "total_evaluations": 122, "cache_hits": 121,
+    "cache_misses": 1, "state_digest": "8f3a1c02b9e47150" }
+```
+
+An unknown entity or an entity without `SpringBones` returns `F0003`; a non-integer `entity` returns
+`INVALID_PARAMS`.
+
 ## Verify
 
 Step a few frames, then `anim.spring_list` and check `positions` against where the hair should hang, or take a
 screenshot (`seeing.screenshot`) and look. For collisions put a collider on the body bone, let the chain settle and
 check that every `positions` entry is at least `radius + hit_radius` from the collider's surface. To prove
-frame-rate independence, step the same time at two fixed deltas and compare `positions`.
+frame-rate independence, step the same time at two fixed deltas and compare `positions`. For timeline scrubbing and
+render-out parity, compare `anim.spring_bake_report`'s `state_digest` after forward play, direct seek and reverse
+scrub to the same timestamp, and verify `cached_bytes <= max_cache_bytes`.
 
 ## Example calls
 
 Example calls (`regia agent call <method> '<params json>'`; entity ids come from `scene.query_entities`):
 
 ```text
-anim.spring_reset {"entity": 4294967310}   # re-seed the chains from the animated pose next frame
+anim.spring_reset {"entity": 4294967310}         # re-seed the chains from the animated pose next frame
+anim.spring_bake_report {"entity": 4294967310}   # inspect seek checkpoint cache, resimulation steps and state digest
 ```
 
 <!-- example-calls (ADR-12468) -->
@@ -112,4 +148,5 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 anim.spring_list
 anim.spring_limits_get { "entity": 4294967310, "chain": "ponytail" }
 anim.spring_limits_set { "entity": 4294967310, "chain": "ponytail", "joint": "tail_0", "cone_half_angle": 0.6, "twist_min": -0.25, "twist_max": 0.25 }
+anim.spring_bake_report {}
 ```

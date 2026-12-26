@@ -234,12 +234,16 @@ Reads or sets the gizmo pivot: `mode` = `median`, `individual` or `active`. Retu
 Reads or sets the Snap toggle and its steps: `enabled`, `distance` (metres), `angle_deg`, `scale` (each > 0). Returns
 `{ enabled, distance, angle_deg, scale }`. `editor.set_gizmo`'s `snap` is the same toggle.
 
+The 2D view adds `pixel` (snap to whole virtual pixels), `grid2d` (snap to the `[game2d]` grid instead) and
+`rotation2d_deg` (the rotation step). See [The 2D editor](editor-2d.md).
+
 ## `editor.gizmo_drag`
 
 One gizmo drag, as one undo step, over `entities` (default the selection; only the top-level ones move) about the pivot
 mode's point. Params: `translate` `[x, y, z]`, `rotate_deg` `[x, y, z]` (applied yaw Y, then X, then Z), `scale`
 `[x, y, z]`, `active` (the active entity for pivot `active`; default the selection's primary), `duplicate` (the Alt+drag:
-duplicate in place, move the copies, leave the originals).
+duplicate in place, move the copies, leave the originals). In the 2D view, `axis` limits the move, `shift` snaps the
+rotation to 90° and `invert_grid` inverts the grid snap for this drag ([The 2D editor](editor-2d.md)).
 
 ```json
 { "method": "editor.gizmo_drag", "params": { "entities": [4294967297, 4294967298], "rotate_deg": [0, 180, 0] } }
@@ -385,11 +389,13 @@ primary's new local one). Check it worked: the distances between the moved entit
 
 ## `editor.viewport_layout`
 
-The main viewport's panes: `preset` (`single`, `side_by_side`, `stacked`, `one_large_two`, `quad`), `kinds` (per pane
-index, `null` keeps one: pane 0 is `perspective`, panes 1-3 one of `top`, `front`, `side`, `bottom`, `back`,
-`opposite_side`) and `active` (0-3: focus that pane; must be visible in a multi-pane preset, else `bad_pane`). Each
-pane keeps its own camera, view mode, quality preset and show flags (ADR-14089). Without params it reads. Returns
-`{ layout, active, panes: [{ index, kind }], pane_states: [{ index, kind, camera, view_mode, quality, show }] }`.
+One viewport's panes: `instance` (a viewport instance id, including 0; omit it for the main viewport), `preset`
+(`single`, `side_by_side`, `stacked`, `one_large_two`, `quad`), `kinds` (per pane index, `null` keeps one: any pane,
+including pane 0, may be `perspective`, `top`, `front`, `side`, `bottom`, `back` or `opposite_side`) and `active`
+(0-3: focus that pane; must be visible in a multi-pane preset, else `bad_pane`). Each pane keeps its own camera, view
+mode, quality preset and show flags (ADR-14089). An unknown `instance` is not found (`no viewport instance {id}`) and
+changes nothing, including the main layout and every other instance (ADR-15815). Without params it reads the main
+viewport. Returns `{ layout, active, panes: [{ index, kind }], pane_states: [{ index, kind, camera, view_mode, quality, show }] }`.
 
 ```json
 { "method": "editor.viewport_layout", "params": { "preset": "one_large_two", "kinds": [null, "top", "back"], "active": 1 } }
@@ -835,7 +841,7 @@ the other way. Returns `{ moved: [{ entity, translation, rotation }], degrees, p
 | `bad_fov` | `editor.set_viewport` | `fov` outside 20..120 degrees |
 | `bad_preset` | `editor.set_viewport` | Unknown `navigation_preset` |
 | `bad_layout` | `editor.viewport_layout` | Unknown `preset` |
-| `bad_view` | `editor.viewport_layout` | Unknown view name, or pane 0 not perspective / panes 1-3 not orthographic |
+| `bad_view` | `editor.viewport_layout` | Unknown view name |
 | `bad_pane` | `editor.viewport_layout` | `active` is outside 0..=3 or names a hidden pane in the active multi-pane preset |
 
 ## Pilot, look through, camera preview, screenshots and guides
@@ -871,8 +877,13 @@ pilots it. **Editor camera** returns to the pose saved when looking through bega
 one more small render through its own renderer, at most once per frame, and none while no camera is selected
 (`requests` counts them).
 
-**Screenshot.** File ▸ Screenshot… (`file.screenshot`) opens a dialog: a multiplier of the perspective pane's pixel
-size (1x to 8x) or an explicit size (16 to 16384 a side), editor helpers on or off, a file name. The PNG goes to the
+**Screenshot.** File ▸ Screenshot… (`file.screenshot`) opens a dialog: a multiplier of the addressed pane's pixel
+size (1x to 8x) or an explicit size (16 to 16384 a side), editor helpers on or off, a file name. `editor.screenshot`
+takes `instance` (a viewport instance id; omit it for the main viewport) and `pane_index` (0 to 3, including an
+orthographic pane 0). `pane` is still `[width, height]` pixels the multiplier applies to, not a pane index. Each drawn
+pane keeps its own size. An instance that was never drawn and is not published is not found
+(`no viewport instance {id}`) and takes no shot. An unnoted main pane 0 uses the dialog's perspective-pane size, else
+1280×720; any other unnoted pane is 1280×720 (ADR-15815). The PNG goes to the
 project's `Saved/Screenshots` folder, written atomically, and a toast offers **Open folder**. The window's close
 button (or Esc, when no stitch is running) and the toast's **Dismiss** are `editor.screenshot { close: true }` (alone):
 it closes the window and the toast without taking a shot and answers `{ closed }` (false when neither showed). One
@@ -907,7 +918,7 @@ boxes sit inside the letterboxed picture.
 | `editor.cameras` | `query` | `{ cameras: [{ entity, name, fov_deg, viewing }], session, sessions }` (`session`: the main viewport's pane 0; `sessions`: every pane's running session) |
 | `editor.look_through` | `entity` (camera id, or null for the editor camera), `instance`, `pane` | `{ mode, entity, name, eye, fov_deg, pane: { instance, pane } }` |
 | `editor.camera_preview` | `size` (`off`, `small`, `medium`, `large`) | `{ size, camera, requests, pane }` (`pane`: the pane the inset last drew in, or null) |
-| `editor.screenshot` | `multiplier`, or `width` + `height` (or `size: [w, h]`), `pane`, `helpers`, `name`; or `close: true` alone | `{ path, width, height, tiles, multiple, helpers, pixels_per_point }` (`pixels_per_point`: the window's scale, 2 on a Retina display, where the pane size is in pixels; `null` headless; ADR-10152); `{ closed }` with `close` |
+| `editor.screenshot` | `multiplier`, or `width` + `height` (or `size: [w, h]`), `pane` (`[width, height]` pixels), `instance`, `pane_index` (0 to 3), `helpers`, `name`; or `close: true` alone | `{ path, width, height, tiles, multiple, helpers, pixels_per_point }` (`pixels_per_point`: the window's scale, 2 on a Retina display, where the pane size is in pixels; `null` headless; ADR-10152); `{ closed }` with `close` |
 | `editor.set_viewport` | `guides` `{ thirds, center, safe_areas, letterbox }` | adds `guides` |
 
 Example: pilot a light 10 steps forward, eject, check the history.
@@ -1255,3 +1266,24 @@ editor.set_snap {"distance": 5.0, "scale": 1.0}
 editor.world_settings_get
 editor.world_settings_panel
 ```
+
+### Responsive overlay controls and floating windows (ADR-13202)
+
+A control group wider than its active pane folds into its named overflow button.
+Tab reaches names such as **View / Show overflow** and **Snap overflow**;
+Enter/Space opens the vertical, scrollable menu containing the same controls.
+Widening the pane restores inline controls without changing saved layout settings.
+The existing `editor.viewport_overlays` get/set/reset operations still describe
+the persistent layout; overflow is a presentation choice. The **Overlays** menu
+also keeps every group reachable, including explicitly collapsed groups.
+`editor.set_viewport`, `editor.set_snap`, and the other controls' existing methods
+apply equally to inline and overflow presentation.
+
+A floating editor window covers the pane's overlay controls for paint and pointer
+input. An overlay inside a floated viewport stays with that pane's layer. Popup
+menus use the normal menu layer. Check this through `editor.a11y_tree` and the
+headless egui regression tests in `viewport_overlays` without re-blessing images.
+
+Saved project snap steps load before the viewport's gizmo runs, even while the
+Snap group is folded or the toolbar is hidden. Opening an overflow menu is not
+required to activate those saved values.

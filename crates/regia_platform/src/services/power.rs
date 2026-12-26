@@ -262,7 +262,12 @@ fn read_attribute_with(path: &Path, before_open: impl FnOnce()) -> Option<String
 
 /// Opens an attribute for reading without waiting for a FIFO writer. On a regular file
 /// `O_NONBLOCK` changes nothing.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "macos"
+))]
 fn open_attribute(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -273,7 +278,12 @@ fn open_attribute(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Opens an attribute for reading (no FIFOs to wait on here; the handle is still checked).
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "macos"
+)))]
 fn open_attribute(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }

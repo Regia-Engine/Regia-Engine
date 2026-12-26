@@ -28,6 +28,8 @@
 //! - [`debug_view`]: the runtime tile and region overlays (`procgen.set_debug`, spec 66 § 7).
 //! - [`painted`]: points painted by the editor's Paint tool (spec 67), read by `in.self`.
 //! - [`biome`]: biome definitions, areas and claims, and the `biome.*` pipeline (spec 65).
+//! - [`wfc`]: tiled and overlapping wave function collapse on 2D and 3D grids.
+//! - [`wfc_tileset`]: the versioned socket tile set (`.wfctiles.ron`).
 //!
 //! The evaluator (`data`, `graph`, `exec`, `nodes`) uses no ECS types, so it runs in tools and tests
 //! without an app.
@@ -103,6 +105,9 @@ pub mod terrain_edits;
 pub mod tiles;
 pub mod value;
 pub mod wfc;
+pub mod wfc_block_repair;
+pub mod wfc_constraints;
+pub mod wfc_tileset;
 pub mod world;
 
 pub use data::{
@@ -119,6 +124,15 @@ pub use nodes::{NodeKind, ProcNodeRegistry};
 pub use value::SettingValue;
 pub use wfc::{
     AdjacencyRule, Boundary, CellConstraints, Direction, GridSize, OverlappingModel, Pattern, SampleGrid,
-    TileDef, TileId, TiledModel, WfcError, WfcGrid, WfcModel, WfcOptions, WfcSpec,
+    TileDef, TileId, TiledModel, WfcError, WfcGrid, WfcModel, WfcOptions, WfcRunStats, WfcSpec,
+};
+pub use wfc_block_repair::{BlockModifyContext, BlockWindow};
+pub use wfc_constraints::{
+    BorderConstraint, BorderSides, CountConstraint, GlobalConstraints, PathConnectivity, PathConstraint,
+    TileTagMap, WfcConstrainedStats, WfcConstraintError,
+};
+pub use wfc_tileset::{
+    CompiledTileset, FixedCell, LevelOccupancy, WfcGenerateRequest, WfcGenerateResult, WfcGenerateStats,
+    WfcSocketLink, WfcSockets, WfcTileRecord, WfcTileSetFile, WfcTilesetError,
 };
 pub use world::{ProcGenPlugin, ProcGenerator};

@@ -179,7 +179,7 @@ per pass and in total:
     "translucent":       { "draws": 0, "...": "..." }
   },
   "total": { "draws": 8, "pipeline_switches": 2, "bind_group_switches": [2, 8, 4, 0], "bind_group_switches_total": 14, "material_batches": 4 },
-  "material_constants": { "path": "storage_arena", "live": 2, "capacity": 256, "stride": 352, "buffer_creates": 1, "epoch": 0 }
+  "material_constants": { "path": "storage_arena", "live": 2, "capacity": 256, "stride": 368, "buffer_creates": 1, "epoch": 0 }
 }
 ```
 

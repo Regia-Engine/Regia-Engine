@@ -2676,6 +2676,121 @@ mod tests {
         );
     }
 
+    /// KIB-020: a Content Browser drop joins the active beside-open level in file meters.
+    /// Switching the viewport pane, then the active level, leaves that membership. Undo removes
+    /// the drop and does not change the other level's members.
+    #[test]
+    fn kib_editor_layout_state_content_drop_targets_the_active_beside_level() {
+        use crate::command::UndoStack;
+        use crate::content::{ViewportDropAim, apply_content_drop};
+        use crate::dnd::ContentKind;
+        use crate::views::{ViewKind, ViewportLayout};
+        use regia_scene::prelude::{LevelMember, Name, Transform};
+
+        let host = placement_record(PLACEMENT, (100.0, 0.0, 40.0));
+        let beside = level_record(MARKER, "marker", None, (0.0, 0.0, 0.0), "");
+        let (mut app, _root, _beside_path) = open_host_and_beside("beside-content-drop", &host, &beside);
+        let world = app.world_mut();
+        crate::mesh_source::register_level_types(world);
+        set_active_level(world, Some(LevelId(Guid::from_u128(BESIDE_ID)))).expect("active beside");
+        let host_before = level_guids(world, HOST_ID);
+        let beside_before = level_guids(world, BESIDE_ID);
+        world.insert_resource(ViewportDropAim {
+            origin: Vec3::new(101.0, -5.0, 40.0),
+            direction: Vec3::Y,
+            target_depth: 5.0,
+        });
+        let point = crate::content::drop_position(world).0;
+        let file = file_meters_of_viewport_point(world, point);
+        assert!(
+            (file - point).length() > 0.1,
+            "setup: the beside frame must change file meters (point={point:?}, file={file:?})"
+        );
+        let mut open = world.get_resource::<OpenLevel>().cloned().expect("host document");
+        let toast = apply_content_drop(
+            world,
+            &mut open,
+            std::path::Path::new("/unused"),
+            "assets/tone.wav",
+            ContentKind::Other,
+        );
+        assert!(toast.starts_with("Spawned"), "{toast}");
+        let mut dropped_query = world.query::<(Entity, &Name, &Transform, &LevelMember)>();
+        let dropped = dropped_query
+            .iter(world)
+            .find(|(_, name, _, _)| name.as_str() == "tone")
+            .map(|(entity, _, transform, member)| (entity, transform.translation, member.level()));
+        let Some((entity, stored, level)) = dropped else {
+            panic!("the drop did not spawn a named root");
+        };
+        assert_eq!(
+            level,
+            LevelId(Guid::from_u128(BESIDE_ID)),
+            "the drop must join the active beside level, not the host"
+        );
+        assert!(
+            (stored - file).length() < 1e-3,
+            "the drop stores host meters {stored:?}, not the active level's file meters {file:?}"
+        );
+        let parent = world.get::<ChildOf>(entity).map(ChildOf::parent);
+        assert!(
+            parent.is_some_and(|parent| is_beside_level_frame(world, parent)),
+            "the session frame parents the dropped root"
+        );
+        assert_eq!(
+            level_guids(world, HOST_ID),
+            host_before,
+            "the host gains no member"
+        );
+        {
+            let mut layout = world.get_resource_or_insert_with(ViewportLayout::default);
+            layout.quad = true;
+            layout.active = 2;
+            layout.panes[0].kind = ViewKind::Top;
+        }
+        set_active_level(world, None).expect("host active again");
+        assert_eq!(
+            world.get::<LevelMember>(entity).map(LevelMember::level),
+            Some(LevelId(Guid::from_u128(BESIDE_ID))),
+            "a pane switch and a change of active level must leave the drop in the beside level"
+        );
+        assert_eq!(level_guids(world, HOST_ID), host_before);
+        let mut stack = world
+            .remove_resource::<UndoStack>()
+            .expect("the drop is undoable");
+        assert!(stack.undo(world), "undo the drop");
+        world.insert_resource(stack);
+        assert!(
+            world.get_entity(entity).is_err(),
+            "undo removes the dropped entity"
+        );
+        assert_eq!(
+            level_guids(world, HOST_ID),
+            host_before,
+            "undo must not change the inactive host level"
+        );
+        assert_eq!(
+            level_guids(world, BESIDE_ID),
+            beside_before,
+            "undo removes only the drop from the beside level"
+        );
+    }
+
+    fn level_guids(world: &mut World, id: u128) -> std::collections::BTreeSet<u128> {
+        let level = LevelId(Guid::from_u128(id));
+        let mut found = std::collections::BTreeSet::new();
+        let mut members = world.query::<(
+            &regia_scene::prelude::EntityGuid,
+            &regia_scene::prelude::LevelMember,
+        )>();
+        for (guid, member) in members.iter(world) {
+            if member.level() == level {
+                found.insert(guid.0.as_u128());
+            }
+        }
+        found
+    }
+
     /// Breaking a filled copy restores the hide, then undo puts the instance back and fills it
     /// again. The beside level is still open, so that copy has to stay hidden. The undo spawns
     /// new members and does not put the session hide back on them.

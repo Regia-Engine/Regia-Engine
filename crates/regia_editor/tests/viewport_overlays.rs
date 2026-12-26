@@ -814,3 +814,195 @@ fn viewport_toolbars_do_not_overlap_at_the_minimum_window() {
         let _ = std::fs::remove_dir_all(root);
     }
 }
+
+#[test]
+fn a_quarter_width_pane_folds_controls_into_keyboard_overflow_menus() {
+    let root = regia_test_utils::unique_temp_dir("quarter-width-overflow");
+    let mut world = world(&root);
+    let mut panel = Panel::new(400.0, false);
+    panel.settle(&mut world);
+    panel.tab_to(&mut world, "View / Show overflow");
+    panel.frame(&mut world, key(egui::Key::Enter));
+    panel.tab_to(&mut world, "Viewport quality");
+    panel.frame(&mut world, key(egui::Key::Escape));
+    panel.tab_to(&mut world, "Snap overflow");
+    panel.frame(&mut world, key(egui::Key::Enter));
+    panel.tab_to(&mut world, "Grid snap step");
+    panel.frame(&mut world, key(egui::Key::Enter));
+    panel.tab_to(&mut world, "0.25 m");
+    panel.frame(&mut world, key(egui::Key::Enter));
+    assert_eq!(
+        world
+            .resource::<regia_editor::viewport::GizmoState>()
+            .snap_distance,
+        0.25
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_floating_window_covers_viewport_controls_for_paint_and_pointer_input() {
+    let root = regia_test_utils::unique_temp_dir("overlay-window-layer");
+    let mut world = world(&root);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut state = regia_editor::viewport::ViewportPanelState::default();
+    let window_id = egui::Id::new("covering-editor-window");
+    let mut covered = None;
+    for _ in 0..4 {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                regia_editor::viewport::viewport_panel(ui, &mut world, None, &mut state);
+                let window = egui::Window::new("Floating editor panel")
+                    .id(window_id)
+                    .fixed_pos(egui::pos2(8.0, 8.0))
+                    .fixed_size(egui::vec2(1200.0, 500.0))
+                    .show(ui.ctx(), |ui| {
+                        ui.label("Panel contents");
+                    })
+                    .expect("open");
+                assert!(window.response.rect.contains(egui::pos2(120.0, 60.0)));
+                covered = Some(egui::pos2(120.0, 60.0));
+            },
+        );
+        let mut text = Vec::new();
+        fn collect(shape: &egui::Shape, text: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(run) => text.push(run.galley.text().to_owned()),
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        collect(child, text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for shape in &output.shapes {
+            collect(&shape.shape, &mut text);
+        }
+        output.textures_delta.clear();
+        if let (Some(quality), Some(window)) = (
+            text.iter().position(|text| text.starts_with("Quality:")),
+            text.iter().position(|text| text == "Panel contents"),
+        ) {
+            assert!(
+                quality < window,
+                "the floating panel paints after the pane toolbar"
+            );
+        }
+    }
+    let point = covered.expect("window point");
+    assert_eq!(
+        ctx.layer_id_at(point),
+        Some(egui::LayerId::new(egui::Order::Middle, window_id)),
+        "the floating window wins the pointer hit test above the pane controls"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn quarter_width_overflow_keeps_every_inline_control_and_recovers_on_resize() {
+    use regia_editor::editor_prefs::{EditorPreferences, PrefValue, apply_prefs};
+    use std::collections::BTreeSet;
+    for scale in [1.0, 1.5] {
+        let root = regia_test_utils::unique_temp_dir("overflow-controls-resize");
+        let mut world = world(&root);
+        world
+            .resource_mut::<EditorPreferences>()
+            .set("appearance.text_scale", &PrefValue::Float(scale))
+            .expect("text scale");
+        let mut panel = Panel::new(1600.0, false);
+        apply_prefs(Some(&panel.ctx), &mut world);
+        panel.settle(&mut world);
+        let before = call(&mut world, json!({}));
+        let controls = |panel: &Panel| -> BTreeSet<String> {
+            panel
+                .nodes
+                .iter()
+                .filter(|(_, node)| {
+                    matches!(
+                        node.role(),
+                        egui::accesskit::Role::Button
+                            | egui::accesskit::Role::CheckBox
+                            | egui::accesskit::Role::ComboBox
+                            | egui::accesskit::Role::Slider
+                            | egui::accesskit::Role::Switch
+                    )
+                })
+                .filter_map(|(_, node)| spoken(node))
+                .map(|label| label.strip_suffix(" ⏵").unwrap_or(&label).to_owned())
+                .filter(|label| {
+                    !label.ends_with(" overlay") && !label.ends_with(" overflow") && label != "Overlays"
+                })
+                .collect()
+        };
+        let expected = controls(&panel);
+        assert!(expected.contains("Viewport quality"));
+        assert!(expected.contains("Grid snap step"));
+        panel.width = 400.0;
+        panel.settle(&mut world);
+        let pane_before = panel.bounds("Viewport pane 1");
+        let mut available = controls(&panel);
+        for name in ["View / Show", "Transform", "Snap", "Camera", "Tools", "Select"] {
+            let overflow = format!("{name} overflow");
+            let menu = if panel
+                .nodes
+                .iter()
+                .any(|(_, node)| spoken(node).as_deref() == Some(&overflow))
+            {
+                overflow
+            } else {
+                format!("{name} overlay")
+            };
+            panel.tab_to(&mut world, &menu);
+            panel.frame(&mut world, key(egui::Key::Enter));
+            available.extend(controls(&panel));
+            // Menus have their own scrolling, and opening them does not resize the pane.
+            assert_eq!(panel.bounds("Viewport pane 1"), pane_before);
+            panel.frame(&mut world, key(egui::Key::Escape));
+        }
+        assert!(
+            expected.is_subset(&available),
+            "controls missing at scale {scale}: {:?}",
+            expected.difference(&available).collect::<Vec<_>>()
+        );
+        panel.width = 1600.0;
+        panel.settle(&mut world);
+        assert_eq!(
+            call(&mut world, json!({})),
+            before,
+            "overflow never writes layout preferences"
+        );
+        assert!(controls(&panel).is_superset(&expected));
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn narrow_overflow_loads_saved_snap_steps_before_a_menu_is_opened() {
+    let root = regia_test_utils::unique_temp_dir("overflow-saved-snap");
+    let mut writer = world(&root);
+    writer.insert_resource(regia_editor::agent_ext::EditorProject {
+        root: Some(root.clone()),
+    });
+    regia_editor::viewport_ops::set_snap_steps(&mut writer, Some(0.25), Some(30.0), Some(0.1))
+        .expect("save steps");
+    let mut reader = world(&root);
+    reader.insert_resource(regia_editor::agent_ext::EditorProject {
+        root: Some(root.clone()),
+    });
+    let mut panel = Panel::new(400.0, false);
+    panel.settle(&mut reader);
+    let gizmo = reader.resource::<regia_editor::viewport::GizmoState>();
+    assert_eq!(gizmo.snap_distance, 0.25);
+    assert_eq!(gizmo.snap_angle_deg, 30.0);
+    assert_eq!(gizmo.snap_scale, 0.1);
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -1728,10 +1728,12 @@ pub fn show(ctx: &egui::Context, world: &mut World) {
                         });
                     ui.end_row();
                     ui.label(tr!("ed-package-job-output-folder", "Output folder"));
-                    ui.add(egui::TextEdit::singleline(&mut dialog.out_text).hint_text(tr!(
-                        "ed-package-job-dist-target-default",
-                        "dist/<target> (default)"
-                    )));
+                    ui.add(
+                        crate::controls::floor_singleline(ui, &mut dialog.out_text).hint_text(tr!(
+                            "ed-package-job-dist-target-default",
+                            "dist/<target> (default)"
+                        )),
+                    );
                     ui.end_row();
                     ui.label(tr!("ed-package-job-dry-run", "Dry run"));
                     ui.checkbox(

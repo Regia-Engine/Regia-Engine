@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Unit tests for `HeightGrid::rebuild_peaks_rect` and `HeightField::patch_heights_mm` (ADR-16495).
 
-use regia_phys_core::geom::height::{GridFrame, HeightGrid, HeightInterp};
+use regia_phys_core::geom::height::{GridFrame, HeightGrid, HeightInterp, Scale};
 use regia_phys_core::geom::tri_source::{HeightField, TriangleSource};
 
 fn sample_grid(side: usize) -> HeightGrid {
@@ -9,7 +9,7 @@ fn sample_grid(side: usize) -> HeightGrid {
         origin: [-(side as f32 - 1.0) * 0.5, -(side as f32 - 1.0) * 0.5],
         spacing: 1.0,
         mirror_x: false,
-        height_scale: 1.0,
+        height_scale: Scale::IDENTITY,
         ..GridFrame::default()
     };
     HeightGrid::new(frame, HeightInterp::Bilinear, side, side, vec![10.0; side * side]).expect("grid")

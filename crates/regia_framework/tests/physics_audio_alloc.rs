@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use regia_app::{App, FixedTime, TimeUpdateStrategy};
 use regia_audio::{
-    AudioPlugin, AudioSettings, ImpactBank, ImpactBankDef, ImpactSet, SoundAsset, SoundAssets, SoundClip,
+    AudioPlugin, AudioSettings, ImpactBank, ImpactBankDef, ImpactSet, ImpactSetRef, SoundAsset, SoundAssets,
+    SoundClip,
 };
 use regia_core::math::Vec3;
 use regia_framework::physics_audio::{PhysicsAudioState, physics_audio_step};
@@ -112,6 +113,13 @@ fn the_contact_sound_step_allocates_nothing_in_steady_state() {
             ..ImpactSet::new(vec!["hit_0".into(), "hit_1".into()])
         },
     );
+    def.materials.insert(
+        "wheel".into(),
+        ImpactSet {
+            roll: Some("roll".into()),
+            ..ImpactSet::default()
+        },
+    );
     app.insert_resource(ImpactBank::new(def));
     app.world_mut().spawn((
         Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)),
@@ -142,6 +150,7 @@ fn the_contact_sound_step_allocates_nothing_in_steady_state() {
             ..RigidBody::dynamic()
         },
         sounding(ColliderShape::Sphere { radius: 0.25 }),
+        ImpactSetRef { set: "wheel".into() },
         Velocity {
             linear: Vec3::new(2.0, 0.0, 0.0),
             angular: Vec3::new(0.0, 0.0, -8.0),
@@ -170,6 +179,8 @@ fn the_contact_sound_step_allocates_nothing_in_steady_state() {
         "the roll loop plays: {:?}",
         state.pairs()
     );
+    assert!(state.pairs().iter().any(|p| p.voice.is_some() &&
+        matches!(p.selection.as_ref(), Some((regia_audio::ImpactSource::Asset(_), regia_audio::ImpactSetName::Named(name))) if name.as_ref() == "wheel")));
     let contacts_before = state.stats.contacts;
     let mut total = 0;
     for _ in 0..240 {
@@ -182,4 +193,92 @@ fn the_contact_sound_step_allocates_nothing_in_steady_state() {
         state.stats
     );
     assert_eq!(total, 0, "allocations in 240 steady steps: {total}");
+}
+
+#[test]
+fn resolving_contacts_with_two_asset_refs_never_allocates() {
+    use regia_audio::{ContactLoop, ImpactPair, ImpactSource};
+
+    let mut def = ImpactBankDef::default();
+    def.materials
+        .insert("door".into(), ImpactSet::new(vec!["door_hit".into()]));
+    def.materials.insert(
+        "cart".into(),
+        ImpactSet {
+            roll: Some("wheel".into()),
+            ..ImpactSet::default()
+        },
+    );
+    def.pairs.push(ImpactPair {
+        a: "metal".into(),
+        b: "stone".into(),
+        set: ImpactSet {
+            scrape: Some("slide".into()),
+            ..ImpactSet::default()
+        },
+    });
+    let bank = ImpactBank::new(def);
+    let assets = [Some("door"), Some("cart")];
+    let before = allocations();
+    for _ in 0..256 {
+        let (_, source, set) = bank.resolve_impact("metal", "stone", assets).expect("asset hit");
+        assert!(matches!(source, ImpactSource::Asset(_)));
+        assert_eq!(set.impacts[0], "door_hit");
+        let roll = bank
+            .loop_with_assets("metal", "stone", assets, ContactLoop::Roll)
+            .expect("asset roll");
+        assert_eq!(roll.sound, "wheel");
+        let scrape = bank
+            .loop_with_assets("stone", "metal", assets, ContactLoop::Scrape)
+            .expect("pair scrape");
+        assert_eq!((scrape.source, scrape.sound), (ImpactSource::Pair, "slide"));
+    }
+    assert_eq!(allocations() - before, 0);
+}
+
+#[test]
+fn accepted_asset_impacts_reuse_variant_history_and_log_storage() {
+    use regia_audio::{Audio, ImpactContact};
+
+    let mut app = App::new();
+    app.insert_resource(AudioSettings {
+        headless: true,
+        ..AudioSettings::default()
+    });
+    app.add_plugins(AudioPlugin);
+    let mut def = ImpactBankDef::default();
+    def.materials.insert(
+        "door".into(),
+        ImpactSet::new(vec!["long_clip_name_01".into(), "long_clip_name_02".into()]),
+    );
+    let mut bank = ImpactBank::new(def);
+    let contact = ImpactContact {
+        body: 17,
+        material_a: "steel",
+        material_b: "stone",
+        impulse_ns: 10.0,
+        normal_speed_m_s: 3.0,
+        position: Vec3::ZERO,
+    };
+    let mut audio = app.world_mut().resource_mut::<Audio>();
+    let mut sample = |bank: &mut ImpactBank| {
+        let play = bank
+            .play_contact(&mut audio, None, &contact, [Some("door"), None])
+            .expect("headless audio")
+            .expect("logged impact");
+        assert!(!play.started);
+        assert!(play.sound.starts_with("long_clip_name_"));
+    };
+    for _ in 0..128 {
+        sample(&mut bank);
+    }
+    let before = allocations();
+    for _ in 0..256 {
+        sample(&mut bank);
+    }
+    assert_eq!(
+        allocations() - before,
+        0,
+        "accepted contacts through selection, variation and logging"
+    );
 }

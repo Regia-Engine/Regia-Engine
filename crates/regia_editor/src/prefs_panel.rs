@@ -135,7 +135,7 @@ pub fn preferences_panel(ui: &mut egui::Ui, world: &mut World) {
         }
         ui.separator();
         let search = ui.add(
-            egui::TextEdit::singleline(&mut state.query)
+            crate::controls::floor_singleline(ui, &mut state.query)
                 .hint_text(tr!(
                     "ed-prefs-panel-search-preferences-shortcuts-and-project",
                     "Search preferences, shortcuts and project settings"
@@ -181,7 +181,10 @@ fn other_matches(ui: &mut egui::Ui, state: &mut PrefsPanelState) {
             ));
             if prefs > 0
                 && ui
-                    .small_button(tr!("ed-prefs-panel-show-preferences", "Show preferences"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-prefs-panel-show-preferences", "Show preferences"),
+                    ))
                     .clicked()
             {
                 state.project_tab = false;
@@ -195,9 +198,9 @@ fn other_matches(ui: &mut egui::Ui, state: &mut PrefsPanelState) {
             ));
             if project > 0
                 && ui
-                    .small_button(tr!(
-                        "ed-prefs-panel-show-project-settings",
-                        "Show project settings"
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-prefs-panel-show-project-settings", "Show project settings"),
                     ))
                     .clicked()
             {
@@ -252,7 +255,10 @@ fn settings_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelStat
                         .any(|d| d.category == category && !prefs.is_default(d.key));
                     if changed
                         && ui
-                            .small_button(tr!("ed-prefs-panel-reset-category", "Reset category"))
+                            .add(crate::controls::floor_button(
+                                ui,
+                                tr!("ed-prefs-panel-reset-category", "Reset category"),
+                            ))
                             .clicked()
                     {
                         match prefs.reset_category(category) {
@@ -329,7 +335,7 @@ fn settings_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelStat
                         next = language_picker(ui, "pref", &t, tests, &def.label_text()).map(PrefValue::Text);
                     }
                     (PrefKind::Text { .. }, PrefValue::Text(mut t)) => {
-                        let r = ui.text_edit_singleline(&mut t);
+                        let r = ui.add(crate::controls::floor_text_line(ui, &mut t));
                         if crate::a11y_audit::name(r, egui::WidgetType::TextEdit, &def.label_text()).changed()
                         {
                             next = Some(PrefValue::Text(t));
@@ -362,7 +368,12 @@ fn settings_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelStat
                     state.status = err.to_string();
                 }
                 if !prefs.is_default(def.key)
-                    && ui.small_button(tr!("ed-prefs-panel-reset", "Reset")).clicked()
+                    && ui
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-prefs-panel-reset", "Reset"),
+                        ))
+                        .clicked()
                 {
                     let _ = prefs.reset(def.key);
                 }
@@ -586,7 +597,13 @@ fn keymap_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState)
                 "Showing { $n }",
                 n = crate::os_input::host_shortcut(&chord.label())
             ));
-            if ui.small_button(tr!("ed-prefs-panel-clear", "Clear")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-prefs-panel-clear", "Clear"),
+                ))
+                .clicked()
+            {
                 state.chord_filter = None;
             }
         }
@@ -687,11 +704,11 @@ fn keymap_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState)
                             ui.weak(builtin_scope(def.id).label());
                         }
                     }
-                    if ui.small_button(tr!("ed-prefs-panel-set", "Set…")).clicked() {
+                    if ui.add(crate::controls::floor_button(ui, tr!("ed-prefs-panel-set", "Set…"))).clicked() {
                         keymap.recording = Some(def.id);
                     }
                     if keymap.bindings.contains_key(def.id) {
-                        if ui.small_button(tr!("ed-prefs-panel-default", "Default")).clicked() {
+                        if ui.add(crate::controls::floor_button(ui, tr!("ed-prefs-panel-default", "Default"))).clicked() {
                             keymap.unbind(def.id);
                         }
                     } else {
@@ -793,7 +810,7 @@ fn presets_row(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState
             &tr!("ed-prefs-panel-keymap-preset", "Keymap preset"),
         );
         let name = ui.add(
-            egui::TextEdit::singleline(&mut state.preset_name)
+            crate::controls::floor_singleline(ui, &mut state.preset_name)
                 .hint_text(tr!("ed-prefs-panel-preset-name", "Preset name"))
                 .desired_width(140.0),
         );
@@ -953,10 +970,9 @@ fn project_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState
                         let any_changed = changed_categories.contains(parent);
                         if any_changed
                             && ui
-                                .small_button(tr!(
-                                    "ed-prefs-panel-reset-2",
-                                    "Reset { $parent }",
-                                    parent = parent
+                                .add(crate::controls::floor_button(
+                                    ui,
+                                    tr!("ed-prefs-panel-reset-2", "Reset { $parent }", parent = parent),
                                 ))
                                 .clicked()
                         {
@@ -975,7 +991,12 @@ fn project_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState
                     });
                     ui.monospace(&row.value);
                     if row.changed == Some(true)
-                        && ui.small_button(tr!("ed-prefs-panel-revert", "Revert")).clicked()
+                        && ui
+                            .add(crate::controls::floor_button(
+                                ui,
+                                tr!("ed-prefs-panel-revert", "Revert"),
+                            ))
+                            .clicked()
                     {
                         if crate::project_settings_ext::IDENTITY_KEYS.contains(&row.key.as_str()) {
                             state.identity_confirm = Some(row.key.clone());
@@ -1433,7 +1454,7 @@ fn color_row(ui: &mut egui::Ui, id: &str, name: &str, color: egui::Color32) -> O
         let mut text: String = ui
             .data_mut(|d| d.get_temp(hex_id))
             .unwrap_or_else(|| current.clone());
-        let field = ui.add(egui::TextEdit::singleline(&mut text).desired_width(90.0));
+        let field = ui.add(crate::controls::floor_singleline(ui, &mut text).desired_width(90.0));
         let field = crate::a11y_audit::name(
             field,
             egui::WidgetType::TextEdit,
@@ -1732,7 +1753,7 @@ fn theme_tab(ui: &mut egui::Ui, world: &mut World, state: &mut PrefsPanelState) 
     ui.separator();
     ui.horizontal(|ui| {
         ui.label(tr!("ed-prefs-panel-name", "Name"));
-        let field = ui.add(egui::TextEdit::singleline(&mut page.save_name).desired_width(160.0));
+        let field = ui.add(crate::controls::floor_singleline(ui, &mut page.save_name).desired_width(160.0));
         crate::a11y_audit::name(
             field,
             egui::WidgetType::TextEdit,

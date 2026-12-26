@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "shared/assets/audio/win.wav",
+    origin: Generated(
+        generator: "regia_templates:audiogen",
+        seed: 1105,
+        params_hash: "b3:0ef103543879b29b7804079e000b87d1b8fef11367e571160b3313e3c1a510c1",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:3145c83a14a8a504f407c455e71a190c0170dcb115f4501df5d49197b437fcca",
+)

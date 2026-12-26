@@ -60,6 +60,7 @@ editor_formats::EditorFormat impl Copy	derive(Copy)
 editor_formats::EditorFormat impl Debug	derive(Debug)
 editor_formats::EditorFormat impl Eq	derive(Eq)
 editor_formats::EditorFormat impl PartialEq	derive(PartialEq)
+editor_formats::editor_file_owns	pub fn editor_file_owns(_: &str, _: &str) -> bool
 editor_formats::editor_format	pub fn editor_format(_: &str) -> Option<&'static EditorFormat>
 engine_version	pub mod engine_version
 engine_version::CURRENT	pub const CURRENT: EngineVersion
@@ -2292,3 +2293,54 @@ version::migrate	pub fn migrate<T>(_: &mut T, _: u32, _: &[VersionStep<T>], _: u
 version::peek_ron_version	pub fn peek_ron_version(_: &str) -> Result<u32, String>
 version::peek_ron_version_extent	pub fn peek_ron_version_extent(_: &str) -> Result<(u32, usize), String>
 version::rewrite_ron_version	pub fn rewrite_ron_version(_: &str, _: &str, _: u32) -> Option<String>
+windows_tz	pub mod windows_tz
+windows_tz::CivilTime	pub struct CivilTime { pub year: i32, pub month: u8, pub day: u8, pub hour: u8, pub minute: u8, pub second: u8 }
+windows_tz::CivilTime impl Clone	derive(Clone)
+windows_tz::CivilTime impl Copy	derive(Copy)
+windows_tz::CivilTime impl Debug	derive(Debug)
+windows_tz::CivilTime impl Eq	derive(Eq)
+windows_tz::CivilTime impl PartialEq	derive(PartialEq)
+windows_tz::CivilTime::new	pub fn new(_: i32, _: u8, _: u8, _: u8, _: u8, _: u8) -> Option<Self>
+windows_tz::LocalCivil	pub enum LocalCivil { Unique(i64), Fold { daylight: i64, standard: i64 }, Gap }
+windows_tz::LocalCivil impl Clone	derive(Clone)
+windows_tz::LocalCivil impl Copy	derive(Copy)
+windows_tz::LocalCivil impl Debug	derive(Debug)
+windows_tz::LocalCivil impl Eq	derive(Eq)
+windows_tz::LocalCivil impl PartialEq	derive(PartialEq)
+windows_tz::LocalCivilFault	pub enum LocalCivilFault { Gap }
+windows_tz::LocalCivilFault impl Clone	derive(Clone)
+windows_tz::LocalCivilFault impl Copy	derive(Copy)
+windows_tz::LocalCivilFault impl Debug	derive(Debug)
+windows_tz::LocalCivilFault impl Eq	derive(Eq)
+windows_tz::LocalCivilFault impl PartialEq	derive(PartialEq)
+windows_tz::MAX_YEAR_SPAN	pub const MAX_YEAR_SPAN: i32
+windows_tz::WindowsDstTransition	pub enum WindowsDstTransition { NthWeekday { month: u8, week: u8, day_of_week: u8, hour: u8, minute: u8 }, Absolute { year: i32, month: u8, day: u8, hour: u8, minute: u8 } }
+windows_tz::WindowsDstTransition impl Clone	derive(Clone)
+windows_tz::WindowsDstTransition impl Copy	derive(Copy)
+windows_tz::WindowsDstTransition impl Debug	derive(Debug)
+windows_tz::WindowsDstTransition impl Eq	derive(Eq)
+windows_tz::WindowsDstTransition impl PartialEq	derive(PartialEq)
+windows_tz::WindowsDstTransition::absolute	pub fn absolute(_: i32, _: u8, _: u8, _: u8, _: u8) -> Option<Self>
+windows_tz::WindowsDstTransition::nth_weekday	pub fn nth_weekday(_: u8, _: u8, _: u8, _: u8, _: u8) -> Option<Self>
+windows_tz::WindowsZoneHistory	pub struct WindowsZoneHistory { .. }
+windows_tz::WindowsZoneHistory impl Clone	derive(Clone)
+windows_tz::WindowsZoneHistory impl Debug	derive(Debug)
+windows_tz::WindowsZoneHistory impl Eq	derive(Eq)
+windows_tz::WindowsZoneHistory impl PartialEq	derive(PartialEq)
+windows_tz::WindowsZoneHistory::from_year_span	pub fn from_year_span(_: i32, _: i32, _: impl IntoIterator<Item = (i32, WindowsZoneRules)>, _: WindowsZoneRules) -> Self
+windows_tz::WindowsZoneHistory::from_years	pub fn from_years(_: impl IntoIterator<Item = (i32, WindowsZoneRules)>, _: WindowsZoneRules) -> Self
+windows_tz::WindowsZoneHistory::offset_seconds	pub fn offset_seconds(&self, _: i64) -> i32
+windows_tz::WindowsZoneHistory::offset_seconds_observing	pub fn offset_seconds_observing(&self, _: i64, _: bool) -> i32
+windows_tz::WindowsZoneRules	pub struct WindowsZoneRules { .. }
+windows_tz::WindowsZoneRules impl Clone	derive(Clone)
+windows_tz::WindowsZoneRules impl Copy	derive(Copy)
+windows_tz::WindowsZoneRules impl Debug	derive(Debug)
+windows_tz::WindowsZoneRules impl Eq	derive(Eq)
+windows_tz::WindowsZoneRules impl PartialEq	derive(PartialEq)
+windows_tz::WindowsZoneRules::classify_local	pub fn classify_local(self, _: CivilTime) -> LocalCivil
+windows_tz::WindowsZoneRules::from_reg_tzi	pub fn from_reg_tzi(_: &[u8]) -> Option<Self>
+windows_tz::WindowsZoneRules::local_to_unix	pub fn local_to_unix(self, _: CivilTime) -> Result<i64, LocalCivilFault>
+windows_tz::WindowsZoneRules::offset_seconds	pub fn offset_seconds(self, _: i64) -> i32
+windows_tz::WindowsZoneRules::standard_offset_seconds	pub fn standard_offset_seconds(self) -> i32
+windows_tz::WindowsZoneRules::try_new	pub fn try_new(_: i32, _: i32, _: i32, _: Option<WindowsDstTransition>, _: Option<WindowsDstTransition>) -> Option<Self>
+windows_tz::zone_key_usable	pub fn zone_key_usable(_: &str) -> bool

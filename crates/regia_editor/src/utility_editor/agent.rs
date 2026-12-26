@@ -16,7 +16,8 @@ use regia_ecs::prelude::*;
 
 use super::{
     DET_CURVE_KINDS, MAX_PLOT_SAMPLES, SaveOptions, UTILITY_CURVE_KINDS, UtilityDoc, UtilityEditError,
-    UtilityEditor, UtilityKind, UtilityOp, curve_samples, edit, preview, resolve_path, save_document,
+    UtilityEditor, UtilityKind, UtilityOp, curve_samples, edit, preview, preview_inputs, resolve_path,
+    save_document,
 };
 
 type Handler = fn(&mut World, &Value) -> Result<Value, RpcError>;
@@ -123,8 +124,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     ]
                 },
                 "{ path, kind, dirty, revision, valid, issue, selected, options, inputs?, selection?, seed?, \
-                 description, curve_kinds, agents, live, pushed, disk_changed, disk_conflict, unknown_fields, \
-                 preview?, ron? }",
+                 description, curve_kinds, agents, live, catalogue_live, piecewise_controls, pushed, \
+                 disk_changed, disk_conflict, unknown_fields, preview?, ron? }",
                 false,
             ),
             utility_state as Handler,
@@ -524,6 +525,9 @@ fn utility_state(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             out["curve_kinds"] = json!(DET_CURVE_KINDS);
         }
     }
+    let typed = typed_preview_inputs(params, editor, doc)?;
+    out["catalogue_live"] = catalogue_live_json(doc, &typed);
+    out["piecewise_controls"] = piecewise_controls_json(doc);
     if let Some(values) = params.get("preview") {
         let values = values.as_object().ok_or_else(|| {
             refused(
@@ -554,6 +558,91 @@ fn utility_state(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         out["ron"] = doc.to_canonical().map_or(Value::Null, |t| json!(t));
     }
     Ok(out)
+}
+
+/// Preview numbers for `catalogue_live`: `params.preview` when the caller passed it, otherwise the
+/// panel's stored inputs (missing names are 0).
+fn typed_preview_inputs(
+    params: &Value,
+    editor: &UtilityEditor,
+    doc: &UtilityDoc,
+) -> Result<Vec<(String, f32)>, RpcError> {
+    let names = preview_inputs(doc);
+    let Some(values) = params.get("preview") else {
+        return Ok(editor.ui.stored_inputs(&names));
+    };
+    let values = values.as_object().ok_or_else(|| {
+        refused(
+            "bad_op",
+            "`preview` must be an object of input name -> number",
+            "pass preview: { \"need\": 0.5 }",
+        )
+    })?;
+    Ok(names
+        .into_iter()
+        .map(|name| {
+            let value = values
+                .get(&name)
+                .and_then(Value::as_f64)
+                .map(|v| v as f32)
+                .unwrap_or(0.0);
+            (name, value)
+        })
+        .collect())
+}
+
+/// `UtilityCatalogue::explain` rows for a `.detutility.ron`. `null` for a `.utility.ron` (that live
+/// view is [`live_json`]).
+fn catalogue_live_json(doc: &UtilityDoc, inputs: &[(String, f32)]) -> Value {
+    if doc.kind() != UtilityKind::DetUtility {
+        return Value::Null;
+    }
+    preview(doc, inputs).map_or(Value::Null, |decision| {
+        json!({
+            "winner": decision.winner,
+            "options": decision.options.iter().map(|option| json!({
+                "name": option.name,
+                "score": f(option.score),
+                "considerations": option.considerations.iter().map(|(input, raw, output)| json!({
+                    "input": input,
+                    "raw": f(*raw),
+                    "output": f(*output),
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        })
+    })
+}
+
+/// Piecewise curves the panel draws point controls for.
+fn piecewise_controls_json(doc: &UtilityDoc) -> Value {
+    let UtilityDoc::Utility(def) = doc else {
+        return json!([]);
+    };
+    let rows: Vec<Value> = def
+        .actions
+        .iter()
+        .enumerate()
+        .flat_map(|(option, action)| {
+            action
+                .considerations
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.curve.kind == regia_ai::CurveKind::Piecewise)
+                .map(move |(consideration, row)| {
+                    json!({
+                        "option": option,
+                        "consideration": consideration,
+                        "points": row
+                            .curve
+                            .points
+                            .iter()
+                            .map(|point| json!([f(point.x), f(point.y)]))
+                            .collect::<Vec<_>>(),
+                    })
+                })
+        })
+        .collect();
+    json!(rows)
 }
 
 fn utility_edit_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {

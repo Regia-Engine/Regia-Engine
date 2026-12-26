@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use regia_agent::client::{Client, ClientError};
 use regia_agent::endpoint;
-use regia_test_utils::unique_temp_dir;
+use regia_test_utils::unique_drive_project;
 use serde_json::{Value, json};
 use showcase::app::{Options, ShowcaseStats, TerrainStatsHandle, build_headless_app};
 use showcase::features::FeatureOptions;
@@ -413,7 +413,7 @@ pub fn run(run_id: u32, spec: &JobSpec) -> Outcome {
 
 /// [`run`], with `each_update` called after every app update (to read or change the app between a job's frames).
 pub fn run_with(run_id: u32, spec: &JobSpec, mut each_update: impl FnMut(&mut regia_app::App)) -> Outcome {
-    let project = unique_temp_dir(&format!("showcase-render-{run_id}"));
+    let project = unique_drive_project(&format!("showcase-render-{run_id}"));
     let out = project.join("out");
     let load_started = Instant::now();
     let scene = Arc::new(
@@ -590,7 +590,7 @@ pub fn strip_mist(sky: &str) -> String {
 #[cfg(unix)]
 pub fn overlay_scene(src: &Path, tag: &str, on: Overlay) -> PathBuf {
     use std::os::unix::fs::symlink;
-    let dir = unique_temp_dir(tag);
+    let dir = regia_test_utils::unique_temp_dir(tag);
     for entry in std::fs::read_dir(src).expect("scene dir") {
         let entry = entry.expect("entry");
         let name = entry.file_name();

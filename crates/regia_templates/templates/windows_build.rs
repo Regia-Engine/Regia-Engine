@@ -7,7 +7,8 @@
 //! `version`, `organization`; `[platforms.windows] icon`, else `assets/branding/icon.png` or
 //! `assets/icon.png`), turns the icon PNG into a multi-size ICO (16, 32, 48 and 256 pixels,
 //! PNG-compressed entries) in `OUT_DIR`, and hands both to `winresource`. A project with no icon
-//! gets a placeholder (a release build warns). With no resource compiler (`rc.exe` from the
+//! gets a placeholder (a release build warns). An icon the project names that is missing or no
+//! usable PNG fails the build. With no resource compiler (`rc.exe` from the
 //! Windows SDK, or `llvm-rc` when cross-compiling) the script prints a cargo warning and the build
 //! goes on without resources; `regia package --platform windows` then reports what is missing.
 //!
@@ -113,6 +114,16 @@ fn embed(manifest_dir: &Path) -> Result<(), String> {
                 .and_then(|bytes| decode_png(&bytes))
             {
                 Ok(image) => image,
+                Err(err) if info.icon.is_some() => {
+                    // The project asked for this icon: an exe that silently carries another one is
+                    // worse than no exe. `cargo::error` needs Cargo 1.84 or later.
+                    println!(
+                        "cargo::error=[platforms.windows] icon {} not used ({err}): fix the path in \
+                         Regia.toml or remove the `icon` line",
+                        path.display()
+                    );
+                    std::process::exit(1);
+                }
                 Err(err) => {
                     println!(
                         "cargo:warning=icon {} not used ({err}); the exe gets the placeholder icon",
@@ -202,9 +213,10 @@ impl ProjectInfo {
             .get("platforms")
             .and_then(|p| p.get("windows"))
             .and_then(|w| w.get("icon"))
-            .and_then(toml::Value::as_str)
-            .filter(|v| !v.trim().is_empty())
-            .map(str::to_owned);
+            // A value that is no string stays configured (in its `Debug` form, since `toml` is built
+            // without its `display` feature), so the build names it.
+            .map(|v| v.as_str().map_or_else(|| format!("{v:?}"), str::to_owned))
+            .filter(|v| !v.trim().is_empty());
         Ok(Self {
             name: field("name").unwrap_or_else(|| package_name.to_owned()),
             version: field("version").unwrap_or_else(|| package_version.to_owned()),

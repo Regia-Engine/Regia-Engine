@@ -942,7 +942,7 @@ const ACTION_COLUMN_WIDTH: f32 = 260.0;
 #[derive(Clone)]
 struct ThumbTexture(Option<egui::TextureHandle>);
 
-fn thumbnail_texture(ctx: &egui::Context, source: &Path) -> Option<egui::TextureHandle> {
+pub(crate) fn thumbnail_texture(ctx: &egui::Context, source: &Path) -> Option<egui::TextureHandle> {
     let id = egui::Id::new(("project-thumb", source));
     if let Some(ThumbTexture(texture)) = ctx.data(|d| d.get_temp::<ThumbTexture>(id)) {
         return texture;
@@ -971,7 +971,7 @@ pub fn search_bar(ui: &mut egui::Ui) {
         "Search projects, or tag:name"
     );
     let search = ui.add(
-        egui::TextEdit::singleline(&mut state.query)
+        crate::controls::floor_singleline(ui, &mut state.query)
             .id(search_id())
             .hint_text(egui::RichText::new(hint).color(tokens.muted))
             .desired_width(240.0),

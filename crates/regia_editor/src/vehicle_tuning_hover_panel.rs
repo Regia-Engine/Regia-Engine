@@ -133,7 +133,11 @@ fn hull_forms(ui: &mut Ui, form: &mut Form<'_>, asset: &HoverHullAsset) {
     let mut name = asset.name.clone();
     ui.horizontal(|ui| {
         ui.label(tr!("ed-vehicle-tuning-hover-panel-name", "name"));
-        if ui.text_edit_singleline(&mut name).lost_focus() && name != asset.name {
+        if ui
+            .add(crate::controls::floor_text_line(ui, &mut name))
+            .lost_focus()
+            && name != asset.name
+        {
             form.edits.push(("name".to_string(), json!(name), false));
         }
     });
@@ -376,7 +380,10 @@ fn band_table(
                                     let other = if i == 0 { band.max } else { band.min };
                                     if let Some(at) = other
                                         && ui
-                                            .small_button(tr!("ed-vehicle-tuning-hover-panel-open", "open"))
+                                            .add(crate::controls::floor_button(
+                                                ui,
+                                                tr!("ed-vehicle-tuning-hover-panel-open", "open"),
+                                            ))
                                             .on_hover_text(tr!(
                                                 "ed-vehicle-tuning-hover-panel-close-this-end-at-the",
                                                 "close this end at the other end's value, then drag it"
@@ -406,7 +413,7 @@ fn band_table(
                     if band.is_none()
                         && let Some(b) = b
                         && ui
-                            .small_button("±10 %")
+                            .add(crate::controls::floor_button(ui, "±10 %"))
                             .on_hover_text(tr!(
                                 "ed-vehicle-tuning-hover-panel-set-a-band-of-b",
                                 "set a band of B ± 10 %"
@@ -418,7 +425,7 @@ fn band_table(
                     }
                     if band.is_some()
                         && ui
-                            .small_button("×")
+                            .add(crate::controls::floor_button(ui, "×"))
                             .on_hover_text(tr!(
                                 "ed-vehicle-tuning-hover-panel-clear-the-band",
                                 "clear the band"

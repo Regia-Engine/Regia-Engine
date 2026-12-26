@@ -819,6 +819,75 @@ pub(crate) fn shader_sources() -> Vec<(&'static str, &'static str, HashMap<Strin
         include_str!("../shaders/foliage_contact.wgsl"),
         HashMap::new(),
     );
+    // Silhouette POM depth and colour entries (`fs_depth` and `fs_main` write frag depth and
+    // discard clipped silhouette pixels). Flat variants omit `SILHOUETTE_CURVATURE`; curved
+    // variants add the slot-1 `CURVATURE` vertex stream (ADR-16683, ADR-16822).
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[("SILHOUETTE_POM", true)]),
+    );
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[("SILHOUETTE_POM", true), ("ALPHA_TEST", true)]),
+    );
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[("SILHOUETTE_POM", true), ("SILHOUETTE_CURVATURE", true)]),
+    );
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[
+            ("SILHOUETTE_POM", true),
+            ("SILHOUETTE_CURVATURE", true),
+            ("ALPHA_TEST", true),
+        ]),
+    );
+    // The instanced depth module (`GPU_DRIVEN`) uses the same entry. Opaque omits `ALPHA_TEST`.
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[("GPU_DRIVEN", true), ("SILHOUETTE_POM", true)]),
+    );
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[
+            ("GPU_DRIVEN", true),
+            ("SILHOUETTE_POM", true),
+            ("ALPHA_TEST", true),
+        ]),
+    );
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[
+            ("GPU_DRIVEN", true),
+            ("SILHOUETTE_POM", true),
+            ("SILHOUETTE_CURVATURE", true),
+        ]),
+    );
+    push(
+        &mut out,
+        "lab_forward.wgsl",
+        include_str!("../shaders/lab_forward.wgsl"),
+        defs(&[
+            ("GPU_DRIVEN", true),
+            ("SILHOUETTE_POM", true),
+            ("SILHOUETTE_CURVATURE", true),
+            ("ALPHA_TEST", true),
+        ]),
+    );
     // Underwater particulates (ADR-14838, ADR-16507; `underwater_optics`).
     push(
         &mut out,
@@ -838,6 +907,20 @@ pub(crate) fn shader_sources() -> Vec<(&'static str, &'static str, HashMap<Strin
         &mut out,
         "underwater_medium.wgsl",
         include_str!("../shaders/underwater_medium.wgsl"),
+        HashMap::new(),
+    );
+    // Screen-space lava heat haze (ADR-16606; `lava_haze`).
+    push(
+        &mut out,
+        "lava_haze.wgsl",
+        include_str!("../shaders/lava_haze.wgsl"),
+        HashMap::new(),
+    );
+    // Zero-readback GPU-pose instanced debris draw (spec 146 § 7, ADR-15780).
+    push(
+        &mut out,
+        "pose_instanced.wgsl",
+        include_str!("../shaders/pose_instanced.wgsl"),
         HashMap::new(),
     );
     out
@@ -1027,7 +1110,8 @@ fn validate_spirv_module_inner(
     if !hazards.is_empty() {
         return Err(format!(
             "{name}: image op through a texture parameter (crashes Mali's compiler; create the \
-             module through compose_source or wgsl_source): {}",
+             module through compose_source or wgsl_source) or a binding_array element passed to a \
+             function (crashes NVIDIA's; index the table where it is sampled): {}",
             hazards.join("; ")
         ));
     }

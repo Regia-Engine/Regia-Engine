@@ -271,7 +271,7 @@ fn recipe_ui(ui: &mut egui::Ui, recipe: &mut TerrainRuleSet, state: &mut Panel) 
     if state.selected < count {
         if state.scatter {
             let rule = &mut recipe.scatter[state.selected];
-            let response = ui.text_edit_singleline(&mut rule.name);
+            let response = ui.add(crate::controls::floor_text_line(ui, &mut rule.name));
             changed |= response.changed();
             crate::a11y_audit::name(
                 response,
@@ -290,7 +290,7 @@ fn recipe_ui(ui: &mut egui::Ui, recipe: &mut TerrainRuleSet, state: &mut Panel) 
                 "ed-terrain-rules-existing-scatter-class",
                 "Existing scatter class"
             ));
-            let response = ui.text_edit_singleline(&mut rule.class);
+            let response = ui.add(crate::controls::floor_text_line(ui, &mut rule.class));
             changed |= response.changed();
             crate::a11y_audit::name(
                 response,
@@ -315,7 +315,7 @@ fn recipe_ui(ui: &mut egui::Ui, recipe: &mut TerrainRuleSet, state: &mut Panel) 
             changed |= input_ranges(ui, &mut rule.ranges, true);
         } else {
             let rule = &mut recipe.layers[state.selected];
-            let response = ui.text_edit_singleline(&mut rule.name);
+            let response = ui.add(crate::controls::floor_text_line(ui, &mut rule.name));
             changed |= response.changed();
             crate::a11y_audit::name(
                 response,
@@ -447,7 +447,7 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World, entity: Option<Entity>) {
                 }
             });
             ui.horizontal(|ui| {
-                let response = ui.text_edit_singleline(&mut state.path);
+                let response = ui.add(crate::controls::floor_text_line(ui, &mut state.path));
                 crate::a11y_audit::name(
                     response,
                     egui::WidgetType::TextEdit,

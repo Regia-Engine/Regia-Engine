@@ -46,7 +46,7 @@ scripts/clean-machine-linux-agent.sh --here --archive ~/Downloads/regia-engine-0
 | 7 | getting-started.md § 1, `sh,walkthrough=new,template=<id>` | `regia new` in the home folder. |
 | 8 | [Code](code.md), [Safety](safety.md) | Grants `build` in the project's `.regia/agent.toml`. |
 | 9 | [Headless editor](headless-editor.md) | `regia editor --headless --project`, waiting on the ready line. |
-| 10 | [Code](code.md), [Jobs](jobs.md) | `agent.build_game`, then `agent.job_status` with the answer's `next` until the job is finished; the result must be `ok`. If the default offline build fails, it builds once more with `"offline": false`. |
+| 10 | [Code](code.md), [Jobs](jobs.md) | `agent.build_game`, then `agent.job_status` with the answer's `next` until the job is finished; the result must be `ok`. `regia new` has fetched the project's crates, so the default offline build is expected to pass; if it fails, the run builds once more with `"offline": false`. |
 | 11 | [Headless editor](headless-editor.md) | `agent.shutdown` and the editor's exit line. |
 
 Two changes make a book line run unattended, and the log shows the book's line next to the one that ran:
@@ -111,5 +111,6 @@ that the container plan carries its caps and reruns the script inside, that usag
 and that the script holds no secret (keys, tokens, private-key headers, e-mail addresses, IP addresses) and no
 absolute owner path. The container run itself is the acceptance; its record is in the release notes.
 
-On a fresh machine the offline build usually fails, because the engine's release build does not fetch every crate
-the new project resolves. Expect `build_offline_retry: true` in `clean-machine.json`, with the online build passing.
+The engine's release build does not fetch every crate a new project resolves, so `regia new` runs `cargo fetch` in
+the project. Expect `build_offline_retry: false` in `clean-machine.json`; `true` means that fetch failed or was
+skipped (`--no-fetch`), and the log of step 7 has its warning.

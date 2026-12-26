@@ -17,8 +17,8 @@
 //!   spawns one from the open document and steps it a counted number of fixed steps with a held input.
 //!   The ride keeps its state between calls and reads the document's configuration at every step, so
 //!   an edit, an undo or a redo reaches the riding bike or hover craft at its next step, without a
-//!   respawn. The hover form edits the hull's `params`; the file's `limits` and `flight` are kept and
-//!   stepped as written.
+//!   respawn. The hover ride steps the file's `params`, `limits` and `flight` over the selected
+//!   proving track (flat when none is chosen). A bike stays on the plane: it has no floor height.
 //!
 //! A trailer, an aircraft and a bike have a live Apply ([`LiveApply`]): the next editor pump writes
 //! the open document onto a play `Trailer` or `Aircraft` through `set_config`, or records the bike
@@ -34,10 +34,14 @@ use regia::physics::aero::trim::{TrimTarget, solve};
 use regia::physics::aero::{AeroEnvironment, AeroError, Aircraft, AircraftConfig};
 use regia::physics::vehicle_bike::asset::{BIKE_FORMAT_VERSION, BikeAsset, BikeAssetError};
 use regia::physics::vehicle_bike::{BikeConfig, BikeInput, BikeState, FIXED_STEP_S, bike_step};
-use regia::physics::vehicle_proving::{PROVING_DT, step_proving};
+use regia::physics::vehicle_proving::{
+    BUMP_COUNT, BUMP_HEIGHT, BUMP_LENGTH, BUMP_PITCH, PROVING_DT, ProvingTrack, RAMP_LENGTH, RAMP_RISE,
+    SLOPE_LENGTH, SLOPE_PLATEAU, SLOPE_RISE, TRACK_HALF_WIDTH, TRACK_START_Z, step_proving,
+};
 use regia::physics::vehicle_trailer::TrailerConfig;
 use regia::physics::vehicle_trailer_asset::{TrailerAsset, TrailerAssetError};
 use regia_core::math::Vec3;
+use regia_detsim::handling;
 use regia_detsim::hover::{FlightMode, HoverLimits, HoverParams, HoverState, WorldPhysics, step_with};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -1026,10 +1030,15 @@ pub struct HoverRide {
     pub steps: u64,
     /// Ticks the step reset a poisoned state (`StepReport::recovered`); 0 for a valid hull.
     pub recoveries: u64,
+    /// Proving-ground feature under the ride. [`ProvingTrack::Flat`] is height 0 at every lane position.
+    pub track: ProvingTrack,
+    /// Lane position in meters. The hull faces +Z and the proving lane runs toward −Z, so this
+    /// decreases by the forward speed each tick. The floor is sampled at x = 0.
+    pub lane_z: f32,
 }
 
 impl HoverRide {
-    /// A hull at rest at its ride height over the flat floor (height 0).
+    /// A hull at rest at its ride height over the flat floor (height 0), at the lane start.
     #[must_use]
     pub fn spawn(params: &HoverParams) -> Self {
         Self {
@@ -1040,13 +1049,15 @@ impl HoverRide {
             },
             steps: 0,
             recoveries: 0,
+            track: ProvingTrack::Flat,
+            lane_z: 0.0,
         }
     }
 
-    /// Steps the hull `steps` ticks of `regia_detsim::tick::tick_dt` over a flat floor at height 0 on
-    /// Earth ([`WorldPhysics::EARTH`]), with `[throttle, strafe, steer]` held. The numbers are the
-    /// sanitized hull, the file's limits (or [`HoverLimits::DEFAULT`]) and the file's flight mode (or
-    /// the default one), as a host steps a loaded hull.
+    /// Steps the hull `steps` ticks of `regia_detsim::tick::tick_dt` on Earth ([`WorldPhysics::EARTH`]),
+    /// with `[throttle, strafe, steer]` held. The numbers are the sanitized hull, the file's limits
+    /// (or [`HoverLimits::DEFAULT`]) and the file's flight mode (or the default one). The floor is
+    /// `proving_floor` of [`Self::track`] at x = 0 and [`Self::lane_z`].
     pub fn ride(&mut self, hull: &HoverHullAsset, steps: u32, input: RideInput) {
         let _span = tracing::debug_span!("editor.vehicle_tuning_ride_hover", steps).entered();
         let params = hull.params.sanitized();
@@ -1056,21 +1067,25 @@ impl HoverRide {
             .as_deref()
             .and_then(FlightMode::from_name)
             .unwrap_or_default()
-            .climb();
+            .climb()
+            .sanitized();
         let axes = [input.throttle, input.strafe, input.steer];
+        let dt = regia_detsim::tick::tick_dt();
         for _ in 0..steps {
+            let terrain = proving_floor(self.track, 0.0, self.lane_z);
             let report = step_with(
                 &params,
                 &limits,
-                climb,
+                &climb,
                 &WorldPhysics::EARTH,
                 &mut self.state,
                 &axes,
-                0.0,
-                regia_detsim::tick::tick_dt(),
+                terrain,
+                dt,
             );
             self.steps += 1;
             self.recoveries += u64::from(report.recovered);
+            self.lane_z -= handling::fwd_of(&self.state) * dt;
         }
     }
 
@@ -1081,6 +1096,7 @@ impl HoverRide {
         json!({
             "total_steps": self.steps,
             "recoveries": self.recoveries,
+            "track": self.track.name(),
             "state": {
                 "velocity": s.velocity,
                 "yaw": s.yaw,
@@ -1092,4 +1108,70 @@ impl HoverRide {
             },
         })
     }
+}
+
+/// Height of a proving-ground feature at `(x, z)`. Outside the feature's width, and on
+/// [`ProvingTrack::Flat`], the floor is the plane at 0. The slope and the ramp rise toward −Z from
+/// [`TRACK_START_Z`]; the slope then holds [`SLOPE_RISE`] along its plateau.
+fn proving_floor(track: ProvingTrack, x: f32, z: f32) -> f32 {
+    if x.abs() > TRACK_HALF_WIDTH {
+        return 0.0;
+    }
+    match track {
+        ProvingTrack::Flat => 0.0,
+        ProvingTrack::Ramp => wedge(z, RAMP_LENGTH, RAMP_RISE),
+        ProvingTrack::Slope => {
+            let top = TRACK_START_Z - SLOPE_LENGTH;
+            let end = top - SLOPE_PLATEAU;
+            if z <= top && z >= end {
+                SLOPE_RISE
+            } else {
+                wedge(z, SLOPE_LENGTH, SLOPE_RISE)
+            }
+        }
+        ProvingTrack::BumpStrip => bump_height(x, z),
+    }
+}
+
+/// Wedge from height 0 at [`TRACK_START_Z`] to `rise` at `TRACK_START_Z - length`.
+fn wedge(z: f32, length: f32, rise: f32) -> f32 {
+    let z0 = TRACK_START_Z;
+    let z1 = z0 - length;
+    if z <= z0 && z >= z1 {
+        rise * (z0 - z) / length
+    } else {
+        0.0
+    }
+}
+
+/// Tent height of the bump whose pitch interval contains `z`, on its half of the lane.
+fn bump_height(x: f32, z: f32) -> f32 {
+    let along = TRACK_START_Z - z;
+    if along < 0.0 {
+        return 0.0;
+    }
+    let index = (along / BUMP_PITCH) as u32;
+    if index >= BUMP_COUNT {
+        return 0.0;
+    }
+    let front = TRACK_START_Z - index as f32 * BUMP_PITCH;
+    let local = front - z;
+    if !(0.0..=BUMP_LENGTH).contains(&local) {
+        return 0.0;
+    }
+    let (x0, x1) = if index.is_multiple_of(2) {
+        (-TRACK_HALF_WIDTH, 0.0)
+    } else {
+        (0.0, TRACK_HALF_WIDTH)
+    };
+    if x < x0 || x > x1 {
+        return 0.0;
+    }
+    let half = BUMP_LENGTH * 0.5;
+    let tent = if local <= half {
+        local / half
+    } else {
+        (BUMP_LENGTH - local) / half
+    };
+    BUMP_HEIGHT * tent
 }

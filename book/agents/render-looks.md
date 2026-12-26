@@ -37,7 +37,9 @@ carries the `UnlitFog` marker).
   distant baked-light prop or billboard fades into the haze like the lit world. `fog_mode` then
   reports the mode a lit surface with that material gets (`full` or `extinction_only`; `off`
   when the material has `fog: false`), and `material.shading` reports the same. `false` removes
-  the marker. It applies to the entity itself, not its children. On Adreno GPUs the trimmed
+  the marker. It applies to the entity itself, not its children. On a Desktop High or Ultra
+  HDR frame an opaque card is drawn again after the outdoor composite, so the composite does
+  not haze it differently from a clear of the fog color. On Adreno GPUs the trimmed
   forward shader leaves the fog out and the surface draws plain unlit (ADR-15016). See
   [Unlit surfaces in fog](../user-guide/rendering.md#unlit-surfaces-in-fog).
 

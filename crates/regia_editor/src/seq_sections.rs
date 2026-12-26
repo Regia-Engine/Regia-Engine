@@ -507,9 +507,11 @@ pub(crate) fn section_strip(
         }
     }
     if let Some(error) = &panel.error {
+        let kib_status_color_1 =
+            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-            error,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, error),
         );
     }
     world.insert_resource(strip);
@@ -908,7 +910,7 @@ fn properties(
             .data(|d| d.get_temp::<String>(id))
             .unwrap_or_else(|| fields.name.clone());
         let response = ui
-            .add(egui::TextEdit::singleline(&mut text).desired_width(160.0))
+            .add(crate::controls::floor_singleline(ui, &mut text).desired_width(160.0))
             .labelled_by(label.id);
         if response.changed() {
             ui.data_mut(|d| d.insert_temp(id, text.clone()));
@@ -1108,7 +1110,7 @@ fn video_target_row(
             .data(|d| d.get_temp::<String>(id))
             .unwrap_or_else(|| binding.clone());
         let response = ui
-            .add(egui::TextEdit::singleline(&mut text).desired_width(100.0))
+            .add(crate::controls::floor_singleline(ui, &mut text).desired_width(100.0))
             .labelled_by(label.id);
         if response.changed() {
             ui.data_mut(|d| d.insert_temp(id, text.clone()));
@@ -1151,7 +1153,10 @@ fn sub_binding_row(ui: &mut egui::Ui, panel: &SeqCurvePanel, channel: &Channel) 
         for (from, to) in &section.bindings {
             ui.label(format!("{from} → {to}"));
             let remove = crate::a11y_audit::name(
-                ui.small_button(tr!("ed-seq-sections-remove", "remove { $from }", from = from)),
+                ui.add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-seq-sections-remove", "remove { $from }", from = from),
+                )),
                 egui::WidgetType::Button,
                 &tr!(
                     "ed-seq-sections-remove-the-binding-of",
@@ -1174,7 +1179,7 @@ fn sub_binding_row(ui: &mut egui::Ui, panel: &SeqCurvePanel, channel: &Channel) 
         let mut to = ui.data(|d| d.get_temp::<String>(id_to)).unwrap_or_default();
         let target = crate::a11y_audit::name(
             ui.add(
-                egui::TextEdit::singleline(&mut from)
+                crate::controls::floor_singleline(ui, &mut from)
                     .desired_width(90.0)
                     .hint_text(tr!("ed-seq-sections-target", "target")),
             ),
@@ -1186,7 +1191,7 @@ fn sub_binding_row(ui: &mut egui::Ui, panel: &SeqCurvePanel, channel: &Channel) 
         );
         let binds = crate::a11y_audit::name(
             ui.add(
-                egui::TextEdit::singleline(&mut to)
+                crate::controls::floor_singleline(ui, &mut to)
                     .desired_width(90.0)
                     .hint_text(tr!("ed-seq-sections-binds-as", "binds as")),
             ),
@@ -1250,7 +1255,7 @@ fn binding_row(ui: &mut egui::Ui, world: &World, entity: Entity) -> Option<Strip
         let id = ui.id().with(("seq_binding_to", entity));
         let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
         let response = crate::a11y_audit::name(
-            ui.add(egui::TextEdit::singleline(&mut text).desired_width(120.0)),
+            ui.add(crate::controls::floor_singleline(ui, &mut text).desired_width(120.0)),
             egui::WidgetType::TextEdit,
             &tr!("ed-seq-sections-new-binding-name", "New binding name"),
         );

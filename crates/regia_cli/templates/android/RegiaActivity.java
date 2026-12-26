@@ -101,6 +101,7 @@ public class RegiaActivity extends GameActivity {
         if (input != null) {
             input.registerInputDeviceListener(regiaPadListener, null);
         }
+        regiaHandleImportIntent(getIntent());
     }
 
     /**
@@ -185,12 +186,6 @@ public class RegiaActivity extends GameActivity {
     private String regiaScanResult = null;
     private String regiaScanError = null;
     private final ArrayDeque<String[]> regiaPendingImports = new ArrayDeque<>();
-
-    @Override
-    protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        regiaHandleImportIntent(getIntent());
-    }
 
     @Override
     protected void onNewIntent(Intent intent) {

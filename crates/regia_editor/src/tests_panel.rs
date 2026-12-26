@@ -899,7 +899,7 @@ fn toolbar(ui: &mut egui::Ui, panel: &mut TestsPanel, acts: &mut PanelActions) {
     ui.horizontal_wrapped(|ui| {
         let filter_name = tr!("ed-tests-panel-filter", "Filter tests");
         let response = ui.add(
-            egui::TextEdit::singleline(&mut panel.filter)
+            crate::controls::floor_singleline(ui, &mut panel.filter)
                 .hint_text(tr!("ed-tests-panel-filter-hint", "name, tag:smoke, -excluded"))
                 .desired_width(180.0),
         );
@@ -981,7 +981,7 @@ fn presets_row(ui: &mut egui::Ui, panel: &mut TestsPanel, acts: &mut PanelAction
         acts.apply_preset = apply;
         let name_label = tr!("ed-tests-panel-preset-name", "Preset name");
         let response = ui.add(
-            egui::TextEdit::singleline(&mut panel.preset_name)
+            crate::controls::floor_singleline(ui, &mut panel.preset_name)
                 .hint_text(&name_label)
                 .desired_width(120.0),
         );

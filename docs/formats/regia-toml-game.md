@@ -67,3 +67,13 @@ is read apart from the `[game]` keys above.
 
 The `pause_policy` keys ride to a packaged game in the same `build_info.json` `game` object
 (`regia package` copies the `[game]` table whole), read back with `pause_policy_from_package`.
+
+## Assistant seat and gameplay defaults
+
+Batch 4 adds `[agent] seat = "drive" | "assist" | "off"` and `[project] gameplay = "visual" | "rust"`.
+Missing seat means assist; older projects retain Rust gameplay. These optional keys do not change the
+content version. `regia upgrade-project --write` inserts `seat = "assist"` and `gameplay = "rust"`
+where absent, preserves explicit choices, and creates the ordinary upgrade backup before writing.
+The upgrade is idempotent. Project Settings ▸ Agent and `regia project seat` persist the seat.
+An invalid seat is refused; runtime loading fails closed to off. See
+[Agent seat](../../book/agents/agent-seat.md) for the cooperative control contract.

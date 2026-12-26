@@ -111,6 +111,7 @@ pub fn inspect(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         "version": raw.version,
         "current_version": SAVE_FORMAT_VERSION,
         "legacy_refs": raw.version < 2,
+        "next_runtime_id": raw.next_runtime_id,
         "entities": entities,
         "externals": externals,
         "last_report": last_report(world),
@@ -200,6 +201,37 @@ mod tests {
             reason_of("save file corrupted: save_entity_ref_out_of_range: saved entity 1"),
             Some("save_entity_ref_out_of_range")
         );
+        assert_eq!(
+            reason_of(
+                "save file corrupted: save_entity_hierarchy_cycle: saved entity 0 closes a ChildOf cycle"
+            ),
+            Some("save_entity_hierarchy_cycle")
+        );
         assert_eq!(reason_of("CRC mismatch"), None);
+    }
+
+    #[test]
+    fn kib_saveable_parent_restore_inspect_reports_stable_runtime_ids_and_allocator() {
+        let dir = regia_test_utils::unique_temp_dir("agent-save-runtime-ids");
+        let mut app = app(&dir);
+        let first = app.world_mut().spawn((Saveable, Gem(1))).id();
+        let _second = app.world_mut().spawn((Saveable, Gem(2))).id();
+        let slot1 = SaveGame::slot(&SaveDirectory(dir.clone()), "Slot1");
+        SaveGame::save(&slot1, app.world_mut(), &SaveSpec::default()).expect("save slot1");
+
+        // Despawn the first entity and save a second slot: the second entity keeps runtime:1
+        // and next_runtime_id stays at 2.
+        app.world_mut().despawn(first);
+        let slot2 = SaveGame::slot(&SaveDirectory(dir.clone()), "Slot2");
+        SaveGame::save(&slot2, app.world_mut(), &SaveSpec::default()).expect("save slot2");
+
+        let out = inspect(app.world_mut(), &json!({ "slot": "Slot2" })).expect("save.inspect");
+        assert_eq!(out["version"], json!(SAVE_FORMAT_VERSION));
+        assert_eq!(out["next_runtime_id"], json!(2));
+        let entities = out["entities"].as_array().expect("entities");
+        assert_eq!(entities.len(), 1);
+        assert_eq!(entities[0]["key"], json!("runtime:1"));
+        assert_eq!(entities[0]["components"], json!(["Gem"]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

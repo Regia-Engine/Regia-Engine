@@ -771,6 +771,6 @@ mod tests {
                 Err(e) => panic!("{}: {e}", entry.name),
             }
         }
-        assert_eq!(entries.len(), 15);
+        assert_eq!(entries.len(), 17);
     }
 }

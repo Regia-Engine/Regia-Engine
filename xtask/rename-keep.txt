@@ -72,6 +72,12 @@ keep-content crates/regia_render/tests/pipeline_cache_from_parts.rs
 keep-content crates/regia_editor/src/large_project_soak.rs
 keep-content crates/regia_framework/tests/feedback_unsaved_pipeline_cache.rs
 keep-content xtask/src/walkthrough.rs
+keep-content crates/regia_cli/tests/kib_steam_upload_retry.rs
+keep-content crates/regia_editor/tests/coedit_soak.rs
+# Fixtures of the test that no workflow reads a repository variable by its old name.
+keep-content xtask/tests/ci_workflows.rs
+# The push resources' old URI scheme, still accepted from connected clients.
+keep-text ferrite://
 # Project names still read for one release (`brand::LEGACY_MANIFEST_FILE`, `LEGACY_PROJECT_STATE_DIR`):
 # the old manifest, the old state / cache directory and its scratch-file prefix.
 keep-text Ferrite.toml
@@ -94,6 +100,7 @@ keep-text /srv/build-data/ferrite
 keep-content tools/gaterig/**
 keep-content tools/gpusup/**
 keep-content scripts/bench/**
+keep-content tools/beauty-shots/capture_agent_sample.py
 # The Android device lock the test tools take (one user per device).
 keep-text /tmp/ferrite-adb-
 keep-text /srv/build-bulk/ferrite

@@ -857,7 +857,7 @@ pub fn prefab_budget_ui(ui: &mut egui::Ui, world: &mut World) {
         force = true;
     }
     if ui
-        .small_button("↻")
+        .add(crate::controls::floor_button(ui, "↻"))
         .on_hover_text(tr!(
             "ed-budget-measure-the-prefab-again",
             "Measure the prefab again"

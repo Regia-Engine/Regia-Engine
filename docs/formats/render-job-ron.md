@@ -1,4 +1,4 @@
-# .render_job.ron: a sequence-driven render-out (v4)
+# .render_job.ron: a sequence-driven render-out (v5)
 
 Spec: `docs/specs/12-assets.md` § 4a (versioning). Code: `regia_agent::render_job` (`RenderJob`). Example:
 [`render-job.example.ron`](render-job.example.ron), parsed by a unit test;
@@ -11,13 +11,14 @@ counts: the shot list it plays, the sequence whose markers it may name, the take
 and `regia render --job` run it. The engine renders one timeline from sequence time 0 and writes
 each frame into every take that holds it.
 
-Version **4** (ADR-1880: the `bindings` table in v2; ADR-3369: `output.encode` in v3; ADR-2757: the
-`product` block in v4). A newer version is refused before the body is parsed (`render_job_version`).
+Version **5** (ADR-1880: the `bindings` table in v2; ADR-3369: `output.encode` in v3; ADR-2757: the
+`product` block in v4; ADR-17263: `camera`, `exposure_ev` and `setup` in v5). A newer version is refused before the body is parsed (`render_job_version`).
 The loader runs the migration chain on older files: v1 → v2 only added the optional `bindings`,
-v2 → v3 only the optional `output.encode` and v3 → v4 only the optional `product`, so an older job
-loads unchanged and `regia upgrade-project` re-saves it at v4. (The `product` block was version 3 on
+v2 → v3 only the optional `output.encode`, v3 → v4 only the optional `product` and v4 → v5 only the
+optional `camera`, `exposure_ev` and `setup`, so an older job loads unchanged and
+`regia upgrade-project` re-saves it at v5. (The `product` block was version 3 on
 the jewelry line before it met ADR-3369's v3: both fields are optional, so a v3 file of either kind
-loads and re-saves at v4.) The shape is hashed by
+loads and re-saves at the current version.) The shape is hashed by
 `cargo xtask check-formats`, and `regia upgrade-project` lists the format as `render-job`.
 Re-saving an unchanged file is byte-identical (`RenderJob::to_ron`).
 
@@ -25,11 +26,14 @@ Re-saving an unchanged file is byte-identical (`RenderJob::to_ron`).
 
 ```
 RenderJob {
-    version: u32,                         // 4
+    version: u32,                         // 5
     name: String = "",                    // {job}, the manifest and WAV stem; "" means "job"
     shots: Option<String> = None,         // .shots.ron, project-relative
     sequence: Option<String> = None,      // .seq.ron, project-relative (markers; played with `bindings`)
     bindings: { String: JobBinding } = {},// v2: target name -> entity; non-empty plays `sequence`
+    camera: Option<JobBinding> = None,    // v5: the camera entity to render from (None: the primary camera)
+    exposure_ev: Option<f32> = None,      // v5: a fixed exposure for the run, EV100, -20..=30
+    setup: [SetupCall] = [],              // v5: 0..=64 protocol calls made before the job starts
     out: String,                          // the job's output directory
     path: String = "{take}/{take}",       // folders/stem template under `out`
     output: OutputSettings = (),          // the render-out settings
@@ -73,6 +77,10 @@ TakeRange =
 CutAt = Frame(u64) | Seconds(f64) | Marker(String)
 JobBinding = Name(String)                 // the lowest entity with this Name (by its guid if it has one)
            | Guid(String)                 // the entity with this scene guid
+SetupCall {
+    method: String,                       // any method but render.out_*
+    params: Map = {},                     // its parameters, as on the wire
+}
 OutputSettings {                          // every field optional; None = the render-out default
     width, height, fps, fps_den, supersample, subframes, bit_depth, writers: Option<u32>,
     warmup_frames, settle_frames: Option<u64>,
@@ -114,9 +122,26 @@ what the protocol accepts. `time_map` frames are timeline frames.
   empty target or name, a malformed guid and more than 1024 entries. Without `bindings` the job
   drives the external-clock players the host created, as in v1.
 
+- **Camera (v5, ADR-17263).** `camera` names the level camera the frames are drawn from; with `shots` it is
+  also the camera the shot list drives. A name or guid no entity has is `render_job_unbound`; an entity
+  without a `Camera`, or with one that draws into a texture, is `render_job_no_camera`. The job puts the
+  camera's `order` below every other window camera for the run and restores it at the end. Without
+  `camera` a job renders the window camera with the lowest `order`, as before.
+- **Exposure (v5, ADR-17263).** `exposure_ev: Some(x)` renders what `render.out_start` renders after
+  `render.set_exposure_settings { auto_exposure: false, use_physical_camera: false, exposure_ev: x }`, and
+  the three settings come back at the end. A camera that pins its own `exposure_ev` keeps it, as with that
+  call; the plan then warns `camera_pins_exposure`.
+- **Setup calls (v5, ADR-17263).** The `setup` calls run in order before the job looks up its camera and
+  bindings and before `exposure_ev` applies, through the same checks as a client's calls (permissions,
+  scope, rate limits, audit). The first refused one ends the job with `render_job_setup_failed`, whose error
+  data has `setup_call` (its index) and `cause` (its code). So does a method that answers on a later
+  frame (`play.step`). What the calls did stays, after the job and after a refusal. `render.out_*` methods
+  are refused when the file loads. A `dry_run` makes no setup call and resolves the job against the world as
+  it is.
 - **Product (v4, ADR-2757).** With `product` the frames come from the product viewer's raster renderer, through
   the web player's core: no world, no game renderer, no path tracing. `shots` then is a camera path whose numbers
   read as mm in the piece's frame; giving both it and `product.view` is refused. A product job refuses `bindings`,
+  `camera`, `exposure_ev`, `setup`,
   `subframes` above 1, `bit_depth` 16, `format: "exr"`, `aovs`, `audio`, `time_map`, `warmup_frames` and
   `settle_frames` (`render_job_invalid`). `Whole` with no `shots` and no `sequence` runs up to the last timed event.
   The whole timeline is walked before anything starts: a pick the player would refuse is
@@ -185,5 +210,20 @@ A product job (v4):
             (at: Seconds(5.0), tilt: Some((-8.0, 4.0))),
         ],
     )),
+)
+```
+
+A job with a level camera, a fixed exposure and a setup call (v5):
+
+```ron,ignore
+(
+    version: 5,
+    name: "poster",
+    camera: Some(Name("PosterCam")),
+    exposure_ev: Some(12.5),
+    setup: [(method: "level.set_look", params: {"look": {"exposure_bias_ev": 0.0}})],
+    out: "renders/poster",
+    output: (width: Some(1920), height: Some(1080), fps: Some(24)),
+    takes: [(name: "still", range: Frames(start: 0, end: 1))],
 )
 ```

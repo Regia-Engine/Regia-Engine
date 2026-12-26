@@ -686,6 +686,12 @@ pub(crate) fn is_pane_layer(ctx: &egui::Context, layer: egui::LayerId) -> bool {
     ctx.memory(|memory| memory.areas().parent_layer(layer).is_some())
 }
 
+/// Whether an expanded `group` is wider than the pane and folds into its header menu.
+fn too_wide(group: Group, state: &Overlay, text_scale: f32, rect: egui::Rect) -> bool {
+    let authored = if state.vertical { 240.0 } else { group.width() };
+    !state.collapsed && authored * text_scale > rect.width()
+}
+
 /// One default top-edge group after [`pack_top_groups`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PackedGroup {
@@ -924,7 +930,7 @@ pub(crate) fn show(
                 (HEADER_WIDTH * text_scale).clamp(20.0, rect.width().max(20.0)),
                 header_h.clamp(1.0, rect.height().max(1.0)),
             );
-            let expanded = if state.collapsed {
+            let expanded = if state.collapsed || too_wide(group, state, text_scale, rect) {
                 header
             } else {
                 let authored = text_scale * if state.vertical { 240.0 } else { group.width() };
@@ -962,18 +968,27 @@ pub(crate) fn show(
             if default_top && pack.is_none() {
                 continue;
             }
+            let folds = too_wide(group, state, text_scale, rect);
             let size_id = area_id.with("measured-size");
+            let presentation_id = area_id.with("presentation");
+            let presentation = (folds, state.collapsed, state.vertical);
+            if ctx.data(|d| d.get_temp::<(bool, bool, bool)>(presentation_id)) != Some(presentation) {
+                ctx.data_mut(|d| {
+                    d.remove::<egui::Vec2>(size_id);
+                    d.insert_temp(presentation_id, presentation);
+                });
+            }
             let measured = ctx.data(|d| d.get_temp::<egui::Vec2>(size_id));
             let (pos, width, draw_collapsed, drawn) = if let Some(pack) = pack {
                 (
                     pack.pos,
                     pack.size.x.max(20.0),
-                    state.collapsed || pack.header_only,
+                    state.collapsed || folds || pack.header_only,
                     pack.size,
                 )
             } else {
                 let width = text_scale
-                    * if state.collapsed {
+                    * if state.collapsed || folds {
                         HEADER_WIDTH
                     } else if state.vertical {
                         240.0
@@ -986,8 +1001,11 @@ pub(crate) fn show(
                 let free = (rect.size() - size).max(egui::Vec2::ZERO);
                 pos.x = pos.x.clamp(rect.min.x, rect.min.x + free.x);
                 pos.y = pos.y.clamp(rect.min.y, rect.min.y + free.y);
-                (pos, width, state.collapsed, size)
+                (pos, width, state.collapsed || folds, size)
             };
+            // Header-only for lack of room: the saved layout stays expanded, and the glyph menu
+            // holds every control.
+            let overflow = draw_collapsed && !state.collapsed;
             let shown = pane_area(ui, PaneStack::Groups, area_id)
                 .fixed_pos(pos)
                 .default_size(egui::vec2(width, 32.0))
@@ -1025,7 +1043,11 @@ pub(crate) fn show(
                                     ));
                                 });
                             crate::a11y_bridge::name_node_lazy(&drag, || {
-                                format!("Drag {} overlay", group.label())
+                                tr!(
+                                    "ed-viewport-overlays-drag-name",
+                                    "Drag { $label } overlay",
+                                    label = group.label()
+                                )
                             });
                             if drag.dragged() && first_pass {
                                 pending.push(
@@ -1033,7 +1055,16 @@ pub(crate) fn show(
                                 "position":normalized_position(rect, drawn, pos + drag.drag_delta())}),
                             );
                             }
-                            let menu = overlay_menu(ui, group.glyph(), |ui| {
+                            let button_label = if overflow {
+                                tr!(
+                                    "ed-viewport-overlays-overflow-button",
+                                    "{ $glyph } …",
+                                    glyph = group.glyph()
+                                )
+                            } else {
+                                group.glyph().to_owned()
+                            };
+                            let menu = overlay_menu(ui, &button_label, |ui| {
                                 ui.menu_button(tr!("ed-viewport-overlays-layout", "Layout"), |ui| {
                                     layout_controls(ui, pane, group, state, &mut pending)
                                 });
@@ -1041,11 +1072,32 @@ pub(crate) fn show(
                                 egui::ScrollArea::both()
                                     .max_height(rect.height() * 0.7)
                                     .show(ui, |ui| {
-                                        group_controls(ui, world, group, pane, &mut pending, &mut controls);
+                                        ui.vertical(|ui| {
+                                            group_controls(
+                                                ui,
+                                                world,
+                                                group,
+                                                pane,
+                                                &mut pending,
+                                                &mut controls,
+                                            );
+                                        });
                                     });
                             });
                             crate::a11y_bridge::name_node_lazy(&menu, || {
-                                format!("{} overlay", group.label())
+                                if overflow {
+                                    tr!(
+                                        "ed-viewport-overlays-overflow-name",
+                                        "{ $label } overflow",
+                                        label = group.label()
+                                    )
+                                } else {
+                                    tr!(
+                                        "ed-viewport-overlays-group-name",
+                                        "{ $label } overlay",
+                                        label = group.label()
+                                    )
+                                }
                             });
                             menu.on_hover_ui(|ui| {
                                 ui.label(tr!(
@@ -1138,7 +1190,7 @@ pub(crate) fn show(
                             ui.separator();
                             let name_id = id.with("preset-name");
                             let mut name = ctx.data(|d| d.get_temp::<String>(name_id)).unwrap_or_default();
-                            let response = ui.text_edit_singleline(&mut name);
+                            let response = ui.add(crate::controls::floor_text_line(ui, &mut name));
                             crate::a11y_bridge::name_node(&response, "Overlay preset name");
                             ctx.data_mut(|d| d.insert_temp(name_id, name.clone()));
                             if ui
@@ -1197,6 +1249,9 @@ pub(crate) fn show(
                 });
             });
         });
+    // Keep the recovery menu above sibling groups while its pane's parent layer
+    // still determines the relationship to floating editor windows.
+    ctx.move_to_top(menu.response.layer_id);
     let measured_menu = menu.response.rect.size();
     let stored_menu = ctx.data(|d| d.get_temp::<egui::Vec2>(menu_size_id));
     if stored_menu != Some(measured_menu) {

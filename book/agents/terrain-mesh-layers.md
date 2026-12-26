@@ -87,7 +87,7 @@ triangle goes to the chunk that holds its XZ centroid, so two neighbors share th
 vertices bit for bit. LOD `i` (up to 4 LODs, at most `root_level + 1`) is simplified with meshopt
 to an absolute error of at most the terrain's level-`i` cell (`node_world_size(i) / grid_size`).
 Chunk borders are locked, and so is every vertex within the layer's `max_stitch_gap_m` of a mouth
-ring. Each LOD is a `CookedMesh` v3 sub-asset of the map, `meshlayers/<layer>/<x>_<z>/lod<i>`, in
+ring. Each LOD is a `CookedMesh` v4 sub-asset of the map, `meshlayers/<layer>/<x>_<z>/lod<i>`, in
 the cooked cache. The layer table (`TerrainMeshLayersCooked`, version 2) is the file's chunk
 section, stored after W-07's presentation section (ADR-8576). An unchanged input writes nothing.
 
@@ -200,7 +200,11 @@ Cook errors (in the `regia cook` report, keyed by the level path, the code in th
 | `level_terrain_*` | the level's terrain block or its files ([Level terrain](level-terrain.md)) |
 
 Run-time log code: `meshlayers_material_load` (a resolved material did not load; the layer draws
-the default rock and the error is logged).
+the default rock and the error is logged). Lightmap binding (ADR-16579): each streamed chunk entity
+carries `regia_render::lightmap::LayerChunkLightmapKey { layer, x, z, lod }`, and
+`regia bake-lightmaps --scene` emits stable `meshlayer:<layer>/<x>_<z>` entries in `.flmap` v7 so
+LOD 0 chunks bind deterministically by key (see
+[Cooked UV2 and terrain mesh-layer chunk lightmaps](kib-asset-cooked-lightmap.md)).
 
 Chunk normals are shared across chunk borders: the cook sums area-weighted face normals over the
 whole layer before it cuts it into chunks, so a vertex on a border has the same normal (and the same

@@ -17,8 +17,14 @@
 //! - **Device:** the launch sets the dev launch's `h` field to this Mac's LAN address, so the app
 //!   starts its LAN listener that admits only this Mac (ADR-10755). The device's own address comes
 //!   from the app's console line `regia agent listening <addr>:<port>`; it is reported as the
-//!   launch's `agent` URL (connect with `regia_agent::client::Client::connect_remote` and the launch
-//!   token). Without that line the launch logs `ios_device_agent_unknown` once and keeps running.
+//!   launch's `agent` URL and written with the launch token to `lan_endpoint.json` in the launch's
+//!   agent directory (`crate::device_transport::write_lan_endpoint`; `endpoint.json` stays
+//!   loopback-only). A launch that has not seen the line soon after the app started also looks for the
+//!   app's Bonjour service (`regia_platform::bonjour`, spec 140 § 6.5). With neither, the launch logs
+//!   `ios_device_agent_unknown` once and keeps running.
+//!
+//! Asset pushes and fast iterate use that transport: the project is cooked for `ios` first, then the
+//! changed assets go to the app's `assets.push`.
 //!
 //! Device names can hold a person's name, so nothing here reads them: devices are shown by model and
 //! UDID only.
@@ -26,6 +32,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -41,17 +48,23 @@ pub mod codes {
     pub const NEEDS_MACOS: &str = "ios_needs_macos";
     /// `xcrun` (Xcode) was not found or did not answer.
     pub const NO_XCRUN: &str = "ios_no_xcrun";
-    /// The device app never printed its `regia agent listening` line, so the launch has no agent URL
-    /// (logged once; the launch keeps running).
+    /// The device app neither printed its `regia agent listening` line nor was found over Bonjour, so
+    /// the launch has no agent URL (logged once; the launch keeps running).
     pub const DEVICE_AGENT_UNKNOWN: &str = "ios_device_agent_unknown";
 
     /// Every code, for the book page and its test.
     pub const ALL: &[&str] = &[NEEDS_MACOS, NO_XCRUN, DEVICE_AGENT_UNKNOWN];
 }
 
+/// The cooked-cache platform of an iOS launch.
+pub(super) const IOS_PLATFORM: &str = "ios";
+
 /// How long a device launch waits for the app's `regia agent listening` line before it logs
 /// [`codes::DEVICE_AGENT_UNKNOWN`].
 const AGENT_LINE_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a device launch relies on the console line alone before it also browses Bonjour.
+const BONJOUR_AFTER: Duration = Duration::from_secs(5);
 
 /// The console line the device app prints when its LAN agent listener is up (ADR-10755).
 pub const AGENT_LISTENING_PREFIX: &str = "regia agent listening ";
@@ -406,6 +419,8 @@ pub(crate) struct IosState {
     pub(crate) app: Option<IosApp>,
     /// Device: the app's agent URL (`ws://<device address>:<port>`), from its console.
     pub(crate) agent: Option<String>,
+    /// The launch's agent directory names the app's address and token, so a push can connect.
+    pub(crate) transport: bool,
 }
 
 /// One `regia install-ios --json` result line: `Ok` with the started app, `Err((code, message))`
@@ -442,6 +457,45 @@ pub fn parse_agent_listening(line: &str) -> Option<SocketAddr> {
         .next()?
         .parse()
         .ok()
+}
+
+/// The device app's address among the ones Bonjour gave for its bundle id: the only private IPv4
+/// address on the launch's own `port`. Any host on the network can advertise the same id, so two
+/// different addresses are not told apart and give `None`.
+#[must_use]
+pub fn pick_advertised_agent(found: &[SocketAddr], port: u16) -> Option<SocketAddr> {
+    let mut usable = found.iter().copied().filter(|addr| {
+        addr.port() == port
+            && addr.is_ipv4()
+            && regia_framework::dev_launch::is_private_lan_address(addr.ip())
+    });
+    let first = usable.next()?;
+    usable.all(|other| other == first).then_some(first)
+}
+
+/// Browses for the app's agent service on its own thread, so the launch keeps following the console.
+/// The channel gives the picked address, or closes without one.
+fn browse_for_agent(bundle_id: String, port: u16) -> Option<mpsc::Receiver<SocketAddr>> {
+    let (send, receive) = mpsc::channel();
+    let wait = AGENT_LINE_WAIT.saturating_sub(BONJOUR_AFTER);
+    std::thread::Builder::new()
+        .name("ios-agent-browse".into())
+        .spawn(move || {
+            use regia_platform::bonjour::{AGENT_SERVICE, find_service};
+            match find_service(AGENT_SERVICE, &bundle_id, wait) {
+                Ok(found) => {
+                    if let Some(addr) = pick_advertised_agent(&found, port) {
+                        // The launch may have ended meanwhile.
+                        let _ = send.send(addr);
+                    }
+                }
+                Err(code) => {
+                    tracing::debug!(target: super::LOG_TARGET, code, "launch: Bonjour browse failed")
+                }
+            }
+        })
+        .ok()?;
+    Some(receive)
 }
 
 /// The first private LAN address among `candidates` (RFC 1918, IPv4 link-local, IPv6 ULA or
@@ -492,6 +546,24 @@ pub fn free_loopback_port() -> Option<u16> {
         .filter(|port| *port >= regia_framework::dev_launch::MIN_PORT)
 }
 
+/// What an iOS launch needs to know about the machine the editor runs on.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct HostFacts {
+    /// The operating system (`std::env::consts::OS`).
+    pub(super) os: &'static str,
+    /// The LAN address a device app's agent listener admits.
+    pub(super) lan_address: fn() -> Option<IpAddr>,
+}
+
+impl Default for HostFacts {
+    fn default() -> Self {
+        Self {
+            os: std::env::consts::OS,
+            lan_address,
+        }
+    }
+}
+
 /// Distinguishes the temp files of concurrent `devicectl --json-output` calls of one process.
 static JSON_OUTPUT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -512,6 +584,11 @@ impl LaunchTools {
     /// [`codes::NEEDS_MACOS`] off macOS; [`codes::NO_XCRUN`] when `xcrun` cannot run or fails.
     pub fn list_ios_devices(&self, simulator: bool) -> Result<Vec<IosDevice>, LaunchError> {
         require_macos(std::env::consts::OS)?;
+        self.list_ios_targets(simulator)
+    }
+
+    /// [`LaunchTools::list_ios_devices`] after the host check.
+    pub(super) fn list_ios_targets(&self, simulator: bool) -> Result<Vec<IosDevice>, LaunchError> {
         let xcrun = self.xcrun_program();
         let failed = |what: &str, detail: String| {
             LaunchError::new(
@@ -580,6 +657,10 @@ impl Worker {
                 "no iOS Simulator or device was chosen",
             )));
         };
+        // `regia package` cooks what changed; a full cook of the profile runs before it.
+        if self.profile.as_ref().is_some_and(|p| p.cook == "full") {
+            self.cook(IOS_PLATFORM, false)?;
+        }
         self.enter(LaunchState::Building, "package")?;
         let profile = self.profile.as_ref().map_or("dev", |p| p.build_profile.as_str());
         let mut cmd = self.tools.command(self.tools.cli_program());
@@ -636,12 +717,14 @@ impl Worker {
     }
 
     /// Follows `regia install-ios` until it exits: its JSON result line starts the run (and, on the
-    /// Simulator, the agent transport); a device app's `regia agent listening` line gives the agent
-    /// URL.
+    /// Simulator, the agent transport); a device app's `regia agent listening` line, or else its
+    /// Bonjour service, gives the agent URL.
     fn watch(&self, token: u64, mut seen: u64, simulator: bool) -> StepResult<()> {
         let mut started: Option<Instant> = None;
         let mut agent_known = simulator;
         let mut agent_note = false;
+        let mut browsed = false;
+        let mut advertised: Option<mpsc::Receiver<SocketAddr>> = None;
         loop {
             let (fresh, exited) = {
                 let mut inner = self.shared().lock();
@@ -690,11 +773,19 @@ impl Worker {
                 }
                 if !simulator && let Some(addr) = parse_agent_listening(line) {
                     agent_known = true;
-                    self.shared().lock().ios.agent = Some(format!("ws://{addr}"));
-                    self.note(format!(
-                        "agent: ws://{addr} (regia_agent Client::connect_remote with the launch token)"
-                    ));
+                    self.agent_found(addr, "");
                 }
+            }
+            if !agent_known && !browsed && started.is_some_and(|at| at.elapsed() >= BONJOUR_AFTER) {
+                browsed = true;
+                let bundle_id = self.shared().lock().ios.app.as_ref().map(|a| a.bundle_id.clone());
+                if let (Some(transport), Some(bundle_id)) = (&self.transport, bundle_id) {
+                    advertised = browse_for_agent(bundle_id, transport.port);
+                }
+            }
+            if !agent_known && let Some(addr) = advertised.as_ref().and_then(|a| a.try_recv().ok()) {
+                agent_known = true;
+                self.agent_found(addr, ", found over Bonjour");
             }
             if let Some(status) = exited {
                 let status = status.map_or_else(|| "an unknown status".to_owned(), |s| s.to_string());
@@ -716,7 +807,7 @@ impl Worker {
             if !agent_known && !agent_note && started.is_some_and(|at| at.elapsed() >= AGENT_LINE_WAIT) {
                 agent_note = true;
                 self.note(format!(
-                    "{}: the device app printed no `{}<addr>:<port>` line in {} s (agent build? Local Network allowed?); the launch keeps running",
+                    "{}: the device app printed no `{}<addr>:<port>` line and was not found over Bonjour in {} s (agent build? Local Network allowed?); the launch keeps running",
                     codes::DEVICE_AGENT_UNKNOWN,
                     AGENT_LISTENING_PREFIX.trim_end(),
                     AGENT_LINE_WAIT.as_secs()
@@ -727,6 +818,33 @@ impl Worker {
                 drop(self.shared().changed.wait_timeout(inner, super::POLL * 4));
             }
         }
+    }
+
+    /// Records the device app's agent URL and advertises the transport in the launch's agent
+    /// directory.
+    fn agent_found(&self, addr: SocketAddr, how: &str) {
+        let advertised = match (&self.transport, &self.agent_dir) {
+            (Some(transport), Some(dir)) => {
+                crate::device_transport::write_lan_endpoint(dir, addr, &transport.token)
+                    .inspect_err(|e| {
+                        self.note(format!(
+                            "agent transport not advertised in {}: {e}",
+                            dir.display()
+                        ));
+                    })
+                    .is_ok()
+            }
+            _ => false,
+        };
+        {
+            let mut inner = self.shared().lock();
+            inner.ios.agent = Some(format!("ws://{addr}"));
+            inner.ios.transport = advertised;
+        }
+        self.shared().changed.notify_all();
+        self.note(format!(
+            "agent: ws://{addr} (regia_agent Client::connect_remote with the launch token{how})"
+        ));
     }
 
     /// The app runs: record it, open the Simulator's agent transport, enter Running.
@@ -750,7 +868,11 @@ impl Worker {
                 &transport.token,
             ) {
                 Ok(()) => {
-                    self.shared().lock().forward = Some(transport.port);
+                    {
+                        let mut inner = self.shared().lock();
+                        inner.forward = Some(transport.port);
+                        inner.ios.transport = true;
+                    }
                     self.note(format!(
                         "agent transport: 127.0.0.1:{} (the Simulator shares the Mac's loopback)",
                         transport.port
@@ -787,6 +909,30 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kib_ios_lifecycle_platform_picks_only_an_unambiguous_advertised_agent() {
+        let addr = |text: &str| text.parse::<SocketAddr>().expect("an address");
+        let device = addr("192.168.1.40:47810");
+        assert_eq!(pick_advertised_agent(&[device], 47810), Some(device));
+        // One host answering on two interfaces is still one address each time.
+        assert_eq!(pick_advertised_agent(&[device, device], 47810), Some(device));
+        // An earlier launch's record, a public address, IPv6, and nothing at all.
+        assert_eq!(pick_advertised_agent(&[device], 47811), None);
+        assert_eq!(pick_advertised_agent(&[addr("8.8.8.8:47810")], 47810), None);
+        assert_eq!(pick_advertised_agent(&[addr("[fe80::1]:47810")], 47810), None);
+        assert_eq!(pick_advertised_agent(&[], 47810), None);
+        // A second host with the same id and port: neither is trusted.
+        assert_eq!(
+            pick_advertised_agent(&[device, addr("192.168.1.66:47810")], 47810),
+            None
+        );
+        // Records that cannot be the device do not make it ambiguous.
+        assert_eq!(
+            pick_advertised_agent(&[addr("8.8.8.8:47810"), device], 47810),
+            Some(device)
+        );
+    }
 
     const SIMCTL: &str = r#"{
       "devices": {
@@ -1157,5 +1303,464 @@ mod review_tests {
                 .any(|pair| pair == ["--device", "SELECTED-DEVICE-UDID"]),
             "profile selection must validate the launch's chosen device before building, got {args:?}"
         );
+    }
+}
+
+/// Saved iOS profiles, asset push and fast iterate, through fake `regia` and `xcrun` programs, a
+/// recording game connection and a recording cooker. No Apple tool and no signing runs.
+#[cfg(all(test, unix))]
+mod kib_ios_package_metadata_tests {
+    use super::super::{
+        LaunchRequest, LaunchTarget, Launcher, PushItem, PushTransport, validate_profile_launch,
+    };
+    use super::*;
+    use crate::launch_profiles::{LaunchProfile, LaunchProfiles};
+    use regia_ecs::prelude::World;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::{Arc, Mutex};
+
+    /// Hang guard of every wait; no assertion measures time.
+    const HANG_GUARD: Duration = Duration::from_secs(120);
+    const SIM_UDID: &str = "CCCC-NEW";
+    const DEVICE_UDID: &str = "00008150-000000000000001C";
+
+    /// One recorded connection: the launch's agent directory and the files in it.
+    type Connections = Arc<Mutex<Vec<(PathBuf, Vec<(String, String)>)>>>;
+    type Calls = Arc<Mutex<Vec<(String, Value)>>>;
+
+    struct Recorder(Calls);
+
+    impl PushTransport for Recorder {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((method.to_owned(), params));
+            Ok(json!({ "changed": true }))
+        }
+    }
+
+    fn script(path: &Path, body: &str) {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, format!("#!/bin/sh\n{body}")).expect("script");
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).expect("executable");
+        std::fs::rename(&tmp, path).expect("publish script");
+    }
+
+    fn profile(target: LaunchTarget) -> LaunchProfile {
+        LaunchProfile {
+            name: format!("Phone {}", target.as_str()),
+            target: target.as_str().into(),
+            build_profile: "dev".into(),
+            cook: "incremental".into(),
+            package: true,
+            device: Some(udid(target).into()),
+            start_level: Some("levels/start.level.ron".into()),
+            extra_arguments: vec!["--difficulty".into(), "two words".into()],
+            ..LaunchProfile::default()
+        }
+    }
+
+    fn udid(target: LaunchTarget) -> &'static str {
+        if target == LaunchTarget::IosSimulator {
+            SIM_UDID
+        } else {
+            DEVICE_UDID
+        }
+    }
+
+    struct Rig {
+        root: regia_test_utils::TempDir,
+        world: World,
+        calls: Calls,
+        connections: Connections,
+        cooks: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Rig {
+        /// `listening`: the device app prints its `regia agent listening` line.
+        fn new(listening: bool) -> Self {
+            let root = regia_test_utils::TempDir::new("kib-ios-launch");
+            let dir = root.path();
+            std::fs::create_dir_all(dir.join("assets/levels")).expect("assets");
+            std::fs::write(
+                dir.join("Regia.toml"),
+                "[project]\nname = \"Phone\"\nid = \"com.example.phone\"\nversion = \"0.1.0\"\n",
+            )
+            .expect("manifest");
+            let line = if listening {
+                "echo 'regia agent listening 192.168.77.5:47901'\n"
+            } else {
+                ""
+            };
+            script(
+                &dir.join("regia"),
+                &format!(
+                    r#"root='{root}'
+case "$1" in
+  package)
+    printf '%s\n' "$@" > "$root/package-args"
+    echo '{{"ok":true,"artifact":"{root}/Phone.app"}}' ;;
+  install-ios)
+    printf '%s\n' "$@" > "$root/install-args"
+    echo '{{"ok":true,"target":"device","udid":"U","bundle_id":"com.example.phone","pid":812}}'
+    {line}
+    while :; do sleep 1; done ;;
+esac
+"#,
+                    root = dir.display()
+                ),
+            );
+            std::fs::write(
+                dir.join("devices.json"),
+                format!(
+                    r#"{{"result":{{"devices":[{{"identifier":"1","deviceProperties":{{"osVersionNumber":"27.2","developerModeStatus":"enabled"}},"hardwareProperties":{{"udid":"{DEVICE_UDID}","marketingName":"iPhone 17","productType":"iPhone18,3","platform":"iOS"}},"connectionProperties":{{"pairingState":"paired"}}}}]}}}}"#
+                ),
+            )
+            .expect("devices");
+            std::fs::write(
+                dir.join("simulators.json"),
+                format!(
+                    r#"{{"devices":{{"com.apple.CoreSimulator.SimRuntime.iOS-27-2":[{{"udid":"{SIM_UDID}","name":"iPhone 17","state":"Booted","isAvailable":true,"deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17"}}]}}}}"#
+                ),
+            )
+            .expect("simulators");
+            script(
+                &dir.join("xcrun"),
+                &format!(
+                    r#"root='{root}'
+case "$1 $2" in
+  "simctl list") cat "$root/simulators.json" ;;
+  "devicectl list") for file in "$@"; do :; done; cat "$root/devices.json" > "$file" ;;
+esac
+"#,
+                    root = dir.display()
+                ),
+            );
+            let calls: Calls = Arc::default();
+            let connections: Connections = Arc::default();
+            let cooks: Arc<Mutex<Vec<String>>> = Arc::default();
+            let mut launcher = Launcher::default();
+            launcher.tools.cli = Some(dir.join("regia"));
+            launcher.tools.xcrun = Some(dir.join("xcrun"));
+            launcher.host = HostFacts {
+                os: "macos",
+                lan_address: || Some(IpAddr::V4(Ipv4Addr::new(192, 168, 77, 1))),
+            };
+            let (seen, answered) = (Arc::clone(&connections), Arc::clone(&calls));
+            launcher.push_connector = Some(Arc::new(move |agent_dir: &Path| {
+                let mut files: Vec<(String, String)> = std::fs::read_dir(agent_dir)
+                    .map_err(|e| e.to_string())?
+                    .filter_map(Result::ok)
+                    .map(|entry| {
+                        (
+                            entry.file_name().to_string_lossy().into_owned(),
+                            std::fs::read_to_string(entry.path()).unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                files.sort();
+                seen.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((agent_dir.to_path_buf(), files));
+                Ok(Box::new(Recorder(Arc::clone(&answered))) as Box<dyn PushTransport>)
+            }));
+            let cooked = Arc::clone(&cooks);
+            launcher.push_cooker = Some(Arc::new(move |_project: &Path, platform: &str| {
+                cooked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(platform.to_owned());
+                Ok(())
+            }));
+            let mut world = World::new();
+            world.insert_resource(crate::agent_ext::EditorProject {
+                root: Some(dir.to_path_buf()),
+            });
+            world.insert_resource(launcher);
+            Self {
+                root,
+                world,
+                calls,
+                connections,
+                cooks,
+            }
+        }
+
+        fn start(
+            &mut self,
+            target: LaunchTarget,
+            profile: Option<LaunchProfile>,
+        ) -> Result<u32, LaunchError> {
+            let request = LaunchRequest {
+                target,
+                project: self.root.path().to_path_buf(),
+                level: None,
+                device: Some(udid(target).into()),
+            };
+            self.world
+                .resource_mut::<Launcher>()
+                .launch_with_profile(request, profile, &[], None)
+        }
+
+        fn launch(&mut self, profile: LaunchProfile) -> Result<u32, LaunchError> {
+            let target = LaunchTarget::parse(&profile.target).expect("a known target");
+            self.start(target, Some(profile))
+        }
+
+        /// Waits until the launch runs and, with `agent`, has its agent URL.
+        fn wait_running(&self, agent: bool) -> super::super::LaunchStatus {
+            let started = Instant::now();
+            loop {
+                let status = self.world.resource::<Launcher>().status().expect("a launch");
+                if status.state == LaunchState::Running && (!agent || status.agent.is_some()) {
+                    return status;
+                }
+                assert!(
+                    status.state.is_active() && started.elapsed() < HANG_GUARD,
+                    "the launch runs: {status:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn recorded(&self, name: &str) -> String {
+            std::fs::read_to_string(self.root.path().join(name)).expect(name)
+        }
+
+        fn cook_asset(&self) -> regia_asset::AssetId {
+            let asset = regia_asset::AssetId::new_random();
+            let cache = regia_asset::cooked_cache_dir(self.root.path(), "ios");
+            std::fs::create_dir_all(&cache).expect("ios cache");
+            std::fs::write(cache.join(regia_asset::cooked_file_name(asset)), b"ios-cooked").expect("cooked");
+            asset
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            self.world.resource_mut::<Launcher>().stop();
+        }
+    }
+
+    fn lock<T: Clone>(value: &Mutex<T>) -> T {
+        value
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Both iOS targets save, read back unchanged from the project file and pass the launch check.
+    #[test]
+    fn kib_ios_package_metadata_profiles_round_trip() {
+        let (_, handler) = crate::launch_profiles::methods().remove(0);
+        for target in [LaunchTarget::IosSimulator, LaunchTarget::IosDevice] {
+            let mut rig = Rig::new(true);
+            let saved = profile(target);
+            let answer = handler(&mut rig.world, &json!({ "op": "save", "profile": saved }))
+                .unwrap_or_else(|e| panic!("{} saves: {e:?}", target.as_str()));
+            assert_eq!(
+                answer["format_version"],
+                crate::launch_profiles::FORMAT_VERSION,
+                "an iOS target needs no format version of its own"
+            );
+            assert_eq!(answer["profiles"][0]["target"], target.as_str());
+            let file: LaunchProfiles = crate::launch_profiles::read(rig.root.path()).expect("reads back");
+            assert_eq!(file.profiles, std::slice::from_ref(&saved));
+            assert_eq!(
+                crate::launch_profiles::resolve(&rig.world, &saved.name).expect("resolves"),
+                saved
+            );
+            validate_profile_launch(&saved).expect("a packaging iOS profile launches");
+            // A refused save leaves the file as it was.
+            let before = rig.recorded(crate::launch_profiles::FILE);
+            let mut unknown = saved.clone();
+            unknown.target = "ios".into();
+            assert!(handler(&mut rig.world, &json!({ "op": "save", "profile": unknown })).is_err());
+            assert_eq!(rig.recorded(crate::launch_profiles::FILE), before);
+        }
+    }
+
+    /// iOS has no installed-package reuse: a package-off profile is refused before anything runs.
+    #[test]
+    fn kib_ios_package_metadata_package_off_profiles_are_refused() {
+        for target in [LaunchTarget::IosSimulator, LaunchTarget::IosDevice] {
+            let mut rig = Rig::new(true);
+            let mut off = profile(target);
+            off.package = false;
+            let error = rig.launch(off).expect_err("package off");
+            assert_eq!(error.code, launch_codes::PROFILE_UNSUPPORTED, "{error:?}");
+            assert!(!rig.root.path().join("package-args").exists());
+            assert!(rig.world.resource::<Launcher>().status().is_none());
+        }
+    }
+
+    /// A saved profile drives the whole launch: a full `ios` cook first, the chosen build profile and
+    /// UDID, and the start level and arguments in the dev launch value.
+    #[test]
+    fn kib_ios_package_metadata_profile_settings_reach_the_launch() {
+        for target in [LaunchTarget::IosSimulator, LaunchTarget::IosDevice] {
+            let mut rig = Rig::new(true);
+            let mut full = profile(target);
+            full.cook = "full".into();
+            full.build_profile = "qa".into();
+            rig.launch(full).expect("launches");
+            let status = rig.wait_running(true);
+            let position = |step: &str| status.steps.iter().position(|s| s == step);
+            assert!(
+                position("cook").is_some_and(|cook| Some(cook) < position("package")),
+                "a full cook runs before packaging: {:?}",
+                status.steps
+            );
+            assert!(regia_asset::cooked_cache_dir(rig.root.path(), "ios").is_dir());
+            assert_eq!(status.pid, Some(812), "the install result's pid");
+            let package = rig.recorded("package-args");
+            let package: Vec<&str> = package.lines().collect();
+            assert!(
+                package.windows(2).any(|p| p == ["--profile", "qa"]),
+                "{package:?}"
+            );
+            let install = rig.recorded("install-args");
+            let install: Vec<&str> = install.lines().collect();
+            let flag = if target == LaunchTarget::IosSimulator {
+                "--sim"
+            } else {
+                "--device"
+            };
+            assert!(
+                install.windows(2).any(|p| p == [flag, udid(target)]),
+                "{install:?}"
+            );
+            let value = install
+                .windows(2)
+                .find(|p| p[0] == "--dev-launch")
+                .map(|p| p[1])
+                .expect("dev launch value");
+            let options = regia_framework::dev_launch::DevLaunch::decode(value).expect("decodes");
+            assert_eq!(options.start_level.as_deref(), Some("levels/start.level.ron"));
+            assert_eq!(options.args, ["--difficulty", "two words"]);
+        }
+    }
+
+    /// A changed asset reaches a running iOS game: cooked for `ios` once per batch, read from that
+    /// cache, over the transport the launch opened.
+    #[test]
+    fn kib_ios_package_metadata_asset_push_reaches_an_ios_launch() {
+        for target in [LaunchTarget::IosSimulator, LaunchTarget::IosDevice] {
+            let mut rig = Rig::new(true);
+            let asset = rig.cook_asset();
+            rig.start(target, None).expect("launches");
+            let status = rig.wait_running(true);
+            {
+                let launcher = rig.world.resource::<Launcher>();
+                assert_eq!(
+                    launcher.queue_push(vec![PushItem::Cooked(asset)]),
+                    1,
+                    "{} takes a push",
+                    target.as_str()
+                );
+                assert!(launcher.wait_pushes(1, HANG_GUARD));
+                let counts = launcher.push_counts();
+                assert_eq!((counts.pushed, counts.failed), (1, 0), "{counts:?}");
+            }
+            assert_eq!(lock(&rig.cooks), ["ios"]);
+            let calls = lock(&rig.calls);
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert_eq!(calls[0].0, "assets.push");
+            assert_eq!(calls[0].1["asset"], asset.to_string());
+            assert_eq!(calls[0].1["data"], regia_agent::base64_encode(b"ios-cooked"));
+            // The connection had the address the launch reports.
+            let address = status
+                .agent
+                .as_deref()
+                .and_then(|url| url.strip_prefix("ws://"))
+                .expect("agent address")
+                .to_owned();
+            let connections = lock(&rig.connections);
+            assert_eq!(connections.len(), 1);
+            assert!(
+                connections[0].1.iter().any(|(_, text)| text.contains(&address)),
+                "{address} is in the launch's agent directory: {:?}",
+                connections[0].1.iter().map(|(name, _)| name).collect::<Vec<_>>()
+            );
+            // Only a loopback address may be in `endpoint.json` (spec 140 § 6.5).
+            if target == LaunchTarget::IosDevice {
+                assert_eq!(address, "192.168.77.5:47901");
+                assert!(connections[0].1.iter().all(|(name, _)| name != "endpoint.json"));
+            }
+            let dir = connections[0].0.clone();
+            rig.world.resource_mut::<Launcher>().stop();
+            assert!(!dir.exists(), "Stop removes the launch's token and address");
+        }
+    }
+
+    /// Fast iterate cooks and pushes into an iOS launch, and answers no transport while the device
+    /// app has not said where it listens.
+    #[test]
+    fn kib_ios_package_metadata_fast_iterate_reaches_an_ios_launch() {
+        for target in [LaunchTarget::IosSimulator, LaunchTarget::IosDevice] {
+            let mut rig = Rig::new(true);
+            rig.start(target, None).expect("launches");
+            rig.wait_running(true);
+            crate::fast_iterate::start(&mut rig.world)
+                .unwrap_or_else(|e| panic!("{} takes a fast iterate: {e:?}", target.as_str()));
+            let report = crate::fast_iterate::wait_report(&mut rig.world, HANG_GUARD).expect("a report");
+            assert_eq!(report.to_json()["platform"], "ios");
+            assert_eq!(lock(&rig.cooks), ["ios"]);
+        }
+        let mut silent = Rig::new(false);
+        silent.start(LaunchTarget::IosDevice, None).expect("launches");
+        silent.wait_running(false);
+        let error = crate::fast_iterate::start(&mut silent.world).expect_err("no address yet");
+        assert_eq!(
+            error.data.as_ref().expect("data")["code"],
+            crate::fast_iterate::codes::NO_TRANSPORT
+        );
+        assert!(!error.message.contains("adb"), "{}", error.message);
+        assert!(lock(&silent.cooks).is_empty());
+    }
+
+    /// The default connector takes a device's address from the launch's own file, refuses a public
+    /// one before any connection, and sends the launch token to a LAN one.
+    #[test]
+    fn kib_ios_package_metadata_connector_uses_only_private_lan_addresses() {
+        let root = regia_test_utils::TempDir::new("kib-ios-connector");
+        let connect = super::super::default_push_connector();
+        crate::device_transport::write_lan_endpoint(
+            root.path(),
+            "203.0.113.9:47901".parse().expect("address"),
+            "launch-token",
+        )
+        .expect("writes");
+        let Err(error) = connect(root.path()) else {
+            panic!("a public address connects")
+        };
+        assert!(error.contains("not a private-network address"), "{error}");
+        assert!(!error.contains("launch-token"), "{error}");
+
+        let Some(lan) = lan_address() else {
+            println!("this host has no private LAN address: the connection half is skipped");
+            return;
+        };
+        let listener = std::net::TcpListener::bind((lan, 0)).expect("binds the LAN address");
+        let addr = listener.local_addr().expect("address");
+        let seen = std::thread::spawn(move || {
+            use std::io::Read as _;
+            let (mut stream, _) = listener.accept().expect("the connector connects");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&chunk[..n]),
+                }
+            }
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        crate::device_transport::write_lan_endpoint(root.path(), addr, "launch-token").expect("writes");
+        // The listener closes without an upgrade, so the connection itself fails.
+        assert!(connect(root.path()).is_err());
+        let request = seen.join().expect("listener");
+        assert!(request.contains("Bearer launch-token"), "{request}");
     }
 }

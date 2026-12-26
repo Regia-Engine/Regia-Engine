@@ -572,3 +572,54 @@ fn method_names_are_unique_and_namespaced() {
     assert!(is_goap_path("assets/ai/X.GOAP.RON"));
     assert!(!is_goap_path("assets/ai/x.goap.ron.bak"));
 }
+
+/// While the game plays, `editor.goap_state` lists each running agent. Stopping play clears the list.
+/// A pump that did not just save still reports the agents and does not push a definition.
+#[test]
+fn kib_editor_utility_authoring_goap_live() {
+    use regia_ai::goap_ecs::GoapPlugin;
+    use regia_app::prelude::{App, MinimalPlugins};
+    let (dir, file) = fixture("goap-kib-live", WOODCUTTER);
+    let mut play = App::new();
+    play.add_plugins((MinimalPlugins, GoapPlugin));
+    regia_app::enable_fixed_step(&mut play, 60.0);
+    let def = GoapDef::from_ron(WOODCUTTER).expect("fixture");
+    play.world_mut()
+        .resource_mut::<regia_ai::goap_asset::GoapDefs>()
+        .insert("ai/woodcutter.goap.ron", def)
+        .expect("valid");
+    let mut board = regia_ai::Blackboard::new();
+    board.insert("axe_available", true);
+    let _agent = play
+        .world_mut()
+        .spawn((
+            regia_ai::GoapAgent::from_path("ai/woodcutter.goap.ron", ""),
+            board,
+        ))
+        .id();
+    let goal = play.world().resource::<regia_ai::goap_ecs::GoapStats>().tick + 3;
+    for _ in 0..3 * 64 + 8 {
+        if play.world().resource::<regia_ai::goap_ecs::GoapStats>().tick >= goal {
+            break;
+        }
+        play.update();
+    }
+    let mut world = edit_world();
+    ok(
+        &mut world,
+        "editor.goap_open",
+        json!({ "path": file.display().to_string() }),
+    );
+    pump_world(&mut world, Some(play.world_mut()));
+    let state = ok(&mut world, "editor.goap_state", json!({}));
+    let live = state["live"].as_array().expect("live");
+    assert_eq!(live.len(), 1, "{state}");
+    assert_eq!(live[0]["path"], "ai/woodcutter.goap.ron");
+    assert!(live[0].get("action").is_some());
+    assert!(live[0]["steps"].is_array(), "{live:?}");
+    assert!(state["pushed"].as_array().is_some_and(|rows| rows.is_empty()));
+    pump_world(&mut world, None);
+    let stopped = ok(&mut world, "editor.goap_state", json!({}));
+    assert_eq!(stopped["live"], json!([]));
+    let _ = std::fs::remove_dir_all(&dir);
+}

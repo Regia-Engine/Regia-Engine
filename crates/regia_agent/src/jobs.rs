@@ -335,6 +335,12 @@ pub const PROVIDERS: &[JobProvider] = &[
         param: "job",
         cancel: "",
     },
+    JobProvider {
+        kind: "mesh_bake",
+        method: "mesh.bake_status",
+        param: "job",
+        cancel: "mesh.bake_cancel",
+    },
 ];
 
 /// Splits a job id into its kind and suffix: `render_out:3` → `("render_out", "3")`.

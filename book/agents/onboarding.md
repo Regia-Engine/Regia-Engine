@@ -31,9 +31,9 @@ run them with the user's consent, recording each in a state file; its plan, step
 6. **Questions 3 to 6**, then create the project with `regia new`. Only `blank`, `first_person`, `third_person`
    and `top_down` have a desktop launcher crate (`<snake_case name>_launcher`): warm it with
    `cargo build -p <snake_case name>_launcher`, `regia run` once, then `regia editor`. `quick` has no launcher:
-   warm it with plain `cargo build`, run it once with `cargo run`, and stop there. `net_game` has no launcher either: warm it with plain `cargo build` (its
-   default members are the game and the client), start the server and a client as its `README.md` says, then
-   `regia editor`.
+   warm it with plain `cargo build`, run it once with `cargo run`, and stop there. `net_game` has no `launcher/` crate either: warm it with plain `cargo build`
+   (its default members are the game and the client), start the server as its `README.md` says and the client with
+   `regia run`, then `regia editor`.
 7. **Modes 2 and 3:** for a non-`quick` template, write the project's MCP entry (below) and hand off to a new
    session in the project folder. For `quick`, explain that this path is cargo-only and recommend a full project
    template when the user wants an editor-connected session.
@@ -76,7 +76,7 @@ themselves.
 | `shell_path` | adds `<engine>/target/release` to `PATH` in one shell profile file | one line; name the file |
 | `android_tools` | the Rust Android targets, `cargo-ndk`, the Android SDK, an NDK, a JDK 17+ and Gradle | about 3 GB; the SDK's licenses are the user's to accept |
 | `cross_tools` | Windows from Linux (`cargo-xwin`, the MSVC target) or Steam Deck (`cargo-zigbuild`, zig) | a few hundred MB each |
-| `warm_build` | the new project's first build: `cargo build -p <snake_case name>_launcher` for `blank`, `first_person`, `third_person` and `top_down`; plain `cargo build` for `quick` and `net_game`, which have no launcher crate | a few more crates; minutes |
+| `warm_build` | the new project's first build: `cargo build -p <snake_case name>_launcher` for `blank`, `first_person`, `third_person` and `top_down`; plain `cargo build` for `quick` and `net_game`, which have no `launcher/` crate | a few more crates; minutes |
 | `connect` | writes the `regia` MCP entry into the game project | one file in the project; name it |
 | `log_sharing` | asks "Send crash and error logs to the Regia team? (default: no)"; `regia logs on` after a yes, else `regia logs off` ([Log sharing](log-sharing.md)) | nothing downloaded; a yes sends scrubbed Regia logs and crash reports only |
 

@@ -1009,6 +1009,13 @@ impl<'a> InspectorUi<'a> {
             }
         }
 
+        // A `Curve` value draws its key list and the before/after pickers (ADR-7786).
+        if let Some(changed) =
+            super::curve_drawer::animation_curve_ui(value, ui, id, self.type_registry, self.context)
+        {
+            return changed;
+        }
+
         // Curve and gradient key lists draw a mini graph with a popover editor (ADR-7786).
         if let Some(changed) =
             super::curve_drawer::curve_field_ui(value, ui, id, self.type_registry, self.context)
@@ -2407,13 +2414,13 @@ fn pager(ui: &mut egui::Ui, id: egui::Id, len: usize) -> std::ops::Range<usize> 
             page = last;
         }
         let field = ui.add(
-            egui::TextEdit::singleline(&mut jump)
+            crate::controls::floor_singleline(ui, &mut jump)
                 .hint_text(tr!("ed-inspector-index", "index"))
                 .desired_width(56.0),
         );
         let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if (ui
-            .small_button(tr!("ed-inspector-go", "Go"))
+            .add(crate::controls::floor_button(ui, tr!("ed-inspector-go", "Go")))
             .on_hover_text(tr!(
                 "ed-inspector-show-the-page-holding-this",
                 "Show the page holding this index"

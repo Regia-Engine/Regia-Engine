@@ -169,11 +169,11 @@ fn perform(world: &mut World, action: Action) {
     }
     let result: Result<(), String> = match action {
         Action::Undo => {
-            crate::command::undo_world(world);
+            crate::command::undo_world_feedback(world);
             Ok(())
         }
         Action::Redo => {
-            crate::command::redo_world(world);
+            crate::command::redo_world_feedback(world);
             Ok(())
         }
         Action::New => {
@@ -266,7 +266,7 @@ fn draw(
             actions.push(Action::New);
         }
         ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.path_field)
+            crate::controls::floor_singleline(ui, &mut editor.ui.path_field)
                 .hint_text(tr!("ed-bt-editor-assets-ai-bt-ron", "assets/ai/….bt.ron"))
                 .desired_width(220.0),
         );
@@ -777,7 +777,7 @@ fn node_view(
         let node = &editor.doc.nodes[row.node];
         let label = node_label(node);
         let (issues, error) = marks.get(&row.node).copied().unwrap_or_default();
-        let row_response = ui.interact(rect, id, egui::Sense::click());
+        let row_response = ui.interact(rect, id, egui::Sense::click_and_drag());
         let row_response = crate::a11y_audit::name(
             row_response,
             egui::WidgetType::Button,
@@ -863,6 +863,25 @@ fn node_view(
                 Action::ToggleNode(row.node)
             } else {
                 Action::Select(Some(row.node))
+            });
+        }
+        if row_response.drag_stopped()
+            && let Some(pointer) = row_response.interact_pointer_pos()
+            && let Some(other) = rows.iter().find(|other| {
+                other.node != row.node && rects.get(&other.node).is_some_and(|rect| rect.contains(pointer))
+            })
+            && let Ok(op) = super::canvas::drag_tree_edit(&editor.doc, row.node, other.node)
+        {
+            let label = if matches!(op, BtOp::Reorder { .. }) {
+                "reorder"
+            } else {
+                "connect"
+            };
+            actions.push(Action::Edit {
+                label: label.into(),
+                merge_key: None,
+                ops: vec![op],
+                select_created: false,
             });
         }
         if wanted {
@@ -1372,7 +1391,7 @@ fn literal_row(
                     Some(BtLiteral::Tag(text)) => text.clone(),
                     _ => String::new(),
                 };
-                if ui.text_edit_singleline(&mut text).changed() {
+                if ui.add(crate::controls::floor_text_line(ui, &mut text)).changed() {
                     push_field(
                         actions,
                         index,
@@ -1430,7 +1449,7 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut BtEditor, tasks: &[String], acti
     if let Some((_, _, text)) = editor.ui.name_text.as_mut() {
         ui.horizontal(|ui| {
             ui.label(tr!("ed-bt-editor-name", "name"));
-            if ui.text_edit_singleline(text).changed() {
+            if ui.add(crate::controls::floor_text_line(ui, text)).changed() {
                 actions.push(Action::Edit {
                     label: "rename".into(),
                     merge_key: Some(format!("name:{index}")),
@@ -1560,7 +1579,7 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut BtEditor, tasks: &[String], acti
             let mut task = node.task.clone();
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-bt-editor-task", "task"));
-                let changed = ui.text_edit_singleline(&mut task).changed();
+                let changed = ui.add(crate::controls::floor_text_line(ui, &mut task)).changed();
                 egui::ComboBox::from_id_salt("bt-task-pick")
                     .selected_text(tr!("ed-bt-editor-registered", "registered"))
                     .show_ui(ui, |ui| {
@@ -1626,7 +1645,7 @@ fn inspector_ui(ui: &mut egui::Ui, editor: &mut BtEditor, tasks: &[String], acti
             let mut task = node.task.clone();
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-bt-editor-state-tree", "state tree"));
-                if ui.text_edit_singleline(&mut task).changed() {
+                if ui.add(crate::controls::floor_text_line(ui, &mut task)).changed() {
                     push_field(
                         actions,
                         index,

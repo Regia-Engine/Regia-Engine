@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://regiaengine.com/schemas/material-ron-v9.json",
   "title": "Regia Engine .material.ron v1 to v9",
-  "description": "Standard and layered PBR material (specs/12, specs/13 §7, specs/26 §4). v1 documents omit hard_surface, v2 the v3 glass fields, v3 thin_film, v4 weather, v5 subsurface, v6 transmission_roughness, v7 specular and sheen, and v8 real_size_mm, card_maps and mesh_blend_px; the loader migrates all eight.",
+  "description": "Standard and layered PBR material (specs/12, specs/13 §7, specs/26 §4). v1 documents omit hard_surface, v2 the v3 glass fields, v3 thin_film, v4 weather, v5 subsurface, v6 transmission_roughness, v7 specular and sheen, and v8 real_size_mm, card_maps, mesh_blend_px and silhouette_pom; the loader migrates all eight.",
   "type": "object",
   "required": [
     "format_version",
@@ -193,7 +193,10 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 16,
-      "description": "v9 (ADR-16524): width in pixels of the screen-space mesh blend band. 0 or absent does not blend."
+      "description": "v9 (ADR-16524): screen-space mesh-blend width in pixels; absent or 0 is off."
+    },
+    "silhouette_pom": {
+      "$ref": "#/$defs/silhouettePom"
     }
   },
   "$defs": {
@@ -581,6 +584,33 @@
         "flow_map": {
           "$ref": "#/$defs/textureSlot",
           "description": "T3 tangent-space flow XY map, linear (encoded = direction * 0.5 + 0.5)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "silhouettePom": {
+      "type": "object",
+      "description": "v9 (ADR-16683): silhouette-clipped parallax occlusion. The height map, scale and step counts stay in hard_surface.parallax.",
+      "properties": {
+        "fade_start": {
+          "type": "number",
+          "description": "Distance in metres where the relief starts to fade; default 12."
+        },
+        "fade_end": {
+          "type": "number",
+          "description": "Distance in metres where the relief is off; default 24. Negative skips the distance fade."
+        },
+        "opt_in": {
+          "type": "boolean",
+          "description": "March on profiles that leave silhouette_pom off (mobile, web); default false."
+        },
+        "clip_mask": {
+          "type": "boolean",
+          "description": "Also reject a hit where the height map's green channel is below one half; default false."
+        },
+        "compute_curvature": {
+          "type": "boolean",
+          "description": "Fit per-vertex CURVATURE at cook time when the mesh does not supply it (ADR-16822); default false."
         }
       },
       "additionalProperties": false

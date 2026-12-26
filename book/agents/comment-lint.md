@@ -10,7 +10,7 @@ This is repository tooling. It adds no engine API and no agent method. The rule 
 cargo xtask comment-lint [--check] [--by-dir] [--rule ID] [--path PREFIX]
 ```
 
-It reads every comment (`//`, `///`, `//!`, `/* */`, nested block comments) of the first-party `.rs` and `.wgsl` files, the same files `cargo xtask spdx` covers. String, raw-string, byte-string and character literals are not comments. Test inputs under `tests/**/fixtures/` are skipped.
+It reads every comment (`//`, `///`, `//!`, `/* */`, nested block comments) of the first-party `.rs` and `.wgsl` files, the same files `cargo xtask spdx` covers, plus WGSL comments (`//` and nested `/* */`) inside embedded WGSL string literals in `.rs` files (ADR-16633). Non-WGSL string, raw-string, byte-string, C-string and character literals are not comments. Test inputs under `tests/**/fixtures/` are skipped.
 
 Each hit is one line: `path:line: [rule] `words`: comment text`. The last line counts the hits per rule. Without `--check` the exit code is 0. With `--check` it is 1 when any hit remains. `--by-dir` prints the hit count per crate directory instead of every hit. `--rule ID` and `--path PREFIX` narrow the run and can repeat.
 

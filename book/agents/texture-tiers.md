@@ -8,13 +8,13 @@ Each tier is a complete directory under `build/paks/<platform>/texture_tiers/<NA
 same chunk names, asset IDs and existing content formats as the ordinary output. `textures.fpak`
 in LOW contains reduced textures; a small texture's cooked bytes are unchanged. `ULTRA=0` copies
 every original pak byte for byte, and an omitted flag changes no ordinary output. Registry records keep their tags/dependencies and report reduced cooked sizes. Reduced tier manifests
-have distinct build IDs and updated file/resume-block hashes; `ULTRA=0` preserves the ordinary manifest too. Only `CookedTexture` entries are
+have distinct build IDs and updated file/resume-block hashes; `ULTRA=0` preserves the ordinary manifest too. Both `CookedTexture` (KTX2 mip chains, trimmed without re-encoding) and `CookedImage` (RGBA8 images, box-filtered down to the tier edge) entries are
 reduced when a cooked standard material references them from a capped base color, normal,
 ORM, emissive or packed detail albedo/normal slot (ADR-8144). References resolve across chunks,
 by asset id or manifest path. Unreferenced textures and other material slots remain full size.
 UI usage, HDR/float textures, cubes/arrays/volumes, terrain VT tiles and tails, HLOD atlases,
 and voxel assets always keep their full cooked bytes, even if a material references them.
-Raw images and embedded terrain/material/lightmap data stay as cooked. Author UI textures with
+Embedded terrain/lightmap data stays as cooked. Author UI textures with
 `usage: Some(ui)` in their import settings; a color texture shared with a capped material is
 otherwise eligible. No new per-texture setting or source-format migration is required.
 
@@ -41,9 +41,11 @@ otherwise eligible. No new per-texture setting or source-format migration is req
 
 `--lightmap-tiers` can be combined with texture tiers, but remains a separate derivation in
 `lightmap_tiers/<tier>/` in the cooked cache plus `lightmap_tiers.json`. It does not pack those
-lightmap variants into these directories. Regenerate every tier you intend to publish: omitted
-old tier directories remain on disk. Each requested directory replaces its old version only
-after it has been completely written; a failure leaves that tier's previous version intact.
+lightmap variants into these directories. A cook that writes at least one tier removes a
+`texture_tiers/<NAME>/` directory whose stamp is missing or names another source, when that name
+was not requested. A directory whose stamp still matches the ordinary chunk set is left in place.
+Each requested directory replaces its old version only after it has been completely written; a
+failure leaves that tier's previous version intact and does not remove the others.
 
 ## Incremental cooks and stale tiers (ADR-10205)
 
@@ -51,17 +53,17 @@ Every finished tier directory holds a small `texture_tier.stamp` text file: the 
 hash of the ordinary content manifest it was cut from (so of every chunk's size and hash and of
 the copied map, why, host and trust files), and the tier's name, cap and pak options. A later
 cook with the same `--texture-tier` flags over an unchanged source finds a matching stamp, the
-manifest, the expected file set and each chunk's size, and leaves the tier alone (`texture tier
-is current` at info level; its paks are still reported). Any recook of the source, a changed
-cap or compression, an unexpected file in the directory, or a missing or short chunk rebuilds it.
-The skip does not re-hash the tier's chunks, so it cannot see a same-size edit of a tier pak:
-delete the tier directory to force a rebuild. Source chunks are still hashed against their
-manifest only when a tier is built.
+manifest, the expected file set and each chunk's length and content digest, and leaves the tier
+alone (`texture tier is current` at info level; its paks are still reported). Any recook of the
+source, a changed cap or compression, an unexpected file in the directory, a missing or short
+chunk, or a chunk whose bytes differ from its digest rebuilds it. Source chunks are hashed when
+a tier is built; the skip hashes each tier chunk the same way, so a same-size edit of a tier pak
+is rebuilt.
 
-A tier directory you did not ask for in this cook is never changed, but if its stamp names a
-different source than the ordinary chunk set beside it, or it has no stamp (written by an older
-Regia), the cook warns `texture_tier_stale` once per directory. Cook it again or delete it
-before shipping: its textures and manifest belong to an older build.
+A tier directory you did not ask for in this cook is left alone when its stamp names the ordinary
+chunk set beside it. If its stamp names a different source, or it has no stamp (written by an
+older Regia), the cook warns `texture_tier_stale` and removes that directory after the requested
+tiers have been written. An empty tier list does no I/O and removes nothing.
 
 ## Capped sizes, VT tiles and trust
 
@@ -86,8 +88,9 @@ before shipping: its textures and manifest belong to an older build.
 | `texture_tier_missing_mip` | Warning: no authored mip meets the edge cap. The entire cooked texture stays byte-identical, and other textures still reduce. Warns once per asset id per cook, across requested tiers and duplicate chunks. Supply a longer source chain to reduce that asset; no strict flag is needed. |
 | `texture_tier_supercompressed` | A texture needing reduction has BasisLZ/Zstd/ZLIB or no concrete format. Recook its source to a runtime-supported format. |
 | `texture_tier_ktx2` | Invalid container, dimensions, DFD or mip payload. Restore or recook the cached asset. |
+| `texture_tier_image` | Invalid cooked RGBA8 image payload (`CookedImage`). Restore or recook the cached asset. |
 | `texture_tier_manifest` | Ordinary paks are missing or differ from their manifest. Finish a successful ordinary cook. |
-| `texture_tier_stale` | Warning: a `texture_tiers/<NAME>/` directory was not cut from the chunk set beside it (older build id, or no stamp). It is not changed. Cook it again with the flag or delete it. |
+| `texture_tier_stale` | Warning: a `texture_tiers/<NAME>/` directory was not cut from the chunk set beside it (older build id, or no stamp). After the requested tiers are written, that directory is removed. A directory still cut from this source is left in place. |
 
 An eligible texture can therefore exceed the requested cap when its authored chain is too short.
 Invalid containers and unsupported supercompression remain errors; they are never treated as a

@@ -50,6 +50,11 @@ libc = { workspace = true }
 smithay-client-toolkit = { workspace = true, optional = true }
 wayland-client = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "freebsd")'.dependencies]
+# `sysctl`, `procctl` and `kenv` (`platform/freebsd.rs`), and the POSIX calls of the desktop module FreeBSD
+# shares with Linux (`platform/linux.rs`), ADR-15360.
+libc = { workspace = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # The NSAccessibility adapter of the screen-reader bridge (`accesskit` feature, ADR-1998).
 accesskit_macos = { workspace = true, optional = true }

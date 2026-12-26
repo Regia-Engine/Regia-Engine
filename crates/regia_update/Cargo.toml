@@ -19,7 +19,7 @@ signing = []
 github = ["dep:serde"]
 # `test-support`: `test_server`, a loopback HTTP server for update tests, the install failure hooks, and
 # `signing` so tests can publish signed manifests.
-test-support = ["signing"]
+test-support = ["signing", "dep:blake2"]
 
 [dependencies]
 # `UpdatePlugin` and the `Updates` resource (ADR-14850). Both are already in this crate's build through regia_asset.
@@ -40,3 +40,10 @@ flate2 = { workspace = true }
 tar = { workspace = true }
 # Logs a failed check's detail; the player sees only the sentence.
 tracing = { workspace = true }
+# Verifies the minisign signature on an engine release's `SHA256SUMS` (`sums`, ADR-15344).
+minisign-verify = { workspace = true }
+# BLAKE2b-512 prehash for the throwaway minisign signer tests use (feature `test-support`).
+blake2 = { workspace = true, optional = true }
+
+[dev-dependencies]
+blake2 = { workspace = true }

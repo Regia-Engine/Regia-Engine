@@ -33,26 +33,33 @@ resolve different features for any shared crate, cargo relinks that dylib under 
 the next load fails with an undefined symbol (reproduced in the spike). Two dependencies keep the
 resolutions identical:
 
-- the `regia` facade's `hot-reload` feature depends on `regia_dylib` and on `regia_editor`;
+- the `regia` facade's `hot-reload` feature depends on `regia_dylib` and does not name `regia_editor` (ADR-15801);
+- a project fixture's `hot-reload` feature may still name `regia_editor`;
 - the project's `editor` crate depends on `game`.
 
 `regia_editor` is not linked into the game library: the game never names it, so the dylib does not
-pull it in. The dependency exists so `cargo rustc -p game --features hot-reload` sees the editor's
-features of shared crates. The editor, at start and before every reload, fingerprints the engine dylib
+pull it in. A fixture that names the editor does so only so `cargo rustc -p game --features hot-reload`
+sees the editor's features of shared crates. The editor, at start and before every reload, fingerprints the engine dylib
 and refuses to load a game library if a build relinked it ("engine changed — restart the editor").
 
-**Facade split.** The engine umbrella moves to `regia_internal`. `regia` re-exports it and, under
-`hot-reload`, force-links the dylib:
+**Facade split.** The engine umbrella is `regia_internal`. `regia` re-exports exactly one copy
+(ADR-15801):
 
 ```rust
 #[cfg(feature = "hot-reload")]
-#[allow(unused_imports)]
-use regia_dylib as _;
+pub use regia_dylib::*;
+#[cfg(all(feature = "link-static", not(feature = "hot-reload")))]
+pub use regia_internal::*;
 ```
 
-That is the `bevy` / `bevy_internal` / `bevy_dylib` pattern: one copy of the engine in the process
-(statics, type registry, allocator, task pools). Rust's `std` is then dynamic too. The editor launcher
-puts the toolchain's `lib/rustlib/<target>/lib` on `LD_LIBRARY_PATH` (Linux) or `PATH` (Windows).
+`link-static` (on by default, and implied by `client` and `server`) links `regia_internal`.
+`hot-reload` links `regia_dylib`, which re-exports `regia_internal`, and does not also link the
+static umbrella. When both features are on, the dylib is the linked copy. That is the `bevy` /
+`bevy_internal` / `bevy_dylib` pattern: one copy of the engine in the process (statics, type
+registry, allocator, task pools). Rust's `std` is then dynamic too. The editor launcher puts the
+toolchain's `lib/rustlib/<target>/lib` on `LD_LIBRARY_PATH` (Linux) or `PATH` (Windows).
+`--no-default-features --features hot-reload` alone does not enable `client` or `server`; add
+`hot-reload` on top of the features the launcher already uses.
 
 **Extra dylibs.** Any other library that stays loaded (the sim dylib above) must itself link
 `regia_dylib`. A second copy of a shared crate such as `serde` makes the game library fail to link.
@@ -65,8 +72,9 @@ Same toolchain, same profile, same target directory. Rust has no stable ABI.
 If it fails, the platform/GPU stack (winit, wgpu and the font and window-protocol crates) moves into
 `regia_dylib_platform`, linked by `regia_dylib`.
 
-`02` § 1: this `hot-reload` edge is the one place a runtime crate names `regia_editor`. Shipping
-builds leave the feature off, so a shipped game still contains no editor.
+`02` § 1: a sample's `hot-reload` feature may name `regia_editor`. The facade's `hot-reload`
+feature names `regia_dylib` and does not name the editor. Shipping builds leave the feature off,
+so a shipped game still contains no editor.
 
 ## 1a. Function hot-patching is not adopted
 
@@ -155,11 +163,14 @@ each slot through the new registration, applies the fields, reinserts it at its 
 keeps `started`; a type path that is no longer registered drops its slots with a warning. The
 counts reach the report as `scripts_rebuilt` / `scripts_dropped`. Asset loaders: a game library has
 no loader registration path; extension loaders are removed per extension id by the extension
-reload. The § 1 facade split is not built (deferred by ADR-7206: as written, `regia/hot-reload` →
-`regia_editor` → `regia` is a package cycle, so the split must also move `regia_editor` and
-`regia_dylib` onto `regia_internal`). A hand-written `ReflectScript` keeps a script's fields when it forwards
-`reflect_script` / `reflect_script_mut` to `downcast_reflect` / `downcast_reflect_mut` (the derive's bodies); without
-them it is rebuilt with default fields (ADR-10277, KI-GP-037).
+reload. The § 1 facade split is built (ADR-15801): `regia_internal` is the umbrella, `regia`
+re-exports one copy, and `regia_dylib` re-exports `regia_internal`. The facade's `hot-reload`
+feature does not depend on `regia_editor`, so the package cycle ADR-7206 named does not arise.
+`ReflectScript` requires `Script + PartialReflect` and defaults `reflect_script` /
+`reflect_script_mut` to `downcast_reflect::<Self>` / `downcast_reflect_mut::<Self>` (ADR-15877,
+closing KI-GP-037): a hand-written `ReflectScript` keeps its fields across hot reload without
+forwarding the accessors, refuses instances of another concrete `TypeId`, and may still opt out
+explicitly by overriding both accessors to return `None`.
 
 The order is fixed: map the new library and call `regia_game_entry` → `on_unload` → snapshot →
 teardown → `register` → identity check → restore → `on_load` → resume. Mapping and the entry stay
@@ -231,8 +242,9 @@ previous binary again and restores the slot into it; `code_reload.error` names t
 `editor.launch_status.code_reload` reports `{ phase, reloads, failed, carried, ms, error }`; `phase` is `idle`,
 `queued`, `building`, `saving`, `restarting` or `restoring`. Stop during a reload stops the launch as at any other time.
 The same constraints as § 4 apply, with "reflected" read as "saved": state the save system does not write is
-built again by the new process as on a normal start. The in-process swap of § 3 into a launched game needs the
-facade split (§ 1, ADR-7206) and a dynamic `std` beside the launcher and in the APK; it is not built.
+built again by the new process as on a normal start. The in-process swap of § 3 into a launched game still
+needs a dynamic `std` beside the launcher and in the APK. The facade split is built (ADR-15801); the
+in-process swap is not.
 
 ### 7.1 IDE watch, trigger file, coalescing and structured failure diagnostics (ADR-14453)
 

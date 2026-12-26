@@ -1,0 +1,29 @@
+{
+  "format": "meshbakebatch",
+  "version": 1,
+  "out_dir": "baked",
+  "defaults": {
+    "device": "cpu",
+    "format": "unorm16",
+    "height_range": [-0.05, 0.05],
+    "maps": ["normal", "height"],
+    "resolution": 2048
+  },
+  "items": [
+    {
+      "name": "crate",
+      "low_path": "crate_low.obj",
+      "high_path": "crate_high.obj"
+    },
+    {
+      "name": "door",
+      "low_path": "door_low.obj",
+      "high_path": "door_high.obj",
+      "settings": {
+        "match_by_name": true,
+        "ray_direction": "averaged",
+        "skew": { "edge_distance": 0.02 }
+      }
+    }
+  ]
+}

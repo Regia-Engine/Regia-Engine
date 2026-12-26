@@ -79,11 +79,11 @@ fn png_load(bytes: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// The example of `docs/formats/terrain.md` § 14 (also the corpus fixture
-/// `format-corpus/terrain-raster-descriptor/v1.json`).
+/// `format-corpus/terrain-raster-descriptor/v2.json`).
 fn raster_fixture() -> String {
-    r#"{"raster_descriptor": 1, "spacing_m": [2.0, 0.5], "row0": "north", "col0": "west",
+    r#"{"raster_descriptor": 2, "spacing_m": [2.0, 0.5], "row0": "north", "col0": "west",
  "registration": "edge", "origin_m": [100.0, -40.0], "nodata_counts": 65535,
- "valid_mask": {"cols": 3, "rows": 2, "valid": [1, 1, 1, 1, 0, 1]}}
+ "valid_mask": {"cols": 3, "rows": 2, "valid": [1, 1, 1, 1, 0, 1]}, "missing_data": "holes"}
 "#
     .into()
 }

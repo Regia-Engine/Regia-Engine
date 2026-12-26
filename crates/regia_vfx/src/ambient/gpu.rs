@@ -388,7 +388,7 @@ impl AmbientLifeGpu {
         };
         let (_, _, view_proj) = rebased.matrices(aspect);
         let forward = (camera.target - camera.eye).normalize_or_zero();
-        let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+        let right = forward.cross(camera.up).normalize_or(Vec3::X);
         let up = right.cross(forward).normalize_or(Vec3::Y);
         let (fov_y, near, far) =
             regia_render::view_math::usable_projection(camera.fov_y, camera.near, camera.far);

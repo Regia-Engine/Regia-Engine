@@ -910,7 +910,8 @@ fn fields(ui: &mut egui::Ui, world: &mut World, entity: Entity) -> Result<egui::
     ui.label(tr!("ed-blockout-selected-brush", "Selected brush"));
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-blockout-group", "Group"));
-        ui.text_edit_singleline(&mut brush.group).labelled_by(label.id);
+        ui.add(crate::controls::floor_text_line(ui, &mut brush.group))
+            .labelled_by(label.id);
     });
     egui::ComboBox::from_id_salt("blockout_operation")
         .selected_text(format!("{:?}", brush.op))

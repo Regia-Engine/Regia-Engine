@@ -50,7 +50,10 @@ use crate::handshake::PasswordChallenge;
 
 pub(crate) use identity::ServerKeyFile;
 pub use identity::{SERVER_KEY_FORMAT_VERSION, ServerIdentity, ServerKey};
-pub use link::{ClientHandshake, SealedKind, SecureLink, accept_handshake, fixture_link_pair};
+pub use link::{
+    ClientHandshake, STREAM_RECORD_OVERHEAD_BYTES, SealedKind, SecureLink, accept_handshake,
+    fixture_link_pair,
+};
 pub use pending::{
     DEFAULT_HANDSHAKES_PER_S, HandshakeGovernor, MAX_PENDING_PER_IP, PENDING_TTL_MS, PendingHandshake,
     PendingRefusal, PendingTable,

@@ -89,7 +89,7 @@ pub(crate) fn unknown_param(method: &str, key: &str) -> RpcError {
     err
 }
 
-fn check_types_except(method: &str, params: &Value, skip: &[&str]) -> Result<(), RpcError> {
+pub(crate) fn check_types_except(method: &str, params: &Value, skip: &[&str]) -> Result<(), RpcError> {
     let Some(schema) = crate::schema::METHODS.iter().find(|m| m.name == method) else {
         return Ok(());
     };

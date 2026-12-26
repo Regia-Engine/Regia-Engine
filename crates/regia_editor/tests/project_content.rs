@@ -445,7 +445,7 @@ fn importable_extensions_are_the_pipeline_sources() {
     let extensions = content::importable_extensions();
     for ext in [
         "glb", "gltf", "png", "ron", "fbx", "obj", "ply", "stl", "psd", "dds", "tga", "bmp", "wav", "ogg",
-        "flac", "mp3", "usd", "usda", "usdc", "usdz",
+        "flac", "mp3", "usd", "usda", "usdc", "usdz", "spz",
     ] {
         assert!(extensions.contains(&ext), "{ext}");
     }

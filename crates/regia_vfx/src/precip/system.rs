@@ -156,7 +156,7 @@ pub fn precipitation_tier(settings: Option<&RenderSettings>) -> QualityTier {
         .unwrap_or(QualityTier::High)
 }
 
-/// `Update`, after the weather drivers: advances the fall offsets and the wind drift on game time
+/// `PostUpdate`, after the weather drivers: advances the fall offsets and the wind drift on game time
 /// and writes [`PrecipitationReport`]. Does nothing without a [`Weather`].
 #[allow(clippy::too_many_arguments)] // ECS systems pull their inputs as parameters
 pub fn step_precipitation(

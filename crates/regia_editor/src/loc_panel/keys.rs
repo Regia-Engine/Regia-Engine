@@ -473,7 +473,8 @@ fn picker(ui: &mut egui::Ui, catalog: &KeyCatalog, id: egui::Id) -> Option<Strin
     let mut query: String = ui.ctx().data(|d| d.get_temp(query_id)).unwrap_or_default();
     let mut picked = None;
     let label = ui.label(tr!("ed-loc-panel-key-search", "Search keys"));
-    ui.text_edit_singleline(&mut query).labelled_by(label.id);
+    ui.add(crate::controls::floor_text_line(ui, &mut query))
+        .labelled_by(label.id);
     let (hits, total) = catalog.search(&query, PICKER_LIMIT);
     if total > hits.len() {
         ui.label(

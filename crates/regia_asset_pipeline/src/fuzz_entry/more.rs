@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Fuzz entry points for the importers beyond glTF, OBJ, BVH and fonts (ADR-3262): Radiance HDR, OpenEXR, Tiled
 //! (`.tmx`, `.tmj`, `.tsx`, `.tsj`, with the Wang sets they carry), IES photometric files, the audio cook inputs
-//! (WAV, FLAC, Ogg Vorbis), WebM, raw 16-bit heightmaps, `.atlas.ron` and FBX. Each has a valid fixture built in code
+//! (WAV, FLAC, Ogg Vorbis), WebM, raw 16-bit heightmaps, `.atlas.ron`, FBX, and Gaussian splats as glTF
+//! (`KHR_gaussian_splatting`) and SPZ. Each has a valid fixture built in code
 //! (the one exception, an Ogg Vorbis tone of 5.5 KB, is a file; no encoder exists in the tree) and a loader that runs the
 //! whole import on the bytes. The loaders that read files (Tiled, the atlas) write the input into a private scratch
 //! directory first, next to the fixed neighbours the format names (an external tileset, the sprite images).
@@ -80,6 +81,8 @@ pub fn more_entries() -> Vec<ImportEntry> {
             super::gltf_ext_fixture,
             super::bounded_gltf_load,
         ),
+        bytes("import.gltf_splat", gltf_splat_fixture, gltf_splat_load),
+        bytes("import.spz", spz_fixture, spz_load),
     ]
 }
 
@@ -127,6 +130,34 @@ fn png_fixture(width: u32, height: u32) -> Vec<u8> {
         Ok(()) => out.into_inner(),
         Err(_) => Vec::new(),
     }
+}
+
+// --- Gaussian splats ------------------------------------------------------------------------------------------------
+
+/// A binary glTF with seven degree-1 splats.
+fn gltf_splat_fixture() -> Vec<u8> {
+    use crate::splat_import::fixture::{gltf, splats};
+    gltf(&splats(1), 1).glb()
+}
+
+/// The glTF splat import, with no folder to read other files from.
+fn gltf_splat_load(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    crate::splat_import::import_gaussian_gltf(bytes, None, None)
+        .map(|_| Vec::new())
+        .map_err(|e| e.to_string())
+}
+
+/// A version 4 SPZ file with seven degree-1 splats.
+fn spz_fixture() -> Vec<u8> {
+    use crate::splat_import::fixture::{splats, spz_streams, spz_v4};
+    spz_v4(&spz_streams(&splats(1), 1, 4), 7, 1, 0, &[])
+}
+
+/// The SPZ import; it reads the gzip versions too.
+fn spz_load(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    crate::splat_import::import_spz(bytes)
+        .map(|_| Vec::new())
+        .map_err(|e| e.to_string())
 }
 
 // --- Radiance HDR and OpenEXR ---------------------------------------------------------------------------------------

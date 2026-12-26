@@ -93,6 +93,7 @@ pub(super) fn record_gpu_cull(
             || (draw.lightmap.is_some() && draw.cpu_uniform)
             || draw.film
             || draw.subsurface
+            || draw.silhouette_pom
             || draw.detail_uv1
         {
             continue;
@@ -321,6 +322,7 @@ mod bound_tests {
             subsurface: false,
             detail_uv1: false,
             canopy_outside: false,
+            silhouette_pom: false,
             src: 0,
         };
         for skinned_first in [false, true] {

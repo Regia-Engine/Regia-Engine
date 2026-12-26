@@ -567,7 +567,7 @@ fn draw_file_bar(
         let path_label = tr!("ed-sprite-clip-editor-path-label", "Clip");
         ui.label(&path_label);
         let edit_resp = ui.add(
-            egui::TextEdit::singleline(path_input)
+            crate::controls::floor_singleline(ui, path_input)
                 .desired_width(220.0)
                 .hint_text(tr!(
                     "ed-sprite-clip-editor-path-hint",
@@ -646,7 +646,7 @@ fn draw_settings_bar(
         let sheet_label = tr!("ed-sprite-clip-editor-sheet", "Sheet");
         ui.label(&sheet_label);
         let sheet_resp = ui.add(
-            egui::TextEdit::singleline(&mut state.sheet_input)
+            crate::controls::floor_singleline(ui, &mut state.sheet_input)
                 .desired_width(180.0)
                 .hint_text(tr!("ed-sprite-clip-editor-sheet-hint", "assets/sprites/hero.png")),
         );
@@ -654,7 +654,10 @@ fn draw_settings_bar(
         a11y_audit::name(sheet_resp, egui::WidgetType::TextEdit, &sheet_label);
         if (committed
             || ui
-                .small_button(tr!("ed-sprite-clip-editor-sheet-apply", "Set sheet"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-sprite-clip-editor-sheet-apply", "Set sheet"),
+                ))
                 .clicked())
             && state.sheet_input.trim() != clip.sheet
         {
@@ -663,7 +666,10 @@ fn draw_settings_bar(
             )]));
         }
         if ui
-            .small_button(tr!("ed-sprite-clip-editor-sheet-reload", "Reload"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-sprite-clip-editor-sheet-reload", "Reload"),
+            ))
             .clicked()
         {
             actions.push(PanelAction::ReloadSheet);
@@ -1067,7 +1073,10 @@ fn draw_frame_strip(
                 ui.add(egui::DragValue::new(&mut state.all_duration_ms).range(1..=MAX_FRAME_DURATION_MS));
             a11y_audit::named_drag_value(r_all, &all_label, f64::from(state.all_duration_ms));
             if ui
-                .small_button(tr!("ed-sprite-clip-editor-apply-all", "Set all"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-sprite-clip-editor-apply-all", "Set all"),
+                ))
                 .clicked()
             {
                 actions.push(PanelAction::Edit(vec![ClipChange::AllDurations(

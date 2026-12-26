@@ -223,7 +223,7 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                     for (slot, (field, label)) in form.fields.iter_mut().zip(labels.iter()).enumerate() {
                         let label = ui.label(label);
                         let edit = ui
-                            .add(egui::TextEdit::singleline(field).desired_width(120.0))
+                            .add(crate::controls::floor_singleline(ui, field).desired_width(120.0))
                             .labelled_by(label.id);
                         if slot == 0 && form.focus_first {
                             edit.request_focus();

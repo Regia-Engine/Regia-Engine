@@ -6,15 +6,17 @@ A frame draws more than its sun and its point and spot lights (`specs/13` § 6, 
   the cascaded shadow map when its `cast_shadows` is on. The next
   three, in entity order, shade with the sun's BRDF. A fifth light is refused:
   it is counted, and the engine logs one warning per process.
-- **Extra-light shadows** (ADR-10214). On Desktop High and Ultra the first extra light whose
-  `cast_shadows` is on gets its own shadows: two orthographic cascades of 2048² texels in the shared
-  shadow atlas (to 30 m and to 200 m from the camera, or the shadow distance when that is shorter).
-  The forward pass, the visibility-buffer resolve, the terrain ground, its grass and the scatter
-  impostors read them. Other extra lights, and every extra light on Desktop Low, the Deck, the Mobile
-  tiers and the lab baseline, stay unshadowed. The tier knob is
-  `RenderProfile::extra_directional_shadows` (at most 3). Only engine meshes cast into these
-  cascades; the terrain, the grass and the scatter fields cast into the sun's cascades only. Water
-  still sees only the sun.
+- **Extra-light shadows** (ADR-10214, ADR-16567). On Desktop High and Ultra the first extra light
+  whose `cast_shadows` is on gets its own shadows: two orthographic cascades of 2048² texels in the
+  shared shadow atlas (to 30 m and to 200 m from the camera, or the shadow distance when that is
+  shorter). The forward pass, the visibility-buffer resolve, the terrain ground, its grass and the
+  scatter impostors read them. Other extra lights, and every extra light on Desktop Low, the Deck,
+  the Mobile tiers and the lab baseline, stay unshadowed. The tier knob is
+  `RenderProfile::extra_directional_shadows` (at most 3). Engine meshes, terrain, grass and scatter
+  fields all cast into these cascades. On frames with paged sun shadows, extra directional cascades
+  are also page-cached and sticky-anchored across held frames and small camera pans, redrawing only
+  dirty pages when casters move (`ShadowCacheReport::extra_cascades_drawn`,
+  `extra_cascades_skipped`, `extra_dirty_pages`). Water still sees only the sun.
 - **Ambient volumes.** An `AmbientVolume` component is a box centered on the entity's transform and
   turned by its rotation: the box's own axes bound it, so a volume turned 45 degrees covers a diagonal
   band (ADR-7275). The transform's scale multiplies `half_extents` along those axes. Every surface

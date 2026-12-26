@@ -353,6 +353,18 @@ DriverStats impl Copy	derive(Copy)
 DriverStats impl Debug	derive(Debug)
 DriverStats impl Default	derive(Default)
 DriverStats impl PartialEq	derive(PartialEq)
+DueTick	pub struct DueTick { pub tick: u64, pub redelivered: bool }
+DueTick impl Clone	derive(Clone)
+DueTick impl Copy	derive(Copy)
+DueTick impl Debug	derive(Debug)
+DueTick impl Eq	derive(Eq)
+DueTick impl Hash	derive(Hash)
+DueTick impl PartialEq	derive(PartialEq)
+DueTicks	pub struct DueTicks { .. }
+DueTicks impl Clone	derive(Clone)
+DueTicks impl Debug	derive(Debug)
+DueTicks impl Iterator	impl Iterator for DueTicks
+DueTicks::is_empty	pub fn is_empty(&self) -> bool
 ECS_FEATURE	pub const ECS_FEATURE: bool
 EncodeJobReport	pub struct EncodeJobReport { pub workers: u32, pub jobs: u32, pub budget_ns: u64, pub work_ns: u64, pub wait_ns: u64, pub wall_ns: u64, pub over_budget: u32, pub samples: Vec<EncodeJobSample> }
 EncodeJobReport impl Clone	derive(Clone)
@@ -593,7 +605,7 @@ InputDelayPolicy::is_enabled	pub const fn is_enabled(&self) -> bool
 InputDelayPolicy::off	pub const fn off() -> Self
 InputDelayPolicy::target_delay	pub fn target_delay(&self, _: u16, _: u16) -> u8
 InputDelayPolicy::validate	pub const fn validate(&self) -> Result<(), InputDelayError>
-InputTiming	pub struct InputTiming { pub lead_ticks: u32, pub clock_resyncs: u64, pub late_spells: u64, pub feedback: Option<LinkFeedback>, pub unacked_inputs: u32, pub input_copies: u8, pub input_send_interval: u32, pub clock_reanchors: u64 }
+InputTiming	pub struct InputTiming { pub lead_ticks: u32, pub clock_resyncs: u64, pub late_spells: u64, pub feedback: Option<LinkFeedback>, pub unacked_inputs: u32, pub input_copies: u8, pub input_send_interval: u32, pub clock_reanchors: u64, pub ticks_redelivered: u64 }
 InputTiming impl Clone	derive(Clone)
 InputTiming impl Copy	derive(Copy)
 InputTiming impl Debug	derive(Debug)
@@ -1084,6 +1096,7 @@ NetClient::conditioner	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub 
 NetClient::connect	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn connect(_: S, _: SocketAddr, _: ClientConfig, _: &G::JoinData) -> Result<Self, WireError>
 NetClient::disconnect	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn disconnect(&mut self)
 NetClient::due_input_ticks	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn due_input_ticks(&mut self, _: u64) -> std::ops::Range<u64>
+NetClient::due_ticks	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn due_ticks(&mut self, _: u64) -> DueTicks
 NetClient::estimated_server_tick	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn estimated_server_tick(&self, _: u64) -> u64
 NetClient::flush	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn flush(&mut self, _: u64)
 NetClient::handshake_hash	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn handshake_hash(&self) -> Option<[u8; 32]>
@@ -1130,6 +1143,7 @@ NetClient::set_version_stamp	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>
 NetClient::state	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn state(&self) -> &ClientState
 NetClient::status	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn status(&self) -> NetStatus
 NetClient::tick_rate_hz	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn tick_rate_hz(&self) -> u32
+NetClient::ticks_redelivered	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn ticks_redelivered(&self) -> u64
 NetClient::totals	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn totals(&self) -> EndpointTotals
 NetClient::update	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn update(&mut self, _: u64)
 NetClient::update_essential_input_cadence	impl<G: NetGame, S: DatagramSocket> NetClient<G, S>: pub fn update_essential_input_cadence(&mut self) -> u32
@@ -3481,7 +3495,7 @@ codec::EntityMap	#[cfg(feature = "ecs")] pub trait EntityMap { fn to_net(&self, 
 codec::FieldCodec	pub trait FieldCodec<T> { fn encode(&self, _: &T, _: &mut BitWriter, _: &CodecContext); fn decode(&self, _: &mut BitReader, _: &CodecContext) -> Result<T, DecodeError>; fn eq(&self, _: &T, _: &T, _: &CodecContext) -> bool; fn layout(&self, _: &mut LayoutHasher); .. }
 codec::LayoutHasher	pub struct LayoutHasher { .. }
 codec::LayoutHasher impl Debug	derive(Debug)
-codec::LayoutHasher impl Default	impl Default for LayoutHasher
+codec::LayoutHasher impl Default	derive(Default)
 codec::LayoutHasher::finish	pub fn finish(&self) -> u64
 codec::LayoutHasher::new	pub fn new() -> Self
 codec::LayoutHasher::saw_entity	pub fn saw_entity(&self) -> bool
@@ -3958,6 +3972,7 @@ crypto::SEALED_HEADER_BYTES	pub const SEALED_HEADER_BYTES: usize
 crypto::SEALED_OVERHEAD_BYTES	pub const SEALED_OVERHEAD_BYTES: usize
 crypto::SEALED_RESERVED_HEADER_BYTES	pub const SEALED_RESERVED_HEADER_BYTES: usize
 crypto::SERVER_KEY_FORMAT_VERSION	pub const SERVER_KEY_FORMAT_VERSION: u32
+crypto::STREAM_RECORD_OVERHEAD_BYTES	pub const STREAM_RECORD_OVERHEAD_BYTES: usize
 crypto::SealedHeader	pub struct SealedHeader<'a> { pub token: u32, pub counter: u64, pub ciphertext: &'a[u8] }
 crypto::SealedHeader impl Clone	derive(Clone)
 crypto::SealedHeader impl Copy	derive(Copy)
@@ -3980,12 +3995,14 @@ crypto::SecureLink::handshake_hash	pub fn handshake_hash(&self) -> &[u8; 32]
 crypto::SecureLink::newest_counter	pub fn newest_counter(&self) -> Option<u64>
 crypto::SecureLink::open	pub fn open(&mut self, _: super::SealedHeader<'_>) -> Result<(SealedKind, Vec<u8>), CryptoError>
 crypto::SecureLink::open_duplicate	pub fn open_duplicate(&mut self, _: super::SealedHeader<'_>) -> Result<(SealedKind, Vec<u8>), CryptoError>
+crypto::SecureLink::open_record	pub fn open_record(&mut self, _: &[u8], _: usize) -> Result<Vec<u8>, CryptoError>
 crypto::SecureLink::recv_epoch	pub fn recv_epoch(&self) -> u32
 crypto::SecureLink::rekey_now	pub fn rekey_now(&mut self) -> Result<(), CryptoError>
 crypto::SecureLink::rekey_policy	pub fn rekey_policy(&self) -> RekeyPolicy
 crypto::SecureLink::rekeys	pub fn rekeys(&self) -> u64
 crypto::SecureLink::resume_psk	pub fn resume_psk(&self) -> &[u8; 32]
 crypto::SecureLink::seal	pub fn seal(&mut self, _: SealedKind, _: &[u8]) -> Result<Vec<u8>, CryptoError>
+crypto::SecureLink::seal_record	pub fn seal_record(&mut self, _: &[u8], _: usize) -> Result<Vec<u8>, CryptoError>
 crypto::SecureLink::send_epoch	pub fn send_epoch(&self) -> u32
 crypto::SecureLink::set_rekey_policy	pub fn set_rekey_policy(&mut self, _: RekeyPolicy)
 crypto::SecureLink::token	pub fn token(&self) -> u32
@@ -4304,6 +4321,9 @@ discovery::ServerAnnounce::decode	pub fn decode(_: &[u8]) -> Result<Option<Self>
 discovery::ServerAnnounce::decode_with	pub fn decode_with(_: &[u8], _: &[u8; 4]) -> Result<Option<Self>, WireError>
 discovery::ServerAnnounce::encode	pub fn encode(&self) -> Result<Vec<u8>, WireError>
 discovery::ServerAnnounce::encode_with	pub fn encode_with(&self, _: &[u8; 4]) -> Result<Vec<u8>, WireError>
+due	pub mod due
+due::DueTick	pub use DueTick
+due::DueTicks	pub use DueTicks
 encode_address_join	pub fn encode_address_join(_: &AddressJoin) -> String
 encode_jobs	pub mod encode_jobs
 encode_jobs::EncodeJobReport	pub use EncodeJobReport
@@ -7032,6 +7052,7 @@ lockstep::ControlRecord impl Clone	derive(Clone)
 lockstep::ControlRecord impl Debug	derive(Debug)
 lockstep::ControlRecord impl Eq	derive(Eq)
 lockstep::ControlRecord impl PartialEq	derive(PartialEq)
+lockstep::DEFAULT_FRAME_BUDGET_SEATS	pub const DEFAULT_FRAME_BUDGET_SEATS: u32
 lockstep::DelayPolicy	pub enum DelayPolicy { Shared, PerSeat }
 lockstep::DelayPolicy impl Clone	derive(Clone)
 lockstep::DelayPolicy impl Copy	derive(Copy)
@@ -7049,6 +7070,7 @@ lockstep::DesyncVerdict impl Deserialize	derive(Deserialize)
 lockstep::DesyncVerdict impl Eq	derive(Eq)
 lockstep::DesyncVerdict impl PartialEq	derive(PartialEq)
 lockstep::DesyncVerdict impl Serialize	derive(Serialize)
+lockstep::FRAME_ENTRY_OVERHEAD_BYTES	pub const FRAME_ENTRY_OVERHEAD_BYTES: usize
 lockstep::FrameRedundancy	pub enum FrameRedundancy { Interleaved, Adaptive, AllUnacked }
 lockstep::FrameRedundancy impl Clone	derive(Clone)
 lockstep::FrameRedundancy impl Copy	derive(Copy)
@@ -7114,7 +7136,7 @@ lockstep::Lane impl Eq	derive(Eq)
 lockstep::Lane impl Hash	derive(Hash)
 lockstep::Lane impl PartialEq	derive(PartialEq)
 lockstep::Lane impl Serialize	derive(Serialize)
-lockstep::LockstepConfig	pub struct LockstepConfig { pub tick_rate_hz: u32, pub initial_delay_ticks: u16, pub min_delay_ticks: u16, pub max_delay_ticks: u16, pub host_input: HostInput, pub delay_policy: DelayPolicy, pub delay_window_ms: u64, pub calm_windows_to_lower: u32, pub late_grace_ms: u64, pub redundancy: FrameRedundancy, pub datagram_budget_bytes: usize, pub max_input_bytes: usize, pub input_buffer_ticks: usize, pub frame_log_ticks: usize, pub hash_every: u32, pub vote_deadline_ticks: u32, pub self_check: bool, pub max_resyncs: u32, pub tie_policy: TiePolicy, pub max_tie_resyncs: u32, pub max_extra_lead_ticks: u16, pub missing_input: MissingInputPolicy, pub timeout: TimeoutPolicy, pub catchup_steps_per_frame: u32, pub resume_window_ms: u64, pub mode: LockstepMode, pub release_slow_seat_hold: bool, pub rollback_seat_lead: bool }
+lockstep::LockstepConfig	pub struct LockstepConfig { pub tick_rate_hz: u32, pub initial_delay_ticks: u16, pub min_delay_ticks: u16, pub max_delay_ticks: u16, pub host_input: HostInput, pub delay_policy: DelayPolicy, pub delay_window_ms: u64, pub calm_windows_to_lower: u32, pub late_grace_ms: u64, pub redundancy: FrameRedundancy, pub datagram_budget_bytes: usize, pub max_input_bytes: usize, pub input_buffer_ticks: usize, pub frame_log_ticks: usize, pub hash_every: u32, pub vote_deadline_ticks: u32, pub self_check: bool, pub max_resyncs: u32, pub tie_policy: TiePolicy, pub max_tie_resyncs: u32, pub max_extra_lead_ticks: u16, pub missing_input: MissingInputPolicy, pub timeout: TimeoutPolicy, pub catchup_steps_per_frame: u32, pub resume_window_ms: u64, pub mode: LockstepMode, pub release_slow_seat_hold: bool, pub rollback_seat_lead: bool, pub frame_budget_seats: u32 }
 lockstep::LockstepConfig impl Clone	derive(Clone)
 lockstep::LockstepConfig impl Debug	derive(Debug)
 lockstep::LockstepConfig impl Default	impl Default for LockstepConfig
@@ -7123,10 +7145,11 @@ lockstep::LockstepConfig impl Eq	derive(Eq)
 lockstep::LockstepConfig impl PartialEq	derive(PartialEq)
 lockstep::LockstepConfig impl Serialize	derive(Serialize)
 lockstep::LockstepConfig::at_rate	pub fn at_rate(_: u32) -> Self
+lockstep::LockstepConfig::frame_budget_bytes	pub fn frame_budget_bytes(&self) -> usize
 lockstep::LockstepConfig::rollback	pub fn rollback(_: u32) -> Self
 lockstep::LockstepConfig::sanitized	pub fn sanitized(mut self) -> Self
 lockstep::LockstepConfig::tick_us	pub fn tick_us(&self) -> u64
-lockstep::LockstepError	pub enum LockstepError { Malformed(&'static str), Bits(DecodeError), Input(WireError), UnknownSeat(SeatId), InputTooLarge { len: usize, max: usize }, NotStarted, NoLocalSeat, CaptureClosed, CatchupGap { state_tick: u64, first_logged: u64, next_build: u64 }, ResumeRefused, MatchEnded }
+lockstep::LockstepError	pub enum LockstepError { Malformed(&'static str), Bits(DecodeError), Input(WireError), UnknownSeat(SeatId), InputTooLarge { len: usize, max: usize }, NotStarted, NoLocalSeat, CaptureClosed, CatchupGap { state_tick: u64, first_logged: u64, next_build: u64 }, ResumeRefused, MatchEnded, FrameBudget { needed: usize, budget: usize } }
 lockstep::LockstepError impl Clone	derive(Clone)
 lockstep::LockstepError impl Debug	derive(Debug)
 lockstep::LockstepError impl Eq	derive(Eq)
@@ -7279,7 +7302,7 @@ lockstep::LockstepSeat::tick_hash_log	impl<G: NetGame> LockstepSeat<G>: pub fn t
 lockstep::LockstepSeat::vote_start	impl<G: NetGame> LockstepSeat<G>: pub fn vote_start(&mut self, _: u64)
 lockstep::LockstepSeat::world_ran	impl<G: NetGame> LockstepSeat<G>: pub fn world_ran(&self) -> bool
 lockstep::LockstepSeat::world_ran_on	impl<G: NetGame> LockstepSeat<G>: pub fn world_ran_on(&self, _: u64) -> Option<bool>
-lockstep::LockstepStatus	pub struct LockstepStatus { pub role: String, pub tick: u64, pub delay_ticks: u16, pub delay_from: u64, pub delay_target_ticks: Option<u16>, pub delay_raises: u64, pub delay_lowers: u64, pub calm_windows: u32, pub gap_ticks: u64, pub datagrams_sent: u64, pub datagram_bytes_sent: u64, pub stream_bytes_sent: u64, pub checkpoints_agreed: u64, pub last_agreed_tick: Option<u64>, pub desyncs: u64, pub resyncs: u64, pub host_resyncs: u32, pub ties: u32, pub fp_env_corrections: u64, pub late_stamp_suspects: Vec<u16>, pub seats: Vec<SeatLockstepStatus>, pub frames_repaired: u64, pub repair_ticks_max: u64, pub datagrams_lost: u64, pub single_losses: u64, pub single_loss_repair_ticks_max: u64, pub match_end_tick: Option<u64>, pub seats_timed_out: u64, pub seats_left: u64, pub catchups: u64, pub member: bool, pub catching_up: bool, pub desync_reports: u64, pub last_desync: Option<crate::desync::DesyncReport>, pub pause: Option<LockstepPauseStatus>, pub rollback_window_ticks: u16, pub rollbacks: u64, pub rollback_ticks_max: u64, pub rollback_ticks_replayed: u64, pub ticks_predicted: u64, pub predictions_confirmed: u64, pub window_stalls: u64, pub ahead_ticks: u64, pub local_input_lag_ticks: Option<(u64, u64)>, pub clock_lead_ticks: i64, pub migration: Option<MigrationStatus>, pub start_votes: u32, pub start_tick: Option<u64>, pub start_vote_state: String }
+lockstep::LockstepStatus	pub struct LockstepStatus { pub role: String, pub tick: u64, pub delay_ticks: u16, pub delay_from: u64, pub delay_target_ticks: Option<u16>, pub delay_raises: u64, pub delay_lowers: u64, pub calm_windows: u32, pub gap_ticks: u64, pub datagrams_sent: u64, pub datagram_bytes_sent: u64, pub stream_bytes_sent: u64, pub checkpoints_agreed: u64, pub last_agreed_tick: Option<u64>, pub desyncs: u64, pub resyncs: u64, pub host_resyncs: u32, pub ties: u32, pub fp_env_corrections: u64, pub late_stamp_suspects: Vec<u16>, pub seats: Vec<SeatLockstepStatus>, pub frames_repaired: u64, pub repair_ticks_max: u64, pub datagrams_lost: u64, pub single_losses: u64, pub single_loss_repair_ticks_max: u64, pub match_end_tick: Option<u64>, pub seats_timed_out: u64, pub seats_left: u64, pub catchups: u64, pub member: bool, pub catching_up: bool, pub desync_reports: u64, pub last_desync: Option<crate::desync::DesyncReport>, pub pause: Option<LockstepPauseStatus>, pub rollback_window_ticks: u16, pub rollbacks: u64, pub rollback_ticks_max: u64, pub rollback_ticks_replayed: u64, pub ticks_predicted: u64, pub predictions_confirmed: u64, pub window_stalls: u64, pub ahead_ticks: u64, pub local_input_lag_ticks: Option<(u64, u64)>, pub clock_lead_ticks: i64, pub migration: Option<MigrationStatus>, pub start_votes: u32, pub start_tick: Option<u64>, pub start_vote_state: String, pub frame_bytes: u64, pub frame_budget_bytes: u64, pub frame_budget_refusals: u64 }
 lockstep::LockstepStatus impl Clone	derive(Clone)
 lockstep::LockstepStatus impl Debug	derive(Debug)
 lockstep::LockstepStatus impl Default	derive(Default)

@@ -213,6 +213,10 @@ pub struct InputTiming {
     /// (`NetClient::clock_reanchors`, ADR-14597).
     #[serde(default)]
     pub clock_reanchors: u64,
+    /// Input ticks handed to the game a second time after the clock stepped back
+    /// (`NetClient::ticks_redelivered`, ADR-20133).
+    #[serde(default)]
+    pub ticks_redelivered: u64,
 }
 
 fn clamp_i16(v: i32) -> i16 {

@@ -466,3 +466,47 @@ fn a_restored_layout_loads_its_utility_panels_and_drops_the_missing_one() {
             .contains(&format!("utility:{STARTER_ID}").as_str())
     );
 }
+
+/// `install_starter` writes the compiled sample once. A second call, and a call after the user
+/// edits a file, leave those bytes alone.
+#[test]
+fn kib_editor_utility_authoring_starter_install_does_not_overwrite() {
+    let root = regia_test_utils::unique_temp_dir("utility_panel_starter");
+    std::fs::create_dir_all(root.join("assets")).expect("assets");
+    let mut bare = app(None);
+    let err = call(bare.world_mut(), json!({ "op": "install_starter" })).expect_err("no project");
+    assert_eq!(reason(&err), "utility_panel_bad_params");
+
+    let mut hosted = app(Some(&root));
+    let world = hosted.world_mut();
+    let first = ok(world, json!({ "op": "install_starter" }));
+    assert_eq!(
+        first["written"],
+        json!([
+            "rename_with_prefix.editorpanel.ron",
+            "rename_with_prefix.ui.ron",
+            "rename_with_prefix.lua",
+        ])
+    );
+    assert_eq!(first["skipped_same"], json!([]));
+    assert_eq!(first["skipped_modified"], json!([]));
+    assert_eq!(first["failed"], json!([]));
+    let dir = root.join("assets/starter/utility_panels");
+    for (name, text) in STARTER_FILES {
+        assert_eq!(std::fs::read_to_string(dir.join(name)).expect(name), *text);
+    }
+    let second = ok(world, json!({ "op": "install_starter" }));
+    assert_eq!(second["written"], json!([]));
+    assert_eq!(second["skipped_same"].as_array().map(Vec::len), Some(3));
+    let lua = dir.join("rename_with_prefix.lua");
+    std::fs::write(&lua, "-- user edit\n").expect("user edit");
+    let third = ok(world, json!({ "op": "install_starter" }));
+    assert_eq!(third["written"], json!([]));
+    assert_eq!(third["skipped_modified"], json!(["rename_with_prefix.lua"]));
+    assert_eq!(third["skipped_same"].as_array().map(Vec::len), Some(2));
+    assert_eq!(std::fs::read_to_string(&lua).expect("kept"), "-- user edit\n");
+    let fourth = ok(world, json!({ "op": "install_starter" }));
+    assert_eq!(fourth["written"], json!([]));
+    assert_eq!(std::fs::read_to_string(&lua).expect("restart"), "-- user edit\n");
+    let _ = std::fs::remove_dir_all(&root);
+}

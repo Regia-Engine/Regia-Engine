@@ -32,9 +32,17 @@ impl Fixture {
         let dir = unique_temp_dir(tag);
         std::fs::write(
             dir.join("Regia.toml"),
-            "[project]\nname = \"Mcp\"\nid = \"com.example.mcp\"\n",
+            "[project]\nname = \"Mcp\"\nid = \"com.example.mcp\"\n[agent]\nseat = \"drive\"\n",
         )
         .expect("manifest");
+        let agent_dir = regia_agent::endpoint::agent_dir(&dir);
+        regia_agent::endpoint::prepare_dir(&agent_dir).expect("agent directory");
+        regia_agent::endpoint::write_owner_only(
+            &agent_dir,
+            "assistant-token",
+            regia_agent::endpoint::new_token().as_bytes(),
+        )
+        .expect("assistant fixture credential");
         Self(dir.canonicalize().expect("canonical"))
     }
 
@@ -300,6 +308,8 @@ fn a_live_endpoint_is_attached_to_and_no_editor_starts() {
         app: "live".into(),
     };
     endpoint::write(&agent_dir, &advert, &token).expect("endpoint");
+    regia_agent::endpoint::write_owner_only(&agent_dir, "assistant-token", token.as_bytes())
+        .expect("assistant fixture credential");
     let missing = fixture.file("no-such-editor");
     let (_, stderr) = run_to_end(adapter(&fixture).arg("--editor-bin").arg(&missing));
     assert!(stderr.contains("attaching"), "{stderr}");

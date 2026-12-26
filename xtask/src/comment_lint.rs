@@ -3,8 +3,10 @@
 //! code does and the technical reason why, nothing else (ADR-12214, `docs/04-conventions.md` § 16).
 //!
 //! The scan reads every comment (`//`, `///`, `//!`, `/* */`, `/** */`, nested block comments) of the
-//! first-party `.rs` and `.wgsl` files that `spdx` covers, skipping string, raw-string, byte-string
-//! and character literals, and matches each comment line against [`RULES`]: who decided or asked
+//! first-party `.rs` and `.wgsl` files that `spdx` covers, plus WGSL comments (`//` and nested
+//! `/* */`) inside embedded WGSL string literals in `.rs` files (ADR-16633). Non-WGSL string,
+//! raw-string, byte-string, C-string and character literals are skipped. Each comment line is matched
+//! against [`RULES`]: who decided or asked
 //! for something, which tool or account wrote it, review and audit history, decision dates,
 //! commit SHAs, release-history chatter and private machine names. The code senses of the same
 //! words are not hits: `owner` as ECS, network or lock ownership, `lane` as a GPU, SIMD, road or
@@ -14,8 +16,9 @@
 //! SHA, a date that is part of a data format) is listed in [`ALLOWLIST`] (`docs/ci/comment-lint.toml`)
 //! with its path, rule, a substring of the line and the reason.
 //!
-//! Without `--check` the command prints every hit and exits 0 (the report mode `preflight` runs);
-//! with `--check` it exits 1 when any hit remains. `--by-dir` prints hit counts per crate directory.
+//! Without `--check` the command prints every hit and exits 0 (report mode); with `--check` it
+//! exits 1 when any hit or stale allowlist row remains (`preflight`, CI and the merge gate run
+//! `--check`). `--by-dir` prints hit counts per crate directory.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -205,6 +208,17 @@ struct Compiled {
 static ATTRIBUTION: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:portions )?(?:copied|adapted|ported|derived) from\b").ok());
 
+/// WGSL constructs that distinguish an embedded WGSL shader string literal from ordinary Rust
+/// strings (attributes, address-space variables, vector/matrix/texture/atomic generics, WGSL
+/// builtins and pipeline override declarations). Matched against the non-comment text of a string
+/// literal so prose mentioning a WGSL type inside a comment is not treated as shader code.
+static EMBEDDED_WGSL: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"@(?:vertex|fragment|compute|workgroup_size|builtin|location|group|binding|interpolate|invariant|align|size)\b|\bvar<\s*(?:uniform|storage|workgroup|private|function|push_constant)\b|\b(?:vec[234]|mat[234]x[234]|array|texture_(?:1d|2d|2d_array|3d|cube|cube_array|depth_2d|depth_2d_array|depth_cube|depth_cube_array|multisampled_2d|storage_2d|external)|atomic)<|\b(?:workgroupBarrier|storageBarrier|textureSample|textureSampleLevel|textureSampleGrad|textureLoad|textureDimensions)\s*\(|\boverride\s+[A-Za-z_]\w*\s*:",
+    )
+    .ok()
+});
+
 /// The compiled rules. The patterns are constants; a rule whose pattern does not compile is left
 /// out, and `every_rule_compiles_and_ids_are_unique` fails on it.
 static COMPILED: LazyLock<Vec<Compiled>> = LazyLock::new(|| {
@@ -326,6 +340,290 @@ pub fn rust_comments(src: &str) -> Vec<CommentLine> {
 /// Every comment line of a WGSL source file (`//` and nested `/* */`; WGSL has no strings).
 pub fn wgsl_comments(src: &str) -> Vec<CommentLine> {
     comments(src, false)
+}
+
+/// Every WGSL comment line (`//` and nested `/* */`) embedded inside a WGSL string literal of a
+/// Rust source file, mapped back to its 1-based line number in the Rust file. Non-WGSL strings,
+/// byte strings (`b"..."`, `br"..."`) and C strings (`c"..."`, `cr"..."`) are skipped.
+pub fn embedded_wgsl_comments(src: &str) -> Vec<CommentLine> {
+    let Some(wgsl_re) = EMBEDDED_WGSL.as_ref() else {
+        return Vec::new();
+    };
+    let b = src.as_bytes();
+    let mut out = Vec::new();
+    let mut line = 1usize;
+    let mut i = 0usize;
+    let mut scan_string = |start: usize, line: &mut usize| -> usize {
+        let (next, decoded) = decode_rust_string(src, start, line);
+        if let Some((text, line_map)) = decoded
+            && (text.contains("//") || text.contains("/*"))
+        {
+            let (wgsl_lines, code_only) = wgsl_comments_and_code(&text);
+            if wgsl_re.is_match(&code_only) {
+                for mut cl in wgsl_lines {
+                    if let Some(&rust_line) = line_map.get(cl.line.saturating_sub(1)) {
+                        cl.line = rust_line;
+                        out.push(cl);
+                    }
+                }
+            }
+        }
+        next
+    };
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\n' {
+            line += 1;
+            i += 1;
+        } else if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            i = src[i..].find('\n').map_or(b.len(), |n| i + n);
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            while j < b.len() && depth > 0 {
+                if b[j] == b'/' && b.get(j + 1) == Some(&b'*') {
+                    depth += 1;
+                    j += 2;
+                } else if b[j] == b'*' && b.get(j + 1) == Some(&b'/') {
+                    depth -= 1;
+                    j += 2;
+                } else if b[j] == b'\n' {
+                    line += 1;
+                    j += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            i = j;
+        } else if c == b'"' || is_prefixed_string(b, i) {
+            i = scan_string(i, &mut line);
+        } else if c == b'\'' {
+            i = skip_char_or_lifetime(b, i);
+        } else if c.is_ascii_alphanumeric() || c == b'_' {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                if is_prefixed_string(b, i) {
+                    break;
+                }
+                i += 1;
+            }
+            if i < b.len() && is_prefixed_string(b, i) {
+                i = scan_string(i, &mut line);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Decodes a Rust string literal starting at `start` (plain `"..."` or raw `r"..."`/`r#"..."#`),
+/// returning the byte index past the closing delimiter plus `(decoded_text, logical_to_rust_line)`.
+/// Byte and C string literals are skipped (`None`).
+fn decode_rust_string(src: &str, start: usize, line: &mut usize) -> (usize, Option<(String, Vec<usize>)>) {
+    let b = src.as_bytes();
+    if matches!(b.get(start), Some(b'b' | b'c')) {
+        return (skip_string(b, start, line), None);
+    }
+    let mut i = start;
+    if b.get(i) == Some(&b'r') {
+        i += 1;
+        let mut hashes = 0usize;
+        while b.get(i) == Some(&b'#') {
+            hashes += 1;
+            i += 1;
+        }
+        if b.get(i) != Some(&b'"') {
+            return (i, None);
+        }
+        i += 1;
+        let content_start = i;
+        let mut line_map = vec![*line];
+        while i < b.len() {
+            match b[i] {
+                b'\n' => {
+                    *line += 1;
+                    line_map.push(*line);
+                    i += 1;
+                }
+                b'"' => {
+                    let closes = (0..hashes).all(|k| b.get(i + 1 + k) == Some(&b'#'));
+                    if closes {
+                        return (
+                            i + 1 + hashes,
+                            Some((src[content_start..i].to_string(), line_map)),
+                        );
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        return (i, Some((src[content_start..i].to_string(), line_map)));
+    }
+    if b.get(i) != Some(&b'"') {
+        return (i, None);
+    }
+    i += 1;
+    let mut decoded = String::new();
+    let mut line_map = vec![*line];
+    while i < b.len() {
+        match b[i] {
+            b'\n' => {
+                *line += 1;
+                decoded.push('\n');
+                line_map.push(*line);
+                i += 1;
+            }
+            b'\\' => match b.get(i + 1) {
+                Some(b'\n') => {
+                    *line += 1;
+                    start_line_here(&decoded, &mut line_map, *line);
+                    i += 2;
+                    while matches!(b.get(i), Some(b' ' | b'\t')) {
+                        i += 1;
+                    }
+                }
+                Some(b'\r') if b.get(i + 2) == Some(&b'\n') => {
+                    *line += 1;
+                    start_line_here(&decoded, &mut line_map, *line);
+                    i += 3;
+                    while matches!(b.get(i), Some(b' ' | b'\t')) {
+                        i += 1;
+                    }
+                }
+                Some(b'n') => {
+                    decoded.push('\n');
+                    line_map.push(*line);
+                    i += 2;
+                }
+                Some(b'r') => {
+                    decoded.push('\r');
+                    i += 2;
+                }
+                Some(b't') => {
+                    decoded.push('\t');
+                    i += 2;
+                }
+                Some(b'\\') => {
+                    decoded.push('\\');
+                    i += 2;
+                }
+                Some(b'"') => {
+                    decoded.push('"');
+                    i += 2;
+                }
+                Some(b'\'') => {
+                    decoded.push('\'');
+                    i += 2;
+                }
+                Some(b'0') => {
+                    decoded.push('\0');
+                    i += 2;
+                }
+                Some(_) => {
+                    i += 1 + src[i + 1..].chars().next().map_or(0, char::len_utf8);
+                }
+                None => {
+                    i += 1;
+                }
+            },
+            b'"' => {
+                return (i + 1, Some((decoded, line_map)));
+            }
+            _ => {
+                if let Some(ch) = src[i..].chars().next() {
+                    decoded.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    (i, Some((decoded, line_map)))
+}
+
+/// Moves the decoded line that has no text yet to Rust line `line`, after a string line continuation:
+/// in `"a\n\` the text of the second decoded line starts on the next Rust line.
+fn start_line_here(decoded: &str, line_map: &mut [usize], line: usize) {
+    if (decoded.is_empty() || decoded.ends_with('\n'))
+        && let Some(last) = line_map.last_mut()
+    {
+        *last = line;
+    }
+}
+
+/// Splits WGSL source into its comment lines and the remaining non-comment code text.
+fn wgsl_comments_and_code(src: &str) -> (Vec<CommentLine>, String) {
+    let b = src.as_bytes();
+    let mut out: Vec<CommentLine> = Vec::new();
+    let mut code = String::with_capacity(src.len());
+    let mut line = 1usize;
+    let mut i = 0usize;
+    let push = |out: &mut Vec<CommentLine>, line: usize, text: &str| {
+        let t = text.trim();
+        if t.is_empty() {
+            return;
+        }
+        if let Some(last) = out.last_mut()
+            && last.line == line
+        {
+            last.text.push(' ');
+            last.text.push_str(t);
+            return;
+        }
+        out.push(CommentLine {
+            line,
+            text: t.to_string(),
+        });
+    };
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\n' {
+            line += 1;
+            code.push('\n');
+            i += 1;
+        } else if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            let end = src[i..].find('\n').map_or(b.len(), |n| i + n);
+            let body = src[i + 2..end].trim_start_matches(['/', '!']);
+            push(&mut out, line, body);
+            i = end;
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            let mut seg_start = j;
+            while j < b.len() && depth > 0 {
+                if b[j] == b'/' && b.get(j + 1) == Some(&b'*') {
+                    depth += 1;
+                    j += 2;
+                } else if b[j] == b'*' && b.get(j + 1) == Some(&b'/') {
+                    depth -= 1;
+                    if depth == 0 {
+                        push(&mut out, line, block_text(&src[seg_start..j]));
+                    }
+                    j += 2;
+                } else if b[j] == b'\n' {
+                    push(&mut out, line, block_text(&src[seg_start..j]));
+                    line += 1;
+                    j += 1;
+                    seg_start = j;
+                } else {
+                    j += 1;
+                }
+            }
+            code.push(' ');
+            i = j;
+        } else {
+            let run_start = i;
+            i += 1;
+            while i < b.len() && b[i] != b'\n' && !(b[i] == b'/' && matches!(b.get(i + 1), Some(b'/' | b'*')))
+            {
+                i += 1;
+            }
+            code.push_str(&src[run_start..i]);
+        }
+    }
+    (out, code)
 }
 
 fn comments(src: &str, rust: bool) -> Vec<CommentLine> {
@@ -554,7 +852,10 @@ pub fn scan_text_with(rel: &str, text: &str, terms: &Terms) -> Vec<Hit> {
     let lines = if rel.ends_with(".wgsl") {
         wgsl_comments(text)
     } else {
-        rust_comments(text)
+        let mut all = rust_comments(text);
+        all.extend(embedded_wgsl_comments(text));
+        all.sort_by_key(|c| c.line);
+        all
     };
     let mut hits = Vec::new();
     for c in lines {
@@ -755,7 +1056,7 @@ mod tests {
             ("owner-deferred until the pad arrives", "person"),
             ("Written by an AI in the first pass.", "tool"),
             (
-                "(rev-claude-61 finding 1): output roots follow their layer",
+                "(rev-audit-61 finding 1): output roots follow their layer",
                 "review",
             ),
             ("lane v018-stalls: the stall keeps its length", "lane"),
@@ -988,6 +1289,7 @@ reason = "unused"
     fn every_rule_compiles_and_ids_are_unique() {
         assert_eq!(COMPILED.len(), RULES.len());
         assert!(ATTRIBUTION.is_some());
+        assert!(EMBEDDED_WGSL.is_some());
         let mut ids: Vec<&str> = RULES.iter().map(|r| r.id).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -1003,5 +1305,292 @@ reason = "unused"
             assert!(rules_of(text).contains(&"sibling_source"));
         }
         assert!(rules_of("Portions ported from Jolt Physics, MIT license.").is_empty());
+    }
+
+    #[test]
+    fn kib_comment_lint_enforcement_embedded_wgsl_detects_narrative_and_allows_technical() {
+        let src = r####"// SPDX-License-Identifier: MPL-2.0
+//! Clean Rust module docs with bare ADR-12214 and spec 21 § 4 pointers.
+// SAFETY: slice bounds are checked before indexing.
+
+const NON_WGSL: &str = "// Per the owner, review finding 1";
+const RAW_NON_WGSL: &str = r#"/* review finding 2; We chose X */"#;
+const BYTE_WGSL: &[u8] = br#"@compute @workgroup_size(1) // review finding 1"#;
+const COMMENT_ONLY_VEC: &str = "// mentions vec3<f32> in prose, review finding 1";
+
+pub const SHADER_RAW: &str = r#"
+struct Frame {
+    view_proj: mat4x4<f32>,
+};
+@group(0) @binding(0) var<uniform> frame: Frame;
+// Technical fact: reconstructs world position from post-projection depth.
+// SAFETY: index is bounded by pool_slots().
+// See ADR-12214 and Bridson & Hsu (2007).
+// Each SIMD lane holds one particle; owner slot id in bits 0..8.
+// (fixrev-22-k, review of fix-vfx1-determinism finding 1).
+/* outer /* nested */ (review finding 2) */
+// Per the owner, clamp radius to 4.0.
+// We chose a ring buffer here.
+// Tuned on 2026-11-23.
+// Broken at commit 9fd179f422b9.
+// Added for the v0.8.0 gate.
+// The number goes in the lane report.
+fn f() -> vec3<f32> { return vec3<f32>(0.0); }
+"#;
+
+pub const SHADER_ESCAPED: &str = "@compute @workgroup_size(1)\n// Technical note: bare ADR-12214\n// (review finding 3) stale tag\nfn main() {}";
+"####;
+        let hits = scan_text("crates/example/src/shaders.rs", src);
+        let summary: Vec<(usize, &str)> = hits.iter().map(|h| (h.line, h.rule)).collect();
+        assert_eq!(
+            summary,
+            vec![
+                (19, "review"),
+                (20, "review"),
+                (21, "person"),
+                (22, "decision"),
+                (23, "date"),
+                (24, "sha"),
+                (25, "release"),
+                (26, "lane"),
+                (30, "review"),
+            ],
+            "unexpected hits: {hits:#?}"
+        );
+    }
+
+    #[test]
+    fn kib_comment_lint_enforcement_regia_vfx_shaders_contract() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let rel = "crates/regia_vfx/src/gpu/shaders.rs";
+        let shaders = std::fs::read_to_string(root.join(rel))?;
+
+        // Producer-to-consumer check: a planted narrative tag inside `COMMON` must be caught.
+        let planted = shaders.replacen(
+            "const MAX_EMITTERS: u32 = 4096u;",
+            "// (fixrev-99-z, review finding 9)\nconst MAX_EMITTERS: u32 = 4096u;",
+            1,
+        );
+        assert_ne!(planted, shaders, "planted marker must substitute");
+        let planted_hits = scan_text(rel, &planted);
+        assert!(
+            planted_hits
+                .iter()
+                .any(|h| h.rule == "review" && h.text.contains("fixrev-99-z")),
+            "embedded WGSL violation inside regia_vfx shaders.rs must be detected, got: {planted_hits:#?}"
+        );
+
+        // Actual file must be scanned (non-empty embedded WGSL comments), have zero narrative
+        // violations, and carry none of the historical review tags.
+        let extracted = embedded_wgsl_comments(&shaders);
+        assert!(
+            !extracted.is_empty(),
+            "embedded_wgsl_comments must extract comments from regia_vfx shaders.rs"
+        );
+        let live_hits = scan_text(rel, &shaders);
+        assert!(
+            live_hits.is_empty(),
+            "regia_vfx shaders.rs still has comment-lint hits: {live_hits:#?}"
+        );
+        for forbidden in [
+            "fixrev-22-k",
+            "review finding 1",
+            "review finding 2",
+            "determinism audit, finding 1",
+        ] {
+            assert!(
+                !shaders.contains(forbidden),
+                "regia_vfx shaders.rs still carries `{forbidden}`"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn kib_comment_lint_enforcement_gate_exit_codes_and_allowlist() -> Result<()> {
+        let root = regia_test_utils::unique_temp_dir("kib_comment_lint_enforcement");
+        let write = |rel: &str, text: &str| -> Result<()> {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().context("parent")?)?;
+            std::fs::write(p, text)?;
+            Ok(())
+        };
+
+        // 1. Clean Rust + embedded WGSL with technical, SAFETY, and bare ADR comments passes `--check`.
+        write(
+            "crates/regia_sample/src/shaders.rs",
+            "// SPDX-License-Identifier: MPL-2.0\n\
+             // SAFETY: buffer size matches layout::MAX_EMITTERS.\n\
+             // See ADR-12214.\n\
+             pub const S: &str = r#\"\n\
+             @group(0) @binding(0) var<uniform> frame: vec4<f32>;\n\
+             // Technical fact: clamps to [0, 1] (ADR-12214).\n\
+             // SAFETY: uniform binding is always populated.\n\
+             fn main() {}\n\
+             \"#;\n",
+        )?;
+        assert_eq!(
+            run(
+                &root,
+                &Args {
+                    check: true,
+                    ..Default::default()
+                }
+            )?,
+            std::process::ExitCode::SUCCESS
+        );
+
+        // 2. Embedded WGSL narrative violation: report mode exits 0, `--check` exits non-zero.
+        write(
+            "crates/regia_sample/src/shaders.rs",
+            "// SPDX-License-Identifier: MPL-2.0\n\
+             pub const S: &str = r#\"\n\
+             @group(0) @binding(0) var<uniform> frame: vec4<f32>;\n\
+             // (review finding 1): keep clamping order.\n\
+             fn main() {}\n\
+             \"#;\n",
+        )?;
+        assert_eq!(
+            run(&root, &Args::default())?,
+            std::process::ExitCode::SUCCESS,
+            "report mode must exit 0"
+        );
+        assert_eq!(
+            run(
+                &root,
+                &Args {
+                    check: true,
+                    ..Default::default()
+                }
+            )?,
+            std::process::ExitCode::FAILURE,
+            "--check must fail on embedded WGSL violation"
+        );
+
+        // 3. Matching allowlist row suppresses the hit so `--check` passes.
+        write(
+            ALLOWLIST,
+            "[[allow]]\n\
+             path = \"crates/regia_sample/src/shaders.rs\"\n\
+             rule = \"review\"\n\
+             text = \"review finding 1\"\n\
+             reason = \"pinned test fixture\"\n",
+        )?;
+        assert_eq!(
+            run(
+                &root,
+                &Args {
+                    check: true,
+                    ..Default::default()
+                }
+            )?,
+            std::process::ExitCode::SUCCESS,
+            "allowlisted embedded WGSL hit must pass"
+        );
+
+        // 4. Stale allowlist refusal: once the violation is repaired, stale allowlist fails `--check`.
+        write(
+            "crates/regia_sample/src/shaders.rs",
+            "// SPDX-License-Identifier: MPL-2.0\n\
+             pub const S: &str = r#\"\n\
+             @group(0) @binding(0) var<uniform> frame: vec4<f32>;\n\
+             // Keep clamping order.\n\
+             fn main() {}\n\
+             \"#;\n",
+        )?;
+        assert_eq!(
+            run(
+                &root,
+                &Args {
+                    check: true,
+                    ..Default::default()
+                }
+            )?,
+            std::process::ExitCode::FAILURE,
+            "stale allowlist row must fail --check"
+        );
+
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn kib_comment_lint_enforcement_preflight_ci_and_docs_enforce_check() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+
+        // Preflight enforces `--check`.
+        let steps = crate::preflight::plan(&crate::preflight::Scope::Workspace, false, false, "main");
+        let step = steps
+            .iter()
+            .find(|s| s.name == "comment-lint")
+            .context("preflight must include comment-lint step")?;
+        assert_eq!(step.display(), "cargo xtask comment-lint --check");
+
+        // CI workflow enforces `--check` and has no report-only `comment-lint` invocation.
+        let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml"))?;
+        let ci_lines: Vec<&str> = ci
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#') && l.contains("cargo xtask comment-lint"))
+            .collect();
+        assert!(
+            !ci_lines.is_empty(),
+            "ci.yml must invoke cargo xtask comment-lint"
+        );
+        for line in &ci_lines {
+            assert!(
+                line.contains("cargo xtask comment-lint --check"),
+                "ci.yml must run comment-lint with --check, found: `{line}`"
+            );
+        }
+
+        // Module doc comment in `xtask/src/comment_lint.rs` must not claim preflight runs report mode.
+        let module_src = std::fs::read_to_string(root.join("xtask/src/comment_lint.rs"))?;
+        let module_doc: String = module_src
+            .lines()
+            .map_while(|l| l.strip_prefix("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            module_doc.contains("cargo xtask comment-lint"),
+            "the module doc is read"
+        );
+        assert!(
+            !module_doc.contains("the report mode `preflight` runs"),
+            "xtask/src/comment_lint.rs doc comment still claims preflight runs report mode"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn kib_comment_lint_enforcement_embedded_wgsl_edge_cases_and_private_terms() -> Result<()> {
+        // Multi-line nested WGSL block comment, Rust string line continuation, and private terms
+        // inside an embedded WGSL shader string must report exact 1-based Rust file line numbers.
+        let src = concat!(
+            "// SPDX-License-Identifier: MPL-2.0\n",                       // 1
+            "pub const CONT: &str = \"@compute @workgroup_size(1)\\n\\\n", // 2
+            "    /* outer\\n\\\n",                                         // 3
+            "       /* nested */\\n\\\n",                                  // 4
+            "       (review finding 4) */\\n\\\n",                         // 5
+            "    // Measured on host-alpha's card.\\n\\\n",                // 6
+            "    fn main() {}\";\n",                                       // 7
+            "pub const MULTI_BLOCK: &str = r#\"\n",                        // 8
+            "struct S { v: vec4<f32> };\n",                                // 9
+            "/* block line 1\n",                                           // 10
+            "   /* nested */\n",                                           // 11
+            "   review finding 7\n",                                       // 12
+            "*/\n",                                                        // 13
+            "\"#;\n",                                                      // 14
+            "// Rust comment after shader: We chose 16.\n",                // 15
+        );
+        let terms = Terms::parse("people host-alpha\n")?;
+        let hits = scan_text_with("crates/example/src/edge.rs", src, &terms);
+        let summary: Vec<(usize, &str)> = hits.iter().map(|h| (h.line, h.rule)).collect();
+        assert_eq!(
+            summary,
+            vec![(5, "review"), (6, "people"), (12, "review"), (15, "decision")],
+            "unexpected hits: {hits:#?}"
+        );
+        Ok(())
     }
 }

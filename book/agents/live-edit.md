@@ -115,7 +115,8 @@ every row read in tree order (a collapsed row's children included) with its `par
 Mutating, permission `play`. Params: `component` (the short name `editor.remote_select` shows, such
 as `Transform`), `path` (the field inside the component's value: `translation/1`, `translation.y`,
 `color[2]`; default the whole value), `value`. Sets it on every selected runtime entity that has the
-component and reads them back. Returns `{ applied, entities, values: [{ entity, value }] }`.
+component and reads them back. An assistant needs the `drive` seat ([Agent seat](agent-seat.md)). Returns
+`{ applied, entities, values: [{ entity, value }] }`.
 
 ## `editor.live_link`
 
@@ -201,8 +202,8 @@ skipped_locked, selected }`; `via` is `buffer` or `ray`, and `distance` is null 
 
 Mutating, permission `play`. Params: `process`, `on` (turn the free camera on or off; omitted:
 leave it), `move` (`{ forward, right, up }` each -1..=1, `{ yaw, pitch }` in radians, `dt` seconds,
-default 1), `speed` (meters per second, 0.1..=500, default 5). Returns `{ process, on, entity,
-game_camera, eye, yaw, pitch, speed }`.
+default 1), `speed` (meters per second, 0.1..=500, default 5). An assistant needs the `drive` seat.
+Returns `{ process, on, entity, game_camera, eye, yaw, pitch, speed }`.
 
 ```json
 { "process": "client 0", "on": true, "entity": 4294968296, "game_camera": 4294967346,
@@ -227,6 +228,7 @@ game_camera, eye, yaw, pitch, speed }`.
 | `free_camera_no_camera` | The game has no camera to copy, or its `Camera` is not reflected. |
 | `free_camera_off` | `editor.game_free_camera { move }` while the free camera is off. |
 | `free_camera_bad_move` | `move` or `speed` is malformed or out of range. |
+| `seat_staging_unsupported` | An assistant without the `drive` seat calls `editor.remote_set` or `editor.game_free_camera`: an edit of a running game cannot be proposed. |
 
 ## Known limits
 

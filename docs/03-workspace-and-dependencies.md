@@ -20,7 +20,7 @@ All versions are pinned in the root `Cargo.toml` `[workspace.dependencies]`; mem
 | tracing (+ subscriber, tracy) | 0.1 | all | Logging + profiling spans. `tracy` cargo feature enables `tracing-tracy`. |
 | profiling | 1.0.18 | lookdev (optional) | Already in the graph through wgpu-core. lookdev's opt-in `wgpu-spans` feature enables `profile-with-tracing` so `partner_chase --census` sees wgpu-core's own create calls (hitch hunt, `specs/27` § 2.4). Never a runtime dependency. |
 | android_logger, log | | core (android) | Route logs to logcat. |
-| serde, ron, postcard, toml | | core, ecs, asset, render, cli, agent, xtask | RON for human-edited data (scenes, configs, `.meta`; `regia_core` peeks the format `version` field); postcard for cooked binary; TOML for `Regia.toml` and `.regia/agent.toml` (M11). `regia_render` parses its GPU tier table (`quality/gpu_tiers.ron`, ADR-157) with serde + ron. `cargo xtask smoke` writes one tiny uncompressed pak so the lobby row can stream it. |
+| serde, ron, postcard, toml | | core, ecs, asset, render, cli, agent, xtask, 2d | RON for human-edited data (scenes, configs, `.meta`; `regia_core` peeks the format `version` field); postcard for cooked binary; TOML for `Regia.toml` and `.regia/agent.toml` (M11). `regia_render` parses its GPU tier table (`quality/gpu_tiers.ron`, ADR-157) with serde + ron. `cargo xtask smoke` writes one tiny uncompressed pak so the lobby row can stream it. |
 | lz4_flex, memmap2 | | asset, telemetry (lz4_flex only) | Pak compression (fast decode, pure Rust) and mmapped reads on desktop. |
 | winit | 0.30.13 | platform | Windowing + event loop. Feature `android-game-activity`. Vendored at `vendor/winit` (Apache-2.0, ADR-15354) and selected with `[patch.crates-io]`. Coupled to egui-winit. |
 | smithay-client-toolkit, wayland-client | 0.19.2 (`default-features = false`), 0.31.15 (features `system`, `dlopen`) | platform (Linux, feature `window`) | The Wayland data device for OS file drops, which winit 0.30 does not deliver (`regia_platform::os_drop`, ADR-14937). The listener binds `wl_data_device` on winit's own `wl_display` (wayland-client's `system` backend wraps a foreign display) with its own event queue. Both are the versions winit 0.30.13 already locks, so no new crate or version enters the graph; MIT. Coupled to winit: bump with the GPU/UI group (§ 2). |
@@ -63,12 +63,13 @@ All versions are pinned in the root `Cargo.toml` `[workspace.dependencies]`; mem
 | tiled | 0.16 (MIT) | pipeline | Tiled `.tmx`/`.tsx` import (specs/22 § T2.10), `default-features = false` (no zstd: zstd-compressed layers are rejected with an error). Pulls `quick-xml 0.31` beside the workspace's 0.41 (a duplicate recorded in `deny.toml`). `.tmj`/`.tsj` JSON maps are parsed by Regia Engine with serde. Forbidden in runtime crates (check-layers). |
 | texture_packer | 0.30 (MIT) | pipeline | Skyline packing of sprite atlases at cook time (`.atlas.ron`, specs/22 § T2.10), `default-features = false`; uses the workspace `image 0.25`. Regia Engine composes the pages itself (trim, extrude). Forbidden in runtime crates (check-layers). |
 | base64, flate2 | 0.22, 1 | pipeline; update (`flate2` only, pure-Rust `rust_backend`, ADR-14442) | Base64 and zlib/gzip tile data in Tiled JSON maps. Both already in the lockfile through `tiled`. `regia_update` inflates update archives with `flate2` as a workspace dependency on its default pure-Rust `rust_backend`. |
+| ruzstd | 0.9.1 (MIT) | pipeline | Zstandard decoder for SPZ version 4 captures (ADR-16762): pure Rust, no C build step; its frame encoder writes test fixtures only. `twox-hash`, its only dependency, was already in the lockfile. SPZ versions 1 to 3 are gzip, read with `flate2`. No runtime crate depends on it. |
 | resvg, usvg | 0.45.1 (Apache-2.0 OR MIT) | pipeline, xtask, editor | SVG import at cook time (ADR-3350): `usvg` builds the render tree from a document `roxmltree` has already parsed and checked, `resvg` draws it with `tiny-skia`. `default-features = false`: no `text`, no `system-fonts`, no `raster-images`, so the renderer reads no font, file or network resource. Forbidden in runtime crates (check-layers). `cargo xtask editor-icons` draws the editor's app icon set from its one SVG with the same renderer (ADR-20000). `regia_editor` depends on `resvg` (usvg and tiny-skia through its re-exports) to rasterize its bundled line icons at the drawn pixel size (ADR-16115). Pulls `svgtypes`, `simplecss`, `kurbo`, `data-url`, `imagesize` and similar small pure-Rust crates, all MIT or Apache-2.0. |
 | tiny-skia, roxmltree | 0.11.4, 0.20 (BSD-3-Clause, MIT OR Apache-2.0) | pipeline | The pixmap and transform types the SVG import draws into, and the XML parse with a node limit and no DTD that runs before `usvg`. Both were already in the lockfile (winit's Wayland decorations, `fontconfig-parser`); one version of each. |
 | tungstenite | 0.30 | agent | Agent-protocol WebSocket server on its own thread, loopback only, no TLS (ADR-014). |
 | snow | 0.10.3 (Apache-2.0 OR MIT) | net | Noise Protocol Framework for transport encryption (ADR-1901, ADR-13670): `Noise_NX_25519_ChaChaPoly_BLAKE2s`. `default-features = false` with `use-chacha20poly1305`, `use-blake2`, `use-curve25519`, `use-getrandom` only; the `std` feature stays off because it names `ring/std` as a hard edge. Pulls `chacha20poly1305` 0.11, `chacha20` 0.10, `poly1305` 0.9, `blake2` 0.11, `curve25519-dalek` 5.1 (with `fiat-crypto` 0.3 on some targets), `cmov` 0.5, `ctutils` 0.4, `getrandom` 0.4, `subtle`, `zeroize`. Pure Rust; no `ring`, no AES. **Audit status:** `chacha20poly1305` documents an NCC Group audit; `snow` states it has had no formal audit, and `curve25519-dalek` and `blake2` document none. Open item for the pre-release security review. |
 | semver | 1.0 (MIT OR Apache-2.0) | framework | Extension manifests: dependency version ranges and engine version bounds (`regia_framework::extension`, specs/57, ADR-1669). Already in the lockfile; now a workspace dependency. `toml` and `blake3` (both already workspace dependencies) join it in `regia_framework`. |
-| png | 0.18 | agent, editor, render, framework, regia_procgen, regia_vfx (dev), xtask, viewer (feature `tools`, dev), looks (dev: evidence stills) | PNG encoding of agent screenshots in dev builds and of `editor.capture_viewport`; the screenshot in a feedback bundle (`regia_framework::feedback`, shipped builds too); decoding a level's colour-LUT strip (`regia_render::ColorLut`); 16-bit heightfield PNG encode/decode in `regia_terrain` tests; decal evidence PNGs in `regia_vfx` tests (`image` stays pipeline/test-only). `cargo xtask smoke` writes the GPU session's frame. |
+| png | 0.18 | agent, editor, asset pipeline, render, framework, regia_procgen, regia_vfx (dev), xtask, viewer (feature `tools`, dev), looks (dev: evidence stills) | PNG encoding of agent screenshots in dev builds and of `editor.capture_viewport`; the screenshot in a feedback bundle (`regia_framework::feedback`, shipped builds too); decoding a level's color-LUT strip (`regia_render::ColorLut`); 16-bit heightfield PNG encode/decode in `regia_terrain` tests; decal evidence PNGs in `regia_vfx` tests (`image` stays pipeline/test-only). `cargo xtask smoke` writes the GPU session's frame. |
 | exr | 1.74 (BSD-3-Clause) | agent | OpenEXR writer of render-out: the scene-linear frames of `format: "exr"` and the EXR AOV files (depth, ids, motion; ADR-1521). Pure Rust, builds for Android; `default-features = false` (no rayon). Already in the lockfile through `image`'s `exr` importer feature, so no new crate enters the graph. |
 | rmcp | 3.9 (Apache-2.0) | cli | Official Rust MCP SDK for `regia mcp` (stdio). CLI only. |
 | rmcp | 3.9 (Apache-2.0) | cli | Official Rust MCP SDK for `regia mcp` (stdio). CLI only; security update in ADR-4855. |
@@ -112,6 +113,9 @@ All versions are pinned in the root `Cargo.toml` `[workspace.dependencies]`; mem
 | tar (new), filetime (new) | 0.4.46, 0.2 (MIT OR Apache-2.0) | update | `.tar.gz` update archives (`regia_update::archive`, ADR-14442), read only: names, types, sizes and modes are taken from the headers and the files are written by `regia_update` itself, never through `tar::Entry::unpack`. `default-features = false` drops `xattr`; `filetime` comes with `tar` and is not called. Pure Rust (`libc` on Unix and `windows-sys` on Windows are already in the graph). |
 | flate2, ring, semver, serde_json, serde (existing rows, no new crate in the graph) | 1, 0.17.14, 1, 1 | update | `regia_update` (ADR-14442): `flate2` (workspace dependency, default `rust_backend`: miniz_oxide, no C) inflates `.tar.gz` and zip deflate entries; `ring` verifies the Ed25519 manifest signature and hashes archives with SHA-256 (`ring::digest`, so no `sha2` edge); `semver` orders releases by precedence; `serde` (derive, feature `github` only, ADR-14791) reads the GitHub release list into fixed types, never a `serde_json::Value`. |
 | regia_web_bridge (workspace; MPL-2.0) and existing png, tungstenite, uuid, serde, serde_json, tracing, wasm-bindgen, js-sys, web-sys | workspace version; existing external pins above | agent, cli; browser development hosts | Development browser agent bridge (ADR-11328, ADR-12451): native CDP/WebDriver transport, browser facade and shipping audit. All external crates were already in the lock; native socket/token dependencies are excluded on wasm32, and the JavaScript facade is opt-in. |
+| semver (existing) | 1.0 (MIT OR Apache-2.0) | editor | `regia_editor` parses `[requires] regia` ranges on editor-tool manifests (ADR-15361). No new crate. |
+| minisign-verify (new) | 0.2.5 (MIT; no dependencies) | update, cli (through `regia_update`) | Verifies the minisign signature of a release's `SHA256SUMS` (`regia_update::sums`, ADR-15344): prehashed Ed25519 over BLAKE2b-512, plus the global signature over the trusted comment; the legacy non-prehashed mode is refused by passing `allow_legacy = false`. Pure Rust (edition 2018) with its own small Ed25519 verifier and BLAKE2b; verification only, no key generation. Its byte-order helpers (`crypto/cryptoutil.rs`) hold five small `unsafe` pointer-copy blocks that the hash and curve code call; the rest of the crate has none (`base64.rs` forbids it). Chosen over writing the format by hand on `ring` (ring has no BLAKE2b) and over a full minisign crate (signing, password-protected secret keys and `scrypt` the engine must never need). **Audit status:** no formal audit is documented; open item for the pre-release security review, beside `snow`'s. The key id is read from the signature by `regia_update` itself (the crate does not expose it). |
+| blake2 (existing, through `snow`; no new crate in the graph) | 0.11 (MIT OR Apache-2.0) | update (feature `test-support` and dev only) | BLAKE2b-512 prehash for `regia_update::sums::test_signer`, the throwaway minisign signer tests use (ADR-15344); `default-features = false`. Not in any shipping build: the feature is off by default and only test builds and `regia_cli`'s dev-dependency turn it on. |
 
 ### Added in later milestones (not in the skeleton yet)
 
@@ -381,6 +385,34 @@ Recorded in `THIRD_PARTY_NOTICES.md` (generated by `cargo xtask notices`). Not c
 default (projects bundle their own): other Indic scripts, rare han,
 uncommon emoji.
 
+### 4b. Optional CJK and Indic script font pack (`font-packs/script-coverage`, ADR-15348)
+
+Full regional CJK and Indic script coverage ships as an **optional font pack** outside the base
+engine binary (never compiled with `include_bytes!`). Users install it on demand from the Regia
+Editor (Localization panel -> Script Font Pack or `editor.script_fonts`), and `regia package`
+pulls only the pack fonts (plus OFL notices) required by a project's shipping locales into
+`assets/fonts/script-pack/`. Upstream OFL-1.1 releases are used directly with no third-party font
+wrapper crate (`build_pack.py` documents the exact inputs):
+
+| Font | Family (fallback name) | Upstream source & license | Scope | Size |
+|---|---|---|---|---|
+| `NotoSansCJKjp-Regular.otf` | Noto Sans CJK JP | `notofonts/noto-cjk` v2.004 (OFL-1.1) | JIS X 0208 Level 1 + full kana + Joyo supplement + CJK punctuation, full GSUB/GPOS | 1,678 KiB |
+| `NotoSansCJKsc-Regular.otf` | Noto Sans CJK SC | `notofonts/noto-cjk` v2.004 (OFL-1.1) | GB2312 Level 1 + CJK punctuation + fullwidth, full GSUB/GPOS | 1,532 KiB |
+| `NotoSansCJKtc-Regular.otf` | Noto Sans CJK TC | `notofonts/noto-cjk` v2.004 (OFL-1.1) | Big5 Level 1 + Bopomofo + CJK punctuation + fullwidth, full GSUB/GPOS | 2,909 KiB |
+| `NotoSansCJKkr-Regular.otf` | Noto Sans CJK KR | `notofonts/noto-cjk` v2.004 (OFL-1.1) | KS X 1001 Hangul + Jamo + common Hanja + CJK punctuation, full GSUB/GPOS | 948 KiB |
+| `NotoSansDevanagari-Regular.ttf` | Noto Sans Devanagari | `notofonts/noto-fonts` v2.001 (OFL-1.1) | Unmodified full Devanagari face with conjunct GSUB/GPOS | 223 KiB |
+| `NotoSansBengali-Regular.ttf` | Noto Sans Bengali | `notofonts/noto-fonts` v2.001 (OFL-1.1) | Unmodified full Bengali face with conjunct GSUB/GPOS | 197 KiB |
+| `NotoSansTamil-Regular.ttf` | Noto Sans Tamil | `notofonts/noto-fonts` v2.001 (OFL-1.1) | Unmodified full Tamil face with conjunct/ligature GSUB/GPOS | 70 KiB |
+| `NotoSansTelugu-Regular.ttf` | Noto Sans Telugu | `notofonts/noto-fonts` v2.001 (OFL-1.1) | Unmodified full Telugu face with conjunct GSUB/GPOS | 190 KiB |
+| `NotoSansKannada-Regular.ttf` | Noto Sans Kannada | `notofonts/noto-fonts` v2.001 (OFL-1.1) | Unmodified full Kannada face with conjunct GSUB/GPOS | 148 KiB |
+| `NotoSansMalayalam-Regular.ttf` | Noto Sans Malayalam | `notofonts/noto-fonts` v2.001 (OFL-1.1) | Unmodified full Malayalam face with conjunct GSUB/GPOS | 107 KiB |
+| `NotoSansGujarati-Regular.ttf` | Noto Sans Gujarati | `notofonts/noto-fonts` v2.001 (OFL-1.1) | Unmodified full Gujarati face with conjunct GSUB/GPOS | 200 KiB |
+| `NotoSansGurmukhi-Regular.ttf` | Noto Sans Gurmukhi | `notofonts/noto-fonts` v2.001 (OFL-1.1) | Unmodified full Gurmukhi face with conjunct GSUB/GPOS | 51 KiB |
+
+OFL-1.1 license texts (`LICENSE-OFL-1.1.txt`, `LICENSE-NotoSansCJK.txt`, `LICENSE-NotoSansIndic.txt`)
+and `NOTICES.md` ship alongside the pack and are copied into exports whenever any pack font is staged.
+Recorded in `docs/asset-licences.toml` and `THIRD_PARTY_NOTICES.md`.
+
 ### 4c. Ported source without a new dependency (ADR-086)
 
 Source ported into a crate (not linked as a crate) is listed in `docs/ported-sources.toml`, carries the upstream notice
@@ -408,6 +440,12 @@ asserts that are not invariants), `media` (off; video playback as `regia::media`
 `accesskit` (off; the screen-reader OS bridge through AccessKit, needs `ui`, ADR-1998).
 `media-encode` (off; the offline AV1/Opus WebM encoder for render-out and tools, `regia_media/media-encode` and
 `regia_agent/media-encode`, ADR-3369; never in a shipped game; `regia_cli` turns it on by default).
+
+`regia_internal` is the umbrella (ADR-15801). The public `regia` crate is a facade: `link-static`
+(default, also implied by `client` and `server`) re-exports `regia_internal`, and `hot-reload`
+(off by default) re-exports `regia_dylib` and does not also link the static umbrella.
+`regia_dylib` forwards each feature as `regia_internal/<feature>`. The facade forwards each
+feature as `regia_internal?/<feature>` and `regia_dylib?/<feature>`.
 
 ## 6. Build speed (iteration is a feature)
 
@@ -458,9 +496,10 @@ Settings (M0):
 | rav1e =0.8.1 (BSD-2-Clause) | video-encode-av1 (ADR-1593, ADR-3369) | **Tools, optional.** AV1 encoding in `regia_media::encode::av1` behind `media-encode` (off by default; `regia/media-encode`, `regia_agent/media-encode`, on by default in `regia_cli` for `regia media encode`). Pure Rust from Xiph/Mozilla, used through its safe API. `default-features = false` plus `threading` (rayon through `maybe-rayon`); `asm` stays off because rav1e's x86 kernels need NASM (ADR-1593 § 5). Chosen over libaom and SVT-AV1 (better and faster respectively, but cmake + NASM C builds) with the measurements in ADR-3369. Encoding is for render-out and tools only, never a shipped game's runtime path (ADR-1593 § 1) |
 | objc2 0.6.4 (MIT), feature `disable-encoding-assertions` | mac-pass-v0216 (ADR-3373) | **Tests only, macOS only.** A `[target.'cfg(target_os = "macos")'.dev-dependencies]` entry of `regia_render` that turns off objc2's debug-build check of every Objective-C message encoding: the check allocated on each Metal call (about 1500 of a steady frame's 1873 heap allocations on the M5), so the allocation-count tests measured objc2 there, not the renderer. objc2 0.6.4 is already locked through wgpu-hal; no new crate. Release builds never run the check, and builds without tests do not activate dev-dependencies. |
 | accesskit_android 0.7.5 (MIT OR Apache-2.0) | TalkBack bridge (ADR-3454, amends ADR-1998 § 6) | **Runtime, optional, Android only.** `regia_platform` feature `accesskit` (already off by default; `regia` and `regia_dylib` already forward it). `default-features = false`, feature `embedded-dex` (the Java class `dev.accesskit.android.Delegate` loads from a dex file inside the crate, so the activity shim is unchanged). Depends on `accesskit` ^0.24.1 (the locked 0.24.1) and `accesskit_consumer` ^0.38.0 (already in the lock). Also pulls `jni` 0.21.1 beside the workspace `jni` 0.22; call sites use `accesskit_android::jni` and do not mix the two. 0.8.0 and 0.9.0 need `accesskit` 0.25 and were not taken. `multiple-versions` stays `allow`; the new duplicate is listed in `deny.toml`. |
-| openusd =0.8.0 (MIT; one generated file, `src/usd/core_schemas.rs`, under the Tomorrow Open Source Technology License 1.0, an Apache-2.0 derivative, notice in the crate's `third-party/`) with the new crates `logos`, `logos-codegen`, `logos-derive` 0.16.1 (MIT OR Apache-2.0), `zip` 8.6.0 (MIT; `deflate` feature), `zopfli` 0.8.4 (Apache-2.0, zip's deflate encoder), `typed-path` 0.12.4 (MIT OR Apache-2.0), `strum` and `strum_macros` 0.28.0 (MIT, a second version beside 0.27, `deny.toml` skip entry); `derive_more` 2, `half` 2, `regex-lite`, `lz4_flex`, `bytemuck`, `bitflags` 2 and `windows-sys` 0.61 were already locked | import-usd (T2.14, ADR-3235) | **Pipeline only.** Dependency of `regia_asset_pipeline` (cook, CLI, editor) for USD import: pure-Rust reader of `.usda`, `.usdc` and `.usdz` with stage composition. Never a runtime crate's dependency, never on Android. `default-features = false` (no `mmap`, no `serde`). The importer reads every file itself (caps, project confinement, cycle and depth checks) and composes through a resolver that serves only those bytes; `.usdz` entries must be stored uncompressed (the reader refuses compressed entries), so the `zip` deflate code is linked but not used on package entries. Fuzzed by `import.usd` and `import.usdz`. |
+| openusd =0.9.0 (MIT; mxpv/openusd, release `7066831e1b630a30a0dd45859cc93df8810102f0`) with `logos` 0.16.1 (MIT OR Apache-2.0), `zip` 9.9.0 (MIT; `deflate` feature, replacing zip 8; `zopfli` 0.8.4, Apache-2.0, stays as zip's deflate encoder), `strum` and `strum_macros` 0.28.0 (MIT, a second version beside 0.27, `deny.toml` skip entry), `rustc-hash` 2.1.3 and `windows-sys` 0.61.2 (MIT OR Apache-2.0, already locked; the published crate does not pull `windows-sys` 0.101). Direct dependencies also include `bitflags` 2.13.2, `bytemuck`, `derive_more`, `half`, `lz4_flex`, `num-traits`, `regex-lite`, `thiserror` 2.0.21 and `zmij` 1.0.23 (MIT, already locked through `serde_json`). The lock update moves `typed-path` 0.12.4 to 0.13.0 (MIT OR Apache-2.0; not an openusd direct dependency) and adds `constant_time_eq` 0.6.2 beside 0.4.2 and `zeroize_derive` 1.5.0. `percent-encoding` 2.3.2 stays from other crates; openusd 0.9 does not depend on it. Typed schemas live in the separate `openusd-schemas` crate and are not a dependency. `openusd-mtlx` 0.9.0 is not published, so it is not a dependency | import-usd (T2.14, ADR-3235, ADR-15569) | **Pipeline only.** Dependency of `regia_asset_pipeline` (cook, CLI, editor) for USD import and USDC export: pure-Rust reader and crate writer of `.usda`, `.usdc` and `.usdz` with stage composition. Never a runtime crate's dependency, never on Android. `default-features = false` (no `mmap`, no `serde`, no `rayon`). The importer reads every file itself (caps, project confinement, cycle and depth checks) and composes through a resolver that serves only those bytes; `.usdz` entries must be stored uncompressed (the reader refuses compressed entries), so the `zip` deflate code is linked but not used on package entries. `export_usdc` writes a binary crate (meshes, translate samples, UsdPreviewSurface, a translation-only skeleton, skin weights). A `standard_surface` shader is mapped by the existing MaterialX importer. Fuzzed by `import.usd` and `import.usdz`. |
 | objc2-metal 0.3.2 (Zlib OR Apache-2.0 OR MIT), `default-features = false`, features `std`, `MTLDevice` | mac-pass-v048 (ADR-5860); iOS since v08-ios-perf (ADR-10913) | **Runtime, macOS and iOS.** A `[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]` entry of `regia_render`: `platform/macos.rs` and `platform/ios.rs` read `MTLDevice.currentAllocatedSize` through `wgpu::Device::as_hal::<Metal>` for `MemoryReport::device_allocated_bytes`, so a GPU memory cap is measured on Metal too (Metal has no allocator report). Already locked through wgpu-hal 30's Metal backend, same version, and both features are a subset of the ones wgpu-hal enables, so no new crate or build. Coupled to wgpu: bump with the GPU/UI group (§ 2). |
 | objc2 0.6.4 (MIT), objc2-foundation 0.3.2 and objc2-app-kit 0.3.2 (Zlib OR Apache-2.0 OR MIT), `default-features = false`; features `std`, `NSString`; `std`, `NSApplication`, `NSResponder`, `NSMenu`, `NSMenuItem`, `NSEvent` | macos-editor-polish (ADR-10152) | **Editor, macOS only.** A `[target.'cfg(target_os = "macos")'.dependencies]` entry of `regia_editor`: `os_input_macos.rs` builds the native menu bar (NSMenu, NSMenuItem, one action-target class) from the editor's menu model, replacing winit's default menu. All three are already locked through `rfd` 0.17 and `arboard` at these versions; no new crate. Coupled to winit/egui through those crates: bump with the GPU/UI group (§ 2). |
+| luau0-src 0.22.0+luau740 (MIT; vendors Luau C++, Copyright (c) 2022-2025 Aleksandr Orlenko (luau-src crate), Copyright (c) 2019-2024 Roblox Corporation and Copyright (c) 1994–2019 Lua.org, PUC-Rio, MIT) | lua dialect (ADR-15578, amends the mlua row above) | **Optional runtime, not a new direct crate.** The workspace `mlua` pin is now `default-features = false`. `regia_script_lua` enables `vendored` and `send` plus exactly one of `mlua/lua51` (default) or `mlua/luau`. `luau` compiles Luau through `luau0-src` (`cc`, no download, no system library). Native code generation stays off (`luau-jit` and `luau-codegen` are not enabled). `regia` feature `luau` and `regia_dylib` feature `luau` select it; `lua` stays Lua 5.1. The two dialects do not build together. The notice text is `regia_script_lua::LUAU_LICENSE_NOTICE`. |
 
 ## 8. Licence of Regia Engine itself
 Regia Engine is under the Mozilla Public License 2.0 (`LICENSE`, `docs/07-licensing.md`, ADR-10225). The
@@ -552,6 +591,7 @@ of them (ADR-8012 A-5):
 | `regia_rules` | 0a (Foundation; no ECS, GPU or platform crate) | `regia_detsim`, `serde`, `thiserror`, `tracing`; dev-only `serde_json` for the existing round-trip test | none; existing serde/thiserror/serde_json are MIT OR Apache-2.0 and tracing is MIT; internal crate uses the workspace license | S-14 match modes, objectives, CTF, KOTH, match flow, playlists and sessions, moved without computation changes (ADR-8239); re-exported by `regia_framework::rules` |
 | `regia_nav_det` | 0a (Foundation; no ECS, GPU or platform crate) | `regia_detsim`, `regia_world_geom`, `serde`, `thiserror`, `tracing`; dev-only `ron` and `regia_world_geom` `fixtures` | none; all existing workspace entries (serde, thiserror, ron MIT OR Apache-2.0, tracing MIT); internal crate uses the workspace license | The deterministic navigation (grid, search, flow fields, navmesh, layered tunnels, agents, crowds), moved out of `regia_nav::det` without computation changes so a headless lockstep sim links it without bevy_ecs (ADR-8877); re-exported by `regia_nav` as `det`; a `[[crate]]` row of the lockstep closure |
 | `regia_voxel_core` | 0a (Foundation; no ECS, GPU or platform crate) | no Regia crate; `blake3`, `thiserror` | none; both are existing workspace entries (blake3 CC0-1.0 OR Apache-2.0, thiserror MIT OR Apache-2.0); internal crate uses the workspace license | The integer voxel field of spec 122 (ADR-8116, ADR-12517): 8³ bricks with shared copy-on-write storage, fixed-point carve/fill/paint with sphere, capsule and box, threaded apply with a thread-count-independent result, the `VXOL` v1 op log and replay, `field_hash` and the per-voxel state term. `#![forbid(unsafe_code)]`, no float; a `[[crate]]` row of the lockstep closure. 0.x API until partner game adopts it, then semver; partner game signs off on changes (spec 122 § 18) |
+| `regia_alembic` | 0a (Foundation; no ECS, GPU or platform crate) | no Regia crate; `thiserror` | none; existing workspace entry (MIT OR Apache-2.0); internal crate uses the workspace license, its ported files stay MIT | Reader and writer of Alembic archives in the Ogawa container (ADR-17180): object hierarchy, transforms, polygon meshes, curves, points, time sampling. An out-of-process tool links it without the engine. Reads are bounded and never panic. No format version of the engine is involved |
 | `regia_feel` | 0a (Foundation; no ECS, GPU or platform crate) | `serde`, `ron` | none; existing workspace entries (serde and ron are MIT OR Apache-2.0); internal crate uses the workspace license | Feel recordings (`.feelrec` v1), tolerance specs (`.feeltol.ron` v1) and the deterministic comparison of two runs into a byte-stable report; JSON is written by hand so no `serde_json` dependency (ADR-14443) |
 | `regia_tune` | 0a (Foundation; no ECS, GPU or platform crate unless `ecs` is on) | `tracing`; optional `bevy_ecs` (feature `ecs`, not default) | none; tracing is MIT and bevy_ecs is MIT OR Apache-2.0, both already in the workspace | Live dials (ADR-16389, spec 146): shipped baseline, tick-queued overlay, `.tune.ron` v1. No panel. Not in the lockstep closure. Features `dev`, `ecs`, `lua` (the `lua` feature links no scripting runtime). |
 
@@ -875,3 +915,110 @@ ADR-16369: `regia_net` depends directly on `miniz_oxide` `=0.9.1` (MIT OR Zlib O
 ADR-16413: `regia_ui` depends on `regia_tune` (already in the workspace). No new external crate. The tune crate does not depend on UI.
 
 ADR-16506: `regia_nav` and `regia_ai` depend on `regia_tune` with feature `ecs` (already in the workspace; `bevy_ecs` stays optional on `regia_tune`). No new external crate. `regia_detsim` already depends on `regia_tune` without `ecs`. The tune crate does not depend on navigation or AI.
+
+### `regia_phys_gpu_spike` (ADR-15690, spec 146)
+
+Bench-only LBVH. Workspace member via `crates/*`, `publish` false, default features empty, and no
+engine crate depends on it, so it is not in the shipping binary. The `gpu` feature is optional and
+off by default. It enables the existing workspace crates `wgpu` 30 (MIT OR Apache-2.0), `bytemuck`
+(the workspace pin), `regia_vfx` (the radix sort), `regia_render` (headless device), and
+`regia_core` (`tasks::block_on` for the wgpu 30 error-scope future). No new external crate and no
+licence beyond those already in the graph.
+
+### `regia_phys_gpu` (ADR-15690, ADR-15740, spec 146)
+
+Non-authoritative tier-1 GPU physics on top of `regia_phys_core`. Workspace member via `crates/*`,
+`publish` false (via `publish.workspace = true`), `default = []`, and optional feature
+`experimental_gpu_physics` (off by default in both `regia_phys_gpu` and the `regia` umbrella, so
+the default `regia` binary does not compile the GPU physics module). Always-on workspace
+dependencies: `regia_phys_core`, `bytemuck`, `serde`, `serde_json`, `thiserror`, and `tracing`.
+Optional `experimental_gpu_physics` dependencies: `wgpu` 30, `regia_render`, `regia_vfx`, and
+`regia_core`. No new external crate and no licence beyond those already in the graph. Nothing in
+this crate, `regia`, or `regia_physics` depends on the bench-only `regia_phys_gpu_spike`.
+
+### `regia_kit`: the gameplay kit (ADR-15326)
+
+`regia_kit` (layer 3, gameplay) is the getting-started gameplay kit of spec 143 § 4.2: movers, triggers, health,
+pickups, countdowns and the game state, each raising logic-graph events, plus the `kit::` tasks. Its edges are all
+workspace crates, no external package and no new crate in the graph: `regia_core`, `regia_ecs`, `regia_app`,
+`regia_scene`, `regia_physics` (ground probes), `regia_input` and `regia_ai` (both `default-features = false`), and
+`tracing`; dev-only `regia_test_utils`. `regia_kit` → `regia_ai` is a same-layer edge on the check-layers allowlist
+(ADR-15278). The `regia` umbrella re-exports it as `regia::kit` behind the `kit` feature (off by default; it turns on
+`logic`). `regia_agent` gains no edge: `play.wait_until` reads the kit's `KitGameState` through reflection.
+
+### `regia_eject_proof`: the logic eject proof (ADR-15359)
+
+`regia_eject_proof` is a test-only workspace crate: its build script runs the logic eject generator over a corpus of
+graphs and the crate compiles the generated modules, so the tests can step the interpreter and the ejected code
+side by side. Its edges are all workspace crates, no external package and no new crate in the graph: `regia_ai`
+(`default-features = false`) and `regia_kit`, each both a dependency and a build dependency (the build script
+compiles and ejects the graphs), and dev-only `regia_app`, `regia_core`, `regia_ecs`, `regia_scene` and
+`regia_test_utils`. No crate depends on it. The build dependencies cost one host build of `regia_ai` and
+`regia_kit` whenever this crate is built.
+
+
+Eject tooling placement (ADR-15407): `regia_templates` has an optional `logic-eject` feature, enabling
+its `regia_ai` dependency with default features off and compiled-metadata support on. The runtime
+program API does not require this feature or a Pipeline dependency. The internal `regia_eject_proof`
+crate is `Layer::TestOnly` and uses this feature in both build and normal dependencies. These are
+workspace crates under the existing license; no external package is added.
+
+### Hull-scale mesh boolean evaluation (ADR-15389)
+
+`tools/mesh_bool_eval` is an isolated evaluation workspace, outside the engine
+workspace. Its ignored `backend/` path is populated from the approved boolmesh
+0.2.3 reference or PR #21, under MPL-2.0, for scratch tests only. The evaluation
+changes glam from 0.32.1 to 0.33.12; rayon remains optional. No crates.io boolmesh
+dependency, second engine glam version, or production backend is introduced.
+A proposed fork requires resolution of the explicit lane-specific permission
+against the existing MPL port restriction; see ADR-15389.
+
+
+### Hull-scale mesh boolean core (ADR-15402)
+
+| Dependency | Pin / license | Use | Policy |
+|---|---|---|---|
+| boolmesh | git `https://github.com/komietty/boolmesh`, rev `0bb5567459b8f9e04fa7d06aa68a7c0506b78caf`; MPL-2.0 | `regia_mesh_bool`, unmodified, default features off; optional rayon, no Bevy | Git retains PR #21's typed empty results and face-source tracking; move to crates.io when a release contains #21. No patch or vendored source. |
+| glam | 0.32.1; MIT OR Apache-2.0 | Private transitive boolmesh math | Reviewed duplicate in deny.toml; array-only API isolates it from engine glam 0.33.x. |
+
+`regia_mesh_bool` is a foundation crate with only boolmesh, tracing and thiserror
+at runtime. Its plain borrowed arrays and owned output need no ECS or engine
+mesh type. It does not join the deterministic simulation closure. The evaluation
+workspace above is historical; production uses the unmodified git revision.
+
+
+The standalone `crates/regia_mesh_bool/fuzz` workspace reuses `libfuzzer-sys
+=0.4.13` (MIT OR Apache-2.0, the existing root fuzz harness pin) only for its
+cargo-fuzz driver. It is not a dependency of the production crate. Copy the
+workspace Cargo.lock into the fuzz directory before a campaign, as for the root
+fuzz runner, to retain the adapter's tested dependency versions.
+
+### Hull-scale procedural boolean integration (ADR-15413)
+
+`regia_gen` now depends on the existing foundation crate `regia_mesh_bool`. The
+core profiling tests reuse workspace `tracing-subscriber` (MIT). No backend pin,
+foreign library, or dependency version changes.
+
+`regia_mesh_bool` directly reuses optional `rayon =1.12.0` (MIT OR Apache-2.0),
+already locked through boolmesh, for ordered concurrent operand construction.
+The existing `rayon` feature enables both paths; no new version enters the graph.
+
+
+### Collision cooking geometry reuse (ADR-15487)
+
+`regia_physics` uses the existing workspace `regia_gen` crate (MPL-2.0, Regia's own code) for capped plane clipping. No external dependency, version, or license policy is added.
+
+- `regia_asset_pipeline` directly uses the already-locked `nalgebra =0.35.0` (BSD-3-Clause), `std` only, for the Dem Bones rigid covariance and convex skinning solver (ADR-15489). No Eigen code is linked or ported.
+
+Geometry graph assets (`regia_gen::geometry_graph`, ADR-15480) reuse the existing workspace
+`serde_json` dependency (MIT OR Apache-2.0) at runtime; it was already a regia_gen test dependency.
+No new package or version is added to the lockfile.
+
+Geometry graph format registration: `regia_project_upgrade` and `xtask` depend on the existing
+workspace `regia_gen` crate for the version, schema fingerprint and migrator. This adds no external
+package or license; runtime `regia_gen` still has no editor or asset-pipeline dependency.
+
+### Sculpt core (ADR-15486)
+`regia_sculpt` is a CPU-only workspace crate for tool and opt-in game mesh sculpting. It uses existing workspace `glam` (MIT OR Apache-2.0), `serde` (MIT OR Apache-2.0), `thiserror` (MIT OR Apache-2.0), `tracing` (MIT) and `blake3` (CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception). No new registry dependency. Selected MIT SculptGL and mesh-graph kernels are ported with entries in `docs/ported-sources.toml`; no foreign-language backend or editor/pipeline dependency is added. `regia_agent` gains a direct dependency on this core.
+
+ADR-16813: `regia_asset_pipeline` depends on `png` 0.18 (MIT OR Apache-2.0, already a workspace dependency) to write baked maps row by row, so an 8192 texel map never sits in memory. No new resolved package.

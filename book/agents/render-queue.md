@@ -31,7 +31,9 @@ render-out pipeline so frames and frame hashes match across the panel, the CLI, 
 - **In-process vs separate process:** in-process runs snapshot unsaved sequence edits from the
   Sequence Curves panel (leaving the saved file untouched). Separate-process mode requires saved
   assets and refuses to start—listing every unsaved asset—if the queue, open level, or any referenced
-  sequence has unsaved edits.
+  sequence has unsaved edits. When launched, the separate child process streams bounded stdout,
+  stderr, and frame progress back into each owning job row (including partial lines, per-job
+  failures, and cancellation cleanup) without bleeding output across jobs or subsequent runs.
 
 ## Agent methods
 
@@ -68,6 +70,10 @@ render-out pipeline so frames and frame hashes match across the panel, the CLI, 
 ```
 
 ## Headless command line (`regia render`)
+
+> Internal: this is the panel's separate process, not a host to build on. It does not draw the meshes a level names by
+> `MeshSource`, and its output lines and exit codes may change. To render a camera path over a level from another
+> program, use the [path-shot host](path-shot-host.md).
 
 Run a single sequence or a saved queue document with no editor and no window:
 
@@ -121,3 +127,7 @@ Refusals return `F0002` (`F0003` without an open project) with lowercase `data.r
 | `render_queue_unsaved_assets` | separate-process mode requested while queue, level, or referenced sequences have unsaved edits (`data.unsaved` lists them) |
 | `render_queue_no_gpu` | headless CLI could not acquire a Vulkan/GPU adapter |
 | `render_queue_timeout` | headless CLI job exceeded the frame guard |
+| `render_queue_spawn_failed` | separate-process render executable could not be spawned |
+| `render_queue_process_failed` | separate-process render child exited non-zero before completing the job |
+| `render_queue_process_job_failed` | separate-process render child reported a job failure without a specific reason code |
+| `render_queue_process_lost` | active separate-process child handle was missing during tick |

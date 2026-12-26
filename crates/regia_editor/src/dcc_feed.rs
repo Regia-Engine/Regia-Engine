@@ -743,15 +743,20 @@ fn draw(ui: &mut egui::Ui, world: &World, jobs: &mut FeedBakeJobs, actions: &mut
         ui.horizontal(|ui| {
             ui.weak(listener.transport);
             let mut address = listener.address.clone();
-            ui.add(egui::TextEdit::singleline(&mut address).desired_width(f32::INFINITY));
+            ui.add(crate::controls::floor_singleline(ui, &mut address).desired_width(f32::INFINITY));
         });
     }
     if settings.allow_remote {
+        let kib_status_color_1 =
+            crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::YELLOW);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::YELLOW),
-            tr!(
-                "ed-dcc-feed-allow-remote-is-on-the",
-                "⚠ allow_remote is on: the protocol has no TLS. Use an SSH tunnel or a VPN."
+            kib_status_color_1,
+            crate::controls::status_line(
+                crate::theme::Tone::Warn,
+                tr!(
+                    "ed-dcc-feed-allow-remote-is-on-the",
+                    "⚠ allow_remote is on: the protocol has no TLS. Use an SSH tunnel or a VPN."
+                ),
             ),
         );
     }
@@ -770,7 +775,7 @@ fn draw(ui: &mut egui::Ui, world: &World, jobs: &mut FeedBakeJobs, actions: &mut
     let core = lock(server.core());
     if jobs.reveal_token {
         let mut token = core.token().to_owned();
-        ui.add(egui::TextEdit::singleline(&mut token).desired_width(f32::INFINITY));
+        ui.add(crate::controls::floor_singleline(ui, &mut token).desired_width(f32::INFINITY));
     }
     ui.separator();
     ui.strong(tr!("ed-dcc-feed-sessions", "Sessions"));
@@ -807,7 +812,7 @@ fn draw(ui: &mut egui::Ui, world: &World, jobs: &mut FeedBakeJobs, actions: &mut
     ui.horizontal(|ui| {
         ui.strong(tr!("ed-dcc-feed-items", "Items"));
         ui.add(
-            egui::TextEdit::singleline(&mut jobs.folder)
+            crate::controls::floor_singleline(ui, &mut jobs.folder)
                 .hint_text(tr!("ed-dcc-feed-folder-under-assets", "folder under assets/")),
         );
         let can_bake = !jobs.folder.is_empty() && jobs.running.is_none();
@@ -864,7 +869,7 @@ fn draw(ui: &mut egui::Ui, world: &World, jobs: &mut FeedBakeJobs, actions: &mut
     ui.separator();
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut jobs.record_path)
+            crate::controls::floor_singleline(ui, &mut jobs.record_path)
                 .hint_text(tr!("ed-dcc-feed-take-rfdrec", "take.rfdrec")),
         );
         if recording {
@@ -885,7 +890,7 @@ fn draw(ui: &mut egui::Ui, world: &World, jobs: &mut FeedBakeJobs, actions: &mut
     });
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut jobs.replay_path)
+            crate::controls::floor_singleline(ui, &mut jobs.replay_path)
                 .hint_text(tr!("ed-dcc-feed-take-rfdrec", "take.rfdrec")),
         );
         if ui

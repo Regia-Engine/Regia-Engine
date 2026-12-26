@@ -397,4 +397,4 @@ native code. Android, iOS and the web report only the standard layout.
 
 `input.joysticks` lists the connected devices and their raw values. `play.inject_input` names a
 raw element `raw:0x30006` (hex) or `raw:196614` (decimal). Saved overrides that hold a raw source
-are format version 5. See [Joysticks, throttles and wheels](../agents/input-joysticks.md).
+are format version 4. See [Joysticks, throttles and wheels](../agents/input-joysticks.md).

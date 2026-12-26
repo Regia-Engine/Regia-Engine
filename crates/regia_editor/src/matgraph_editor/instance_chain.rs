@@ -183,9 +183,12 @@ pub fn chain_ui(ui: &mut egui::Ui, editor: &mut MatGraphEditor, out: &mut Vec<Hi
                     path = path.display()
                 )
             };
-            let button =
-                crate::a11y_audit::name(ui.small_button(file_label(path)), egui::WidgetType::Button, &name)
-                    .on_hover_text(&name);
+            let button = crate::a11y_audit::name(
+                ui.add(crate::controls::floor_button(ui, file_label(path))),
+                egui::WidgetType::Button,
+                &name,
+            )
+            .on_hover_text(&name);
             if button.clicked() {
                 out.push(HierarchyAction::Open(path.clone()));
             }

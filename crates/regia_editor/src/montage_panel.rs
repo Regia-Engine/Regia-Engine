@@ -1577,10 +1577,12 @@ fn draw(
         ),
     );
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut panel.path_input).hint_text(tr!(
-            "ed-montage-panel-assets-anim-combo-montage-ron",
-            "assets/anim/combo.montage.ron"
-        )));
+        ui.add(
+            crate::controls::floor_singleline(ui, &mut panel.path_input).hint_text(tr!(
+                "ed-montage-panel-assets-anim-combo-montage-ron",
+                "assets/anim/combo.montage.ron"
+            )),
+        );
         if ui.button(tr!("ed-montage-panel-open", "Open")).clicked() {
             panel.open_requested = true;
         }
@@ -2014,13 +2016,13 @@ fn draw(
                     if changed {
                         edits.push(json!({ "op": "move_segment", "track": track, "segment": segment, "start": s.start, "rate": s.rate, "loops": s.loops }));
                     }
-                    if ui.small_button("◀").clicked() && segment > 0 {
+                    if ui.add(crate::controls::floor_button(ui, "◀")).clicked() && segment > 0 {
                         edits.push(json!({ "op": "move_segment", "track": track, "segment": segment, "to": segment - 1 }));
                     }
-                    if ui.small_button("▶").clicked() {
+                    if ui.add(crate::controls::floor_button(ui, "▶")).clicked() {
                         edits.push(json!({ "op": "move_segment", "track": track, "segment": segment, "to": segment + 1 }));
                     }
-                    if ui.small_button(tr!("ed-montage-panel-remove", "Remove")).clicked() {
+                    if ui.add(crate::controls::floor_button(ui, tr!("ed-montage-panel-remove", "Remove"))).clicked() {
                         edits.push(json!({ "op": "remove_segment", "track": track, "segment": segment }));
                     }
                 });
@@ -2070,12 +2072,12 @@ fn draw(
     }
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut panel.add_clip)
+            crate::controls::floor_singleline(ui, &mut panel.add_clip)
                 .hint_text(tr!("ed-montage-panel-clip", "clip"))
                 .desired_width(90.0),
         );
         ui.add(
-            egui::TextEdit::singleline(&mut panel.add_slot)
+            crate::controls::floor_singleline(ui, &mut panel.add_slot)
                 .hint_text(tr!(
                     "ed-montage-panel-slot-a-new-one-adds",
                     "slot (a new one adds a track)"
@@ -2097,7 +2099,7 @@ fn draw(
             edits.push(add_segment_edit(&slot, panel.add_clip.trim()));
         }
         ui.add(
-            egui::TextEdit::singleline(&mut panel.add_notify)
+            crate::controls::floor_singleline(ui, &mut panel.add_notify)
                 .hint_text(tr!("ed-montage-panel-notify-2", "notify"))
                 .desired_width(90.0),
         );
@@ -2134,16 +2136,20 @@ fn draw(
         ));
     }
     for issue in described["issues"].as_array().into_iter().flatten() {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Warn,
+            egui::Color32::from_rgb(230, 170, 80),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
+            kib_status_color_1,
+            crate::controls::status_line(
                 crate::theme::Tone::Warn,
-                egui::Color32::from_rgb(230, 170, 80),
-            ),
-            format!(
-                "{}: {}",
-                issue["code"].as_str().unwrap_or("?"),
-                issue["detail"].as_str().unwrap_or("")
+                format!(
+                    "{}: {}",
+                    issue["code"].as_str().unwrap_or("?"),
+                    issue["detail"].as_str().unwrap_or("")
+                ),
             ),
         );
     }
@@ -2254,7 +2260,7 @@ fn warp_row(ui: &mut egui::Ui, panel: &mut MontagePanel, edits: &mut Vec<Value>)
     ui.horizontal(|ui| {
         ui.label(tr!("ed-montage-panel-warp-2", "Warp"));
         ui.add(
-            egui::TextEdit::singleline(&mut panel.warp.target)
+            crate::controls::floor_singleline(ui, &mut panel.warp.target)
                 .hint_text(tr!("ed-montage-panel-target", "target"))
                 .desired_width(90.0),
         );
@@ -2358,7 +2364,7 @@ fn warp_m2_row(ui: &mut egui::Ui, warp: &mut WarpForm) {
             WarpAnchor::Root => {}
             WarpAnchor::Bone(bone) => {
                 ui.add(
-                    egui::TextEdit::singleline(bone)
+                    crate::controls::floor_singleline(ui, bone)
                         .hint_text(tr!("ed-montage-panel-anchor-bone", "anchor bone"))
                         .desired_width(90.0),
                 );
@@ -2442,7 +2448,7 @@ fn slot_table(ui: &mut egui::Ui, panel: &mut MontagePanel) {
             let table = &mut panel.slots;
             ui.horizontal(|ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut table.path_input)
+                    crate::controls::floor_singleline(ui, &mut table.path_input)
                         .hint_text(tr!(
                             "ed-montage-panel-assets-anim-hero-slots-ron",
                             "assets/anim/hero.slots.ron"
@@ -2488,7 +2494,7 @@ fn slot_table(ui: &mut egui::Ui, panel: &mut MontagePanel) {
                         users = users
                     ));
                     let to = table.rename.entry(name.clone()).or_insert_with(|| name.clone());
-                    ui.add(egui::TextEdit::singleline(to).desired_width(90.0));
+                    ui.add(crate::controls::floor_singleline(ui, to).desired_width(90.0));
                     let to = to.trim().to_owned();
                     if ui
                         .button(tr!("ed-montage-panel-rename-slot", "Rename slot"))
@@ -2519,12 +2525,12 @@ fn slot_table(ui: &mut egui::Ui, panel: &mut MontagePanel) {
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
                     ui.add(
-                        egui::TextEdit::singleline(&mut form.group)
+                        crate::controls::floor_singleline(ui, &mut form.group)
                             .hint_text(tr!("ed-montage-panel-group", "group"))
                             .desired_width(70.0),
                     );
                     ui.add(
-                        egui::TextEdit::singleline(&mut form.joints)
+                        crate::controls::floor_singleline(ui, &mut form.joints)
                             .hint_text(tr!(
                                 "ed-montage-panel-joints-none-full-body",
                                 "joints (none = full body)"
@@ -2545,12 +2551,12 @@ fn slot_table(ui: &mut egui::Ui, panel: &mut MontagePanel) {
             }
             ui.horizontal(|ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut table.new_name)
+                    crate::controls::floor_singleline(ui, &mut table.new_name)
                         .hint_text(tr!("ed-montage-panel-new-slot", "new slot"))
                         .desired_width(90.0),
                 );
                 ui.add(
-                    egui::TextEdit::singleline(&mut table.new_group)
+                    crate::controls::floor_singleline(ui, &mut table.new_group)
                         .hint_text(tr!("ed-montage-panel-group", "group"))
                         .desired_width(70.0),
                 );

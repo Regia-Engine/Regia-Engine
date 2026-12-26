@@ -637,7 +637,7 @@ fn controls(ui: &mut egui::Ui, panel: &mut StateTreePanel, entity: Entity) {
         if ui.button(tr!("ed-state-tree-panel-restart", "Restart")).clicked() {
             panel.queue("statetree.control", json!({ "entity": bits, "op": "restart" }));
         }
-        ui.text_edit_singleline(&mut panel.event_text);
+        ui.add(crate::controls::floor_text_line(ui, &mut panel.event_text));
         if ui
             .button(tr!("ed-state-tree-panel-send-event", "Send event"))
             .clicked()

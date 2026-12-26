@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "shared/assets/audio/loop_explore.wav",
+    origin: Generated(
+        generator: "regia_templates:audiogen",
+        seed: 1108,
+        params_hash: "b3:721c330d01071ac68c448fb58686c7b41662a6ddab0eac543c54d3c37c05f000",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:68a48d3217ab5ffcf06865592d46317c5233412d28f6ba601eca253059546d11",
+)

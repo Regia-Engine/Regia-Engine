@@ -246,6 +246,11 @@ impl crate::FrameRenderer {
             q.parallax_occlusion,
             reference.parallax_occlusion,
         );
+        out.same(
+            "quality.silhouette_pom",
+            q.silhouette_pom,
+            reference.silhouette_pom,
+        );
         out.same("quality.gpu_driven", q.gpu_driven, reference.gpu_driven);
         out.same(
             "quality.terrain_budget",

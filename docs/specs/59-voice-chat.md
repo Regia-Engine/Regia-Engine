@@ -71,7 +71,7 @@ During silence in VAD mode, nothing is sent (discontinuous transmission); the re
 
 ### 2.4 Limits and edge cases
 
-- At most 8 speakers are decoded and mixed per listener at once (`max_mixed_speakers`, default 8, range 1..=16). Overflow ranks speakers by `priority class` (team above proximity above party above global is the default, configurable), then by recent energy, then by lower sender id; ranking is re-evaluated every 10 frames with hysteresis so the audible set does not flap. Dropped speakers are neither decoded nor buffered.
+- At most 8 speakers are stream-decoded and mixed per listener by default (`max_mixed_speakers`, range 1..=16). Overflow ranks speakers by `priority class` (team above proximity above party above global is the default, configurable), then by recent energy, then by lower sender id. Ranking is re-evaluated every 10 frames with hysteresis. Parked speakers stay outside the jitter buffer and stream decoder. The listener can sample their energy from an individual packet with a separate, bounded probe.
 - Maximum transmit rate per sender enforced by the server: 60 packets/s average, bursts of 10. Excess is dropped and counted.
 - Maximum packet payload 400 bytes; larger encoder output is a bug (the encoder is capped, see § 2.6).
 - Sequence numbers wrap at 65536; timestamps wrap at 2^32; comparison is serial-number arithmetic.
@@ -411,6 +411,13 @@ not open falls back to the system default in the session, with one warning per n
 kind is capped at 256 pending events; drops are counted in `SessionStats::events_dropped` and
 `decoded_frames_dropped` (`voice_chat.stats` totals). `decode_errors` counts every refused payload, also when the
 concealment covers the frame.
+
+ADR-16590 and ADR-17200 update parked ranking to use sampled packet energy at equal priority.
+PCM is measured directly. Opus uses a resettable probe per supported quality. Each voice frame
+admits at most 16 sample attempts, including at most 8 Opus probes. Failed attempts spend budget
+and record floor energy until the speaker can be sampled again.
+The minimum interval between attempts grows with the number of parked speakers to
+leave room for a full round of probes when senders use two-frame packets.
 
 As built in v0.9 follow-up round (ADR-11571): SP-32's three clauses (`VoiceChatModeration::on_report`,
 skipping decode outside a full audible set, and the device-fallback "logs once" guard) were verified

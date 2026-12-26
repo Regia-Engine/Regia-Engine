@@ -443,6 +443,7 @@ fn warm_frames(world: &mut World) -> (ExtractedFrame, EditorLookFrame) {
         camera: regia_render::ExtractedCamera {
             eye: view.eye.to_array(),
             target: view.target.to_array(),
+            up: [0.0, 1.0, 0.0],
             fov_y: view.fov_y,
             near: view.near,
             far: view.far,

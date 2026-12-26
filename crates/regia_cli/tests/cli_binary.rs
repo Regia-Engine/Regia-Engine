@@ -56,6 +56,7 @@ fn new_prints_the_project_root_and_refuses_to_overwrite_it() {
         "Tidy Game",
         "--template",
         "quick",
+        "--no-fetch",
         "--path",
         path_str(&parent),
     ]);
@@ -71,6 +72,7 @@ fn new_prints_the_project_root_and_refuses_to_overwrite_it() {
         "Tidy Game",
         "--template",
         "quick",
+        "--no-fetch",
         "--path",
         path_str(&parent),
     ]);

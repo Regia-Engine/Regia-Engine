@@ -9,8 +9,9 @@ use regia_phys_core::linalg::Transform;
 use regia_phys_core::state::{self, DetReadLimits, DetStateError};
 use regia_phys_core::world_snapshot::{
     MIN_WORLD_SNAPSHOT_VERSION, OPTIONAL_SECTION_TAGS, RecordedWorld, TAG_CCD, TAG_DISPLACEMENT,
-    TAG_DOMINANCE, TAG_EVENTS, TAG_JOINTS, TAG_QUERY_GEOMETRY, TAG_SCHEDULE, TAG_SENSORS, TAG_SLEEP_MASS,
-    TAG_WORLD_COMPLETE, WORLD_SNAPSHOT_VERSION, WorldCapture, parse_sections, upgrade_world_snapshot,
+    TAG_DOMINANCE, TAG_EVENTS, TAG_JOINTS, TAG_PLANAR, TAG_QUERY_GEOMETRY, TAG_SCHEDULE, TAG_SENSORS,
+    TAG_SLEEP_MASS, TAG_WORLD_COMPLETE, WORLD_SNAPSHOT_VERSION, WorldCapture, parse_sections,
+    upgrade_world_snapshot,
 };
 use regia_phys_core::{
     BodyDef, BodyId, BodyType, Mode, MotionLocks, Quaternion, Shape, ShapeDef, StateHash, Vec3, World,
@@ -374,8 +375,8 @@ fn world_complete_section_with_only_defaults_or_bad_values_is_refused() {
 #[test]
 fn world_complete_follows_sensors_and_precedes_query_geometry() {
     // WCMP follows the event and sensor sections, so worlds without it keep their section layout.
-    // QGEO is appended after WCMP, SLMS after QGEO, and DOMN after SLMS: the order is the
-    // canonical wire order.
+    // QGEO is appended after WCMP, SLMS after QGEO, DOMN after SLMS, and PLNR after DOMN: the
+    // order is the canonical wire order.
     assert_eq!(
         OPTIONAL_SECTION_TAGS,
         [
@@ -389,6 +390,7 @@ fn world_complete_follows_sensors_and_precedes_query_geometry() {
             TAG_QUERY_GEOMETRY,
             TAG_SLEEP_MASS,
             TAG_DOMINANCE,
+            TAG_PLANAR,
         ]
     );
 }

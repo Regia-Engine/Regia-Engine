@@ -1,0 +1,18 @@
+TemplateDescriptor(
+    format_version: 1,
+    id: "blank",
+    aliases: ["empty"],
+    title: "Blank",
+    summary: "An empty 3D project: a game crate, an editor and a launcher, no gameplay yet.",
+    kind: Blank,
+    dimension: "3d",
+    gameplay: [Rust],
+    gallery: true,
+    thumbnail: "assets/thumbnail.png",
+    platforms: ["linux", "windows", "macos", "android", "ios", "deck"],
+    features: ["3d"],
+    starter_default: None,
+    constraints: [],
+    smoke: None,
+    min_engine: "0.9.4",
+)

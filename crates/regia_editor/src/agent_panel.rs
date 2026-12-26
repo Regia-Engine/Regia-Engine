@@ -28,6 +28,9 @@ pub struct AgentPanel {
 
 /// Draws the Agent panel. All state-changing controls use the same operation as the protocol.
 pub fn panel(ui: &mut egui::Ui, world: &mut World) {
+    if regia_agent::seat::current(world) == regia_agent::seat::Seat::Off {
+        return;
+    }
     let _span = tracing::trace_span!("agent_panel").entered();
     crate::agent_sessions::set_wake(world, ui.ctx());
     let mut panel = world.get_resource::<AgentPanel>().cloned().unwrap_or_default();
@@ -73,7 +76,10 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
         });
         let title_label = ui.label(tr!("ed-agent-panel-task-title", "Task title"));
         let _title_edit = ui
-            .add(egui::TextEdit::singleline(&mut panel.task_title).id(egui::Id::new("agent-task-title")))
+            .add(
+                crate::controls::floor_singleline(ui, &mut panel.task_title)
+                    .id(egui::Id::new("agent-task-title")),
+            )
             .labelled_by(title_label.id);
         if actions::action_button(ui, &actions::AGENT_TASK_SESSION).clicked() {
             if panel.task_title.trim().is_empty() {
@@ -178,6 +184,9 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
         }
         ui.horizontal(|ui| {
             for next in [Mode::Ask, Mode::Propose, Mode::Act] {
+                if next == Mode::Act && regia_agent::seat::current(world) != regia_agent::seat::Seat::Drive {
+                    continue;
+                }
                 if actions::action_enabled(
                     ui,
                     session["running"] == true && mode != next,
@@ -404,7 +413,7 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
         }
         let label = ui.label(tr!("ed-agent-panel-message-to-agent", "Message to agent"));
         let message = ui
-            .add(egui::TextEdit::singleline(&mut panel.text).id(egui::Id::new("agent-message")))
+            .add(crate::controls::floor_singleline(ui, &mut panel.text).id(egui::Id::new("agent-message")))
             .labelled_by(label.id);
         let enter = message.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let send = actions::action_enabled(

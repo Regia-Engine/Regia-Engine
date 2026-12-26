@@ -1711,3 +1711,212 @@ fn fix_undo_of_a_save_as_returns_to_the_original_file() {
     assert_eq!(file_bytes(&copy), copied);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Piecewise points are added, moved, deleted and refused when x is not strictly increasing.
+/// A refused edit leaves the document and the undo stack alone. Preview still scores, and undo
+/// restores the points from before the add.
+#[test]
+fn kib_editor_utility_authoring_piecewise_add_move_delete_invalid_preview_undo() {
+    let base = [[0.0, 0.0], [0.5, 1.0], [1.0, 0.0]];
+    let added = apply_piecewise_edit(&base, PiecewiseEdit::Add).expect("add");
+    assert_eq!(added.len(), 4);
+    assert!(added[3][0] > added[2][0]);
+    let moved = apply_piecewise_edit(
+        &base,
+        PiecewiseEdit::Set {
+            index: 1,
+            x: 0.4,
+            y: 0.25,
+        },
+    )
+    .expect("move the point inside its neighbors");
+    assert_eq!(moved[1], [0.4, 0.25]);
+    assert_eq!(
+        apply_piecewise_edit(
+            &base,
+            PiecewiseEdit::Set {
+                index: 1,
+                x: 1.5,
+                y: 0.2,
+            },
+        ),
+        Err(PiecewiseEditError::InvalidOrder)
+    );
+    assert_eq!(
+        apply_piecewise_edit(&[[0.0, 0.0], [1.0, 1.0]], PiecewiseEdit::Delete { index: 0 }),
+        Err(PiecewiseEditError::TooFew)
+    );
+    assert_eq!(
+        apply_piecewise_edit(&[], PiecewiseEdit::Add).expect("repair an empty curve"),
+        vec![[0.0, 0.0], [1.0, 1.0]]
+    );
+    assert_eq!(
+        apply_piecewise_edit(
+            &[[0.0, 0.0], [1.0, 1.0], [0.5, 0.5]],
+            PiecewiseEdit::Move { index: 2, to: 1 },
+        )
+        .expect("move a point into increasing order"),
+        vec![[0.0, 0.0], [0.5, 0.5], [1.0, 1.0]]
+    );
+    assert_eq!(
+        apply_piecewise_edit(&base, PiecewiseEdit::Move { index: 0, to: 2 }),
+        Err(PiecewiseEditError::InvalidOrder)
+    );
+    assert_eq!(
+        apply_piecewise_edit(
+            &base,
+            PiecewiseEdit::Set {
+                index: 0,
+                x: f32::NAN,
+                y: 0.0,
+            },
+        ),
+        Err(PiecewiseEditError::NonFinite)
+    );
+
+    let (dir, file) = fixture("utility-kib-piecewise", "guard.utility.ron", GUARD);
+    let mut world = edit_world();
+    ok(
+        &mut world,
+        "editor.utility_open",
+        json!({ "path": file.display().to_string() }),
+    );
+    let before = ok(&mut world, "editor.utility_state", json!({}));
+    assert_eq!(before["piecewise_controls"], json!([]));
+    let revision = before["revision"].as_u64().expect("revision");
+    ok(
+        &mut world,
+        "editor.utility_edit",
+        json!({
+            "ops": [{
+                "op": "set_curve",
+                "option": 0,
+                "consideration": 0,
+                "kind": "Piecewise",
+                "points": base,
+            }]
+        }),
+    );
+    let listed = ok(&mut world, "editor.utility_state", json!({}));
+    assert_eq!(listed["piecewise_controls"][0]["option"], 0);
+    assert_eq!(listed["piecewise_controls"][0]["points"], json!(base));
+    ok(
+        &mut world,
+        "editor.utility_edit",
+        json!({
+            "ops": [{
+                "op": "set_curve",
+                "option": 0,
+                "consideration": 0,
+                "points": added,
+            }]
+        }),
+    );
+    let scored = ok(
+        &mut world,
+        "editor.utility_state",
+        json!({ "preview": { "health": 40.0, "enemy_distance": 10.0, "threat": 80.0 } }),
+    );
+    assert!(
+        scored["preview"]["options"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "{scored}"
+    );
+    assert!(crate::command::undo_world(&mut world));
+    let restored = ok(&mut world, "editor.utility_state", json!({}));
+    assert_eq!(restored["piecewise_controls"][0]["points"], json!(base));
+    let refused = call(
+        &mut world,
+        "editor.utility_edit",
+        json!({
+            "ops": [{
+                "op": "set_curve",
+                "option": 0,
+                "consideration": 0,
+                "points": [[1.0, 0.0], [0.0, 1.0]],
+            }]
+        }),
+    )
+    .expect_err("decreasing x");
+    assert_eq!(reason(&refused), "invalid_asset");
+    assert_eq!(
+        world.resource::<UtilityEditor>().revision,
+        restored["revision"]
+            .as_u64()
+            .expect("the state reports a revision")
+    );
+    assert!(world.resource::<UtilityEditor>().revision > revision);
+
+    world.resource_mut::<UtilityEditor>().selected = Some(0);
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1100.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(raw, |ui| panel::utility_editor_panel(ui, &mut world));
+    output.textures_delta.clear();
+    assert!(!ctx.tessellate(output.shapes, output.pixels_per_point).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `.detutility.ron` live section is the catalogue explain of the typed inputs, including the
+/// default zeros when the caller has not passed a preview.
+#[test]
+fn kib_editor_utility_authoring_catalogue_live() {
+    let (dir, file) = fixture("utility-kib-catalogue-live", "skirmish.detutility.ron", SKIRMISH);
+    let mut world = edit_world();
+    ok(
+        &mut world,
+        "editor.utility_open",
+        json!({ "path": file.display().to_string() }),
+    );
+    let state = ok(&mut world, "editor.utility_state", json!({}));
+    assert!(
+        state["catalogue_live"]["options"]
+            .as_array()
+            .is_some_and(|rows| rows.len() >= 2)
+    );
+    let row = &state["catalogue_live"]["options"][0]["considerations"][0];
+    assert!(row.get("input").is_some(), "{row}");
+    assert_eq!(row["raw"], json!(0.0));
+    assert!(row.get("output").is_some(), "{row}");
+    assert_eq!(state["piecewise_controls"], json!([]));
+    let scored = ok(
+        &mut world,
+        "editor.utility_state",
+        json!({ "preview": { "threat": 0.25, "ammo": 0.5, "distance": 0.75 } }),
+    );
+    let threat = scored["catalogue_live"]["options"]
+        .as_array()
+        .expect("options")
+        .iter()
+        .flat_map(|option| option["considerations"].as_array().into_iter().flatten())
+        .find(|row| row["input"] == "threat")
+        .expect("threat row");
+    let raw = threat["raw"].as_f64().expect("raw");
+    assert!((raw - 0.25).abs() < 1.0e-5, "{raw}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Canonical catalogue bytes have no CR, CRLF input writes the same text as LF input, an unknown
+/// field is refused, and the editor saves the runtime writer's text.
+#[test]
+fn kib_editor_utility_authoring_catalogue_bytes_match_across_endings() {
+    let catalogue = regia_ai::det::UtilityCatalogue::from_ron_str(SKIRMISH).expect("fixture");
+    let lf = catalogue.to_ron();
+    assert!(!lf.contains('\r'), "{lf}");
+    assert_eq!(catalogue.to_ron(), lf);
+    let crlf = SKIRMISH.replace('\n', "\r\n");
+    let from_crlf = regia_ai::det::UtilityCatalogue::from_ron_str(&crlf).expect("CRLF input");
+    assert_eq!(from_crlf.to_ron(), lf);
+    let unknown = SKIRMISH.replacen("name: \"skirmish\"", "name: \"skirmish\", extra: 1", 1);
+    assert!(regia_ai::det::UtilityCatalogue::from_ron_str(&unknown).is_err());
+    let doc = UtilityDoc::parse(UtilityKind::DetUtility, SKIRMISH).expect("doc");
+    assert_eq!(doc.to_canonical().expect("canonical"), lf);
+    let from_crlf_doc = UtilityDoc::parse(UtilityKind::DetUtility, &crlf).expect("crlf doc");
+    assert_eq!(from_crlf_doc.to_canonical().expect("canonical"), lf);
+}

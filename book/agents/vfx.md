@@ -193,9 +193,12 @@ draws the effect; a mesh registered later draws from the next upload.
 
 `lit: true` on the render module shades a mesh asset with the scene sun and ambient on both faces:
 the front faces (counter-clockwise, glTF's winding) with its normals, the back faces with the
-flipped normals in a pass before the front, so an open mesh such as a leaf is lit from either
-side. A mesh wound the other way swaps which face counts as front, which matters only for the
-order: flip its winding at import. The normals depend on the registration: `add_cpu_mesh` keeps
+flipped normals. Each instance draws its back face before its front face, and instances stay in
+back-to-front order, so a nearer instance covers a farther one and an open mesh such as a leaf is
+lit from either side. Opaque fragments (alpha at least 0.999) also hide each other through a
+private depth target, including where two opaque meshes cross. That target is not the scene
+depth, and a lower alpha stays in painter's order. The built-in cube is not part of that resolve.
+A mesh wound the other way swaps which face counts as front: flip its winding at import. The normals depend on the registration: `add_cpu_mesh` keeps
 a mesh asset's own normals (`render.normals` `source`), a positions-only `add_mesh` gets smooth
 computed normals with hard edges kept at creases over 60° (`smooth`: spheres look round, cubes
 keep their edges), and `add_mesh(name, mesh.faceted())` keeps flat face normals for shards and

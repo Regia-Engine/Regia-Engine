@@ -8,7 +8,7 @@
 //!    directory outside the engine checkout, depending on this checkout by path.
 //! 2. `check`: `cargo check -p <game>` in that project, with its own target directory. The game
 //!    crate gains a probe binary whose constant assertion fails to compile unless the engine was
-//!    built with its vendored wgpu-hal, so a missing root `[patch.crates-io]` table fails the
+//!    built with its vendored wgpu-hal and naga, so a missing root `[patch.crates-io]` table fails the
 //!    check on every target, cross targets included. `--target x86_64-pc-windows-msvc` (any
 //!    `*-windows-msvc` triple) runs `cargo xwin check`.
 //! 3. `doctor`: `regia doctor --platform project --json` reports no failed check.
@@ -33,16 +33,30 @@ pub const PROJECT_NAME: &str = "downstream_game";
 /// The probe binary's file under the game crate.
 pub const PROBE_PATH: &str = "src/bin/regia_vendored_probe.rs";
 
-/// The text the probe's failed assertion prints; the `check` step looks for it in cargo's output.
-pub const PROBE_MESSAGE: &str = "regia_vendored_probe: the engine was built with upstream wgpu-hal";
+/// Per vendored crate, the text the probe's failed assertion prints and the code the `check` step
+/// reports when it finds that text in cargo's output.
+pub const PROBE_MESSAGES: [(&str, &str); 2] = [
+    (
+        "regia_vendored_probe: the engine was built with upstream wgpu-hal",
+        "vendored_wgpu_hal_missing: the build took upstream wgpu-hal",
+    ),
+    (
+        "regia_vendored_probe: the engine was built with upstream naga",
+        "vendored_naga_missing: the build took upstream naga",
+    ),
+];
 
-/// The probe binary: it compiles only when the engine was built with its vendored wgpu-hal.
+/// The probe binary: it compiles only when the engine was built with its vendored wgpu-hal and naga.
 pub const PROBE_SOURCE: &str = "// SPDX-License-Identifier: MIT-0\n\
-//! Compiles only when the engine was built with its vendored wgpu-hal (`cargo xtask downstream-check`):\n\
+//! Compiles only when the engine was built with its vendored wgpu-hal and naga (`cargo xtask downstream-check`):\n\
 //! the root `[patch.crates-io]` table of this project reached the build.\n\
 const _: () = assert!(\n    \
 regia::render::pipeline_cache::vendored_wgpu_hal(),\n    \
 \"regia_vendored_probe: the engine was built with upstream wgpu-hal; is the root [patch.crates-io] table missing?\"\n\
+);\n\
+const _: () = assert!(\n    \
+regia::render::pipeline_cache::vendored_naga(),\n    \
+\"regia_vendored_probe: the engine was built with upstream naga; is the root [patch.crates-io] table missing?\"\n\
 );\n\
 \n\
 fn main() {}\n";
@@ -264,7 +278,7 @@ impl Plan {
         );
 
         if self.check(&project, &game.name, "check")? {
-            println!("downstream-check check: OK (vendored wgpu-hal)");
+            println!("downstream-check check: OK (vendored wgpu-hal and naga)");
         } else {
             failed.push("check");
         }
@@ -319,12 +333,15 @@ impl Plan {
             return Ok(true);
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains(PROBE_MESSAGE) {
-            println!(
-                "downstream-check {step}: FAIL (vendored_wgpu_hal_missing: the build took upstream wgpu-hal)"
-            );
-        } else {
+        let missing: Vec<&str> = PROBE_MESSAGES
+            .iter()
+            .filter(|(message, _)| stderr.contains(message))
+            .map(|(_, code)| *code)
+            .collect();
+        if missing.is_empty() {
             println!("downstream-check {step}: FAIL (cargo {})", output.status);
+        } else {
+            println!("downstream-check {step}: FAIL ({})", missing.join("; "));
         }
         Ok(false)
     }
@@ -721,13 +738,30 @@ mod tests {
         write_probe(&game.dir)?;
         let probe = std::fs::read_to_string(blank.join("game").join(PROBE_PATH))?;
         assert!(probe.contains("vendored_wgpu_hal()"), "{probe}");
-        assert!(PROBE_SOURCE.contains(PROBE_MESSAGE));
+        for (message, _) in PROBE_MESSAGES {
+            assert!(PROBE_SOURCE.contains(message), "{message}");
+        }
 
         let quick = dir.join("quick");
         render_template("quick", &quick, "/engine")?;
         assert_eq!(game_crate(&quick)?.dir, quick);
         std::fs::remove_dir_all(&dir)?;
         Ok(())
+    }
+
+    /// KIF-0142: the probe covers both vendored crates, each with its own message, so a build that
+    /// takes only one of them from crates.io is reported under that crate's code.
+    #[test]
+    fn kib_project_generated_build_the_probe_covers_hal_and_naga() {
+        for (call, krate) in [("vendored_wgpu_hal()", "wgpu-hal"), ("vendored_naga()", "naga")] {
+            assert!(PROBE_SOURCE.contains(call), "no {call} in:\n{PROBE_SOURCE}");
+            assert!(
+                PROBE_SOURCE.contains(&format!(
+                    "regia_vendored_probe: the engine was built with upstream {krate}"
+                )),
+                "no message for {krate} in:\n{PROBE_SOURCE}"
+            );
+        }
     }
 
     /// Stripping the generated root manifest's patch table removes the header, its entries and

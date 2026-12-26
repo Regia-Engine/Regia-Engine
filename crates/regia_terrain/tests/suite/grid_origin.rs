@@ -141,15 +141,15 @@ fn the_default_origin_keeps_the_old_mapping_bit_for_bit() {
     }
 }
 
-/// A grid origin must be finite and the same on X and Z (the GPU folds it into one lane).
+/// A grid origin must be finite; independent X and Z origins are accepted (ADR-16594).
 #[test]
 fn a_bad_grid_origin_is_refused() {
     let map = || TerrainMap::from_heights(2, 2, vec![0.0; 4], 8.0, 1.0, 0.0).expect("map");
     for bad in [
         [f32::NAN, f32::NAN],
         [f32::INFINITY, f32::INFINITY],
-        [1.0, 2.0],
-        [0.0, -0.5],
+        [f32::NEG_INFINITY, 0.0],
+        [0.0, f32::NAN],
     ] {
         assert!(
             matches!(
@@ -159,12 +159,12 @@ fn a_bad_grid_origin_is_refused() {
             "{bad:?}"
         );
     }
-    let moved = map().with_grid_origin([3.0, 3.0]).expect("origin");
-    assert_eq!(
-        moved.clone().grid_origin(),
-        [3.0, 3.0],
-        "a clone keeps the origin"
-    );
+    for ok in [[3.0, 3.0], [1.0, 2.0], [0.0, -0.5]] {
+        let moved = map().with_grid_origin(ok).expect("origin");
+        assert_eq!(moved.clone().grid_origin(), ok, "a clone keeps the origin");
+        assert_eq!(moved.world_min(), [ok[0] - 4.0, ok[1] - 4.0]);
+        assert_eq!(moved.world_max(), [ok[0] + 4.0, ok[1] + 4.0]);
+    }
 }
 
 /// The collider (CPU mirror of the physics heightfield placed at `center`) and the finest drawn

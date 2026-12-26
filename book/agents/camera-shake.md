@@ -77,7 +77,7 @@ other body's `CollisionLayer::index` (`u32::MAX`: any). A resting contact report
                                  "delay_s": 0.1166, "delay_steps": 7 }] }], ... }
 ```
 
-Params: `preset` (`bump`, `impact`, `rumble`, `explosion` (default), `blast`, `ground`);
+Params: `preset` (`bump`, `impact`, `rumble`, `explosion` (default), `blast`, `ground`, `shock_wave`, `sonic_boom`; see also `camera.shock_wave` in [High-speed camera](camera-highspeed.md));
 `amplitude`, `frequency_hz`, `duration_s`, `falloff` override the noise presets; `origin`;
 `channels` (default 1); `falloff_radius_m`; `travel_speed_m_s`; `yield_kt` for `ground`. The emit
 is read in the next frame; `listeners` is computed now with the same plan. `delay_steps` counts

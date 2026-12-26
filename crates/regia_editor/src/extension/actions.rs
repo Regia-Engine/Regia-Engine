@@ -964,7 +964,7 @@ pub fn keymap_section(ui: &mut egui::Ui, world: &mut World) {
                 .entry(action.id.clone())
                 .or_insert_with(|| current.clone());
             ui.add(
-                egui::TextEdit::singleline(draft)
+                crate::controls::floor_singleline(ui, draft)
                     .hint_text(tr!("ed-extension-ctrl-alt-g", "Ctrl+Alt+G"))
                     .desired_width(120.0),
             )

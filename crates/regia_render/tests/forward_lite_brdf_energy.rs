@@ -2,8 +2,10 @@
 //! ADR-5622: the lite forward shader (`forward_mobile.wgsl`) under `BrdfEnergy::Compensated`
 //! (ADR-2632) gives every diffuse term one energy partition, not two.
 //!
-//! The compensated lite form weights the diffuse colour once per fragment by `1 − E_s(μo)`, the
-//! share the specular layer leaves (`F0·scale + bias` from the analytic split-sum fit). ADR-4930's
+//! The compensated lite form weights image-light diffuse once per fragment by `1 − E_s(μo)`, the
+//! share the specular layer leaves (`F0·scale + bias` from the analytic split-sum fit). A direct
+//! light then rescales that colour by `min(leave(μo), leave(μi)) / leave(μo)`. At the sphere
+//! centre `n = v = l`, so the rescale is 1 and the centre stays the single partition. ADR-4930's
 //! direct BRDF also weights its diffuse by `1 − F(l·h)` (or `1 − E_s` with `multi_scatter`), and a
 //! lightmap receiver with the baked specular on weights its diffuse by `1 − E_s` from the DFG table.
 //! Applied on top of the per-fragment weight, both darkened the Mobile diffuse twice.

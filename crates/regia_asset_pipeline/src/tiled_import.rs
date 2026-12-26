@@ -613,6 +613,8 @@ fn import_tmx(path: &Path) -> Result<ImportedTileMap, TiledImportError> {
                 set.name
             )));
         };
+        let set_properties =
+            tmx_properties(&set.properties, &format!("tileset `{}`", set.name), &mut warnings);
         let mut tiles = Vec::new();
         for (id, tile) in set.tiles() {
             let what = format!("tileset `{}` tile {id}", set.name);
@@ -664,6 +666,7 @@ fn import_tmx(path: &Path) -> Result<ImportedTileMap, TiledImportError> {
             spacing: set.spacing,
             margin: set.margin,
             tiles,
+            properties: set_properties,
         });
         next = next.saturating_add(set.tilecount.max(1));
     }
@@ -841,6 +844,24 @@ struct JProperty {
     value: serde_json::Value,
 }
 
+/// One custom property in the JSON tileset shape the rest of the importer reads.
+fn as_j_property(name: String, value: PropertyValue) -> JProperty {
+    let (kind, value) = match value {
+        PropertyValue::Bool(b) => ("bool", serde_json::json!(b)),
+        PropertyValue::Int(i) => ("int", serde_json::json!(i)),
+        PropertyValue::Float(f) => ("float", serde_json::json!(f)),
+        PropertyValue::String(s) => ("string", serde_json::json!(s)),
+        PropertyValue::Color(s) => ("color", serde_json::json!(s)),
+        PropertyValue::File(s) => ("file", serde_json::json!(s)),
+        PropertyValue::Object(o) => ("object", serde_json::json!(o)),
+    };
+    JProperty {
+        name,
+        kind: kind.into(),
+        value,
+    }
+}
+
 #[derive(Deserialize)]
 struct JMap {
     width: u32,
@@ -975,6 +996,8 @@ struct JTileset {
     margin: u32,
     #[serde(default)]
     tiles: Vec<JTile>,
+    #[serde(default)]
+    properties: Vec<JProperty>,
 }
 
 fn json_properties(
@@ -1101,20 +1124,7 @@ fn external_tileset(
             let what = format!("tileset `{}` tile {id}", set.name);
             let mut props = Vec::new();
             for (name, value) in tmx_properties(&tile.properties, &what, warnings) {
-                let (kind, value) = match value {
-                    PropertyValue::Bool(b) => ("bool", serde_json::json!(b)),
-                    PropertyValue::Int(i) => ("int", serde_json::json!(i)),
-                    PropertyValue::Float(f) => ("float", serde_json::json!(f)),
-                    PropertyValue::String(s) => ("string", serde_json::json!(s)),
-                    PropertyValue::Color(s) => ("color", serde_json::json!(s)),
-                    PropertyValue::File(s) => ("file", serde_json::json!(s)),
-                    PropertyValue::Object(o) => ("object", serde_json::json!(o)),
-                };
-                props.push(JProperty {
-                    name,
-                    kind: kind.into(),
-                    value,
-                });
+                props.push(as_j_property(name, value));
             }
             tiles.push(JTile {
                 id,
@@ -1144,6 +1154,10 @@ fn external_tileset(
             .image
             .as_ref()
             .map_or((0, 0), |i| (i.width.max(0) as u32, i.height.max(0) as u32));
+        let properties = tmx_properties(&set.properties, &format!("tileset `{}`", set.name), warnings)
+            .into_iter()
+            .map(|(name, value)| as_j_property(name, value))
+            .collect();
         return Ok((
             JTileset {
                 name: set.name.clone(),
@@ -1157,6 +1171,7 @@ fn external_tileset(
                 spacing: set.spacing,
                 margin: set.margin,
                 tiles,
+                properties,
             },
             rel_dir,
         ));
@@ -1287,6 +1302,7 @@ fn import_tmj(path: &Path) -> Result<ImportedTileMap, TiledImportError> {
             spacing: set.spacing,
             margin: set.margin,
             tiles,
+            properties: json_properties(&set.properties, &format!("tileset `{}`", set.name), &mut warnings),
         });
     }
     tilesets.sort_by_key(|s| s.first_gid);
@@ -1433,6 +1449,7 @@ mod tests {
                 spacing: 0,
                 margin: 0,
                 tiles: Vec::new(),
+                properties: std::collections::BTreeMap::new(),
             }],
             layers: vec![MapLayer::Tiles(TileLayer {
                 name: "l".into(),

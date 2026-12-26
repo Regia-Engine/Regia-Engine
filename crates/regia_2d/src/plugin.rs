@@ -18,22 +18,29 @@ use regia_asset::data_asset::RegisterDataAssetExt;
 use regia_asset::{AssetServer, decode_cooked_file};
 use regia_core::id::TypePathHash;
 use regia_core::math::{UVec2, Vec2};
+use regia_ecs::ecs::system::SystemParam;
 use regia_render::{OverlayDraw, RenderDevice, WindowOverlay};
 use regia_scene::GlobalTransform;
 
 use crate::animation::{AnimatedSprite, Animation, animate_sprites};
 use crate::atlas::{ATLAS_TYPE_PATH, SpriteAtlas};
-use crate::batch::{Frame2d, PreparedFrame};
+use crate::batch::{DrawHint, Frame2d, PreparedFrame, sort_layer_index};
 use crate::camera::Rect2;
 use crate::frame_clip::{ClipFrame, SpriteClip, SpriteClipPlayer, play_sprite_clips, resolve_sprite_clips};
+use crate::game2d_config::{Filter2d, Game2dConfig, UiResolution2d};
 use crate::render::{DrawSettings, SpriteRenderer};
 use crate::sprite::{
-    AssetOrigin, LoadedAtlas, LoadedTileMap, Sprite, SpriteAssets, SpriteSource, TileMap, View2d,
+    AssetOrigin, LoadedAtlas, LoadedTileMap, SortLayer2d, Sprite, SpriteAssets, SpriteFilter,
+    SpriteFilterMode, SpriteSource, TileMap, View2d, YSort2d,
 };
 use crate::tilemap::{CookedTileMap, TILEMAP_TYPE_PATH};
 
 /// Order of the sprite pass among `WindowOverlay` layers (the UI always draws after layers).
 pub const SPRITE_OVERLAY_ORDER: i32 = -100;
+
+/// Order of the deferred letterbox. It is after the UI so virtual-resolution UI is inside the
+/// blit. Window-resolution UI is drawn on top of a blit that already happened in the sprite pass.
+pub const SPRITE_BLIT_OVERLAY_ORDER: i32 = 1;
 
 /// Per-frame statistics of the 2D pass (agent surface).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -46,6 +53,8 @@ pub struct Frame2dStats {
     pub instances: u32,
     /// Texture batches (draw calls).
     pub batches: u32,
+    /// Visible lights dropped because they did not fit the platform cap.
+    pub lights_dropped: u32,
 }
 
 /// What the ECS hands the render thread each frame.
@@ -143,6 +152,10 @@ fn track_frame_window(
 }
 
 impl OverlayDraw for SpriteOverlay {
+    fn draws_on_window(&self) -> bool {
+        true
+    }
+
     fn draw(
         &mut self,
         device: &RenderDevice,
@@ -169,6 +182,11 @@ impl OverlayDraw for SpriteOverlay {
             state.last_window = Some(window);
             self.frame.instances.clone_from(&state.prepared.instances);
             self.frame.batches.clone_from(&state.prepared.batches);
+            self.frame.layers.clone_from(&state.prepared.layers);
+            self.frame.normal_images.clone_from(&state.prepared.normal_images);
+            self.frame
+                .normal_batches
+                .clone_from(&state.prepared.normal_batches);
             let renderer = state
                 .renderer
                 .take()
@@ -188,6 +206,9 @@ impl OverlayDraw for SpriteOverlay {
         );
         // Keep the capacity, not the images: a frame that is never drawn again holds no texture.
         self.frame.batches.clear();
+        self.frame.layers.clear();
+        self.frame.normal_images.clear();
+        self.frame.normal_batches.clear();
         let mut state = lock_pass(&self.state);
         if state.renderer.is_none() {
             state.renderer = Some(renderer);
@@ -207,6 +228,50 @@ pub fn sprite_overlay(pass: &SpritePass) -> regia_render::SharedOverlay {
     })))
 }
 
+/// The letterbox that runs after UI when the project draws UI into the virtual target.
+struct SpriteBlitOverlay {
+    state: Arc<Mutex<SpritePassState>>,
+}
+
+impl OverlayDraw for SpriteBlitOverlay {
+    fn draws_on_window(&self) -> bool {
+        true
+    }
+
+    fn draw(
+        &mut self,
+        device: &RenderDevice,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) {
+        let (renderer, settings) = {
+            let mut state = lock_pass(&self.state);
+            let renderer = state
+                .renderer
+                .take()
+                .filter(|renderer| renderer.device_id() == device.device_id());
+            (renderer, state.settings.clone())
+        };
+        let mut renderer = renderer.unwrap_or_else(|| SpriteRenderer::new(device));
+        renderer.blit_if_pending(device, encoder, view, format, width, height, &settings);
+        let mut state = lock_pass(&self.state);
+        if state.renderer.is_none() {
+            state.renderer = Some(renderer);
+        }
+    }
+}
+
+/// The deferred letterbox layer. It no-ops unless the sprite pass left a blit pending.
+#[must_use]
+pub fn sprite_blit_overlay(pass: &SpritePass) -> regia_render::SharedOverlay {
+    Arc::new(Mutex::new(Box::new(SpriteBlitOverlay {
+        state: Arc::clone(&pass.0),
+    })))
+}
+
 /// The 2D toolkit plugin (`docs/specs/22-tier2.md` § T2.10). Add it after `RenderPlugin` (the
 /// sprite pass needs `WindowOverlay`; without it the plugin still loads, animates and extracts,
 /// which is what headless tests use).
@@ -220,18 +285,56 @@ impl Plugin for Sprite2dPlugin {
         // swaps the last row into the hole) or entity id.
         regia_ecs::spawn_order::track_spawn_order::<Sprite>(app.world_mut());
         regia_ecs::spawn_order::track_spawn_order::<TileMap>(app.world_mut());
+        // The `[game2d]` table (spec 86 § 15.2): read once here unless code inserted the resource
+        // first, then seeds the 2D view. Without a table the view keeps its defaults.
+        let config = match app.world().get_resource::<crate::game2d_config::Game2dConfig>() {
+            Some(config) => config.clone(),
+            None => {
+                let root = app
+                    .world()
+                    .get_resource::<crate::game2d_config::Game2dProjectRoot>()
+                    .map(|root| root.0.clone())
+                    .unwrap_or_else(regia_asset::detect_project_root);
+                crate::game2d_config::read_project_game2d(&root)
+            }
+        };
+        app.init_resource::<View2d>();
+        if let Some(mut view) = app.world_mut().get_resource_mut::<View2d>() {
+            config.seed_view(&mut view);
+        }
+        let ui_pixels = regia_render::VirtualUiPixels {
+            size: virtual_ui_size(&config),
+        };
+        app.insert_resource(config)
+            .insert_resource(ui_pixels)
+            .register_type::<crate::game2d_config::Game2dConfig>()
+            .add_systems(Update, crate::game2d_config::mark_code_source)
+            .add_systems(PreUpdate, publish_virtual_ui_size);
         app.init_resource::<SpriteAssets>()
             .init_resource::<crate::autotile::AutoTiles>()
             .init_resource::<crate::scene_tiles::SceneTilePrefabs>()
-            .init_resource::<View2d>()
+            .init_resource::<crate::light_shadow::OccluderCache>()
             .insert_resource(pass)
             .register_type::<Sprite>()
             .register_type::<SpriteSource>()
+            .register_type::<SortLayer2d>()
+            .register_type::<YSort2d>()
+            .register_type::<SpriteFilter>()
+            .register_type::<SpriteFilterMode>()
             .register_type::<TileMap>()
             .register_type::<AnimatedSprite>()
             .register_type::<Animation>()
             .register_type::<SpriteClipPlayer>()
             .register_type::<ClipFrame>()
+            .register_type::<crate::light::AmbientLight2d>()
+            .register_type::<crate::light::PointLight2d>()
+            .register_type::<crate::light::SpotLight2d>()
+            .register_type::<crate::light::Occluder2d>()
+            .register_type::<crate::light::SpriteNormalMap>()
+            // AmbientLight2d is a unique component. Inserting a default resource here would
+            // drop a later value on the camera entity, which is the one extract uses when that
+            // entity holds the component. With none inserted, extract uses the type's default.
+            .insert_resource(crate::light::Light2dCamera::default())
             .register_data_asset::<SpriteClip>()
             .add_systems(Update, animate_sprites)
             .add_systems(Update, (resolve_sprite_clips, play_sprite_clips).chain())
@@ -250,7 +353,14 @@ impl Plugin for Sprite2dPlugin {
                 |pass: Res<SpritePass>, overlay: Option<ResMut<WindowOverlay>>| {
                     if let Some(mut overlay) = overlay {
                         overlay.insert_shared(SPRITE_OVERLAY_ORDER, "sprites2d", sprite_overlay(&pass));
+                        overlay.insert_shared(
+                            SPRITE_BLIT_OVERLAY_ORDER,
+                            "sprites2d-blit",
+                            sprite_blit_overlay(&pass),
+                        );
+                        crate::render::set_defer_sprite_blit(true);
                     } else {
+                        crate::render::set_defer_sprite_blit(false);
                         tracing::debug!(target: "regia_2d", "no WindowOverlay (RenderPlugin missing): sprites will not draw");
                     }
                 },
@@ -386,6 +496,80 @@ pub fn load_2d_assets(
     }
 }
 
+/// One sprite the extractor reads: pose, sort, and an optional sampler override.
+type SpriteExtract<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Sprite,
+        &'static GlobalTransform,
+        Option<&'static SortLayer2d>,
+        Option<&'static YSort2d>,
+        Option<&'static SpriteFilter>,
+        Option<&'static crate::light::SpriteNormalMap>,
+    ),
+>;
+
+/// One tile map the extractor reads: pose and sort. Sampler comes from the tileset.
+type MapExtract<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static TileMap,
+        &'static GlobalTransform,
+        Option<&'static SortLayer2d>,
+        Option<&'static YSort2d>,
+    ),
+>;
+
+/// Point lights that are not also spots. A spot entity carries both components.
+type PointLights<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static crate::light::PointLight2d,
+        Option<&'static GlobalTransform>,
+        Option<&'static regia_scene::Transform>,
+    ),
+    Without<crate::light::SpotLight2d>,
+>;
+
+/// 2D occluder polygon entities.
+type OccluderExtract<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static crate::light::Occluder2d,
+        Option<&'static GlobalTransform>,
+        Option<&'static regia_scene::Transform>,
+    ),
+>;
+
+/// Lighting and occluder queries grouped into one [`SystemParam`] for [`extract_2d_frame`].
+#[derive(SystemParam)]
+pub struct LightExtractParams<'w, 's> {
+    points: PointLights<'w, 's>,
+    spots: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static crate::light::SpotLight2d,
+            Option<&'static GlobalTransform>,
+            Option<&'static regia_scene::Transform>,
+        ),
+    >,
+    occluders: OccluderExtract<'w, 's>,
+    occluder_cache: Option<ResMut<'w, crate::light_shadow::OccluderCache>>,
+    ambients: Query<'w, 's, (Entity, &'static crate::light::AmbientLight2d)>,
+    light_camera: Option<Res<'w, crate::light::Light2dCamera>>,
+    ambient_light: Option<Res<'w, crate::light::AmbientLight2d>>,
+}
+
 /// `PostUpdate`: builds this frame's sorted quads from every visible [`Sprite`] and [`TileMap`]
 /// and hands them to the sprite pass with the current [`View2d`].
 #[tracing::instrument(skip_all)]
@@ -393,21 +577,33 @@ pub fn load_2d_assets(
 pub fn extract_2d_frame(
     time: Res<Time>,
     view: Res<View2d>,
+    config: Res<Game2dConfig>,
     assets: Res<SpriteAssets>,
     pass: Res<SpritePass>,
-    sprites: Query<(Entity, &Sprite, &GlobalTransform)>,
-    maps: Query<(Entity, &TileMap, &GlobalTransform)>,
+    sprites: SpriteExtract,
+    maps: MapExtract,
     sprite_order: Res<regia_ecs::spawn_order::SpawnOrder<Sprite>>,
     map_order: Res<regia_ecs::spawn_order::SpawnOrder<TileMap>>,
     parents: Query<&ChildOf>,
     children: Query<&Children>,
+    mut lighting: LightExtractParams,
 ) {
-    let settings = DrawSettings {
+    let mut settings = DrawSettings {
         camera: view.camera,
         pixel_perfect: view.pixel_perfect,
         snap: view.snap,
         clear: view.clear,
+        ..DrawSettings::default()
     };
+    // Absent `[game2d]` keeps the historical draw: nearest, no sprite snap, integer scale.
+    if config.present {
+        settings.scale_mode = config.scale_mode();
+        settings.smooth_scroll = config.smooth_scroll();
+        settings.snap_sprites = config.snap_sprites();
+        settings.pixels_per_unit = config.pixels_per_unit();
+        settings.filter = config.filter();
+        settings.ui_resolution = config.ui_resolution();
+    }
     let (mut frame, mut recycle, last_window) = {
         let mut state = lock_pass(&pass.0);
         (
@@ -417,6 +613,9 @@ pub fn extract_2d_frame(
         )
     };
     frame.clear();
+    frame.set_snap_ppu(settings.snap_sprites.then_some(settings.pixels_per_unit));
+    let sort_layers: &[String] = if config.present { config.sort_layers() } else { &[] };
+    frame.set_sort_layers(sort_layers);
     // The presentation clock, as ADR-1524 places all animation on the render clock: sprite
     // sheets (`animate_sprites`) and animated tiles advance on the same clock, so a render-out
     // `time_map` (which holds simulation time via `SimStep`, ADR-1524) can never freeze one 2D
@@ -425,8 +624,18 @@ pub fn extract_2d_frame(
     frame.time_ms = time.elapsed().as_millis() as u64;
     if let Some(window) = last_window {
         let size = settings.render_size(window);
-        let camera = settings.effective_camera(size);
-        let rect = camera.visible_rect(Vec2::new(size.x as f32, size.y as f32));
+        let camera = settings.sprite_render_camera(size);
+        let mut rect = camera.visible_rect(Vec2::new(size.x as f32, size.y as f32));
+        if settings.smooth_scroll {
+            let ppu = if settings.pixels_per_unit.is_finite() && settings.pixels_per_unit > 0.0 {
+                settings.pixels_per_unit
+            } else {
+                1.0
+            };
+            let pad = 1.0 / ppu;
+            rect.min -= Vec2::splat(pad);
+            rect.size += Vec2::splat(pad * 2.0);
+        }
         // A rotated view sees the rectangle's rotated bounds: grow it to the circumscribed square.
         frame.visible = Some(if camera.rotation == 0.0 {
             rect
@@ -447,20 +656,67 @@ pub fn extract_2d_frame(
     let mut sprites: Vec<_> = sprites.iter().collect();
     sprite_order.sort_by_spawn(&mut sprites, |item| item.0);
     order_siblings(&mut sprites, |item| item.0, parent_of, children_of);
-    for (_, map, transform) in maps {
+    if let Some(cache) = lighting.occluder_cache.as_deref_mut() {
+        cache.begin_frame();
+        let active_paths: BTreeSet<&str> = assets.tilemaps.keys().map(String::as_str).collect();
+        cache.retain_maps(&active_paths);
+        for (_, map, _, _, _) in &maps {
+            if !map.visible {
+                continue;
+            }
+            if let Some(loaded) = assets.tilemap(&map.map) {
+                cache.sync_map(&map.map, loaded, assets.revision);
+            }
+        }
+    }
+    let lights_dropped = if config.present && config.lighting() {
+        settings.light_bands = config.light_bands();
+        let visible_maps: Vec<(&str, &regia_core::math::Affine3A)> = maps
+            .iter()
+            .filter(|(_, map, _, _, _)| map.visible)
+            .map(|(_, map, transform, _, _)| (map.map.as_str(), &transform.0))
+            .collect();
+        fill_lights(&mut settings, frame.visible, &lighting, &visible_maps)
+    } else {
+        0
+    };
+    for (_, map, transform, sort, ysort) in maps {
         if !map.visible {
             continue;
         }
         if let Some(loaded) = assets.tilemap(&map.map) {
+            frame.set_draw_hint(draw_hint(
+                sort_layers,
+                sort,
+                ysort,
+                transform.0.translation.y,
+                settings.filter,
+            ));
             let drawn = frame.push_tilemap(loaded, map, &transform.0, map.color);
             stats.tiles = stats
                 .tiles
                 .saturating_add(u32::try_from(drawn).unwrap_or(u32::MAX));
         }
     }
-    for (_, sprite, transform) in sprites {
+    for (_, sprite, transform, sort, ysort, filter, normal_map) in sprites {
         if !sprite.visible {
             continue;
+        }
+        let sampler = filter
+            .map(|filter| Filter2d::from(filter.mode))
+            .unwrap_or(settings.filter);
+        frame.set_draw_hint(draw_hint(
+            sort_layers,
+            sort,
+            ysort,
+            transform.0.translation.y,
+            sampler,
+        ));
+        if let Some(map) = normal_map {
+            match normal_page(&assets, map, sprite) {
+                Some(page) => frame.set_normal_image(Some(page)),
+                None => crate::light::note_sprite_normal_missing(sprite_label(sprite)),
+            }
         }
         if let Some(atlas) = assets.atlas(&sprite.atlas)
             && frame.push_sprite(atlas, sprite, &transform.0, sprite.color)
@@ -473,6 +729,7 @@ pub fn extract_2d_frame(
     let grew = recycle.instances.capacity() > capacity_before;
     stats.instances = recycle.instances.len() as u32;
     stats.batches = recycle.batches.len() as u32;
+    stats.lights_dropped = lights_dropped;
     let mut state = lock_pass(&pass.0);
     let mut generation = state.frame_seq.wrapping_add(1);
     if generation == 0 {
@@ -486,12 +743,145 @@ pub fn extract_2d_frame(
     state.recycle = previous;
     state.recycle.instances.clear();
     state.recycle.batches.clear();
+    state.recycle.layers.clear();
+    state.recycle.normal_images.clear();
+    state.recycle.normal_batches.clear();
     state.scratch = frame;
     state.settings = settings;
     state.stats = stats;
     if grew {
         state.instance_grows = state.instance_grows.saturating_add(1);
     }
+}
+
+fn fill_lights(
+    settings: &mut DrawSettings,
+    visible: Option<Rect2>,
+    sources: &LightExtractParams<'_, '_>,
+    visible_maps: &[(&str, &regia_core::math::Affine3A)],
+) -> u32 {
+    settings.lighting = true;
+    let size = Vec2::new(1920.0, 1080.0);
+    let fallback = settings.camera.visible_rect(size);
+    let view = visible.unwrap_or(fallback);
+    let resource = sources.ambient_light.as_deref().copied().unwrap_or_default();
+    let camera_entity = sources.light_camera.as_deref().and_then(|camera| camera.0);
+    let ambient = camera_entity
+        .and_then(|entity| sources.ambients.get(entity).ok().map(|(_, light)| *light))
+        .unwrap_or(resource);
+    settings.ambient = crate::light::ambient_rgb(&ambient);
+    let mut candidates = Vec::new();
+    for (entity, light, global, local) in sources.points.iter() {
+        candidates.push(point_candidate(entity, light, global, local));
+    }
+    for (entity, light, global, local) in sources.spots.iter() {
+        candidates.push(spot_candidate(entity, light, global, local));
+    }
+    let (kept, dropped) = crate::light::select_lights(&candidates, &view, crate::light::runtime_light_cap());
+    let shadows_requested: Vec<bool> = kept.iter().map(|light| light.shadows).collect();
+    settings.lights = kept.iter().map(crate::light::GpuLight::from_candidate).collect();
+    if shadows_requested.iter().any(|&flag| flag) {
+        let mut occluder_rows: Vec<_> = sources.occluders.iter().collect();
+        occluder_rows.sort_by_key(|(entity, _, _, _)| entity.to_bits());
+        let mut component_segments = Vec::new();
+        for (_, occluder, global, local) in occluder_rows {
+            if occluder.layers == 0 {
+                continue;
+            }
+            if let Ok(segs) = crate::light_shadow::occluder_segments(occluder, global, local) {
+                component_segments.extend(segs);
+            }
+        }
+        let mut tile_sources = Vec::new();
+        if let Some(cache) = sources.occluder_cache.as_deref() {
+            for &(path, affine) in visible_maps {
+                if let Some(chunks) = cache.map_chunks(path)
+                    && !chunks.is_empty()
+                {
+                    tile_sources.push((affine, chunks));
+                }
+            }
+        }
+        let (segments, rows) = crate::light_shadow::pack_shadow_segments(
+            &mut settings.lights,
+            &shadows_requested,
+            &component_segments,
+            &tile_sources,
+            crate::light::runtime_shadowed_light_cap(),
+        );
+        settings.shadow_segments = segments;
+        settings.shadow_rows = rows;
+    } else {
+        settings.shadow_segments.clear();
+        settings.shadow_rows = 0;
+    }
+    dropped
+}
+
+fn point_candidate(
+    entity: Entity,
+    light: &crate::light::PointLight2d,
+    global: Option<&GlobalTransform>,
+    local: Option<&regia_scene::Transform>,
+) -> crate::light::LightCandidate {
+    crate::light::LightCandidate {
+        entity,
+        kind: crate::light::LightKind::Point,
+        position: crate::light::world_xy(global, local),
+        color: light.color,
+        intensity: light.intensity,
+        radius: light.radius,
+        falloff: light.falloff,
+        height: light.height,
+        shadows: light.shadows,
+        layers: light.layers,
+        direction: [1.0, 0.0],
+        inner_angle: 0.0,
+        outer_angle: 0.0,
+    }
+}
+
+fn spot_candidate(
+    entity: Entity,
+    light: &crate::light::SpotLight2d,
+    global: Option<&GlobalTransform>,
+    local: Option<&regia_scene::Transform>,
+) -> crate::light::LightCandidate {
+    crate::light::LightCandidate {
+        entity,
+        kind: crate::light::LightKind::Spot,
+        position: crate::light::world_xy(global, local),
+        color: light.color,
+        intensity: light.intensity,
+        radius: light.radius,
+        falloff: light.falloff,
+        height: light.height,
+        shadows: light.shadows,
+        layers: light.layers,
+        direction: crate::light::spot_direction(global, local),
+        inner_angle: light.inner_angle,
+        outer_angle: light.outer_angle,
+    }
+}
+
+fn sprite_label(sprite: &Sprite) -> &str {
+    match &sprite.source {
+        SpriteSource::Named(name) => name.as_str(),
+        SpriteSource::Rect { .. } => sprite.atlas.as_str(),
+    }
+}
+
+fn normal_page(
+    assets: &SpriteAssets,
+    map: &crate::light::SpriteNormalMap,
+    sprite: &Sprite,
+) -> Option<std::sync::Arc<crate::sprite::GpuImage>> {
+    let SpriteSource::Named(name) = &sprite.source else {
+        return None;
+    };
+    let atlas = assets.atlas(&map.atlas)?;
+    let def = atlas.atlas.sprite(name)?;
+    atlas.pages.get(def.page as usize).cloned()
 }
 
 /// Puts the entries that share a parent in the order of the parent's `Children`, each group
@@ -529,6 +919,42 @@ pub(crate) fn order_siblings<'q, T: Copy>(
         for (slot, item) in slots.into_iter().zip(members) {
             items[slot] = item;
         }
+    }
+}
+
+fn draw_hint(
+    layers: &[String],
+    sort: Option<&SortLayer2d>,
+    ysort: Option<&YSort2d>,
+    translation_y: f32,
+    filter: Filter2d,
+) -> DrawHint {
+    let name = sort.map(|sort| sort.layer.as_str()).unwrap_or("default");
+    let y_offset = ysort.map(|ysort| ysort.offset).unwrap_or(0.0);
+    DrawHint {
+        layer: sort_layer_index(layers, name),
+        order: sort.map(|sort| sort.order).unwrap_or(0),
+        y_key: ysort.map(|_| translation_y + y_offset),
+        y_offset,
+        filter,
+    }
+}
+
+/// Virtual UI size when the project asked for it. `None` leaves layout on the window.
+fn virtual_ui_size(config: &Game2dConfig) -> Option<[u32; 2]> {
+    if !config.present || config.ui_resolution() != UiResolution2d::Virtual {
+        return None;
+    }
+    config
+        .virtual_resolution
+        .filter(|size| size[0] > 0 && size[1] > 0)
+}
+
+/// `PreUpdate`: publish the virtual UI size before UI layout reads the window size.
+fn publish_virtual_ui_size(config: Res<Game2dConfig>, mut pixels: ResMut<regia_render::VirtualUiPixels>) {
+    let next = virtual_ui_size(&config);
+    if pixels.size != next {
+        pixels.size = next;
     }
 }
 
@@ -604,6 +1030,7 @@ mod tests {
                     spacing: 0,
                     margin: 0,
                     tiles: Vec::new(),
+                    properties: std::collections::BTreeMap::new(),
                 }],
                 layers: vec![MapLayer::Tiles(TileLayer {
                     name: "ground".into(),

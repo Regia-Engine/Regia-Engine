@@ -108,3 +108,6 @@ uninstall`) and system packages are yours to keep or remove.
 Everything the assistant does is in [Installing Regia Engine](install.md), then
 [Your first project](../getting-started.md). For assistants and the curious, the full flow, the consents and the
 fixes for common failures are in [Onboarding: setting Regia up (agents)](../agents/onboarding.md).
+
+See [Agent seat](../agents/agent-seat.md) to choose drive, assist or off, review proposals, and
+control a connecting assistant. Setup connect respects the project seat and refuses to connect while off.

@@ -20,6 +20,9 @@ use super::{
     TIMEOUT, TOO_MANY_TARGETS, UNKNOWN_PARTICIPANT, same_endpoint,
 };
 
+use super::frame::LeaseAction;
+use super::leases::{LeaseKey, LeaseTable};
+
 /// A channel handle on the host.
 pub type ChannelId = u64;
 
@@ -61,6 +64,8 @@ pub struct LogRow {
     pub affected: Vec<Guid>,
     /// `committed` (refusals are answered, not logged).
     pub outcome: String,
+    /// The request compensated by an undo or redo.
+    pub undo_of: Option<String>,
 }
 
 /// Counters for `editor.collab_participants` and the soak lanes (§ 14).
@@ -87,7 +92,14 @@ pub struct HostCounters {
     pub pushed_snapshots: u64,
 }
 
+enum Bulk {
+    Snapshot { frames: VecDeque<Frame>, after: u64 },
+    Replay(u64),
+}
+
 struct Channel {
+    bulk: Option<Bulk>,
+    snapshot_owed: bool,
     peer: SocketAddr,
     reader: FrameReader,
     binding: Option<u64>,
@@ -150,19 +162,13 @@ impl ReplayBuffer {
         }
     }
 
-    /// The commits after `after` when the buffer still holds all of them.
-    fn after(&self, after: u64, head: u64) -> Option<Vec<CommitFrame>> {
-        if after >= head {
-            return Some(vec![]);
-        }
-        let first = self.rows.front()?.0.seq;
-        (after.saturating_add(1) >= first).then(|| {
-            self.rows
-                .iter()
-                .filter(|(c, _)| c.seq > after)
-                .map(|(c, _)| c.clone())
-                .collect()
-        })
+    fn covers(&self, after: u64, head: u64) -> bool {
+        after == head
+            || (after < head
+                && self
+                    .rows
+                    .front()
+                    .is_some_and(|(c, _)| c.seq <= after.saturating_add(1)))
     }
 }
 
@@ -341,6 +347,16 @@ fn refused(request_id: Option<RequestId>, refusal: &Refusal) -> ResultFrame {
     }
 }
 
+struct UndoRecord {
+    author: u64,
+    request: RequestId,
+    inverse: EditCommand,
+    before: BTreeMap<Guid, u64>,
+    after: BTreeMap<Guid, u64>,
+    undoable: bool,
+    bytes: usize,
+}
+
 /// The host's edit-channel session.
 pub struct EditHost<L: LeaseSeam = StubLeases> {
     epoch: u64,
@@ -355,8 +371,15 @@ pub struct EditHost<L: LeaseSeam = StubLeases> {
     names: BTreeMap<u64, String>,
     dedup: HashMap<u64, RequestCache>,
     replay: ReplayBuffer,
+    undo: VecDeque<UndoRecord>,
+    undo_bytes: usize,
+    logical: BTreeMap<Guid, u64>,
+    pub(super) own: super::OwnHistory,
     log: VecDeque<LogRow>,
     leases: L,
+    pub(super) holds: LeaseTable,
+    pub(super) assets: super::assets::AssetReplicator,
+    pub(super) export: bool,
     step: u64,
     ended: bool,
     /// Traffic and outcome counters.
@@ -390,8 +413,15 @@ impl<L: LeaseSeam> EditHost<L> {
             names: BTreeMap::new(),
             dedup: HashMap::new(),
             replay: ReplayBuffer::default(),
+            undo: VecDeque::new(),
+            undo_bytes: 0,
+            logical: BTreeMap::new(),
+            own: Default::default(),
             log: VecDeque::new(),
             leases,
+            holds: LeaseTable::default(),
+            assets: Default::default(),
+            export: false,
             step: 0,
             ended: false,
             counters: HostCounters::default(),
@@ -438,7 +468,7 @@ impl<L: LeaseSeam> EditHost<L> {
     }
 
     /// The session log, oldest first (bounded).
-    pub fn log(&self) -> impl Iterator<Item = &LogRow> {
+    pub fn log(&self) -> impl DoubleEndedIterator<Item = &LogRow> {
         self.log.iter()
     }
 
@@ -450,6 +480,41 @@ impl<L: LeaseSeam> EditHost<L> {
     /// Names participants for undo labels (from the presence roster).
     pub fn set_name(&mut self, participant: u64, name: &str) {
         self.names.insert(participant, name.to_owned());
+    }
+
+    pub(super) fn record_asset(&mut self, asset: &super::assets::AssetCommit) {
+        self.log.push_back(LogRow {
+            seq: self.seq + 1,
+            author: self.host_id,
+            method: "editor.collab_assets".into(),
+            affected: Vec::new(),
+            outcome: format!("asset:{}:{}", asset.path, asset.blake3),
+            undo_of: None,
+        });
+        while self.log.len() > LOG_ROWS {
+            self.log.pop_front();
+        }
+    }
+
+    fn manifest_frame(&self) -> Frame {
+        Frame::AssetManifest {
+            counter: self.assets.manifest().counter(),
+            rows: self
+                .assets
+                .manifest()
+                .rows()
+                .map(|r| frame::ManifestRow {
+                    path: r.path.clone(),
+                    hash: r.blake3.clone(),
+                    size: r.size,
+                    meta_hash: r.meta_blake3.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn publish_manifest(&mut self) {
+        self.broadcast(&self.manifest_frame());
     }
 
     fn author(&self, id: u64) -> Author {
@@ -472,6 +537,8 @@ impl<L: LeaseSeam> EditHost<L> {
         self.channels.insert(
             id,
             Channel {
+                bulk: None,
+                snapshot_owed: false,
                 peer,
                 reader: FrameReader::new(),
                 binding: None,
@@ -495,14 +562,28 @@ impl<L: LeaseSeam> EditHost<L> {
         }
         self.counters.bytes_in += bytes.len() as u64;
         ch.last_heard = step;
+        if ch.reader.pending().saturating_add(bytes.len()) > SEND_BUFFER {
+            ch.closed = Some(SLOW_CONSUMER);
+            *self.counters.refusals.entry(SLOW_CONSUMER.into()).or_default() += 1;
+            return;
+        }
         if let Err(error) = ch.reader.push(bytes) {
             ch.closed = Some(error.code);
             *self.counters.refusals.entry(error.code.into()).or_default() += 1;
         }
     }
 
+    /// Whether the transport should continue reading from this peer this step.
+    #[must_use]
+    pub fn wants_read(&self, channel: ChannelId) -> bool {
+        self.channels
+            .get(&channel)
+            .is_some_and(|ch| ch.closed.is_none() && ch.reader.pending() < SEND_BUFFER / 2)
+    }
+
     /// Bytes to write to `channel`'s socket (drained).
     pub fn take_output(&mut self, channel: ChannelId) -> Vec<u8> {
+        self.fill_bulk(channel);
         self.channels
             .get_mut(&channel)
             .map(|ch| std::mem::take(&mut ch.outbox))
@@ -527,7 +608,7 @@ impl<L: LeaseSeam> EditHost<L> {
         if let Some(ch) = self.channels.remove(&channel)
             && let Some(id) = ch.binding
         {
-            self.scopes.remove(&id);
+            self.holds.orphan(id, self.step);
         }
     }
 
@@ -563,6 +644,94 @@ impl<L: LeaseSeam> EditHost<L> {
         } else {
             vec![Capability::Observe]
         }
+    }
+
+    pub(super) fn step_count(&self) -> u64 {
+        self.step
+    }
+
+    pub(in crate::collab) fn staged_scope(&self, id: u64) -> Vec<Capability> {
+        self.scopes
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| vec![Capability::Observe])
+    }
+
+    pub(super) fn set_scope(&mut self, id: u64, mut capabilities: Vec<Capability>) -> Result<(), Refusal> {
+        if id == self.host_id {
+            return Err(Refusal::new(SCOPE, "The host always has every capability."));
+        }
+        capabilities.push(Capability::Observe);
+        capabilities.sort_unstable();
+        capabilities.dedup();
+        if self.scope(id).contains(&Capability::Edit) && !capabilities.contains(&Capability::Edit) {
+            self.holds.orphan(id, self.step);
+        }
+        self.scopes.insert(id, capabilities.clone());
+        self.broadcast(&Frame::Scope {
+            participant: id,
+            capabilities,
+        });
+        Ok(())
+    }
+
+    pub(super) fn lease_frame(&self, key: LeaseKey, holder: u64, action: LeaseAction) -> Frame {
+        let lease = self.holds.get(&key);
+        let (entity, path) = match key {
+            LeaseKey::Entity(g) => (Some(g), None),
+            LeaseKey::Path(p) => (None, Some(p)),
+        };
+        Frame::Lease {
+            action,
+            holder,
+            entity,
+            path,
+            ttl_steps: lease.map(|l| l.expires.saturating_sub(self.step)),
+            gesture: lease.is_some_and(|l| l.gesture),
+        }
+    }
+
+    pub(super) fn lock(
+        &mut self,
+        holder: u64,
+        action: &str,
+        entities: &[Guid],
+        world: &mut dyn EditWorld,
+    ) -> Result<Vec<LeaseKey>, Refusal> {
+        if entities.len() > MAX_AFFECTED {
+            return Err(Refusal::new(
+                TOO_MANY_TARGETS,
+                "At most 256 entities per lock call.",
+            ));
+        }
+        let keys: BTreeSet<_> = entities.iter().copied().map(LeaseKey::Entity).collect();
+        let (changed, event) = match action {
+            "acquire" | "gesture" => {
+                if !self.scope(holder).contains(&Capability::Edit) {
+                    return Err(Refusal::new(SCOPE, "Acquiring a lease requires edit scope."));
+                }
+                if let Some(g) = entities.iter().find(|g| !world.exists(**g)) {
+                    return Err(Refusal::with_data(
+                        TARGET_GONE,
+                        "No such entity.",
+                        json!({"entity": g}),
+                    ));
+                }
+                self.holds
+                    .acquire(holder, &keys, self.step, action == "gesture")?;
+                (keys.into_iter().collect(), LeaseAction::Grant)
+            }
+            "release" => {
+                self.holds.release(holder, &keys)?;
+                (keys.into_iter().collect(), LeaseAction::Release)
+            }
+            "release_all" => (self.holds.release_all(holder), LeaseAction::Release),
+            _ => return Err(Refusal::new("collab_bad_params", "Unknown lock action.")),
+        };
+        for key in &changed {
+            self.broadcast(&self.lease_frame(key.clone(), holder, event));
+        }
+        Ok(changed)
     }
 
     /// Ends the session everywhere (host leaves): every channel closes `collab_host_left`.
@@ -615,8 +784,19 @@ impl<L: LeaseSeam> EditHost<L> {
     pub fn pump(&mut self, step: u64, admissions: &dyn Admissions, world: &mut dyn EditWorld) {
         let _span = tracing::info_span!(target: "regia_editor", "coedit::pump", role = "host").entered();
         self.step = step;
+        self.holds.refresh(self.host_id, step);
+        for (key, holder) in self.holds.expire(step) {
+            self.broadcast(&self.lease_frame(key, holder, LeaseAction::Expire));
+        }
         let ids: Vec<ChannelId> = self.channels.keys().copied().collect();
         for id in ids {
+            if self
+                .channels
+                .get_mut(&id)
+                .is_some_and(|ch| std::mem::take(&mut ch.snapshot_owed))
+            {
+                self.send_snapshot(id, world);
+            }
             self.pump_channel(id, admissions, world);
         }
     }
@@ -651,7 +831,7 @@ impl<L: LeaseSeam> EditHost<L> {
         if ch.closed.is_some() {
             return;
         }
-        if step.saturating_sub(ch.last_heard) >= SILENCE_STEPS {
+        if ch.reader.pending() == 0 && step.saturating_sub(ch.last_heard) >= SILENCE_STEPS {
             ch.closed = Some(TIMEOUT);
             return;
         }
@@ -687,6 +867,9 @@ impl<L: LeaseSeam> EditHost<L> {
             }
             return;
         };
+        if self.scope(bound).contains(&Capability::Edit) {
+            self.holds.refresh(bound, self.step);
+        }
         match frame {
             Frame::Request(request) => {
                 let (result, commit) = self.process(bound, request, world);
@@ -697,9 +880,39 @@ impl<L: LeaseSeam> EditHost<L> {
             }
             Frame::ResyncRequest { after } => self.resync(id, after, world),
             Frame::Keepalive {} => {}
-            Frame::AssetManifest { .. } | Frame::AssetChunk { .. } | Frame::AssetAck { .. } => {
-                // Asset replication is not enabled yet; refuse asset frames explicitly rather than
-                // dropping them.
+            Frame::AssetChunk { .. } => {
+                if !self.scope(bound).contains(&Capability::AssetsWrite) {
+                    *self.counters.refusals.entry(SCOPE.into()).or_default() += 1;
+                    self.send(
+                        id,
+                        &Frame::Result(refused(
+                            None,
+                            &Refusal::with_data(
+                                SCOPE,
+                                "Pushing assets requires the assets_write capability.",
+                                json!({ "required": "assets_write" }),
+                            ),
+                        )),
+                    );
+                } else {
+                    *self
+                        .counters
+                        .refusals
+                        .entry("collab_asset_bad_params".into())
+                        .or_default() += 1;
+                    self.send(
+                        id,
+                        &Frame::Result(refused(
+                            None,
+                            &Refusal::new(
+                                "collab_asset_bad_params",
+                                "guest asset transfers run through the hosting editor",
+                            ),
+                        )),
+                    );
+                }
+            }
+            Frame::AssetManifest { .. } | Frame::AssetAck { .. } => {
                 *self
                     .counters
                     .refusals
@@ -711,7 +924,7 @@ impl<L: LeaseSeam> EditHost<L> {
                         None,
                         &Refusal::new(
                             "collab_asset_bad_params",
-                            "asset replication is not in this build",
+                            "a client does not send asset manifest or ack frames",
                         ),
                     )),
                 );
@@ -762,18 +975,32 @@ impl<L: LeaseSeam> EditHost<L> {
         if let Some(ch) = self.channels.get_mut(&id) {
             ch.binding = Some(participant);
         }
-        // Grant `observe` and `edit` until per-participant scope tables are enabled.
-        let scope = vec![Capability::Observe, Capability::Edit];
+        let scope = self
+            .scopes
+            .get(&participant)
+            .cloned()
+            .unwrap_or_else(|| vec![Capability::Observe]);
         self.scopes.insert(participant, scope.clone());
         let welcome = Frame::Welcome {
             epoch: self.epoch,
             participant,
             seq: self.seq,
             scope,
-            lease_digest: self.leases.digest(),
+            lease_digest: format!("{:016x}", self.holds.digest()),
             document: self.document.clone(),
         };
         self.send(id, &welcome);
+        if !self.assets.manifest().is_empty() {
+            self.send(id, &self.manifest_frame());
+        }
+        let held: Vec<_> = self
+            .holds
+            .iter()
+            .map(|(key, lease)| self.lease_frame(key.clone(), lease.holder, LeaseAction::Grant))
+            .collect();
+        for frame in held {
+            self.send(id, &frame);
+        }
         if epoch != self.epoch {
             // A joiner from another (or no) epoch starts from the host's world, not from its own.
             self.send_snapshot(id, world);
@@ -809,6 +1036,32 @@ impl<L: LeaseSeam> EditHost<L> {
             return (recorded, None);
         }
         let request_id = request.request_id.clone();
+        if request.method == "editor.collab_lock" {
+            let outcome = (|| {
+                if request.epoch != self.epoch {
+                    return Err(Refusal::new(STALE_EPOCH, "The session changed."));
+                }
+                if request.document != self.document {
+                    return Err(Refusal::new(CROSS_DOCUMENT, "The document changed."));
+                }
+                let args: super::agent::LockArgs = serde_json::from_value(request.params)
+                    .map_err(|e| Refusal::new("collab_bad_params", e.to_string()))?;
+                let changed = self.lock(bound, &args.action, &args.entities, world)?;
+                Ok(ResultFrame {
+                    request_id: Some(request_id.clone()),
+                    seq: None,
+                    code: None,
+                    message: "Lease table updated.".into(),
+                    data: json!({"changed": changed}),
+                })
+            })()
+            .unwrap_or_else(|r| refused(Some(request_id.clone()), &r));
+            self.dedup
+                .entry(bound)
+                .or_default()
+                .insert(request_id, outcome.clone());
+            return (outcome, None);
+        }
         match self.admit_and_apply(bound, request, world) {
             Ok((result, commit)) => {
                 self.dedup
@@ -839,6 +1092,27 @@ impl<L: LeaseSeam> EditHost<L> {
             ));
         }
         // 4. Capability (edit methods need `edit`).
+        if request.method == "editor.collab_assets" {
+            let action = request.params.get("action").and_then(Value::as_str).unwrap_or("");
+            let required = match action {
+                "pull" if !self.scope(bound).contains(&Capability::AssetsRead) => Some("assets_read"),
+                "push" | "claim" | "release" if !self.scope(bound).contains(&Capability::AssetsWrite) => {
+                    Some("assets_write")
+                }
+                _ => None,
+            };
+            if let Some(required) = required {
+                return Err(Refusal::with_data(
+                    SCOPE,
+                    "The participant's scope does not allow this asset action.",
+                    json!({ "method": "editor.collab_assets", "action": action, "required": required }),
+                ));
+            }
+            return Err(Refusal::new(
+                "collab_not_host",
+                "Run asset transfers on the hosting editor.",
+            ));
+        }
         if !self.scope(bound).contains(&Capability::Edit) {
             return Err(Refusal::new(SCOPE, "editing needs the edit capability"));
         }
@@ -860,30 +1134,97 @@ impl<L: LeaseSeam> EditHost<L> {
                 json!({ "max": MAX_AFFECTED }),
             ));
         }
-        let command = command_from_request(&request.method, &request.params, Guid::new_random)?;
-        let mut affected: Vec<Guid> = request.affected.clone();
+        let mut undo_of = None;
+        let mut restored = None;
+        let mut affected = request.affected.clone();
         affected.sort_unstable();
         affected.dedup();
-        if let Some(missing) = command
-            .touched()
-            .into_iter()
-            .find(|g| affected.binary_search(g).is_err())
+        let mut command = match request.method.as_str() {
+            "editor.undo" | "editor.redo" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Compensation {
+                    request_id: RequestId,
+                }
+                let target: Compensation = params(&request.method, &request.params)?;
+                let record = self
+                    .undo
+                    .iter()
+                    .rev()
+                    .find(|r| r.author == bound && r.request == target.request_id);
+                let Some(record) = record else {
+                    if let Some(other) = self.undo.iter().find(|r| r.request == target.request_id) {
+                        return Err(Refusal::with_data(
+                            "collab_not_held",
+                            "Only the author can undo a commit.",
+                            json!({"author":other.author}),
+                        ));
+                    }
+                    return Err(Refusal::new(
+                        "collab_undo_conflict",
+                        "This commit is no longer available.",
+                    ));
+                };
+                let current: BTreeMap<_, _> = record
+                    .after
+                    .keys()
+                    .map(|g| (*g, self.revisions.get(g).copied().unwrap_or(0)))
+                    .collect();
+                if !record.undoable || record.after.iter().any(|(g, v)| self.logical.get(g) != Some(v)) {
+                    return Err(Refusal::with_data(
+                        "collab_undo_conflict",
+                        "The affected entities have changed.",
+                        json!({"entities":current, "level":self.level_revision}),
+                    ));
+                }
+                undo_of = Some(target.request_id);
+                restored = Some(record.before.clone());
+                affected = current.keys().copied().collect();
+                record.inverse.clone()
+            }
+            "editor.duplicate" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Duplicate {
+                    guids: Vec<Guid>,
+                    #[serde(default)]
+                    offset: [f32; 3],
+                }
+                let args: Duplicate = params(&request.method, &request.params)?;
+                if args.guids.is_empty()
+                    || args.guids.len() > MAX_AFFECTED
+                    || args.offset.iter().any(|v| !v.is_finite())
+                {
+                    return Err(schema("Duplicate needs at least one root and a finite offset."));
+                }
+                if args.guids.iter().any(|g| !affected.contains(g)) {
+                    return Err(schema("The source roots must be affected."));
+                }
+                world.duplicate(&args.guids, args.offset)?
+            }
+            _ => command_from_request(&request.method, &request.params, Guid::new_random)?,
+        };
+        if !matches!(command, EditCommand::Subtrees { .. })
+            && undo_of.is_none()
+            && command.touched().iter().any(|g| !affected.contains(g))
         {
-            return Err(schema(format!(
-                "affected must list every touched entity ({missing} is missing)"
-            )));
+            return Err(schema("affected must list every touched entity"));
         }
-        if let Some(gone) = command.touched().into_iter().find(|g| !world.exists(*g)) {
+        let targets = world.targets(&command);
+        if let Some(gone) = targets.iter().find(|g| !world.exists(**g)) {
             return Err(Refusal::with_data(
                 TARGET_GONE,
                 format!("entity {gone} does not exist"),
-                json!({ "entity": gone }),
+                json!({"entity":gone}),
             ));
         }
-        if let EditCommand::Spawn { guid, .. } = &command
+        if let EditCommand::Spawn { guid, .. } = &mut command
             && world.exists(*guid)
         {
-            return Err(schema(format!("entity {guid} already exists")));
+            if undo_of.is_some() {
+                return Err(Refusal::new("collab_undo_conflict", "The entity already exists."));
+            }
+            *guid = Guid::new_random();
         }
         let stale_entities: BTreeMap<Guid, u64> = affected
             .iter()
@@ -894,7 +1235,7 @@ impl<L: LeaseSeam> EditHost<L> {
             .map(|g| (*g, self.revisions.get(g).copied().unwrap_or(0)))
             .collect();
         let stale_level = command.structural() && request.base.level != self.level_revision;
-        if !stale_entities.is_empty() || stale_level {
+        if undo_of.is_none() && (!stale_entities.is_empty() || stale_level) {
             let current: BTreeMap<Guid, u64> = affected
                 .iter()
                 .map(|g| (*g, self.revisions.get(g).copied().unwrap_or(0)))
@@ -905,66 +1246,120 @@ impl<L: LeaseSeam> EditHost<L> {
                 json!({ "level": self.level_revision, "entities": current }),
             ));
         }
-        // 6. Leases (stub until entity leases are enabled), all or nothing in GUID order.
-        self.leases.acquire(bound, &affected)?;
-        // 7. Apply through the edit world's undo stack.
-        let author = self.author(bound);
-        {
-            let _apply = tracing::info_span!(target: "regia_editor", "coedit::apply").entered();
-            world.apply(&command, &author)?;
+        affected.extend(targets);
+        if let EditCommand::Subtrees { created, .. } = &command {
+            affected.extend_from_slice(created);
         }
-        Ok(self.commit(bound, request.request_id, request.method, command, affected))
-    }
-
-    fn commit(
-        &mut self,
-        author: u64,
-        request_id: RequestId,
-        method: String,
-        command: EditCommand,
-        mut affected: Vec<Guid>,
-    ) -> (ResultFrame, CommitFrame) {
-        let spawned = match &command {
-            EditCommand::Spawn { guid, .. } => Some(*guid),
-            _ => None,
+        affected.sort_unstable();
+        affected.dedup();
+        let spawned = if let EditCommand::Spawn { guid, .. } = &command {
+            Some(*guid)
+        } else {
+            None
         };
         if let Some(guid) = spawned
             && let Err(at) = affected.binary_search(&guid)
         {
             affected.insert(at, guid);
         }
-        let mut revisions = BTreeMap::new();
-        for guid in &affected {
-            let revision = self.revisions.entry(*guid).or_default();
-            *revision += 1;
-            revisions.insert(*guid, *revision);
+        if affected.len() > MAX_AFFECTED {
+            return Err(Refusal::new(TOO_MANY_TARGETS, "Too many affected entities."));
         }
-        if command.structural() {
-            self.level_revision += 1;
-        }
-        self.seq += 1;
+        let revisions: BTreeMap<_, _> = affected
+            .iter()
+            .map(|g| (*g, self.revisions.get(g).copied().unwrap_or(0) + 1))
+            .collect();
+        let request_id = request.request_id;
         let commit = CommitFrame {
             epoch: self.epoch,
-            seq: self.seq,
-            author,
+            seq: self.seq + 1,
+            author: bound,
             request_id: request_id.clone(),
             document: CommitDocument {
                 level: self.document.level.clone(),
             },
+            level_revision: self.level_revision + u64::from(command.structural()),
             command,
             affected: affected.clone(),
             revisions: revisions.clone(),
-            level_revision: self.level_revision,
-            undo_of: None,
+            undo_of: undo_of.clone(),
         };
-        let size = frame::encode_body(&Frame::Commit(commit.clone())).map_or(0, |b| b.len());
+        let size = frame::encode_body(&Frame::Commit(commit.clone()))
+            .map_err(|e| Refusal::new(e.code, e.detail))?
+            .len();
+        let keys = affected.iter().copied().map(LeaseKey::Entity).collect();
+        let inverse = world.inverse(&commit.command)?;
+        let inverse_size = inverse
+            .as_ref()
+            .map(|value| serde_json::to_vec(value).map(|b| b.len()))
+            .transpose()
+            .map_err(|e| schema(e.to_string()))?
+            .unwrap_or(0);
+        if inverse_size > frame::MAX_PLAINTEXT {
+            return Err(Refusal::new(
+                frame::FRAME_TOO_LARGE,
+                "The compensating edit exceeds the frame limit.",
+            ));
+        }
+        self.leases.acquire(bound, &affected)?;
+        self.holds.check(bound, &keys)?;
+        {
+            let _apply = tracing::info_span!(target: "regia_editor", "coedit::apply").entered();
+            world.apply_committed(&commit, &self.author(bound))?;
+        }
+        let granted = self.holds.acquire(bound, &keys, self.step, false)?;
+        for key in granted {
+            self.broadcast(&self.lease_frame(key, bound, LeaseAction::Grant));
+        }
+        let before = affected
+            .iter()
+            .map(|g| (*g, self.logical.get(g).copied().unwrap_or(0)))
+            .collect();
+        let after = restored.unwrap_or_else(|| revisions.clone());
+        for record in &mut self.undo {
+            if (record.author != bound && affected.iter().any(|g| record.after.contains_key(g)))
+                || (record.author == bound && undo_of.as_ref() == Some(&record.request))
+            {
+                record.undoable = false;
+            }
+        }
+        self.logical.extend(after.clone());
+        if let Some(inverse) = inverse {
+            self.undo.push_back(UndoRecord {
+                author: bound,
+                request: request_id.clone(),
+                inverse,
+                before,
+                after,
+                undoable: true,
+                bytes: inverse_size,
+            });
+            self.undo_bytes += inverse_size;
+            while self.undo.len() > DEDUP_ENTRIES || self.undo_bytes > REPLAY_BYTES {
+                if let Some(record) = self.undo.pop_front() {
+                    self.undo_bytes -= record.bytes;
+                }
+            }
+        }
+        if bound == self.host_id {
+            self.own.record(&commit);
+        }
+        self.revisions.extend(revisions.clone());
+        self.level_revision = commit.level_revision;
+        self.seq = commit.seq;
         self.replay.push(commit.clone(), size);
         self.log.push_back(LogRow {
             seq: self.seq,
-            author,
-            method,
+            author: bound,
+            method: request.method,
             affected,
-            outcome: "committed".into(),
+            outcome: if undo_of.is_some() {
+                "compensated"
+            } else {
+                "committed"
+            }
+            .into(),
+            undo_of: undo_of.map(|id| id.as_str().to_owned()),
         });
         while self.log.len() > LOG_ROWS {
             self.log.pop_front();
@@ -975,16 +1370,20 @@ impl<L: LeaseSeam> EditHost<L> {
             code: None,
             seq: Some(self.seq),
             message: "committed".into(),
-            data: json!({ "revisions": revisions, "level_revision": self.level_revision, "spawned": spawned }),
+            data: json!({ "revisions": revisions, "level_revision": self.level_revision, "spawned": spawned, "copies": match &commit.command {EditCommand::Subtrees {copies,..} => json!(copies), _ => Value::Null} }),
         };
-        (result, commit)
+        Ok((result, commit))
     }
 
-    fn broadcast(&mut self, frame: &Frame) {
+    pub(super) fn broadcast(&mut self, frame: &Frame) {
         let bound: Vec<ChannelId> = self
             .channels
             .iter()
-            .filter(|(_, c)| c.binding.is_some() && c.closed.is_none())
+            .filter(|(_, c)| {
+                c.binding.is_some()
+                    && c.closed.is_none()
+                    && !(matches!(frame, Frame::Commit(_)) && (c.bulk.is_some() || c.snapshot_owed))
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in bound {
@@ -1034,48 +1433,77 @@ impl<L: LeaseSeam> EditHost<L> {
         let _span = tracing::info_span!(target: "regia_editor", "coedit::resync").entered();
         // `after: 0` asks for a snapshot (a fresh or diverged world); otherwise replay when the
         // buffer still holds everything after `after`.
-        match (after > 0 && after <= self.seq)
-            .then(|| self.replay.after(after, self.seq))
-            .flatten()
-        {
-            Some(commits) => {
-                self.counters.replays += 1;
-                self.send_replay(id, commits);
+        if after > 0 && self.replay.covers(after, self.seq) {
+            self.counters.replays += 1;
+            if let Some(ch) = self.channels.get_mut(&id) {
+                ch.bulk = Some(Bulk::Replay(after));
             }
-            None => self.send_snapshot(id, world),
+        } else {
+            self.send_snapshot(id, world);
         }
     }
 
-    fn send_replay(&mut self, id: ChannelId, commits: Vec<CommitFrame>) {
-        // Split across frames of the § 4.1 budget: fill a frame until the next row would not fit.
-        let mut batch: Vec<CommitFrame> = Vec::new();
-        let mut batch_bytes = 0;
-        let budget = frame::MAX_PLAINTEXT - 256;
-        for commit in commits {
-            let size = frame::encode_body(&Frame::Commit(commit.clone())).map_or(budget, |b| b.len());
-            if !batch.is_empty() && batch_bytes + size > budget {
-                let rows = std::mem::take(&mut batch);
-                self.send(
-                    id,
-                    &Frame::ResyncReplay {
+    fn fill_bulk(&mut self, id: ChannelId) {
+        while let Some(ch) = self.channels.get_mut(&id) {
+            if ch.closed.is_some() || ch.outbox.len() >= SEND_BUFFER / 2 {
+                break;
+            }
+            match ch.bulk.take() {
+                None => break,
+                Some(Bulk::Snapshot { mut frames, after }) => {
+                    if let Some(frame) = frames.pop_front() {
+                        ch.bulk = Some(Bulk::Snapshot { frames, after });
+                        self.send(id, &frame);
+                    } else if after < self.seq {
+                        ch.bulk = Some(Bulk::Replay(after));
+                    }
+                }
+                Some(Bulk::Replay(after)) => {
+                    if !self.replay.covers(after, self.seq) {
+                        ch.snapshot_owed = true;
+                        break;
+                    }
+                    let mut used = 256;
+                    let mut rows = Vec::new();
+                    for (commit, size) in self.replay.rows.iter().filter(|(c, _)| c.seq > after) {
+                        if !rows.is_empty() && used + size > frame::MAX_PLAINTEXT {
+                            break;
+                        }
+                        used += size;
+                        rows.push(commit.clone());
+                    }
+                    let last = rows.last().map_or(after, |c| c.seq);
+                    let done = last == self.seq;
+                    if !done {
+                        ch.bulk = Some(Bulk::Replay(last));
+                    }
+                    let replay = Frame::ResyncReplay {
                         epoch: self.epoch,
                         commits: rows,
-                        last: false,
-                    },
-                );
-                batch_bytes = 0;
+                        last: done,
+                    };
+                    if frame::encode_body(&replay).is_err() {
+                        if let Frame::ResyncReplay { commits, .. } = replay {
+                            for commit in commits {
+                                self.send(id, &Frame::Commit(commit));
+                            }
+                        }
+                        if done {
+                            self.send(
+                                id,
+                                &Frame::ResyncReplay {
+                                    epoch: self.epoch,
+                                    commits: vec![],
+                                    last: true,
+                                },
+                            );
+                        }
+                    } else {
+                        self.send(id, &replay);
+                    }
+                }
             }
-            batch_bytes += size;
-            batch.push(commit);
         }
-        self.send(
-            id,
-            &Frame::ResyncReplay {
-                epoch: self.epoch,
-                commits: batch,
-                last: true,
-            },
-        );
     }
 
     fn send_snapshot(&mut self, id: ChannelId, world: &mut dyn EditWorld) {
@@ -1092,14 +1520,18 @@ impl<L: LeaseSeam> EditHost<L> {
             revisions: self.revisions.clone(),
             level_revision: self.level_revision,
             seq: self.seq,
-            lease_digest: self.leases.digest(),
+            lease_digest: format!("{:016x}", self.holds.digest()),
             manifest_digest: None,
         };
         match frame::snapshot_frames(self.epoch, &body) {
             Ok(frames) => {
                 self.counters.snapshots += 1;
-                for f in frames {
-                    self.send(id, &f);
+                if let Some(ch) = self.channels.get_mut(&id) {
+                    ch.bulk = Some(Bulk::Snapshot {
+                        frames: frames.into(),
+                        after: self.seq,
+                    });
+                    ch.snapshot_owed = false;
                 }
             }
             Err(error) => self.close_with(id, &Refusal::new(error.code, error.detail)),
@@ -1121,6 +1553,10 @@ impl<L: LeaseSeam> EditHost<L> {
         let _span = tracing::info_span!(target: "regia_editor", "coedit::push_snapshot").entered();
         self.level_revision += 1;
         self.replay = ReplayBuffer::default();
+        self.undo.clear();
+        self.undo_bytes = 0;
+        self.own = Default::default();
+        self.logical.clear();
         self.counters.pushed_snapshots += 1;
         let bound: Vec<ChannelId> = self
             .channels

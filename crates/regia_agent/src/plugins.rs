@@ -9,6 +9,9 @@
 //!   `[extensions]` table of `Regia.toml` in place. Code changes take effect at the next start
 //!   (`restart_required: true`); a content-only extension mounts or unmounts at once.
 //! - `plugin.tool_run` (permission `build`) runs a `[[tool]]` helper as a bounded child process.
+//! - `plugin.install`, `plugin.uninstall` and `plugin.update` (permission `build`) copy an
+//!   out-of-process add-on into the user extensions folder and keep the installed-add-ons record.
+//!   They take a directory; an archive is `addon_archive` (the CLI unpacks one).
 //! - `plugin.reload` swaps a dynamic extension; the editor host registers the handler on the
 //!   world's `AgentExtension` (consulted before this table). Without it: `not_supported`.
 //!
@@ -23,10 +26,12 @@
 //! on `book/agents/plugins.md`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
 use regia_app::prelude::*;
+use regia_framework::extension::addons::{self, AddonError};
 use regia_framework::extension::manifest::IMPLICIT_CAPABILITIES;
 use regia_framework::extension::params::check_params;
 use regia_framework::extension::project::{self, ExtensionsConfig};
@@ -734,4 +739,103 @@ pub fn schema_rows(world: &World) -> Value {
             })
             .collect(),
     )
+}
+
+fn addon_user_dir(params: &Value) -> Result<PathBuf, RpcError> {
+    match opt_str(params, "user_dir")? {
+        Some("") => Err(RpcError::invalid_params("`user_dir` must not be empty")),
+        Some(path) => Ok(PathBuf::from(path)),
+        None => addons::default_user_dir()
+            .ok_or_else(|| RpcError::invalid_params("no user directory is set; pass `user_dir`")),
+    }
+}
+
+fn refuse_addon_archive(path: &str) -> Result<(), RpcError> {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(path);
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") || lower.ends_with(".zip") {
+        return Err(refused(
+            "addon_archive",
+            "",
+            format!(
+                "`{name}` is an archive; plugin.install and plugin.update take a directory. \
+                 Use `regia plugin install` for an archive."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn addon_rpc(id: &str, error: AddonError) -> RpcError {
+    let code = match &error {
+        AddonError::NotInstalled(_) => protocol::NOT_FOUND,
+        AddonError::Io(_) => protocol::INTERNAL_ERROR,
+        _ => protocol::INVALID_PARAMS,
+    };
+    fail(code, error.code(), id, error.detail())
+}
+
+fn install_json(report: &addons::InstallReport) -> Value {
+    json!({
+        "id": report.id,
+        "version": report.version,
+        "publisher": report.publisher,
+        "package_hash": report.package_hash,
+        "path": report.path.display().to_string(),
+        "warnings": report.warnings,
+    })
+}
+
+/// `plugin.install`: checks a package directory and copies it into the user extensions folder.
+///
+/// # Errors
+///
+/// `addon_archive` for a `.tar.gz`, `.tgz` or `.zip` path. `addon_already_installed`,
+/// `addon_check_failed`, `manifest_invalid`, `manifest_too_new`, `path_escape` and `io_failed`
+/// come from the install.
+pub fn install(_world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let _span = tracing::info_span!("agent_plugin", method = "install").entered();
+    let path = str_param(params, "path")?;
+    refuse_addon_archive(path)?;
+    let user = addon_user_dir(params)?;
+    addons::install(&user, std::path::Path::new(path))
+        .map(|report| install_json(&report))
+        .map_err(|error| addon_rpc("", error))
+}
+
+/// `plugin.uninstall`: removes a recorded out-of-process add-on.
+///
+/// # Errors
+///
+/// `addon_not_installed` when the id is not in the record, `io_failed` when the record or the
+/// directory cannot be removed.
+pub fn uninstall(_world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let _span = tracing::info_span!("agent_plugin", method = "uninstall").entered();
+    let id = str_param(params, "id")?;
+    let user = addon_user_dir(params)?;
+    addons::uninstall(&user, id).map_err(|error| addon_rpc(id, error))?;
+    Ok(json!({ "id": id, "removed": true }))
+}
+
+/// `plugin.update`: replaces a recorded out-of-process add-on with another directory of the same id.
+///
+/// A publisher change or a package-hash change is a string in `warnings`, not an error.
+///
+/// # Errors
+///
+/// `addon_archive` for an archive path. `addon_not_installed`, `addon_id_mismatch`,
+/// `addon_check_failed`, `manifest_invalid`, `manifest_too_new`, `path_escape` and `io_failed`
+/// come from the update.
+pub fn update(_world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let _span = tracing::info_span!("agent_plugin", method = "update").entered();
+    let id = str_param(params, "id")?;
+    let path = str_param(params, "path")?;
+    refuse_addon_archive(path)?;
+    let user = addon_user_dir(params)?;
+    addons::update(&user, id, std::path::Path::new(path))
+        .map(|report| install_json(&report))
+        .map_err(|error| addon_rpc(id, error))
 }

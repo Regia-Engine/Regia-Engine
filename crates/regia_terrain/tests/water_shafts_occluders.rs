@@ -87,6 +87,7 @@ fn camera(eye: [f32; 3], target: [f32; 3]) -> LayerCamera {
     LayerCamera {
         eye,
         target,
+        up: [0.0, 1.0, 0.0],
         fov_y: FOV,
         near: NEAR,
         far: FAR,

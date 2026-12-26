@@ -1063,3 +1063,7 @@ mod tests {
         assert_eq!(c.report.vertices, 8);
     }
 }
+
+/// Plain 3D Gaussian splat capture import.
+#[path = "gaussian_ply.rs"]
+pub mod gaussian;

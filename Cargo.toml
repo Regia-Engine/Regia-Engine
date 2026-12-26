@@ -63,18 +63,23 @@ regia_detsim = { path = "crates/regia_detsim" }
 # The deterministic physics core: Strict/Fast modes, the DetMath providers, the lockstep math, FTZ/DAZ guard,
 # state codec and state hash (ADR-14144); regia_detsim re-exports its math, float, fpu and state modules.
 regia_phys_core = { path = "crates/regia_phys_core" }
+# Non-authoritative tier-1 GPU physics on top of regia_phys_core (spec 146, ADR-15690); feature-gated off by default.
+regia_phys_gpu = { path = "crates/regia_phys_gpu" }
 # GPU-free, ECS-free world geometry for lockstep sims: Stage A compat, the meshlayers formats (spec 121, ADR-8050,
 # ADR-8112); the deterministic tunnel layer reads it (ADR-8195).
 regia_world_geom = { path = "crates/regia_world_geom" }
 # Integer voxel field for lockstep digs: bricks, fixed-point CSG ops, op log, hashes (spec 122, ADR-8116).
 regia_voxel_core = { path = "crates/regia_voxel_core" }
 regia_rules = { path = "crates/regia_rules" }
+# The gameplay kit (spec 143 § 4.2): no-code components and `kit::` actions for logic graphs.
+regia_kit = { path = "crates/regia_kit" }
 # Feel recordings, tolerance specs and the tolerance comparison of two runs (ADR-14443).
 regia_feel = { path = "crates/regia_feel" }
 # Particle liquid (PIC/FLIP, whitewater, `.fluidcache`, ADR-2441); optional (`regia` feature `fluid`).
 regia_fluid = { path = "crates/regia_fluid" }
 regia_xr = { path = "crates/regia_xr" }
 regia = { path = "crates/regia" }
+regia_internal = { path = "crates/regia_internal" }
 regia_dylib = { path = "crates/regia_dylib" }
 regia_editor = { path = "crates/regia_editor" }
 regia_cli = { path = "crates/regia_cli" }
@@ -324,11 +329,14 @@ tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "
 roxmltree = "0.20"   # the XML parse with node limit and no DTD that runs before usvg; already in the tree via usvg and fontconfig-parser
 base64 = "0.22"   # Tiled JSON base64 tile data (T2.10); already in the tree via tiled; desktop pipeline only
 flate2 = "1"      # Tiled JSON zlib/gzip tile data (T2.10, desktop pipeline) and update archives (regia_update, runtime; pure-Rust backend)
+ruzstd = "0.9.1"   # Zstandard decoder (pure Rust, MIT) for SPZ splat captures (ADR-16762); desktop pipeline only
 ufbx = { version = "=0.11.5", default-features = false }   # FBX import (ADR-1602): MIT OR Unlicense bindings that build the bundled ufbx C file with `cc`; desktop pipeline only, never a runtime crate
-openusd = { version = "=0.8.0", default-features = false }   # USD import (ADR-3235): MIT, pure Rust .usda/.usdc/.usdz reader with composition; desktop pipeline only, never a runtime crate
-# Embedded Lua 5.1 for mods (ADR-1751): MIT bindings over the PUC-Rio Lua 5.1.5 C sources (MIT), compiled by
-# lua-src with `cc` (`vendored`); `send` makes a state a Send + Sync resource. Only `regia_script_lua` uses it.
-mlua = { version = "=0.12.2", default-features = false, features = ["lua51", "vendored", "send"] }
+openusd = { version = "=0.9.0", default-features = false }   # USD import and USDC export (ADR-3235, ADR-15569): MIT, pure Rust .usda/.usdc/.usdz reader and crate writer; desktop pipeline only, never a runtime crate
+# Embedded script VM (ADR-1751, ADR-15578): MIT bindings. The dialect is selected by
+# `regia_script_lua` (`lua51` compiles PUC-Rio Lua 5.1.5 via lua-src; `luau` compiles Luau via
+# luau0-src). `vendored` and `send` are enabled on that crate, not here, so one build cannot
+# turn both VMs on. The standalone performance harness explicitly selects Lua 5.1.
+mlua = { version = "=0.12.2", default-features = false }
 
 # --- agent protocol (M2, specs/23; ADR-014) ---
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }   # runtime server, own thread, no async runtime
@@ -350,6 +358,11 @@ ureq = { version = "2.12", default-features = false, features = ["tls"] }
 ring = { version = "0.17.14", default-features = false, features = ["alloc", "std"] }
 # `.tar.gz` update archives (regia_update, ADR-14442); without `xattr`.
 tar = { version = "0.4.46", default-features = false }
+# minisign signature check of a release's `SHA256SUMS` (regia_update `sums`, ADR-15344). MIT, no dependencies.
+minisign-verify = "0.2.5"
+# BLAKE2b-512 for the test-only minisign signer (regia_update feature `test-support`); already in the lock through
+# `snow`.
+blake2 = { version = "0.11", default-features = false }
 
 # --- Steam (M19, specs/24; SDK licence notes in docs/03 § 1 and crates/regia_steam/README.md) ---
 # Optional dep of regia_steam behind its `steamworks` feature: builds only on desktop and only
@@ -419,6 +432,8 @@ criterion = "0.8"
 # Dynamic loader only: `loaded` (libloading). Never `linked` or `static`.
 # MIT OR Apache-2.0. ADR-10428.
 openxr = { version = "0.22.0", default-features = false, features = ["loaded"] }
+
+regia_mesh_bool = { path = "crates/regia_mesh_bool" }
 
 [profile.dev]
 opt-level = 1

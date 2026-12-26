@@ -298,6 +298,8 @@ impl LockstepServerSettings {
         config.initial_delay_ticks = delay;
         config.max_delay_ticks = config.max_delay_ticks.max(delay);
         config.hash_every = self.checkpoint_ticks;
+        // A seat's frame budget covers every seat the match may list (ADR-16198).
+        config.frame_budget_seats = config.frame_budget_seats.max(self.max_seats);
         config.sanitized()
     }
 }

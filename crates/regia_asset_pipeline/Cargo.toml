@@ -32,6 +32,8 @@ svg_import = ["dep:resvg", "dep:usvg", "dep:tiny-skia"]
 audio_transcode = ["dep:vorbis_rs", "dep:kira"]
 
 [dependencies]
+# Rigid covariance and convex skin decomposition; BSD-3-Clause, already locked.
+nalgebra = { version = "=0.35.0", default-features = false, features = ["std"] }
 regia_core = { workspace = true }
 regia_ecs = { workspace = true }
 # `dev-assets`: the live cooker builds on the debounced source watcher (desktop tools only).
@@ -43,6 +45,9 @@ regia_scene = { workspace = true }
 # Streamed-level cook: the cooked `.wstream` and `.wcell` types (spec 78 § 4.1).
 regia_world = { workspace = true }
 regia_render = { workspace = true }
+# Mesh-map GPU bake: the compute dispatch in this crate names wgpu types. The crate stays
+# off the runtime graph (editor and asset tools only).
+wgpu = { workspace = true }
 regia_animation = { workspace = true }
 regia_audio = { workspace = true }
 # Audio cook transcode (ADR-3230): the runtime decoder's frames in, Ogg Vorbis out (pipeline-only).
@@ -56,6 +61,8 @@ regia_matgraph = { workspace = true }
 regia_2d = { workspace = true }
 gltf = { workspace = true }
 image = { workspace = true }
+# Streams the rows of 8-bit baked maps to disk (`mesh_map_bake`, ADR-16813).
+png = { workspace = true }
 intel_tex_2 = { workspace = true }
 ctt-astcenc = { workspace = true }
 meshopt = { workspace = true }
@@ -100,6 +107,8 @@ tiny-skia = { workspace = true, optional = true }
 roxmltree = { workspace = true }
 base64 = { workspace = true }
 flate2 = { workspace = true }
+# SPZ splat captures of version 4 (ADR-16762): their arrays are Zstandard frames.
+ruzstd = { workspace = true }
 # FBX import (ADR-1602): pipeline-only FFI to the ufbx C library, the `fbx_import` feature (ADR-7972).
 ufbx = { workspace = true, optional = true }
 # USD import (ADR-3235): the pure-Rust `openusd` reader (.usda, .usdc, .usdz, composition), the `usd_import` feature.
@@ -123,7 +132,6 @@ ureq = { workspace = true, optional = true }
 regia_platform = { path = "../regia_platform", default-features = false }
 
 [dev-dependencies]
-wgpu = { workspace = true }
 # `#[derive(Asset)]` in the data asset cook test (ADR-7232).
 regia_macros = { workspace = true }
 regia_test_utils = { workspace = true }

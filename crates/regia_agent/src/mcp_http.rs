@@ -17,8 +17,9 @@
 //!    (a non-browser client) is accepted.
 //! 4. **Host**: on a loopback bind the `Host` header must name a loopback host too, so a rebound
 //!    DNS name cannot reach the port.
-//! 5. **Token**: `Authorization: Bearer <token>`, always; compared in constant time. `401` with
-//!    `WWW-Authenticate: Bearer` otherwise.
+//! 5. **Token**: `Authorization` with a case-insensitive `Bearer` scheme and one token. The scheme
+//!    match ignores ASCII case and the whitespace between the scheme and the token. The token
+//!    itself is compared exactly, in constant time. `401` with `WWW-Authenticate: Bearer` otherwise.
 //! 6. **Size**: a head over [`MAX_HEAD_BYTES`] is `431`; a `POST` body must have a
 //!    `Content-Length` (`411`; chunked bodies are refused) of at most the configured cap (`413`).
 //! 7. **Type**: a `POST` body must be `application/json` (`415`).
@@ -312,6 +313,22 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// The token of an `Authorization` value whose scheme is `Bearer` in any ASCII case.
+///
+/// Surrounding whitespace is ignored. An empty token, or a token that itself contains
+/// whitespace, does not match. The caller compares the returned token exactly.
+fn presented_bearer(value: &str) -> Option<&str> {
+    let (scheme, rest) = value.split_once(|c: char| c.is_ascii_whitespace())?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = rest.trim();
+    if token.is_empty() || token.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    Some(token)
+}
+
 /// Applies the policy to a parsed head (see the module docs for the order).
 ///
 /// # Errors
@@ -367,10 +384,7 @@ pub fn admit(policy: &HttpPolicy, head: &RequestHead) -> Result<Admitted, HttpRe
             ));
         }
     }
-    let presented = head
-        .header("authorization")
-        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
-        .map(str::trim);
+    let presented = head.header("authorization").and_then(presented_bearer);
     let authorized = head.count("authorization") == 1
         && presented.is_some_and(|t| {
             !policy.token.is_empty() && constant_time_eq(t.as_bytes(), policy.token.as_bytes())

@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/enemy_slime.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 300,
+        params_hash: "b3:3ba94c337ac9b03a1c867353a4fa0b029dfbed2c36209bb2af118ebc6d3cc273",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:6ea37775d7f1f2bf63992861bbe9d36a09b64f3136c5c7cb3e34f58e0d085949",
+)

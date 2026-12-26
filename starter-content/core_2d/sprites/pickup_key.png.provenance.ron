@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/pickup_key.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 401,
+        params_hash: "b3:912f486eff7fa0b36b666a07cb185948145967e8a4f3bbfe64fced3671274874",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:3353531248debde965d95e0ec54894217c0216d657eec2a75eff9d5c20fb6903",
+)

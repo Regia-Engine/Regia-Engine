@@ -63,7 +63,9 @@ it follows these rules:
 - **No ambiguous pairs.** Every two systems whose access conflicts must be ordered (`.before`,
   `.after`, `.chain()`, or sets). The executor checks this when it installs and after every rebuild. A
   schedule with ambiguous pairs is refused: it runs single-threaded, `executor.get` lists it under
-  `deterministic_parallel.rejected` with each pair, and the log names the pairs. Pairs silenced with
+  `deterministic_parallel.rejected`, and the log names the schedule and each pair with the component
+  or resource the two systems share (`whole world` when one system takes `&mut World`). Each pair is
+  `{"a", "b", "conflicts", "exclusive"}` with short system names sorted so `a` <= `b`. Pairs silenced with
   `ambiguous_with` or `allow_ambiguous_component` are not reported; the executor still runs them in
   schedule order, so they stay deterministic for a fixed schedule order, but the result can change when
   the order does.
@@ -82,6 +84,25 @@ it follows these rules:
 - **Run conditions run serially.** A schedule with any run condition, on a system or a set, runs on the
   inner single-threaded executor (`mode: serial_conditions`). It stays deterministic, without the
   speed-up. Put conditioned systems into another schedule to keep the main one parallel.
+
+`DefaultPlugins` locks conflicting pairs on all 10 non-empty schedules (`First`, `Lifecycle`,
+`OnLevelUnloading`, `FixedUpdate`, `Startup`, `Render`, `Last`, `PreUpdate`, `Update`, and
+`PostUpdate`; ADR-16559, ADR-16664). `pin_deterministic_order` stores, per schedule, the short
+names of the systems in the order the single-threaded executor runs them. At build time it computes
+edges on a local clone of the dependency DAG: conflicting pairs get a strict edge, and any barrier
+(`ApplyDeferred` / exclusive) or main-lane (`Commands` / `!Send`) swap introduced by Tarjan's DFS
+is stabilized with forward-only edges (costing zero parallelism because the executor already
+serializes barriers and main-lane systems). Edges are applied only when every remaining swapped
+pair commutes; disjoint `Send` systems inside each barrier segment receive no extra edges and share
+parallel waves. A system added later is not in the list, so a new pair refuses the schedule again
+instead of running in an unspecified order. `ambiguous_with` is not used to hide real conflicts.
+Another set of systems (a Cargo feature, a platform, `REGIA_KEEP_RESIDENT=0`) can change the order of
+systems that no edge orders. `pin_deterministic_order_recorded` takes one list per such set and uses
+the first that equals the live order. If no list equals it, the schedule runs single-threaded.
+The editor binary stores its own lists for all 8 non-empty schedules (`First`, `FixedUpdate`,
+`Render`, `Startup`, `Update`, `PreUpdate`, `PostUpdate`, and `Last`). Schedules that carry a run
+condition (such as `Render`'s `draw_capsule_gizmos`) are accepted with zero rejections and execute
+deterministically in `serial_conditions` mode.
 
 A system that panics inside a wave does not stop the other systems of that wave; its panic goes to the
 schedule's error handler like on the single-threaded executor.
@@ -104,7 +125,8 @@ has `Commands` runs all of them on the calling thread.
                      "widest_wave": 12, "pool_systems": 26, "work_us": 840, "wait_us": 120,
                      "commit_us": 40, "parallel_jobs": 18 } ],
     "jobs": [ { "schedule": "Update", "name": "steer_units", "work_us": 90, "wait_us": 4, "pooled": true } ],
-    "rejected": [ { "schedule": "PostUpdate", "reason": "ambiguous", "pairs": [["move_units", "steer_units"]] } ] } }
+    "rejected": [ { "schedule": "PostUpdate", "reason": "ambiguous",
+      "pairs": [ { "a": "move_units", "b": "steer_units", "conflicts": ["Unit"], "exclusive": false } ] } ] } }
 ```
 
 ## Errors

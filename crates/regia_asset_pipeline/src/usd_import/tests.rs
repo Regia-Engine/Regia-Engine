@@ -812,6 +812,7 @@ fn settings_and_error_codes_are_protocol_shaped() {
         UsdError::Settings(String::new()),
         UsdError::NoMesh,
         UsdError::Reader(String::new()),
+        UsdError::Export(String::new()),
     ];
     for error in errors {
         let code = error.code();

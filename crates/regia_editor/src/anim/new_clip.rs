@@ -152,11 +152,31 @@ pub fn clip_from_frames(name: &str, times: &[f32], poses: &[&Pose]) -> Animation
     clip
 }
 
-/// Key times of recorded `frames` at `fps`: the play world's frame counter when every frame has
-/// one and it rises, else the recording's frame index (a paused frame records nothing, so the
-/// index skips no time). The first frame is at 0.
+/// Key times of recorded `frames`. When every frame stores a simulation time, the keys are that
+/// clock minus the first sample (seconds), and `fps` is ignored. Otherwise the times are the play
+/// world's frame counter at `fps` when every frame has one and it rises, else the recording's
+/// frame index (a paused frame records nothing, so the index skips no time). The first frame is
+/// at 0.
 #[must_use]
 pub fn recording_times(frames: &[&RecordedFrame], fps: f32) -> Vec<f32> {
+    if let Some(times) = frames
+        .iter()
+        .map(|frame| frame.sim_seconds)
+        .collect::<Option<Vec<f64>>>()
+    {
+        let start = times.first().copied().unwrap_or(0.0);
+        return times
+            .into_iter()
+            .map(|time| {
+                let delta = time - start;
+                if delta.is_finite() && delta > 0.0 {
+                    delta as f32
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+    }
     let fps = if fps.is_finite() && fps > 0.0 {
         fps
     } else {
@@ -428,7 +448,7 @@ pub fn new_clip_ui(ui: &mut egui::Ui, editor: &mut AnimEditor) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-anim-new-clip-name", "Name"));
-                let field = ui.text_edit_singleline(&mut form.name);
+                let field = ui.add(crate::controls::floor_text_line(ui, &mut form.name));
                 crate::a11y_audit::name(
                     field,
                     egui::WidgetType::TextEdit,

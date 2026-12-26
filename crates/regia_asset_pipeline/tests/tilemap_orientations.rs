@@ -142,6 +142,7 @@ fn imported_wang_rules_pick_the_expected_tiles_on_a_fixture_map() {
         spacing: 0,
         margin: 0,
         tiles: Vec::new(),
+        properties: std::collections::BTreeMap::new(),
     };
     let mut map = TileMapAsset {
         version: regia_2d::TILEMAP_FORMAT_VERSION,

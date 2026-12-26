@@ -13,14 +13,21 @@ The first slice generates static PNG textures; mesh/audio creation is not built.
    fields) are refused. Configuration lives only in this editor/project session.
    `{"action":"configure","clear":true}` removes it.
 2. `{"action":"start","prompt":"A rough stone surface","seed":17}` sends
-   `{prompt, model, seed}` to that tool through `editor.tool_call`, with a
-   120-second timeout. Prompt limit is 4096 bytes. There is one outstanding
-   request or staged image at a time; the seed defaults to 0. The editor does
-   not promise the external model is deterministic for a seed.
+   `{prompt, model, seed}` to that tool through `editor.tool_call`, with
+   `timeout_ms` 600000 (the tool-call maximum). Prompt limit is 4096 bytes.
+   A reply that is exactly `{"pending":"<job>"}` stays in the provider phase
+   (`status.job` is that id). A later tick polls `editor.tool_call` with
+   `params` `{"job":"<job>"}` on the same tool and method, or `editor.tool_reply`
+   delivers the later `{path, license}`. There is no fixed 120 second deadline.
+   A pending object with any other field, or a job id that is not one token of
+   1–128 bytes (`A-Z`, `a-z`, digits, `_`, `.`, `:`, `-`, and no `..`), is
+   `generative_bad_output` and is not staged. There is one outstanding request
+   or staged image at a time; the seed defaults to 0. The editor does not
+   promise the external model is deterministic for a seed.
 3. `editor.generative_asset {}` reads `idle`, `pending`, `staged` or `failed`,
    plus `phase` (`idle`, `provider`, `validating`, `staged`, `failed`),
-   optional validation `progress` (`0.0`–`1.0`), `window_open` and
-   `history_count`. A staged result reports width, height, bounded preview
+   optional validation `progress` (`0.0`–`1.0`), `window_open`,
+   `history_count`, and `job` while a provider job is outstanding. A staged result reports width, height, bounded preview
    dimensions (`preview_width`, `preview_height`, at most 512 pixels per side),
    canonical PNG bytes, BLAKE3 digest, license label, model and seed. It does
    not return or persist the prompt. Windowed and headless editor loops poll

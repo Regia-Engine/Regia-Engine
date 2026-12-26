@@ -990,7 +990,10 @@ fn draw(ui: &mut egui::Ui, panel: &mut LightmapPanel, project: Option<&Path>, op
             "static meshes · regia bake-lightmaps"
         ));
         if ui
-            .small_button(tr!("ed-lightmap-panel-refresh", "Refresh"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-lightmap-panel-refresh", "Refresh"),
+            ))
             .clicked()
         {
             panel.listed = None;
@@ -1045,7 +1048,10 @@ fn draw(ui: &mut egui::Ui, panel: &mut LightmapPanel, project: Option<&Path>, op
         ui.horizontal(|ui| {
             ui.weak(status.line().unwrap_or_default());
             if ui
-                .small_button(tr!("ed-lightmap-panel-discard", "Discard"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-lightmap-panel-discard", "Discard"),
+                ))
                 .on_hover_text(tr!(
                     "ed-lightmap-panel-delete-the-checkpoint-the-next",
                     "Delete the checkpoint: the next bake starts over"
@@ -1109,7 +1115,7 @@ fn draw_settings(
                 },
             );
             ui.add(
-                egui::TextEdit::singleline(&mut panel.out)
+                crate::controls::floor_singleline(ui, &mut panel.out)
                     .hint_text(hint)
                     .desired_width(260.0),
             );
@@ -1245,13 +1251,21 @@ fn draw_state(ui: &mut egui::Ui, panel: &LightmapPanel) {
                     None => format!("Bake finished in {:.1} s", summary.seconds),
                 }
             };
-            ui.colored_label(crate::theme::tone(ui.ctx(), crate::theme::Tone::Ok, GOOD), text);
+            let kib_status_color_1 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Ok, GOOD);
+            ui.colored_label(
+                kib_status_color_1,
+                crate::controls::status_line(crate::theme::Tone::Ok, text),
+            );
         }
         BakeState::Failed(e) => {
             // The sentence; the code is the hover (ADR-8586 convention, KI-ED-070).
+            let kib_status_color_4 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD),
-                tr!("ed-lightmap-panel-bake-failed", "Bake failed"),
+                kib_status_color_4,
+                crate::controls::status_line(
+                    crate::theme::Tone::Error,
+                    tr!("ed-lightmap-panel-bake-failed", "Bake failed"),
+                ),
             )
             .on_hover_text(tr!(
                 "ed-lightmap-panel-agent-error-code",
@@ -1333,12 +1347,16 @@ fn draw_view(ui: &mut egui::Ui, panel: &mut LightmapPanel) {
             len = view.entries.len()
         ));
         if view.fit_scale < 1.0 {
+            let kib_status_color_2 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD),
-                tr!(
-                    "ed-lightmap-panel-density-lowered-to-raise-atlas",
-                    "density lowered to { $n } %: raise atlas or split level",
-                    n = format!("{:.0}", view.fit_scale * 100.0)
+                kib_status_color_2,
+                crate::controls::status_line(
+                    crate::theme::Tone::Error,
+                    tr!(
+                        "ed-lightmap-panel-density-lowered-to-raise-atlas",
+                        "density lowered to { $n } %: raise atlas or split level",
+                        n = format!("{:.0}", view.fit_scale * 100.0)
+                    ),
                 ),
             );
         }
@@ -1374,12 +1392,16 @@ fn draw_view(ui: &mut egui::Ui, panel: &mut LightmapPanel) {
         .extend(atlas_shapes(&view, rect, panel.preview, panel.seam_budget));
     let over = view.over_budget(panel.seam_budget);
     if !over.is_empty() {
+        let kib_status_color_3 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, BAD),
-            tr!(
-                "ed-lightmap-panel-entries-pass-the-seam-budget",
-                "{ $len } entries pass the seam budget: re-bake with more samples",
-                len = over.len()
+            kib_status_color_3,
+            crate::controls::status_line(
+                crate::theme::Tone::Error,
+                tr!(
+                    "ed-lightmap-panel-entries-pass-the-seam-budget",
+                    "{ $len } entries pass the seam budget: re-bake with more samples",
+                    len = over.len()
+                ),
             ),
         );
     }

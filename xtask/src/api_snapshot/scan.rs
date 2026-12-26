@@ -415,6 +415,20 @@ fn whole_crate(tree: &UseTree) -> Option<(String, String)> {
     (!keyword(&name) && !keyword(&alias)).then_some((name, alias))
 }
 
+/// `use name::*;` naming a whole crate for an inline facade re-export: `name`. `self`, `crate`,
+/// `super`, `Self` and `_` are not crates.
+fn whole_crate_glob(tree: &UseTree) -> Option<String> {
+    let UseTree::Path(path) = tree else {
+        return None;
+    };
+    if !matches!(*path.tree, UseTree::Glob(_)) {
+        return None;
+    }
+    let name = path.ident.to_string();
+    let keyword = matches!(name.as_str(), "self" | "crate" | "super" | "Self" | "_");
+    (!keyword).then_some(name)
+}
+
 fn flatten_use(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<(Option<String>, Vec<String>)>) {
     match tree {
         UseTree::Path(p) => {
@@ -490,10 +504,17 @@ impl Tree {
             && is_public(&u.vis)
             && !test_only(&u.attrs)
             && !doc_hidden(&u.attrs)
-            && let Some((krate, alias)) = whole_crate(&u.tree)
-            && let Some(lib) = self.sibling_lib(&krate)
         {
-            return self.graft(module, &krate, &alias, cfgs(&u.attrs), &lib);
+            if let Some((krate, alias)) = whole_crate(&u.tree)
+                && let Some(lib) = self.sibling_lib(&krate)
+            {
+                return self.graft(module, &krate, &alias, cfgs(&u.attrs), &lib);
+            }
+            if let Some(krate) = whole_crate_glob(&u.tree)
+                && let Some(lib) = self.sibling_lib(&krate)
+            {
+                return self.graft_inline(module, &krate, &lib);
+            }
         }
         let info: Option<(String, bool, Vec<Attribute>)> = match &item {
             Item::Mod(m) => {
@@ -595,6 +616,17 @@ impl Tree {
             .to_owned();
         let items = parse_items(lib)?;
         self.load_items(id, items, &dir, &dir)
+    }
+
+    /// Reads the sibling crate at `lib` directly into `module` (a root facade `pub use <krate>::*;`).
+    fn graft_inline(&mut self, module: usize, krate: &str, lib: &Path) -> Result<()> {
+        self.grafted.insert(krate.to_owned());
+        let dir = lib
+            .parent()
+            .with_context(|| format!("{} has no parent", lib.display()))?
+            .to_owned();
+        let items = parse_items(lib)?;
+        self.load_items(module, items, &dir, &dir)
     }
 
     fn load_module(&mut self, parent: usize, m: &syn::ItemMod, dir: &Path, path_base: &Path) -> Result<()> {

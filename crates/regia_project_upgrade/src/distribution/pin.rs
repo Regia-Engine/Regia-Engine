@@ -10,6 +10,7 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
+use regia_agent::manifest_edit::{header_keys, set_table_key};
 use regia_core::engine_version::{EngineRequirement, ReleaseLine};
 
 use super::{DistError, EngineSource, is_absolute_text, is_engine_tree, slash_path};
@@ -185,24 +186,6 @@ enum Section {
     Patch,
     /// Any other table.
     Other,
-}
-
-/// Splits a TOML table header into its dotted keys (quotes kept off; dots inside quotes kept).
-fn header_keys(header: &str) -> Vec<String> {
-    let mut keys = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    for c in header.chars() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => current.push(c),
-            None if c == '"' || c == '\'' => quote = Some(c),
-            None if c == '.' => keys.push(std::mem::take(&mut current).trim().to_string()),
-            None => current.push(c),
-        }
-    }
-    keys.push(current.trim().to_string());
-    keys
 }
 
 fn is_deps_key(key: &str) -> bool {
@@ -1006,50 +989,7 @@ pub fn read_requirement(project: &Path) -> Result<Option<EngineRequirement>, Dis
 /// replaced (indentation and a trailing comment kept); without one, the key is added after the
 /// table's last key. Every other line is untouched. `None` when the text has no `[project]` table.
 pub fn stamp_engine_line(text: &str, line: ReleaseLine) -> Option<String> {
-    // Parser spans locate real keys and complete multiline values, including quoted text
-    // that resembles another table or an engine assignment. Never scan inside user strings.
-    let document = toml::de::DeTable::parse(text).ok()?;
-    let (project_key, project_value) = document
-        .get_ref()
-        .iter()
-        .find(|(key, _)| key.get_ref() == "project")?;
-    let project = project_value.get_ref().as_table()?;
-    let key_start = project_key.span().start;
-    let header_start = text[..key_start].rfind('\n').map_or(0, |i| i + 1);
-    let header_end = text[key_start..]
-        .find('\n')
-        .map_or(text.len(), |i| key_start + i + 1);
-    let header = text[header_start..header_end].trim();
-    let keys = header_keys(header.strip_prefix('[')?.split(']').next()?);
-    if header.starts_with("[[") || keys != ["project"] {
-        return None;
-    }
-    let mut after = header_end;
-    for (key, value) in project {
-        let key_start = key.span().start;
-        let line_start = text[..key_start].rfind('\n').map_or(0, |i| i + 1);
-        // A nested table belongs to [project.child]; adding the pin there would be wrong.
-        if text[line_start..key_start].trim_start().starts_with('[') {
-            continue;
-        }
-        if key.get_ref() == "engine" {
-            let mut out = text.to_string();
-            out.replace_range(value.span(), &format!("\"{line}\""));
-            return Some(out);
-        }
-        let end = value.span().end;
-        let line_end = text[end..].find('\n').map_or(text.len(), |i| end + i + 1);
-        after = after.max(line_end);
-    }
-    let ending = if text[header_start..header_end].ends_with("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let prefix = if text[..after].ends_with('\n') { "" } else { ending };
-    let mut out = text.to_string();
-    out.insert_str(after, &format!("{prefix}engine = \"{line}\"{ending}"));
-    Some(out)
+    set_table_key(text, "project", "engine", &format!("\"{line}\""))
 }
 
 #[cfg(test)]

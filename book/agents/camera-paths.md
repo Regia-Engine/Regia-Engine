@@ -25,9 +25,13 @@ step, so `play.pause`, `play.step` and the time scale all apply.
   distance). Without keys the orientation comes from `look_at` as before.
 - A **path** or `Track` **look-at** key may sit past its shot's end (v3, ADR-8640): a shortened
   Catmull-Rom shot keeps its tail keys as control keys, so the curve before the cut is unchanged; the
-  shot's clock never reaches them. A v2 file loads as v3 (`regia upgrade-project` rewrites only the
-  number); a build that reads v2 refuses a v3 file with `shot sequence version 3 is newer than
-  supported version 2; upgrade the engine`.
+  shot's clock never reaches them. **fov**, **roll**, **dof** and **rotation** keys may do the same (v4,
+  ADR-14432).
+- A shot may hold alternate **takes** (v4): `takes: [{name, duration?, camera}]`, and `active_take` names
+  the one that plays. Without `active_take` the shot plays its own `camera`.
+- The engine writes version 4. Files at versions 1, 2 and 3 keep loading through the alpha
+  (`regia upgrade-project` rewrites only the number); an older build refuses a newer file by its version,
+  for example `shot sequence version 4 is newer than supported version 3; upgrade the engine`.
 - The **fade** is drawn: the compositor's `fade` layer blends `fade_color` over the finished frame, above
   the UI. It shows in windows, in `seeing.screenshot` with `window_layers: true`, in screenshots taken
   while a fade is visible, and in `render.out_start` frames, so a render-out fades like the preview.
@@ -106,7 +110,7 @@ More calls, one per method and action:
 | Call | Condition | Code |
 | --- | --- | --- |
 | `render.sequence` | `play`, `seek`, `sample`, `export` with no sequence loaded | `NOT_FOUND` |
-| `render.sequence` | unknown `action`; `time` and `frame` together; negative or non-numeric `time`/`frame`; a sequence that fails validation (duplicate or empty shot names, `fps` outside (0, 1000], fades longer than the shot, keys before time zero or not increasing, keys past the shot's end on any track but the camera path and look-at (those are control keys, ADR-8640), a zero or non-finite rotation quaternion, values outside the track limits, unknown `version`); `ron` and `sequence` together, or `load` with neither; more than 256 shots or more than 4096 keys on one track | `INVALID_PARAMS` |
+| `render.sequence` | unknown `action`; `time` and `frame` together; negative or non-numeric `time`/`frame`; a sequence that fails validation (duplicate or empty shot names, `fps` outside (0, 1000], fades longer than the shot, keys before time zero or not increasing (a key past the shot's end is a control key, not an error), a zero or non-finite rotation quaternion, values outside the track limits, an `active_take` that names no take, a `version` newer than the engine writes); `ron` and `sequence` together, or `load` with neither; more than 256 shots or more than 4096 keys on one track | `INVALID_PARAMS` |
 | `camera.set_path` | `shot` names no shot of the loaded sequence, or there is no sequence | `NOT_FOUND` |
 | `camera.set_path` | missing or invalid `path`, `duration` not greater than zero (or the last key is at time zero with no `duration`), `preview` above 64, a track out of range or with more than 4096 keys | `INVALID_PARAMS` |
 | `camera.raycast` | no `Camera` in the app, `entity` is not a camera | `NOT_FOUND` |
@@ -144,8 +148,13 @@ are idempotent. `sample`, `export`, `camera.raycast` and a `dry_run` never chang
 - Paths kilometres from the world origin pan smoothly (ADR-1488): the renderer keeps the view
   direction to `f32` precision, and `Heading` shots take their direction of travel in `f64`. To
   check a slow pan for ticks, compare frame-to-frame image shifts of a distant region: the shift
-  should change smoothly, not jump by a pixel at a fixed period. A camera's roll does not reach
-  the image yet (main views render with +Y up).
+  should change smoothly, not jump by a pixel at a fixed period.
+- Roll turns the picture (ADR-17485). A positive `roll` turns the camera clockwise about its view, so a level
+  horizon rises to the right. Rotation keys and a followed camera's rotation roll it the same way. A level
+  camera renders with +Y up exactly. The path tracer (`render.reference`) still renders with +Y up.
+- The roll is drawn on a camera the engine moves: a path, shot or sequence, a camera rig, a shake sensor, a local
+  player's camera, open photo mode. A camera you roll through its own `Transform` draws level unless it has the
+  `CameraFullOrientation` component ([high-speed cameras](camera-highspeed.md)).
 - Game code uses the same player:
 
 ```rust,wrap

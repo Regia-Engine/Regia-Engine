@@ -21,6 +21,10 @@ use crate::shadow::{AtlasRect, layout_local_shadow_tiles, layout_shadow_tiles_re
 /// Cascades one shadowed extra directional light gets.
 pub const EXTRA_DIRECTIONAL_SHADOW_CASCADES: usize = 2;
 
+/// Maximum extra directional shadow cascades across all extra directional lights.
+pub const MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES: usize =
+    crate::MAX_EXTRA_DIRECTIONAL * EXTRA_DIRECTIONAL_SHADOW_CASCADES;
+
 /// Edge (texels) of one extra directional light's cascade square in the shadow atlas.
 pub const EXTRA_DIRECTIONAL_SHADOW_TILE: u32 = 2048;
 

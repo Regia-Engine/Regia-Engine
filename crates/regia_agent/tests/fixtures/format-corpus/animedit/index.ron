@@ -19,5 +19,11 @@
             origin: "handwritten for ADR-14432 (v2 additive fold, format batch 3)",
             exercises: "v2 fold: ranged notifies (Notify::duration) and curve/property-track pre/post extrapolation",
         ),
+        (
+            version: 3,
+            file: "v3.ron",
+            origin: "v2 fixture with format_version 3 and no handles field (ADR-15570)",
+            exercises: "v3 current: empty handles stay empty; v2 bytes stay frozen beside this file",
+        ),
     ],
 )

@@ -185,10 +185,14 @@ features = [
     "block2",
     "dispatch",
     "NSArray",
+    "NSAttributedString",
+    "NSBundle",
+    "NSDictionary",
     "NSEnumerator",
     "NSGeometry",
     "NSObjCRuntime",
     "NSOperation",
+    "NSRange",
     "NSString",
     "NSProcessInfo",
     "NSThread",
@@ -198,6 +202,7 @@ features = [
 [target.'cfg(target_os = "ios")'.dependencies.objc2-ui-kit]
 version = "0.2.2"
 features = [
+    "NSText",
     "UIApplication",
     "UIDevice",
     "UIEvent",
@@ -211,6 +216,10 @@ features = [
     "UIResponder",
     "UIRotationGestureRecognizer",
     "UIScreen",
+    "UIScene",
+    "UISceneDefinitions",
+    "UISceneOptions",
+    "UISceneSession",
     "UIScreenMode",
     "UITapGestureRecognizer",
     "UITouch",
@@ -218,6 +227,7 @@ features = [
     "UIView",
     "UIViewController",
     "UIWindow",
+    "UIWindowScene",
 ]
 
 [target.'cfg(target_os = "windows")'.dependencies]

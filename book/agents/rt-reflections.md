@@ -12,9 +12,11 @@ default frame, preset or golden changes while it is off.
    scene depth and the forward pass's perceptual roughness (the HDR image's alpha). A surface at or
    above `roughness_cutoff` (default 0.4), and the sky, are not traced: the texel is 0.
 2. The surface normal comes from the depth buffer; the ray leaves along the mirror direction.
-3. A hit is shaded with the hit draw's **base colour and emissive** (no textures), lit by the sun
-   (with a shadow ray toward it) and the ambient term. The hit is shaded as facing the ray (no hit
-   normal in this slice). There is no recursive reflection.
+3. A hit is shaded with the hit draw's **base colour and emissive** (no textures yet), lit by the
+   sun (with a shadow ray toward it) and the ambient term, using the interpolated world-space hit
+   normal fetched from the global vertex and index buffers (`rt_hit_attributes.wgsl`, ADR-16043,
+   ADR-16679; no `vertex_return` required). Hit UVs are also interpolated in the shared helper to
+   prepare for bindless textured hits. There is no recursive reflection.
 4. A miss returns the flat sky of the ambient term (radiance = ambient lux / pi).
 5. The reflection texture (`Rgba16Float`, radiance times the HDR pre-exposure, premultiplied by a
    weight that fades from 1 at three quarters of the cutoff to 0 at the cutoff) is sampled
@@ -94,9 +96,8 @@ is on. With the switch off the graph is the graph without the feature.
 
 ## Not in this slice
 
-Reflection-probe lookup on a miss (the flat sky stands in), the hit's true normal (hit-vertex
-return), textures at the hit, alpha-masked casters, and
-replacing the forward pass's own environment specular instead of blending over it.
+Reflection-probe lookup on a miss (the flat sky stands in), textures at the hit, alpha-masked
+casters, and replacing the forward pass's own environment specular instead of blending over it.
 
 ## Part 2: denoise and composite (ADR-10185)
 

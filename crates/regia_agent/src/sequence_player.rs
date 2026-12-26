@@ -51,7 +51,7 @@ fn bad(code: &str, message: impl Into<String>) -> RpcError {
         INVALID_PARAMS,
         code,
         message,
-        "see book/agents/sequence-player.md for the parameters",
+        "read agent.guide topic `sequence_player` (MCP tool `guide`)",
     )
 }
 

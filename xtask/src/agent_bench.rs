@@ -1162,7 +1162,7 @@ pub fn run(root: &Path, args: &Args) -> Result<ExitCode> {
             bail!("--score judges the whole set; --task does not apply");
         }
         let report = score_runs(&loaded, &read_runs(runs)?)?;
-        finish(&report, args, false)?;
+        let _ = finish(&report, args, false)?;
         eprintln!("agent-bench: {}", report.verdict());
         return Ok(if report.meets_bar() {
             ExitCode::SUCCESS

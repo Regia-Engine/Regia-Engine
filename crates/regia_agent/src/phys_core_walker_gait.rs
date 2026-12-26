@@ -17,7 +17,7 @@ use regia_phys_core::gait::{
     GaitPatternSet, HeightFnGround, LayeredGaitGround, WalkerGaitParams, WalkerGaitStepper, WalkerInput,
     push_gait_disc_events, resolve_foot_contacts,
 };
-use regia_phys_core::geom::height::{GridFrame, HeightGrid, HeightInterp};
+use regia_phys_core::geom::height::{GridFrame, HeightGrid, HeightInterp, Scale};
 use regia_phys_core::geom::tris::{LayeredGroundParams, StaticTriSet};
 use regia_phys_core::hash::{Mix, StateHash};
 use regia_phys_core::query::layered::LayeredGround;
@@ -215,7 +215,7 @@ fn make_layered_bridge() -> Result<(HeightGrid, StaticTriSet), RpcError> {
         origin: [-32.0, -32.0],
         spacing: 4.0,
         mirror_x: false,
-        height_scale: 1.0,
+        height_scale: Scale::IDENTITY,
         ..GridFrame::default()
     };
     let grid = HeightGrid::new(frame, HeightInterp::Bilinear, cols, rows, vec![0.0; cols * rows])

@@ -2393,7 +2393,8 @@ fn gather_anchors_impl(world: &mut World, source: AnchorSource, include_extra: b
         if let Some((_, e, tf, cam)) = cams.into_iter().next()
             && !(matches!(source, AnchorSource::Both) && world.get::<ProcGenAnchor>(e).is_some())
         {
-            out.push(camera_anchor(&tf, &cam, 1.0, true));
+            let draws_roll = regia_render::camera_draws_roll(world.entity(e));
+            out.push(camera_anchor(&tf, &cam, draws_roll, 1.0, true));
         }
     }
     if matches!(source, AnchorSource::Tagged | AnchorSource::Both) {
@@ -2417,9 +2418,18 @@ fn gather_anchors_impl(world: &mut World, source: AnchorSource, include_extra: b
             })
             .collect();
         tagged.sort_by_key(|t| t.0);
-        for (_, tf, a, cam) in tagged {
+        for (e, tf, a, cam) in tagged {
             match cam {
-                Some(c) => out.push(camera_anchor(&tf, &c, a.reach_scale, a.use_view_direction)),
+                Some(c) => {
+                    let draws_roll = regia_render::camera_draws_roll(world.entity(e));
+                    out.push(camera_anchor(
+                        &tf,
+                        &c,
+                        draws_roll,
+                        a.reach_scale,
+                        a.use_view_direction,
+                    ));
+                }
                 None => out.push(AnchorView {
                     pos: tf.translation,
                     view_dir: a.use_view_direction.then(|| tf.rotation * Vec3::NEG_Z),
@@ -2454,15 +2464,23 @@ fn gather_anchors_impl(world: &mut World, source: AnchorSource, include_extra: b
     out
 }
 
-/// An anchor for a camera: position, forward (−Z) and a 16:9 perspective frustum.
+/// An anchor for a camera: position, forward (−Z) and a 16:9 perspective frustum, rolled with the
+/// camera when `draws_roll` ([`regia_render::camera_draws_roll`]).
 fn camera_anchor(
     tf: &regia_scene::Transform,
     cam: &regia_render::Camera,
+    draws_roll: bool,
     reach: f32,
     view: bool,
 ) -> AnchorView {
     let forward = tf.rotation * Vec3::NEG_Z;
-    let viewm = regia_core::glam::camera::rh::view::look_to_mat4(tf.translation, forward, Vec3::Y);
+    let rolled_up = if draws_roll {
+        tf.rotation * Vec3::Y
+    } else {
+        Vec3::Y
+    };
+    let up = regia_render::view_math::camera_view_up(forward, rolled_up);
+    let viewm = regia_core::glam::camera::rh::view::look_to_mat4(tf.translation, forward, up);
     let far = if cam.far.is_finite() && cam.far > cam.near {
         cam.far
     } else {

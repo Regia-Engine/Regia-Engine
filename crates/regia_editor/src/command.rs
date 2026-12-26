@@ -413,6 +413,14 @@ pub trait EditorCommand: Any + Send + Sync {
     fn history_author(&self) -> Option<crate::history_author::HistoryAuthor> {
         None
     }
+    /// Co-editing authorship metadata when this entry came from a live co-editing session; `None`
+    /// for ordinary local edits.
+    fn collab_origin(&self) -> Option<CollabOrigin> {
+        None
+    }
+    /// Marks a co-editing entry no longer undoable after an intervening commit changed its
+    /// entities (spec 127 § 7.5).
+    fn mark_non_undoable(&mut self) {}
 }
 
 /// A file rewrite captured with an undo command, for the activity diff.
@@ -431,6 +439,101 @@ pub struct AssetRewrite {
     /// Byte length after the edit.
     pub bytes_after: u64,
 }
+
+/// Co-editing authorship attached to an undo entry applied during a live session (spec 127 §§ 6.5, 7.5, 10).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct CollabOrigin {
+    /// Author participant id.
+    pub author: u64,
+    /// Display name of the author when the commit applied.
+    pub author_name: String,
+    /// Participant color slot (`0..8`, matching collaboration presence indicators).
+    pub color_slot: u8,
+    /// `true` when another participant (not this editor) authored the commit.
+    pub remote: bool,
+    /// Commit sequence in the session epoch, when committed on the edit channel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// Request id of the commit, used to mark it non-undoable on `collab_undo_conflict`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Entity revisions protected by this entry.
+    pub affected: Vec<Guid>,
+    /// `false` once an intervening commit made this entry no longer undoable.
+    pub undoable: bool,
+}
+
+/// Wraps an [`EditorCommand`] with [`CollabOrigin`] metadata so co-editing commits live on the
+/// single global [`UndoStack`] (cap [`UNDO_CAP`]) without coalescing across commits or authors.
+pub struct CollabCommand {
+    inner: Box<dyn EditorCommand>,
+    origin: CollabOrigin,
+}
+
+impl CollabCommand {
+    /// Wraps `inner` with co-editing authorship metadata.
+    #[must_use]
+    pub fn new(inner: Box<dyn EditorCommand>, origin: CollabOrigin) -> Self {
+        Self { inner, origin }
+    }
+}
+
+impl EditorCommand for CollabCommand {
+    fn apply(&mut self, world: &mut World) {
+        self.inner.apply(world);
+    }
+
+    fn revert(&mut self, world: &mut World) {
+        self.inner.revert(world);
+    }
+
+    fn merge(&mut self, _next: &dyn EditorCommand) -> bool {
+        false
+    }
+
+    fn changes_level_state(&self) -> bool {
+        self.inner.changes_level_state()
+    }
+
+    fn touched(&self) -> Vec<CommandTouch> {
+        self.inner.touched()
+    }
+
+    fn description(&self) -> String {
+        self.inner.description()
+    }
+
+    fn activity_targets(&self) -> (Vec<u64>, Vec<String>) {
+        self.inner.activity_targets()
+    }
+
+    fn asset_rewrite(&self) -> Option<AssetRewrite> {
+        self.inner.asset_rewrite()
+    }
+
+    fn history_author(&self) -> Option<crate::history_author::HistoryAuthor> {
+        if self.origin.remote {
+            Some(crate::history_author::HistoryAuthor::collaborator(
+                self.origin.author_name.clone(),
+            ))
+        } else {
+            self.inner.history_author()
+        }
+    }
+
+    fn collab_origin(&self) -> Option<CollabOrigin> {
+        Some(self.origin.clone())
+    }
+
+    fn mark_non_undoable(&mut self) {
+        self.origin.undoable = false;
+    }
+}
+
+/// Status hint recorded when a local undo is refused because the top undo entry belongs to
+/// another co-editing participant or can no longer be undone (spec 127 § 7.5).
+#[derive(Resource, Default, Debug, Clone, PartialEq, Eq)]
+pub struct UndoNotice(pub Option<String>);
 
 /// One document, entity or asset property affected by an undo command.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -493,6 +596,9 @@ pub struct HistoryEntry {
     pub author: crate::history_author::HistoryAuthor,
     /// When the entry was recorded, UTC Unix milliseconds.
     pub utc_unix_ms: u64,
+    /// Co-editing authorship metadata when the entry came from a live session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collab: Option<CollabOrigin>,
 }
 
 /// A refused history or transaction operation.
@@ -2123,6 +2229,7 @@ impl UndoStack {
                     touched,
                     author: entry.author.clone(),
                     utc_unix_ms: entry.utc_unix_ms,
+                    collab: entry.command.collab_origin(),
                 }
             })
             .collect()
@@ -2486,6 +2593,73 @@ impl UndoStack {
     pub fn mark_dirty(&mut self) {
         self.saved_state = None;
     }
+
+    /// Co-editing authorship of the top undo entry, if it came from a co-editing session.
+    #[must_use]
+    pub fn top_collab_origin(&self) -> Option<CollabOrigin> {
+        self.undo.last().and_then(|e| e.command.collab_origin())
+    }
+
+    /// Co-editing authorship of the top redo entry, if it came from a co-editing session.
+    #[must_use]
+    pub fn top_redo_collab_origin(&self) -> Option<CollabOrigin> {
+        self.redo.last().and_then(|e| e.command.collab_origin())
+    }
+
+    pub(crate) fn supersede_collab(&mut self, author: u64, affected: &[Guid]) {
+        for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            if entry.command.collab_origin().is_some_and(|origin| {
+                origin.author != author
+                    && origin.undoable
+                    && origin.affected.iter().any(|g| affected.contains(g))
+            }) {
+                entry.command.mark_non_undoable();
+            }
+        }
+    }
+
+    /// Marks any retained undo or redo entry matching `request_id` as no longer undoable
+    /// (spec 127 § 7.5). Returns `true` if an entry was updated.
+    pub fn mark_collab_non_undoable(&mut self, request_id: &str) -> bool {
+        self.mark_collab_matching(request_id, None)
+    }
+
+    /// Marks the retained entry authored by `author` under `request_id`.
+    ///
+    /// Request ids are unique per author. A later commit that reuses the id does not clear the
+    /// other author's entry. Returns `true` if an entry was updated.
+    pub fn mark_collab_non_undoable_of(&mut self, author: u64, request_id: &str) -> bool {
+        self.mark_collab_matching(request_id, Some(author))
+    }
+
+    fn mark_collab_matching(&mut self, request_id: &str, author: Option<u64>) -> bool {
+        let mut changed = false;
+        for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+            let Some(origin) = entry.command.collab_origin() else {
+                continue;
+            };
+            if origin.request_id.as_deref() != Some(request_id) || !origin.undoable {
+                continue;
+            }
+            if author.is_some_and(|author| origin.author != author) {
+                continue;
+            }
+            entry.command.mark_non_undoable();
+            changed = true;
+        }
+        if changed {
+            self.touch_history();
+        }
+        changed
+    }
+
+    /// Clears retained undo and redo entries after a co-editing snapshot resync (spec 127 § 6.6).
+    pub fn clear_for_resync(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.sealed = true;
+        self.touch_history();
+    }
 }
 
 /// Undoes through the world's [`UndoStack`]. The stack is removed from the world for the call
@@ -2500,9 +2674,30 @@ pub fn undo_world(world: &mut World) -> bool {
 }
 
 /// Redoes through the world's [`UndoStack`]; see [`undo_world`].
+///
+/// A shared edit's redo is a new request (spec 127 § 7.5). While an edit session is open, a
+/// co-editing entry on the redo stack is not applied locally: that would diverge from replicas.
+/// Undoing the compensating commit publishes that request.
 pub fn redo_world(world: &mut World) -> bool {
     matches!(
         step_world(world, HistoryDirection::Redo),
+        HistoryOutcome::Stepped(_)
+    )
+}
+
+/// [`undo_world`] for a panel shortcut: a step that ran also posts the success toast from
+/// [`step_world_with_feedback`]. [`undo_world`] stays quiet.
+pub fn undo_world_feedback(world: &mut World) -> bool {
+    matches!(
+        step_world_with_feedback(world, HistoryDirection::Undo),
+        HistoryOutcome::Stepped(_)
+    )
+}
+
+/// [`redo_world`] for a panel shortcut; see [`undo_world_feedback`].
+pub fn redo_world_feedback(world: &mut World) -> bool {
+    matches!(
+        step_world_with_feedback(world, HistoryDirection::Redo),
         HistoryOutcome::Stepped(_)
     )
 }
@@ -2637,6 +2832,41 @@ pub fn step_world(world: &mut World, direction: HistoryDirection) -> HistoryOutc
         return HistoryOutcome::PointerHeld;
     }
     crate::procgen::undo::drain(world);
+    let origin = world
+        .get_resource::<UndoStack>()
+        .and_then(|stack| match direction {
+            HistoryDirection::Undo => stack.top_collab_origin(),
+            HistoryDirection::Redo => stack.top_redo_collab_origin(),
+        });
+    let live = world
+        .get_resource::<crate::collab::coedit::CoeditSession>()
+        .is_some_and(|session| session.live());
+    if let Some(origin) = origin {
+        let reason = if origin.remote {
+            Some(format!(
+                "This edit belongs to {} ({}).",
+                origin.author_name, origin.author
+            ))
+        } else if !origin.undoable {
+            Some("Another commit changed these entities.".to_owned())
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            world.insert_resource(UndoNotice(Some(reason.clone())));
+            return HistoryOutcome::Failed(reason);
+        }
+        if origin.request_id.is_some() && live {
+            return crate::collab::coedit::compensate(world, direction == HistoryDirection::Redo);
+        }
+    } else if direction == HistoryDirection::Redo
+        && live
+        && world
+            .get_resource::<UndoStack>()
+            .is_some_and(|s| s.redo_depth() == 0 && s.top_collab_origin().is_some())
+    {
+        return crate::collab::coedit::compensate(world, true);
+    }
     let Some(mut stack) = world.remove_resource::<UndoStack>() else {
         return HistoryOutcome::Nothing;
     };

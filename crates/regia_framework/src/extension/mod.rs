@@ -11,11 +11,13 @@
 //! [`stamp`] is the fixed-layout record a dynamic extension exports (the editor's loader reads it
 //! before any other symbol). [`identity`] is the record next to it that names which extension the
 //! library is (id, version, manifest hash; ADR-12189). [`tool`] runs `[[tool]]` helpers as child
-//! processes.
+//! processes. [`addons`] installs an out-of-process add-on into the user extensions folder and
+//! records its id, version, publisher and package hash (ADR-15361).
 //!
 //! In-process extension code is fully trusted native code. Capabilities are a declaration and
 //! review aid, not a sandbox (spec § 2.7).
 
+pub mod addons;
 pub mod cache;
 pub mod context;
 pub mod cooked;

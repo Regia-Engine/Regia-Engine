@@ -922,6 +922,27 @@ fn decal_cell(p: f32) -> i32 {
 mod tests {
     use super::*;
 
+    /// `sand_wet.wgsl` binds bare arrays only: it has no contract row, and the check reports a
+    /// struct bound without one.
+    #[test]
+    fn shader_contract_has_no_bound_struct_without_a_row() {
+        let module = naga::front::wgsl::parse_str(SAND_WET_WGSL).expect("sand_wet.wgsl parses");
+        let rows: Vec<_> = crate::shader_contract_rows()
+            .into_iter()
+            .filter(|row| row.shader == "sand_wet.wgsl")
+            .collect();
+        let report = regia_render::shader_contract::run_contract_ratchet(
+            &[regia_render::shader_contract::ContractInput {
+                file: "sand_wet.wgsl",
+                module: &module,
+            }],
+            &rows,
+            &[],
+        );
+        assert!(report.ok(), "{:?}", report.problems());
+        assert_eq!(report.covered, 0);
+    }
+
     fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
         match result {
             Ok(value) => value,

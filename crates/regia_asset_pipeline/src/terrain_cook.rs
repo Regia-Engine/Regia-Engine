@@ -504,16 +504,25 @@ fn read_raster_descriptor(path: &Path) -> Result<Option<RasterDescriptor>, Terra
         .map_err(|e| TerrainCookError::Mapping(format!("{RASTER_DESCRIPTOR_FILE}: {}", e.0)))
 }
 
-/// Applies a raster descriptor to the decoded heightfield (ADR-8542): the counts are permuted
-/// exactly into canonical south/west order and the resolved mapping replaces `mapping`. What the
-/// terrain index (v2) cannot hold exactly is refused: unequal X/Z spacing
-/// (`terrain_mapping_unrepresentable`) and samples without data (`terrain_raster_missing_data`:
-/// the cook has no hole policy, nothing is filled).
+/// Resolved count-source metadata carried from a raster descriptor into terrain index v3
+/// (`source_mapping`, optional independent Z spacing, optional valid-data mask; ADR-8871,
+/// ADR-16594).
+type ResolvedRasterGrid = (
+    CountMapping,
+    Option<f32>,
+    Option<regia_terrain::stream::TerrainValidMaskIndex>,
+);
+
+/// Applies a raster descriptor to the decoded heightfield (ADR-8542, ADR-16594): the counts are
+/// permuted exactly into canonical south/west order and kept verbatim, while the resolved count
+/// mapping, optional unequal Z spacing and optional valid-data mask are persisted in terrain
+/// index v3. Missing samples are refused (`terrain_raster_missing_data`) unless the descriptor
+/// selects `"missing_data": "holes"`.
 fn apply_raster(
     hf: &mut regia_asset::Heightfield,
     raster: &RasterDescriptor,
     mapping: &CountMapping,
-) -> Result<CountMapping, TerrainCookError> {
+) -> Result<ResolvedRasterGrid, TerrainCookError> {
     let refuse = |e: regia_terrain::source::SourceError| {
         TerrainCookError::Mapping(format!("{RASTER_DESCRIPTOR_FILE}: {}", e.0))
     };
@@ -532,9 +541,15 @@ fn apply_raster(
         ImportLimits::default(),
     )
     .map_err(refuse)?;
-    let resolved = source.count_mapping().map_err(refuse)?;
+    source.validate_for_cook().map_err(refuse)?;
+    let resolved = source.mapping();
+    let [sx, sz] = source.spacing_m();
+    let spacing_z = (sx.to_bits() != sz.to_bits()).then_some(sz);
+    let valid_mask = source
+        .valid_mask()
+        .and_then(regia_terrain::stream::TerrainValidMaskIndex::from_valid_mask);
     hf.samples = source.counts().to_vec();
-    Ok(resolved)
+    Ok((resolved, spacing_z, valid_mask))
 }
 
 /// Maps the pipeline's block format to the runtime stream's.
@@ -663,50 +678,60 @@ pub(crate) fn cook_terrain_with_ledger(
     // Heightfield from source tiles (ADR-8595): the descriptor carries the mapping; the tiles
     // stream into the tiled cook. It replaces `heightfield.png` and its `heightfield.json`.
     let mut source_tiles = None;
-    let (world_size_m, world_origin, heightfield, source_mapping) = if let Some(tile_set) = &tile_set_path {
-        // A raster descriptor beside the tile set would be a second description of the same
-        // heightfield (its row order and spacing are never applied to tiles), so it is refused
-        // like `heightfield.json` (ADR-8639).
-        if heightfield_path.is_some()
-            || dir.join("heightfield.json").is_file()
-            || dir.join(RASTER_DESCRIPTOR_FILE).is_file()
-        {
-            return Err(CookError::Terrain(TerrainCookError::SourceTiles(format!(
-                "terrain_tiles_ambiguous: {TILE_SET_FILE} carries the heightfield and its mapping; remove heightfield.png / heightfield.json / {RASTER_DESCRIPTOR_FILE} beside it"
-            ))));
-        }
-        let (index, mapping, report) =
-            cook_tile_set_heightfield(map_id, tile_set, cache_dir, DEFAULT_TILE_SIZE, |_| {
-                std::ops::ControlFlow::Continue(())
-            })
-            .map_err(CookError::Terrain)?;
-        sub_manifest.push(ManifestEntry {
-            path: format!("{rel_path}#terrain/heightfield"),
-            id: crate::terrain_data::heightfield_asset_id(map_id),
-            type_path: TILED_HEIGHTFIELD_TYPE_PATH.to_string(),
-        });
-        source_tiles = Some(report);
-        (None, None, Some(index), Some(mapping))
-    } else {
-        // Heightfield. The extents, mapping and raster descriptor are read first: a descriptor
-        // reorders the counts before they are tiled (ADR-8542).
-        let (world_size_m, world_origin, source_mapping, raster) =
-            read_extents(heightfield_path.as_deref()).map_err(CookError::Terrain)?;
-        let raster = raster.zip(source_mapping);
-        let (heightfield, source_mapping) = match cook_heightfield(
-            map_id,
-            heightfield_path.as_deref(),
-            raster.as_ref().map(|(r, m)| (r, m)),
-            cache_dir,
-            rel_path,
-            &mut sub_manifest,
-            &mut warnings,
-        )? {
-            (heightfield, Some(resolved)) => (heightfield, Some(resolved)),
-            (heightfield, None) => (heightfield, source_mapping),
+    let (world_size_m, world_origin, heightfield, source_mapping, source_spacing_z_m, source_valid_mask) =
+        if let Some(tile_set) = &tile_set_path {
+            // A raster descriptor beside the tile set would be a second description of the same
+            // heightfield (its row order and spacing are never applied to tiles), so it is refused
+            // like `heightfield.json` (ADR-8639).
+            if heightfield_path.is_some()
+                || dir.join("heightfield.json").is_file()
+                || dir.join(RASTER_DESCRIPTOR_FILE).is_file()
+            {
+                return Err(CookError::Terrain(TerrainCookError::SourceTiles(format!(
+                    "terrain_tiles_ambiguous: {TILE_SET_FILE} carries the heightfield and its mapping; remove heightfield.png / heightfield.json / {RASTER_DESCRIPTOR_FILE} beside it"
+                ))));
+            }
+            let (index, mapping, report) =
+                cook_tile_set_heightfield(map_id, tile_set, cache_dir, DEFAULT_TILE_SIZE, |_| {
+                    std::ops::ControlFlow::Continue(())
+                })
+                .map_err(CookError::Terrain)?;
+            sub_manifest.push(ManifestEntry {
+                path: format!("{rel_path}#terrain/heightfield"),
+                id: crate::terrain_data::heightfield_asset_id(map_id),
+                type_path: TILED_HEIGHTFIELD_TYPE_PATH.to_string(),
+            });
+            source_tiles = Some(report);
+            (None, None, Some(index), Some(mapping), None, None)
+        } else {
+            // Heightfield. The extents, mapping and raster descriptor are read first: a descriptor
+            // reorders the counts before they are tiled (ADR-8542, ADR-16594).
+            let (world_size_m, world_origin, source_mapping, raster) =
+                read_extents(heightfield_path.as_deref()).map_err(CookError::Terrain)?;
+            let raster = raster.zip(source_mapping);
+            let (heightfield, source_mapping, source_spacing_z_m, source_valid_mask) = match cook_heightfield(
+                map_id,
+                heightfield_path.as_deref(),
+                raster.as_ref().map(|(r, m)| (r, m)),
+                cache_dir,
+                rel_path,
+                &mut sub_manifest,
+                &mut warnings,
+            )? {
+                (heightfield, Some((resolved, spacing_z, valid_mask))) => {
+                    (heightfield, Some(resolved), spacing_z, valid_mask)
+                }
+                (heightfield, None) => (heightfield, source_mapping, None, None),
+            };
+            (
+                world_size_m,
+                world_origin,
+                heightfield,
+                source_mapping,
+                source_spacing_z_m,
+                source_valid_mask,
+            )
         };
-        (world_size_m, world_origin, heightfield, source_mapping)
-    };
     if let Some(mapping) = &source_mapping {
         // The tiled counts are the source's verbatim; the mapping must describe exactly that grid.
         let grid = heightfield.as_ref().map(|h| [h.width, h.height]);
@@ -819,8 +844,8 @@ pub(crate) fn cook_terrain_with_ledger(
         world_size_m,
         world_origin,
         source_mapping,
-        source_spacing_z_m: None,
-        source_valid_mask: None,
+        source_spacing_z_m,
+        source_valid_mask,
         heights: None,
         holes: None,
         material: None,
@@ -937,7 +962,7 @@ fn neutral_default_rgba(kind: &str, width: u32, height: u32) -> Vec<u8> {
 ///
 /// Returns the heightfield index (or `None` when no heightfield exists).
 #[allow(clippy::too_many_arguments)] // a self-contained sub-step of the terrain cook
-/// Cooks the heightfield; with a raster descriptor, also returns the resolved mapping
+/// Cooks the heightfield; with a raster descriptor, also returns the resolved source grid
 /// ([`apply_raster`]).
 fn cook_heightfield(
     map_id: AssetId,
@@ -947,7 +972,7 @@ fn cook_heightfield(
     rel_path: &str,
     sub_manifest: &mut Vec<ManifestEntry>,
     warnings: &mut Vec<String>,
-) -> Result<(Option<TerrainHeightfieldIndex>, Option<CountMapping>), CookError> {
+) -> Result<(Option<TerrainHeightfieldIndex>, Option<ResolvedRasterGrid>), CookError> {
     let Some(path) = hf_path else {
         warn!(target: "regia_asset_pipeline", "terrain heightfield missing");
         warnings.push("missing heightfield (heightfield.png)".to_string());
@@ -1307,5 +1332,279 @@ mod portable_hash_tests {
             "the local heightfield is the one the cook reads"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn kib_write_project(
+        root: &Path,
+        cols: u32,
+        rows: u32,
+        counts: Vec<u16>,
+        heightfield_json: &str,
+        raster_json: Option<&str>,
+    ) {
+        let dir = root.join("assets/maps/basin");
+        std::fs::create_dir_all(&dir).expect("dirs");
+        std::fs::write(
+            dir.join("basin.terrain.layers.ron"),
+            include_str!("../../regia_terrain/tests/fixtures/ground.terrain.layers.ron"),
+        )
+        .expect("layers");
+        let image =
+            image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_raw(cols, rows, counts).expect("image");
+        image.save(dir.join("heightfield.png")).expect("png");
+        std::fs::write(dir.join("heightfield.json"), heightfield_json).expect("heightfield.json");
+        if let Some(raster) = raster_json {
+            std::fs::write(dir.join("heightfield.raster.json"), raster).expect("raster");
+        }
+    }
+
+    fn kib_map_id(root: &Path) -> AssetId {
+        let layer = root.join("assets/maps/basin/basin.terrain.layers.ron");
+        let meta = std::fs::read(regia_asset::meta_path_for(&layer)).expect("layer meta");
+        regia_asset::MetaSidecar::from_ron(&meta).expect("meta").id
+    }
+
+    fn kib_level_block() -> regia_scene::level::LevelTerrain {
+        regia_scene::level::LevelTerrain {
+            layers: "maps/basin/basin.terrain.layers.ron".into(),
+            height_scale_m: 40.0,
+            height_offset_m: -10.0,
+            ..regia_scene::level::LevelTerrain::default()
+        }
+    }
+
+    #[test]
+    fn kib_terrain_import_spacing_rectangular_off_center_roundtrips_to_runtime() {
+        let root = regia_test_utils::unique_temp_dir("kib-terrain-rect-origin");
+        let (cols, rows, cell) = (9u32, 5u32, 2.5f32);
+        let counts: Vec<u16> = (0..rows)
+            .flat_map(|r| (0..cols).map(move |c| 19_900 + (c * 13 + r * 29) as u16))
+            .collect();
+        let json = format!(
+            r#"{{"schema": 2,
+              "grid": {{"cols": {cols}, "rows": {rows}, "cell_m": {cell},
+                        "sample0_x_m": -101.5, "sample0_z_m": 640.0, "row0": "south", "col0": "west"}},
+              "units": {{"kind": "counts", "meters_per_count": 0.125, "zero_counts": 19950}}}}"#
+        );
+        kib_write_project(&root, cols, rows, counts.clone(), &json, None);
+        let report = crate::cook_project(crate::CookOptions {
+            project_root: root.clone(),
+            platform: "linux".into(),
+            incremental: false,
+        })
+        .expect("cook runs");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        let loaded = regia_terrain::load_level_terrain(
+            &root.join("assets"),
+            &regia_asset::cooked_cache_dir(&root, "linux"),
+            "maps/basin.level.ron",
+            Some(&kib_level_block()),
+        )
+        .expect("rectangular off-center count grid loads");
+        let terrain = loaded.terrain.expect("terrain");
+        let map = &terrain.map;
+        assert_eq!((map.width(), map.height()), (cols, rows));
+        assert_eq!(map.world_width().to_bits(), 20.0f32.to_bits());
+        assert_eq!(map.world_depth().to_bits(), 10.0f32.to_bits());
+        assert_eq!(map.grid_origin(), [-91.5, 645.0]);
+        let collider = map.collision_heightfield(terrain.holes.as_ref());
+        for r in 0..rows {
+            for c in 0..cols {
+                let want_xz = [
+                    (-101.5f64 + f64::from(c) * 2.5) as f32,
+                    (640.0f64 + f64::from(r) * 2.5) as f32,
+                ];
+                assert_eq!(map.sample_to_world(c, r), want_xz, "({c}, {r})");
+                let raw = counts[(r * cols + c) as usize];
+                let want_h = (f32::from(raw) - 19_950.0) * 0.125;
+                assert_eq!(
+                    map.sample_bilinear(want_xz[0], want_xz[1]).to_bits(),
+                    want_h.to_bits(),
+                    "bilinear ({c}, {r})"
+                );
+                let hit = collider
+                    .height_at(want_xz[0], want_xz[1])
+                    .expect("inside collider");
+                assert!(
+                    (hit - want_h).abs() <= 1e-3,
+                    "collider ({c}, {r}): {hit} vs {want_h}"
+                );
+            }
+        }
+        assert!(collider.height_at(-102.5, 645.0).is_none());
+        assert!(collider.height_at(-91.5, 651.0).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kib_terrain_import_spacing_cooks_and_loads_anisotropic_spacing_raster() {
+        let root = regia_test_utils::unique_temp_dir("kib-terrain-aniso-cook");
+        let (cols, rows) = (9u32, 5u32);
+        let canonical: Vec<u16> = (0..rows)
+            .flat_map(|r| (0..cols).map(move |c| 19_950 + (c * 11 + r * 37) as u16))
+            .collect();
+        let north_first: Vec<u16> = canonical.chunks(cols as usize).rev().flatten().copied().collect();
+        let json = format!(
+            r#"{{"schema": 2, "grid": {{"cols": {cols}, "rows": {rows}, "cell_m": 1.0}},
+                "units": {{"kind": "counts", "meters_per_count": 0.125, "zero_counts": 20000}}}}"#
+        );
+        let raster = r#"{"raster_descriptor": 1, "spacing_m": [2.0, 0.5], "row0": "north",
+            "registration": "edge", "origin_m": [10.0, -4.0]}"#;
+        kib_write_project(&root, cols, rows, north_first, &json, Some(raster));
+        let report = crate::cook_project(crate::CookOptions {
+            project_root: root.clone(),
+            platform: "linux".into(),
+            incremental: false,
+        })
+        .expect("cook runs");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        let cache = regia_asset::cooked_cache_dir(&root, "linux");
+        let index_bytes =
+            std::fs::read(cache.join(cooked_file_name(terrain_index_asset_id(kib_map_id(&root)))))
+                .expect("index");
+        let index = regia_terrain::stream::load_terrain_index_bytes(&index_bytes).expect("decode index");
+        assert_eq!(index.source_spacing_m(), Some([2.0, 0.5]));
+        assert_eq!(index.source_spacing_z_m, Some(0.5));
+        assert_eq!(index.source_valid_mask, None);
+
+        let loaded = regia_terrain::load_level_terrain(
+            &root.join("assets"),
+            &cache,
+            "maps/basin.level.ron",
+            Some(&kib_level_block()),
+        )
+        .expect("anisotropic raster loads");
+        let map = &loaded.terrain.expect("terrain").map;
+        assert_eq!(map.sample_spacing().to_bits(), 2.0f32.to_bits());
+        assert_eq!(map.sample_spacing_z().to_bits(), 0.5f32.to_bits());
+        // Edge registration: sample0 = [10 + 1.0, -4 + 0.25] = [11.0, -3.75].
+        for r in 0..rows {
+            for c in 0..cols {
+                let want_xz = [
+                    (11.0f64 + f64::from(c) * 2.0) as f32,
+                    (-3.75f64 + f64::from(r) * 0.5) as f32,
+                ];
+                assert_eq!(map.sample_to_world(c, r), want_xz, "({c}, {r})");
+                let raw = canonical[(r * cols + c) as usize];
+                let want_h = (f32::from(raw) - 20_000.0) * 0.125;
+                assert_eq!(
+                    map.sample_bilinear(want_xz[0], want_xz[1]).to_bits(),
+                    want_h.to_bits(),
+                    "height ({c}, {r})"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kib_terrain_import_spacing_masked_raster_honors_holes_and_refuse_policies() {
+        let (cols, rows) = (9u32, 5u32);
+        let mut counts: Vec<u16> = (0..rows)
+            .flat_map(|r| (0..cols).map(move |c| 19_980 + (c * 5 + r * 7) as u16))
+            .collect();
+        // Put a sentinel at canonical (4, 2) that would otherwise be +5691.875 m.
+        let missing_idx = (2 * cols + 4) as usize;
+        counts[missing_idx] = 65_535;
+        let json = format!(
+            r#"{{"schema": 2, "grid": {{"cols": {cols}, "rows": {rows}, "cell_m": 1.0}},
+                "units": {{"kind": "counts", "meters_per_count": 0.125, "zero_counts": 20000}}}}"#
+        );
+
+        // Policy `refuse` (explicit or v1 default) must still refuse and emit no index.
+        let refused_root = regia_test_utils::unique_temp_dir("kib-terrain-mask-refuse");
+        let refuse_raster = r#"{"raster_descriptor": 1, "spacing_m": [2.0, 0.5], "registration": "center",
+            "origin_m": [10.0, -4.0], "nodata_counts": 65535}"#;
+        kib_write_project(
+            &refused_root,
+            cols,
+            rows,
+            counts.clone(),
+            &json,
+            Some(refuse_raster),
+        );
+        let refused = crate::cook_project(crate::CookOptions {
+            project_root: refused_root.clone(),
+            platform: "linux".into(),
+            incremental: false,
+        })
+        .expect("cook runs");
+        let err_text = format!("{:?}", refused.errors);
+        assert!(err_text.contains("terrain_raster_missing_data"), "{err_text}");
+        let refused_cache = regia_asset::cooked_cache_dir(&refused_root, "linux");
+        assert!(
+            !refused_cache
+                .join(cooked_file_name(terrain_index_asset_id(kib_map_id(
+                    &refused_root
+                ))))
+                .is_file(),
+            "refused masked cook must not write a terrain index"
+        );
+        let _ = std::fs::remove_dir_all(&refused_root);
+
+        // Policy `holes` (descriptor v2) cooks mask into index v3 and loads as a terrain hole.
+        let holes_root = regia_test_utils::unique_temp_dir("kib-terrain-mask-holes");
+        let holes_raster = r#"{"raster_descriptor": 2, "spacing_m": [2.0, 0.5], "registration": "center",
+            "origin_m": [10.0, -4.0], "nodata_counts": 65535, "missing_data": "holes"}"#;
+        kib_write_project(&holes_root, cols, rows, counts.clone(), &json, Some(holes_raster));
+        let report = crate::cook_project(crate::CookOptions {
+            project_root: holes_root.clone(),
+            platform: "linux".into(),
+            incremental: false,
+        })
+        .expect("cook runs");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+
+        let cache = regia_asset::cooked_cache_dir(&holes_root, "linux");
+        let index_bytes =
+            std::fs::read(cache.join(cooked_file_name(terrain_index_asset_id(kib_map_id(&holes_root)))))
+                .expect("index");
+        let index = regia_terrain::stream::load_terrain_index_bytes(&index_bytes).expect("decode index");
+        assert_eq!(index.source_spacing_m(), Some([2.0, 0.5]));
+        let mask = index
+            .source_valid_mask
+            .as_ref()
+            .expect("source valid mask persisted");
+        assert_eq!(mask.missing, 1);
+
+        let loaded = regia_terrain::load_level_terrain(
+            &holes_root.join("assets"),
+            &cache,
+            "maps/basin.level.ron",
+            Some(&kib_level_block()),
+        )
+        .expect("masked holes raster loads");
+        let terrain = loaded.terrain.expect("terrain");
+        let holes = terrain
+            .holes
+            .as_ref()
+            .expect("missing samples become terrain holes");
+        let missing_xz = terrain.map.sample_to_world(4, 2);
+        let valid_xz = terrain.map.sample_to_world(0, 0);
+        assert!(
+            holes.contains(missing_xz[0], missing_xz[1]),
+            "missing sample is cut"
+        );
+        assert!(
+            !holes.contains(valid_xz[0], valid_xz[1]),
+            "valid sample stays ground"
+        );
+        assert!(
+            terrain.map.height_at_sample(4, 2).abs() <= 1e-6,
+            "nodata sentinel never becomes a cliff"
+        );
+        let collider = terrain.map.collision_heightfield(Some(holes));
+        assert!(
+            collider.height_at(missing_xz[0], missing_xz[1]).is_none(),
+            "missing sample has no collision ground"
+        );
+        let want_h00 = (f32::from(counts[0]) - 20_000.0) * 0.125;
+        let hit00 = collider
+            .height_at(valid_xz[0], valid_xz[1])
+            .expect("valid sample collides");
+        assert!((hit00 - want_h00).abs() <= 1e-3, "{hit00} vs {want_h00}");
+        let _ = std::fs::remove_dir_all(&holes_root);
     }
 }

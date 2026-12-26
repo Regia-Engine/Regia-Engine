@@ -286,6 +286,7 @@ mod validation_canary;
 pub use validation_canary::{ValidationCanary, VALIDATION_CANARY};
 
 pub mod pipeline_observer;
+pub mod submit_observer;
 
 pub(crate) use dynamic::impl_dyn_resource;
 pub use dynamic::{

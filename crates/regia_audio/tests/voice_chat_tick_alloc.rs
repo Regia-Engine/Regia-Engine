@@ -137,3 +137,44 @@ fn bus_tap_push_and_resample_allocates_nothing_in_steady_state() {
         "120 steady bus-tap resampled drains allocated {allocs} times"
     );
 }
+
+/// KIF-0405: steady-state parked speaker energy sampling and periodic ranking allocate nothing.
+#[test]
+fn kib_media_voice_lifecycle_parked_energy_sampling_allocates_nothing() {
+    let settings = VoiceChatSettings {
+        deterministic: true,
+        quality: VoiceQuality::Narrow,
+        max_mixed_speakers: 2,
+        ..VoiceChatSettings::default()
+    };
+    let mut session = match VoiceChatSession::new(settings, VoiceChatUserSettings::default()) {
+        Ok(session) => session,
+        Err(error) => panic!("session: {error}"),
+    };
+    session.set_output_tap(true);
+    if let Err(error) = session.set_channel(1, Some(true), Some(true), None) {
+        panic!("join: {error}");
+    }
+    session.set_fake_speaker(1, Some(TestSource::sine(220.0, -12.0)));
+    session.set_fake_speaker(2, Some(TestSource::sine(330.0, -12.0)));
+    // Parked speakers at lower/equal level whose packets are sampled on the bounded cadence.
+    session.set_fake_speaker(3, Some(TestSource::sine(440.0, -24.0)));
+    session.set_fake_speaker(4, Some(TestSource::sine(550.0, -18.0)));
+    for _ in 0..40 {
+        session.tick(false);
+        session.acknowledge_output();
+    }
+    assert!(session.speaker(3).is_some_and(|s| s.is_parked()));
+    assert!(session.speaker(4).is_some_and(|s| s.is_parked()));
+
+    let before = allocations();
+    for _ in 0..100 {
+        session.tick(false);
+        session.acknowledge_output();
+    }
+    let allocs = allocations() - before;
+    assert_eq!(
+        allocs, 0,
+        "100 steady frames with parked energy sampling allocated {allocs} times"
+    );
+}

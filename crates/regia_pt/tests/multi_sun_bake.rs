@@ -166,30 +166,46 @@ fn assert_lightmaps_add(a: &Lightmap, b: &Lightmap, both: &Lightmap) {
     assert!(texels > 100, "{texels} baked texels");
 }
 
-/// Every probe of the volumes: the sun component's downward irradiance (the floor's bounce) of
-/// `both` = `a + b` within `tolerance` of the larger value; the other components stay dark.
+/// Every probe of the volumes: primary sun stays in `SunBounce` (`a`), extra sun stays in
+/// `ExtraSuns` (`b`), and their sum equals `a + b` within `tolerance`; the other components stay
+/// dark (ADR-15791).
 fn assert_probe_suns_add(a: &BakedGiVolume, b: &BakedGiVolume, both: &BakedGiVolume, tolerance: f32) {
     assert_eq!(both.probe_count(), a.probe_count());
     let mut lit = 0;
     for i in 0..both.probe_count() {
         let down = [0.0, -1.0, 0.0];
-        let (ea, eb, e) = (
+        let (ea, eb, e_sun, e_extra) = (
             a.irradiance(i, GiComponent::SunBounce, down),
             b.irradiance(i, GiComponent::SunBounce, down),
             both.irradiance(i, GiComponent::SunBounce, down),
+            both.irradiance(i, GiComponent::ExtraSuns, down),
         );
         for k in 0..3 {
-            let sum = ea[k] + eb[k];
-            let scale = sum.abs().max(e[k].abs());
+            let sun_scale = ea[k].abs().max(e_sun[k].abs());
             assert!(
-                (e[k] - sum).abs() <= tolerance * scale + 1e-3,
-                "probe {i} channel {k}: both {} vs A + B {sum} ({} + {})",
-                e[k],
+                (e_sun[k] - ea[k]).abs() <= tolerance * sun_scale + 1e-3,
+                "probe {i} SunBounce ch {k}: both {} vs A {}",
+                e_sun[k],
+                ea[k],
+            );
+            let extra_scale = eb[k].abs().max(e_extra[k].abs());
+            assert!(
+                (e_extra[k] - eb[k]).abs() <= tolerance * extra_scale + 1e-3,
+                "probe {i} ExtraSuns ch {k}: both {} vs B {}",
+                e_extra[k],
+                eb[k],
+            );
+            let sum = ea[k] + eb[k];
+            let got = e_sun[k] + e_extra[k];
+            let scale = sum.abs().max(got.abs());
+            assert!(
+                (got - sum).abs() <= tolerance * scale + 1e-3,
+                "probe {i} total ch {k}: both {got} vs A + B {sum} ({} + {})",
                 ea[k],
                 eb[k]
             );
         }
-        if e[1] > 0.0 {
+        if e_sun[1] + e_extra[1] > 0.0 {
             lit += 1;
         }
         let sky = both.irradiance(i, GiComponent::Sky, down);
@@ -334,4 +350,110 @@ fn two_suns_add_in_the_gpu_lightmap_bake() {
     let b = gpu_map(&v3(&[SUN_B]));
     let both = gpu_map(&v3(&[SUN_A, SUN_B]));
     assert_lightmaps_add(&a, &b, &both);
+}
+
+/// KI-GI-004 (producer-to-consumer): CPU and GPU probe bakes record extra suns in `BakeLights::extra_suns`
+/// and store their bounce in `GiComponent::ExtraSuns` separately from `GiComponent::SunBounce`.
+/// After a `.fgiv` v6 roundtrip, `regia_render`'s lookup under `follow_sun` scales only primary sun
+/// bounce, leaving colored extra-sun bounce intact.
+#[test]
+fn kib_render_gi_probe_updates_probe_bake_and_lookup_keep_extra_suns_separate() {
+    use regia_render::baked_gi::{
+        BakedGiFrameLights, BakedGiSettings, SunRelight, component_scales, sample_static_gi_relit,
+    };
+
+    let red_sun = "(toward: (0.8660254, 0.5, 0.0), illuminance: 1000.0, color: (1.0, 0.15, 0.05))";
+    let blue_extra = "(toward: (0.0, 0.8660254, -0.5), illuminance: 800.0, color: (0.05, 0.25, 1.0))";
+
+    let check_tracer = |name: &str, tracer: &dyn ProbeTracer| {
+        let only_primary = probe_volume(tracer, &v3(&[red_sun]));
+        let only_extra = probe_volume(tracer, &v3(&[blue_extra]));
+        let raw_both = probe_volume(tracer, &v3(&[red_sun, blue_extra]));
+        let bytes = raw_both.to_bytes().expect("encode fgiv v6");
+        let both = BakedGiVolume::from_bytes(&bytes).expect("decode fgiv v6");
+
+        assert_eq!(
+            both.lights.extra_suns.len(),
+            1,
+            "{name}: BakeLights::extra_suns must record the extra sun"
+        );
+        let extra = both.lights.extra_suns.as_slice()[0];
+        assert!(
+            (extra.illuminance - 800.0).abs() < 1e-3,
+            "{name}: extra sun illuminance"
+        );
+        assert_eq!(extra.color, [0.05, 0.25, 1.0], "{name}: extra sun color");
+
+        let down = [0.0, -1.0, 0.0];
+        for i in 0..both.probe_count() {
+            let want_primary = only_primary.irradiance(i, GiComponent::SunBounce, down);
+            let want_extra = only_extra.irradiance(i, GiComponent::SunBounce, down);
+            let got_primary = both.irradiance(i, GiComponent::SunBounce, down);
+            let got_extra = both.irradiance(i, GiComponent::ExtraSuns, down);
+            for ch in 0..3 {
+                let p_scale = want_primary[ch].abs().max(got_primary[ch].abs());
+                assert!(
+                    (got_primary[ch] - want_primary[ch]).abs() <= 0.03 * p_scale + 1e-3,
+                    "{name} probe {i} SunBounce ch {ch}: got {} vs primary-only {}",
+                    got_primary[ch],
+                    want_primary[ch]
+                );
+                let x_scale = want_extra[ch].abs().max(got_extra[ch].abs());
+                assert!(
+                    (got_extra[ch] - want_extra[ch]).abs() <= 0.03 * x_scale + 1e-3,
+                    "{name} probe {i} ExtraSuns ch {ch}: got {} vs extra-only {}",
+                    got_extra[ch],
+                    want_extra[ch]
+                );
+            }
+        }
+
+        // Consumer lookup with follow_sun at half primary illuminance: scales primary only.
+        let settings = BakedGiSettings::default();
+        let frame_half = BakedGiFrameLights {
+            sun: Some([500.0, 75.0, 25.0]),
+            to_sun: Some([0.866_025_4, 0.5, 0.0]),
+            fill: None,
+        };
+        let frame_full_extra = BakedGiFrameLights {
+            sun: Some([40.0, 200.0, 800.0]),
+            to_sun: Some([0.0, 0.866_025_4, -0.5]),
+            fill: None,
+        };
+        let k_both = component_scales(&both, &settings, &frame_half);
+        let k_primary = component_scales(&only_primary, &settings, &frame_half);
+        let k_extra = component_scales(&only_extra, &settings, &frame_full_extra);
+        assert_eq!(
+            k_both[GiComponent::ExtraSuns as usize],
+            [1.0; 3],
+            "{name}: follow_sun must keep ExtraSuns scale at 1.0"
+        );
+        let p = [0.0, 1.5, 0.0];
+        let got = sample_static_gi_relit(&both, &settings, &k_both, &SunRelight::NONE, p, down, down);
+        let p_only = sample_static_gi_relit(
+            &only_primary,
+            &settings,
+            &k_primary,
+            &SunRelight::NONE,
+            p,
+            down,
+            down,
+        );
+        let x_only =
+            sample_static_gi_relit(&only_extra, &settings, &k_extra, &SunRelight::NONE, p, down, down);
+        for ch in 0..3 {
+            let want = p_only.irradiance_over_pi[ch] + x_only.irradiance_over_pi[ch];
+            assert!(
+                want > 0.0 && (got.irradiance_over_pi[ch] - want).abs() <= 0.03 * want + 1e-3,
+                "{name} lookup ch {ch}: got {} vs want {want} (0.5*primary {} + extra {})",
+                got.irradiance_over_pi[ch],
+                p_only.irradiance_over_pi[ch],
+                x_only.irradiance_over_pi[ch]
+            );
+        }
+    };
+
+    let cpu = CpuProbeTracer::with_threads(2);
+    check_tracer("cpu", &cpu);
+    check_tracer("gpu", gpu_tracer());
 }

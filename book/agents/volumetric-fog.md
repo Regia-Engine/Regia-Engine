@@ -10,8 +10,9 @@ This is separate from `RenderSettings.fog`, the analytic height fog. That fog ru
 forward shader only when the LUT sky is off and the world has air. On Earth the LUT sky is off
 for Desktop Low, Deck, Mobile and the lab. Desktop High and Ultra draw the LUT sky on an Earth
 frame with no studio environment, and that frame forces `FogSettings` off for meshes and
-terrain. An airless world forces it off on every preset. The haze on a LUT-sky frame is the
-atmosphere LUT and this froxel pass, not `FogSettings`.
+terrain. An airless world forces it off on every preset, and an airless planet does not run this
+froxel composite, so a positive froxel density does not haze that frame. The haze on a
+LUT-sky frame with air is the atmosphere LUT and this froxel pass, not `FogSettings`.
 
 ## Controls
 

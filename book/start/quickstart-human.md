@@ -40,6 +40,17 @@ $ cd my_game
 `--template first_person`, `third_person`, `top_down`, `quick` and `net-game`. The table and the
 naming rules are in [Your first project](../getting-started.md).
 
+`regia new` with no name asks six questions in order: template, gameplay, starter content,
+platforms, agent seat and name. Enter takes the default shown in brackets (First Person, starter
+content on, this computer's platform, agent seat `assist`, `My Game`). The same choices are flags:
+`--gameplay`, `--starter on|off`, `--platforms linux,android` and `--seat drive|assist|off`.
+
+In the editor, the project browser's New project wizard asks the same questions on three pages:
+pick a template card (Left and Right move, Enter picks; **More** shows Top Down and Net Game), set
+the options (each has a **Learn more** link), then name the project, choose its folder and press
+**Create project**. The editor opens the new project's startup level.
+[Project creation](../agents/project-creation.md) describes every choice.
+
 ## 3. Run it
 
 ```console

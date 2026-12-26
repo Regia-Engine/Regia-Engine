@@ -1333,13 +1333,14 @@ fn draw(ui: &mut egui::Ui, state: &mut BakePanelState, world: &mut World) {
             crate::bake_estimate::draw_estimate(ui, &estimate);
         }
         Err(err) => {
+            let kib_status_color_1 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Error,
+                egui::Color32::from_rgb(230, 110, 90),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
-                    crate::theme::Tone::Error,
-                    egui::Color32::from_rgb(230, 110, 90),
-                ),
-                err.message,
+                kib_status_color_1,
+                crate::controls::status_line(crate::theme::Tone::Error, err.message),
             );
         }
     }
@@ -1447,13 +1448,14 @@ fn draw(ui: &mut egui::Ui, state: &mut BakePanelState, world: &mut World) {
             _ => {
                 let code = last.code.as_deref().unwrap_or("bake_failed");
                 let message = last.message.as_deref().unwrap_or("");
+                let kib_status_color_2 = crate::theme::tone(
+                    ui.ctx(),
+                    crate::theme::Tone::Error,
+                    egui::Color32::from_rgb(230, 110, 90),
+                );
                 ui.colored_label(
-                    crate::theme::tone(
-                        ui.ctx(),
-                        crate::theme::Tone::Error,
-                        egui::Color32::from_rgb(230, 110, 90),
-                    ),
-                    format!("{code}: {message}"),
+                    kib_status_color_2,
+                    crate::controls::status_line(crate::theme::Tone::Error, format!("{code}: {message}")),
                 );
             }
         }

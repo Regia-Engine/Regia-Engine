@@ -140,7 +140,7 @@ fn spawn_preview_camera_and_light(world: &mut World) -> (Entity, Entity) {
     let forward = (look - eye).normalize_or_zero();
     let camera_transform = Transform {
         translation: eye,
-        rotation: Quat::from_rotation_arc(-Vec3::Z, forward),
+        rotation: regia_render::view_math::level_look_rotation(forward),
         scale: Vec3::ONE,
     };
     let camera = world
@@ -179,7 +179,7 @@ fn spawn_preview_camera_and_light(world: &mut World) -> (Entity, Entity) {
 
 /// Moves the preview camera to an orbit position (contact-sheet captures).
 pub(crate) fn move_preview_camera(world: &mut World, eye: [f32; 3]) {
-    use regia_core::math::{Quat, Vec3};
+    use regia_core::math::Vec3;
     let Some(stage) = world.get_resource::<AssetPreviewStage>() else {
         return;
     };
@@ -191,7 +191,7 @@ pub(crate) fn move_preview_camera(world: &mut World, eye: [f32; 3]) {
     let forward = (Vec3::ZERO - eye_v).normalize_or_zero();
     let transform = Transform {
         translation: eye_v,
-        rotation: Quat::from_rotation_arc(-Vec3::Z, forward),
+        rotation: regia_render::view_math::level_look_rotation(forward),
         scale: Vec3::ONE,
     };
     entity.insert(transform);
@@ -1134,15 +1134,15 @@ fn offscreen_render(world: &mut World, capture: OffscreenCapture) -> Result<Offs
                     protocol::UNSUPPORTED,
                     "F0011",
                     "nothing to capture offscreen",
-                    "spawn a Camera and a MeshRenderer; offscreen capture renders the extracted frame",
+                    "spawn a Camera, and a MeshRenderer or a Terrain; offscreen capture renders the extracted frame",
                 ));
             };
-            if !extracted.is_renderable() {
+            if !extracted.is_renderable_by(&runtime.0) {
                 return Err(RpcError::new(
                     protocol::UNSUPPORTED,
                     "F0011",
                     "nothing to capture offscreen",
-                    "spawn a Camera and a MeshRenderer; offscreen capture renders the extracted frame",
+                    "spawn a Camera, and a MeshRenderer or a Terrain; offscreen capture renders the extracted frame",
                 ));
             }
             // `window_views` returns owned data, so the borrow ends before `frame_scene`.
@@ -1170,6 +1170,8 @@ fn offscreen_render(world: &mut World, capture: OffscreenCapture) -> Result<Offs
                     skinning: world.get_resource::<regia_render::ExtractedSkinning>(),
                 },
             );
+            runtime.0.set_lights_views(&extracted.lights_views);
+            runtime.0.set_matcap_source_deferred(&extracted.matcap_source);
             let scene = extracted.frame_scene(view_index, width, height);
             let quality = scene.quality;
             // A visible shot fade is part of the picture: render-out and plain captures draw it
@@ -1180,6 +1182,7 @@ fn offscreen_render(world: &mut World, capture: OffscreenCapture) -> Result<Offs
             let layers = (window_layers || ui || fading)
                 .then(|| world.get_resource::<regia_render::WindowOverlay>())
                 .flatten();
+            runtime.0.set_next_view_up(extracted.view_up(view_index));
             let frame = match layers {
                 Some(overlay) if window_layers => {
                     runtime.0.render_offscreen_with_overlay(device, &scene, overlay)

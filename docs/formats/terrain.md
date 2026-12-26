@@ -487,12 +487,17 @@ datum, scale, cell or registration recooks the terrain, and a legacy file's hash
 ground hash) is unchanged.
 
 A level that names the terrain (`regia_terrain::load_level_terrain`) builds its map from the
-mapping: the exact heights above, world width `(n - 1) * cell_m` and the grid origin at the grid's
-center (`TerrainMap::with_grid_origin`). The level's `height_scale_m` and `height_offset_m` do not
-apply; a `world_width_m` must equal the mapping's. The runtime map is square with one origin on X
-and Z, so a rectangular grid or a center that differs on X and Z is refused with
-`level_terrain_mapping` (never resampled), as is a source whose sample positions or exported counts
-would move. `terrain.inspect_source { mapping }` reports `runtime_map.loadable` before a cook.
+mapping: the exact heights above, world width `(cols - 1) * cell_m`, world depth
+`(rows - 1) * spacing_z_m` (where `spacing_z_m` is `source_spacing_z_m.unwrap_or(cell_m)`), and
+the grid origin `[ox, oz]` at the grid's independent X and Z center
+(`TerrainMap::with_grid_origin`, ADR-16594). The level's `height_scale_m` and `height_offset_m` do
+not apply; `world_width_m` (when set) must equal `(cols - 1) * cell_m`, and `world_depth_m` (when
+set) must equal `(rows - 1) * spacing_z_m`. Rectangular grids, off-center origins with distinct X
+and Z centers, unequal X/Z spacing (`source_spacing_z_m`), and masked rasters with
+`missing_data: "holes"` (`source_valid_mask`) all load directly without resampling; only an
+inexact round-trip (moved sample coordinates or counts) or an unaccepted missing-data mask is
+refused with `level_terrain_mapping`. `terrain.inspect_source { mapping, raster }` reports
+`runtime_map.loadable` before a cook.
 
 A layer file with **no resolvable heightfield or layer texture** is not a terrain: it is left
 uncooked (no terrain index is emitted) with a warning. On **Android**, `regia cook --platform android`
@@ -519,12 +524,20 @@ rewrites the file (cooked header kept), and a second run leaves the same bytes.
 | `source_valid_mask` | `Option<TerrainValidMaskIndex { cols: u32, rows: u32, missing: u32, bits: Vec<u8> }>` | The samples that hold no data. `cols`/`rows` equal the mapping's; `bits` holds `cols * rows` flags in canonical order (row 0 south, column 0 west), row-major, eight to a byte, least significant bit first, `1` = has data, `ceil(cols * rows / 8)` bytes, the unused bits of the last byte 0; `missing` is the number of 0 flags, at least 1 and fewer than `cols * rows` (an all-valid mask is `None`). A missing sample keeps its count verbatim in `terrain/heightfield` and is never a height. |
 
 The loader refuses an entry that breaks these rules (`TerrainIndexError::BadSourceGrid`). These are
-what a raster descriptor (§ 14) can describe and the version-2 index could not. The cook still
-refuses both (`terrain_mapping_unrepresentable`, `terrain_raster_missing_data`): no run-time consumer
-reads them yet (the run-time map has one cell size, and there is no run-time hole policy for the
-mask). A level whose cooked index holds either fails to load with `level_terrain_mapping` instead of
-reading X's spacing on Z or a missing sample's count as a height
-(`TerrainIndex::source_grid_unsupported`). `assets.terrain_tiles` reports both as `source_grid`.
+what a raster descriptor (§ 14) can describe and the version-2 index could not. Since ADR-16594,
+the terrain cook persists `source_spacing_z_m` whenever X and Z spacing differ and persists
+`source_valid_mask` when the raster descriptor opts into `missing_data: "holes"` (keeping missing
+counts verbatim in `terrain/heightfield`; `missing_data: "refuse"` and v1 descriptors still refuse
+missing samples at cook with `terrain_source_grid_unsupported`). `regia_terrain::load_level_terrain`
+reads both fields into the runtime `TerrainMap` (world depth `(rows - 1) * spacing_z_m`, independent
+2D grid origin) and installs `source_valid_mask` as a runtime `HoleShape::Raster` under
+`SOURCE_VALID_MASK_HOLE_ID` (`open: true`), so height sampling, collision heightfields and GPU
+shading/water/grass honor the exact anisotropic grid and holes without fabricating heights.
+Canonical mesh-layer cooking (`regia_asset_pipeline::level_mesh_layers`) still requires a square,
+unmasked ground lattice and refuses `source_spacing_z_m` or `source_valid_mask` with
+`level_terrain_mapping`. Single-spacing/unmasked callers may still call
+`TerrainIndex::source_grid_unsupported` directly. `assets.terrain_tiles` and
+`terrain.load_level_terrain` report both as `source_grid`.
 
 ## 10. Painted scatter (`<map>.scatterpaint.bin`, format v1)
 
@@ -831,21 +844,21 @@ index or the R16 grid, a short or long body and any non-finite value.
 layer_orm | macro_albedo | macro_normal`, and `terrain/material/macro_coarse_albedo`,
 `terrain/material/macro_coarse_normal`. Counts come from the index; the encoding (BCn, ASTC, ETC2) is the blob's own.
 
-## 14. Count-raster descriptor (`raster_descriptor` 1, ADR-8542)
+## 14. Count-raster descriptor (`raster_descriptor` 2, ADR-8542, ADR-16594)
 
 An engine-owned JSON document that describes how a count raster's samples sit in the world when schema 2's
 assumptions (one cell size, row 0 south, column 0 west, sample-center registration, every count is data) do not hold.
 Schema: [`terrain-raster-descriptor.schema.json`](terrain-raster-descriptor.schema.json). Unknown fields are refused.
 
 ```json
-{"raster_descriptor": 1, "spacing_m": [2.0, 0.5], "row0": "north", "col0": "west",
+{"raster_descriptor": 2, "spacing_m": [2.0, 0.5], "row0": "north", "col0": "west",
  "registration": "edge", "origin_m": [100.0, -40.0], "nodata_counts": 65535,
- "valid_mask": {"cols": 3, "rows": 2, "valid": [1, 1, 1, 1, 0, 1]}}
+ "valid_mask": {"cols": 3, "rows": 2, "valid": [1, 1, 1, 1, 0, 1]}, "missing_data": "holes"}
 ```
 
 | Field | Meaning |
 |---|---|
-| `raster_descriptor` | Version, `1`. Another value is `terrain_raster_version`, checked before any other field. |
+| `raster_descriptor` | Version, `2` (version `1` documents still load and migrate with `missing_data: "refuse"`). Any other value is `terrain_raster_version`, checked before any other field. |
 | `spacing_m` | `[X, Z]` sample spacing, positive and finite. |
 | `skew_m` | Rotation terms (X per row, Z per column); only `[0, 0]`, else `terrain_raster_transform`. Default `[0, 0]`. |
 | `row0` / `col0` | Stored order: `south`/`north`, `west`/`east`. Default `south`, `west`. |
@@ -853,6 +866,7 @@ Schema: [`terrain-raster-descriptor.schema.json`](terrain-raster-descriptor.sche
 | `origin_m` | Minimum-X/minimum-Z registration point. Default `-dimension * spacing / 2` per axis. |
 | `nodata_counts` | A count meaning "no data". |
 | `valid_mask` | `{cols, rows, valid}`; `valid` holds `cols * rows` entries of 0/1 in stored order. Wrong size or values: `terrain_raster_mask`. |
+| `missing_data` | Cook and runtime policy for missing samples (v2, ADR-16594): `"refuse"` (default; also what v1 migrates to) or `"holes"` (persist `source_valid_mask` in `TerrainIndex` v3 and cut a runtime raster hole without fabricating heights). |
 
 Canonicalization (what every consumer sees): the stored order is permuted exactly into row 0 = minimum Z, column 0 =
 minimum X (stored row `rows - 1 - r` for `north`, stored column `cols - 1 - c` for `east`). Canonical sample `(c, r)` is
@@ -861,18 +875,20 @@ for `center` and `origin + spacing / 2` (f64, one rounding) for `edge`. A sample
 its count equals `nodata_counts`; its count is kept verbatim but it has no height. A raster with no valid sample is
 `terrain_raster_missing_data`.
 
-Schema 2 maps to `{"raster_descriptor": 1, "spacing_m": [cell_m, cell_m], "registration": "center", "origin_m":
-[sample0_x_m, sample0_z_m]}` (origin absent when the document has no `sample0_*`) and produces the same bits.
+Schema 2 maps to `{"raster_descriptor": 2, "spacing_m": [cell_m, cell_m], "registration": "center", "origin_m":
+[sample0_x_m, sample0_z_m], "missing_data": "refuse"}` (origin absent when the document has no `sample0_*`) and produces the same bits.
 
-Consumers: `terrain.inspect_source` / `terrain.bake_overview` (`raster` parameter) and `TerrainSource::from_raster`.
-The runtime map (`TerrainSource::terrain_map`) refuses missing samples unless the caller selects the hole policy, and
-refuses unequal spacing (`terrain_mapping_unrepresentable`). The terrain cook reads `heightfield.raster.json` beside
-`heightfield.png` (with the schema-2 `heightfield.json` for the datum and scale; a descriptor without it is refused):
-it permutes the counts into canonical order before tiling and stores the resolved mapping (§ 9a). It refuses unequal
-spacing and missing samples (no index is written); cooking those needs terrain index v3, scheduled with the v0.6
-format batch. The descriptor is hashed only when present, so existing terrains keep their hashes. Version 1 is the first
-version: there is nothing to migrate; a future version ships a migrator and `regia upgrade-project` support
-(`docs/specs/12-assets.md` § 4a).
+Consumers: `terrain.inspect_source` / `terrain.bake_overview` / `editor.terrain_source_start` (`raster` parameter) and
+`TerrainSource::from_raster`. The runtime map (`TerrainSource::terrain_map`) supports rectangular grids, independent 2D
+origins, unequal X/Z spacing, and missing samples under `MissingDataPolicy::Holes` (returning a `HoleShape::Raster`
+beside the map while refusing missing samples under `MissingDataPolicy::Refuse`). The terrain cook reads
+`heightfield.raster.json` beside `heightfield.png` (with the schema-2 `heightfield.json` for the datum and scale; a
+descriptor without it is refused): it permutes the counts into canonical order before tiling and stores the resolved
+`source_mapping` (§ 9a) plus `source_spacing_z_m` (when Z spacing differs from X) and `source_valid_mask` (when missing
+samples are present and `missing_data` is `"holes"`) in `TerrainIndex` v3 (§ 9b). Missing samples under `missing_data:
+"refuse"` (or a v1 descriptor) are refused at cook with `terrain_source_grid_unsupported` and no index is written. The
+descriptor is hashed only when present, so existing terrains keep their hashes. Version 1 documents still load in memory
+and `regia upgrade-project --write` migrates them to version 2 (`missing_data: "refuse"`, keeping a `.bak`).
 
 ## 15. Source tile sets (`heightfield.tiles.json`, `terrain_source_tiles` 1, ADR-8595)
 
@@ -905,11 +921,12 @@ files are cook inputs, each hashed by its BLAKE3 framed as `regia-source-tile-bl
 recooks is a cache file (`<cache>/terrain-source-tiles/`), not a content format. Version 1 is the first version: nothing
 to migrate; a future version ships a migrator and `regia upgrade-project` support (`docs/specs/12-assets.md` § 4a).
 
-Both source descriptors are frozen content formats (ADR-8639): `terrain-raster-descriptor` (§ 14) and
-`terrain-source-tiles` (this section) in `docs/formats/format-hashes.ron`, with v1 fixtures in the old-bytes corpus and
-the fuzz targets `terrain.raster_descriptor` and `terrain.source_tiles`. `regia upgrade-project` lists `*.raster.json`
-and `*.tiles.json` at v1 and leaves them in place. The overview descriptor (§ 16) is registered as `terrain-overview`
-at `overview_descriptor` 2 (ADR-10404).
+Both source descriptors are frozen content formats (ADR-8639, ADR-16594): `terrain-raster-descriptor` (§ 14, v2) and
+`terrain-source-tiles` (this section, v1) in `docs/formats/format-hashes.ron`, with corpus fixtures (`v1.json` and
+`v2.json` for raster descriptors, `v1.json` for tile sets) and the fuzz targets `terrain.raster_descriptor` and
+`terrain.source_tiles`. `regia upgrade-project` migrates `*.raster.json` from v1 to v2 (`missing_data: "refuse"`) and
+lists `*.tiles.json` at v1. The overview descriptor (§ 16) is registered as `terrain-overview` at `overview_descriptor` 2
+(ADR-10404).
 
 ## 16. Overview descriptor (`overview_descriptor` 2, ADR-8596, ADR-8871)
 

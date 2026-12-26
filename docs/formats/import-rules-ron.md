@@ -38,9 +38,9 @@ rules win field by field), then the explicit fields of the asset's own `.meta`.
   (the importer parses the merged result with its own `from_meta_string`). The supported
   importers and their fields: textures (`png`, `jpg`, `jpeg`, `tga`, `bmp`, `dds`, `exr`, `hdr`:
   `usage`, `max_size`, `compress`, `quality`, `stream`, `stream_min_px`, `hdr_encoding`,
-  `cube_face_px`, `normal_green`, `orm_channel_order`), `gltf` (`generate_lods`, `meshlets`,
+  `cube_face_px`, `normal_green`, `orm_channel_order`, `bc7_rdo`), `gltf` (`generate_lods`, `meshlets`,
   `drop_double_sided_on_closed`, `vertex_ao`, `skin_influences`, `fracture`, `collision`,
-  `collision_hulls`, `voxel_far`, `scale`, `forward`), `fbx`
+  `collision_hulls`, `voxel_far`, `scale`, `forward`, `compute_curvature`), `fbx`
   (`scale`, `import_animation`, `sample_rate`, `uv_set`, `limits`), `obj` (`scale`, `limits`),
   `bvh` (unit/axis/tolerances/retarget fields), `audio` (`normalize`, `target_lufs`).
 - Globs: `*` any run except `/`, `**` any run including `/`, `**/` zero or more whole folders

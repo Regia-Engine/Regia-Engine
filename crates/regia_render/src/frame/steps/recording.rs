@@ -6,8 +6,9 @@
 //! draw counters), as dozens of loose locals. They now live in two values:
 //!
 //! - [`FrameRecording`], opened after the modes step: the frame clock and readback time
-//!   ([`FrameOpen`]), the frame's modes and matrices ([`FrameModes`]) and the shadow setup's CPU
-//!   timings. Everything after the modes step reads it.
+//!   ([`FrameOpen`]), the frame's modes and matrices ([`FrameModes`]), the shadow setup's CPU
+//!   timings, and the BRDF frame guard. The guard latches the process model for every pipeline
+//!   key built after this context opens (ADR-15816). Everything after the modes step reads it.
 //! - [`PassRecording`], opened where the frame's encoder is created: what every pass records
 //!   into or counts on.
 //!
@@ -22,8 +23,8 @@ use crate::frame::*;
 use super::begin::FrameOpen;
 use super::modes::FrameModes;
 
-/// The frame-wide state of one `render_into` call: its opening and modes, and the shadow setup's
-/// CPU timings.
+/// The frame-wide state of one `render_into` call: its opening and modes, the shadow setup's CPU
+/// timings, and the latched BRDF model.
 pub(in crate::frame) struct FrameRecording {
     /// The frame clock, the texture-view flag and the CPU time spent in readbacks so far.
     pub(in crate::frame) open: FrameOpen,
@@ -32,6 +33,9 @@ pub(in crate::frame) struct FrameRecording {
     pub(in crate::frame) modes: FrameModes,
     /// CPU time of the shadow plan, the caster lists and the shadow passes.
     pub(in crate::frame) shadow_cpu: ShadowCpuTimings,
+    /// Latches one BRDF model for the rest of `render_into`. Last so it drops after the other
+    /// fields. A refused nested begin does not end an outer frame.
+    _brdf_frame: crate::brdf_energy::BrdfFrameGuard,
 }
 
 impl FrameRecording {
@@ -41,6 +45,7 @@ impl FrameRecording {
             open,
             modes,
             shadow_cpu: ShadowCpuTimings::default(),
+            _brdf_frame: crate::brdf_energy::begin_brdf_frame(),
         }
     }
 }

@@ -1663,7 +1663,7 @@ pub(super) fn draw(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World
     }
     ui.horizontal_wrapped(|ui| {
         let label = ui.label(tr!("ed-camera-panel-canvas-parent", "Parent path (empty for root)"));
-        ui.text_edit_singleline(&mut state.parent_text).labelled_by(label.id);
+        ui.add(crate::controls::floor_text_line(ui, &mut state.parent_text)).labelled_by(label.id);
         let label = ui.label(tr!("ed-camera-panel-canvas-slot", "Insertion slot"));
         ui.add(egui::DragValue::new(&mut state.slot).range(0..=1_000_000)).labelled_by(label.id);
         if ui.add_enabled(picked.is_some(), egui::Button::new(tr!("ed-camera-panel-canvas-move-to-slot", "Move to slot"))).clicked() {

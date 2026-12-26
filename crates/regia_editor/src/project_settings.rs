@@ -37,9 +37,14 @@ pub struct ProjectSettingsState {
     /// Undo entries of `config/physics.ron` writes the layer matrix made (ADR-7233); the shell
     /// pushes them like `input_undo`.
     pub(crate) physics_undo: Vec<crate::physics_matrix::PhysicsMatrixEdit>,
+    /// Form and load errors emitted by the physics layer matrix section; drained by the shell into
+    /// the shared notification center.
+    pub(crate) physics_notifications: Vec<(crate::notifications::NotificationLevel, String)>,
     /// Undo entries of `Regia.toml` saves the content-chunk settings made (CT-26); the shell
     /// pushes them like `input_undo`.
     pub(crate) manifest_undo: Vec<crate::closure_settings::ManifestEdit>,
+    /// The 2D section (`[game2d]`); the shell pushes its undo entries like `input_undo`.
+    pub(crate) game2d: crate::project2d_panel::Project2dPanel,
     /// The content-chunk settings preview (computed off-thread, CT-26).
     pub(crate) closure_preview: crate::closure_settings::PreviewWorker,
     /// The platform whose cooked cache the content-chunk preview reads (empty: the host's,
@@ -48,9 +53,28 @@ pub struct ProjectSettingsState {
     /// [`crate::closure_settings::manifest_revision`] at the last load: an undo that rewrote
     /// `Regia.toml` reloads an unedited panel.
     loaded_revision: u64,
+    /// Immediate maker seat choice, consumed by the shell without discarding the settings draft.
+    pub(crate) seat_choice: Option<regia_agent::seat::Seat>,
 }
 
 impl ProjectSettingsState {
+    /// Keeps the immediate seat control current without discarding unrelated draft edits.
+    pub(crate) fn sync_seat(&mut self, seat: regia_agent::seat::Seat) {
+        if let Some(table) = self.manifest_mut() {
+            let agent = table
+                .entry("agent")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if let Some(agent) = agent.as_table_mut() {
+                agent.insert("seat".into(), toml::Value::String(seat.as_str().into()));
+            }
+        }
+    }
+    /// The physics layer matrix's load and form errors that the shell has not posted to the
+    /// notification center yet, oldest first.
+    pub fn physics_messages(&self) -> impl Iterator<Item = &str> {
+        self.physics_notifications.iter().map(|(_, text)| text.as_str())
+    }
+
     /// The platform the content-chunk preview reads the cooked cache of (empty: the host's).
     #[must_use]
     pub fn closure_preview_platform(&self) -> &str {
@@ -775,6 +799,39 @@ pub fn project_settings_panel(
         int_row(ui, state, "Build number", "build_number");
         // Organization, default level picker, platforms + quality presets, input maps (ADR-2321).
         crate::project_settings_ext::extended_sections(ui, state, root);
+        ui.separator();
+        ui.strong(tr!("ed-project-settings-agent", "Agent"));
+        let active = state
+            .manifest()
+            .and_then(|t| t.get("agent"))
+            .and_then(|t| t.get("seat"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or("assist");
+        let mut chosen = regia_agent::seat::Seat::parse(active).unwrap_or_default();
+        let before = chosen;
+        for seat in [
+            regia_agent::seat::Seat::Drive,
+            regia_agent::seat::Seat::Assist,
+            regia_agent::seat::Seat::Off,
+        ] {
+            if crate::agent_parity::action_selectable(
+                ui,
+                &crate::agent_parity::PROJECT_SEAT,
+                seat.as_str(),
+                chosen == seat,
+            )
+            .clicked()
+            {
+                chosen = seat;
+            }
+        }
+        if chosen != before {
+            state.seat_choice = Some(chosen);
+        }
+        ui.weak(tr!(
+            "ed-project-settings-seat-help",
+            "Drive applies edits. Assist proposes edits for review. Off hides assistant tools."
+        ));
 
         ui.separator();
         chunk_rules_section(ui, state);
@@ -840,7 +897,7 @@ fn budgets_section(ui: &mut egui::Ui, state: &mut ProjectSettingsState) {
     ui.horizontal(|ui| {
         ui.label(tr!("ed-project-settings-target", "Target:"));
         ui.add(
-            egui::TextEdit::singleline(&mut state.budget_target)
+            crate::controls::floor_singleline(ui, &mut state.budget_target)
                 .hint_text(tr!("ed-project-settings-every-target", "every target"))
                 .desired_width(80.0),
         );
@@ -904,7 +961,7 @@ fn budget_field(
         };
         if ui
             .add(
-                egui::TextEdit::singleline(&mut text)
+                crate::controls::floor_singleline(ui, &mut text)
                     .hint_text(hint)
                     .desired_width(100.0),
             )
@@ -937,7 +994,7 @@ fn chunk_rules_section(ui: &mut egui::Ui, state: &mut ProjectSettingsState) {
             "Chunk host (base_url):"
         ));
         if ui
-            .add(egui::TextEdit::singleline(&mut url).hint_text(tr!(
+            .add(crate::controls::floor_singleline(ui, &mut url).hint_text(tr!(
                 "ed-project-settings-https-cdn-example-com-game",
                 "https://cdn.example.com/game"
             )))
@@ -1019,7 +1076,7 @@ fn chunk_rules_section(ui: &mut egui::Ui, state: &mut ProjectSettingsState) {
     }
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut state.new_chunk)
+            crate::controls::floor_singleline(ui, &mut state.new_chunk)
                 .hint_text(tr!("ed-project-settings-chunk-name", "chunk name"))
                 .desired_width(140.0),
         );
@@ -1059,7 +1116,7 @@ fn closure_preview_section(ui: &mut egui::Ui, state: &mut ProjectSettingsState, 
         let mut platform = state.closure_preview_platform.clone();
         if ui
             .add(
-                egui::TextEdit::singleline(&mut platform)
+                crate::controls::floor_singleline(ui, &mut platform)
                     .desired_width(90.0)
                     .hint_text(regia_asset_pipeline::host_platform().to_string()),
             )
@@ -1077,30 +1134,38 @@ fn closure_preview_section(ui: &mut egui::Ui, state: &mut ProjectSettingsState, 
         ui.ctx().request_repaint();
     }
     if let Some(error) = state.closure_preview.error() {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(220, 120, 80),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
+            kib_status_color_1,
+            crate::controls::status_line(
                 crate::theme::Tone::Error,
-                egui::Color32::from_rgb(220, 120, 80),
+                format!("{}: {}", error.code, error.message),
             ),
-            format!("{}: {}", error.code, error.message),
         );
     }
     let Some(preview) = state.closure_preview.latest().cloned() else {
         return;
     };
     if let Some(problem) = &preview.problem {
+        let kib_status_color_2 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(220, 120, 80),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
+            kib_status_color_2,
+            crate::controls::status_line(
                 crate::theme::Tone::Error,
-                egui::Color32::from_rgb(220, 120, 80),
-            ),
-            tr!(
-                "ed-project-settings-will-not-save",
-                "will not save: { $code }: { $message }",
-                code = problem.code,
-                message = problem.message
+                tr!(
+                    "ed-project-settings-will-not-save",
+                    "will not save: { $code }: { $message }",
+                    code = problem.code,
+                    message = problem.message
+                ),
             ),
         );
     }
@@ -1117,16 +1182,20 @@ fn closure_preview_section(ui: &mut egui::Ui, state: &mut ProjectSettingsState, 
         if root.matched {
             ui.weak(text);
         } else {
+            let kib_status_color_3 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Error,
+                egui::Color32::from_rgb(220, 120, 80),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
+                kib_status_color_3,
+                crate::controls::status_line(
                     crate::theme::Tone::Error,
-                    egui::Color32::from_rgb(220, 120, 80),
-                ),
-                tr!(
-                    "ed-project-settings-matches-nothing",
-                    "{ $text } (matches nothing)",
-                    text = text
+                    tr!(
+                        "ed-project-settings-matches-nothing",
+                        "{ $text } (matches nothing)",
+                        text = text
+                    ),
                 ),
             );
         }
@@ -1146,7 +1215,11 @@ fn list_row(ui: &mut egui::Ui, label: &str, items: &mut Vec<String>) {
     let mut text = items.join(", ");
     ui.horizontal(|ui| {
         let name = ui.label(format!("{label}:"));
-        if ui.text_edit_singleline(&mut text).labelled_by(name.id).changed() {
+        if ui
+            .add(crate::controls::floor_text_line(ui, &mut text))
+            .labelled_by(name.id)
+            .changed()
+        {
             *items = split_list(&text);
         }
     });
@@ -1157,7 +1230,11 @@ fn text_row(ui: &mut egui::Ui, state: &mut ProjectSettingsState, label: &str, ke
     let mut value = state.project_string(key);
     ui.horizontal(|ui| {
         let name = ui.label(format!("{label}:"));
-        if ui.text_edit_singleline(&mut value).labelled_by(name.id).changed() {
+        if ui
+            .add(crate::controls::floor_text_line(ui, &mut value))
+            .labelled_by(name.id)
+            .changed()
+        {
             state.set_project_string(key, &value);
         }
     });
@@ -1169,7 +1246,10 @@ fn int_row(ui: &mut egui::Ui, state: &mut ProjectSettingsState, label: &str, key
     let mut value = raw.clone();
     ui.horizontal(|ui| {
         let name = ui.label(format!("{label}:"));
-        if ui.text_edit_singleline(&mut value).labelled_by(name.id).changed()
+        if ui
+            .add(crate::controls::floor_text_line(ui, &mut value))
+            .labelled_by(name.id)
+            .changed()
             && let Ok(parsed) = value.trim().parse::<i64>()
         {
             state.set_project_int(key, parsed);
@@ -1210,6 +1290,25 @@ cargo_package = "sim_bridge_android"
 [cook]
 chunks = { base = ["**"] }
 "#;
+
+    #[test]
+    fn seat_refresh_keeps_unsaved_settings() {
+        let dir = temp_project("seat-draft");
+        std::fs::write(dir.join("Regia.toml"), MANIFEST).expect("manifest");
+        let mut state = ProjectSettingsState::default();
+        state.load(&dir).expect("load");
+        state
+            .manifest_mut()
+            .expect("table")
+            .insert("draft_note".into(), toml::Value::String("Keep me".into()));
+        state.mark_dirty();
+        state.sync_seat(regia_agent::seat::Seat::Off);
+        let table = state.manifest().expect("table");
+        assert_eq!(table["draft_note"].as_str(), Some("Keep me"));
+        assert_eq!(table["agent"]["seat"].as_str(), Some("off"));
+        assert!(state.dirty);
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
 
     /// KI-ED-051: the Project Settings preview reads the chosen platform, not the host's.
     #[test]

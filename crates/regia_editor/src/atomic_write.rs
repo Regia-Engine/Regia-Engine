@@ -113,6 +113,46 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Moves the finished file `src` over `dst` atomically. A rename is tried first (with the
+/// Windows transient-lock retries); when it fails, for example because `src` sits on another
+/// device, `src` is streamed into a synced temp next to `dst` and that temp is renamed over
+/// `dst`, so the file is never held in memory and `dst` is never seen half written. `src` is
+/// removed on success.
+///
+/// # Errors
+///
+/// Directory creation, the copy, or the final rename failed; the temp is removed and `dst` keeps
+/// its previous contents. `src` is left in place.
+pub(crate) fn publish_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let Err(rename_err) = rename_over(src, dst) else {
+        return Ok(());
+    };
+    let tmp = temp_path(dst);
+    if let Err(e) = copy_synced(src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{rename_err}; cannot copy to {}: {e}", tmp.display()));
+    }
+    if let Err(e) = rename_over(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(src);
+    Ok(())
+}
+
+/// Streams `src` into a new file at `tmp` and flushes it to the device (see [`write_synced`]).
+fn copy_synced(src: &Path, tmp: &Path) -> std::io::Result<()> {
+    let mut from = std::fs::File::open(src)?;
+    let mut file = std::fs::File::create(tmp)?;
+    std::io::copy(&mut from, &mut file)?;
+    file.sync_all()
+}
+
 /// Writes `bytes` to a new file at `tmp` and flushes it to the device before the caller renames
 /// it over the target: after a power loss the rename must not be durable while the data is not
 /// (a zero-length "saved" level or autosave). Matches the scene crate's directory-form level
@@ -384,6 +424,27 @@ mod tests {
             "temp file left behind after the failed save: {:?}",
             residue(&dir)
         );
+    }
+
+    #[test]
+    fn publish_file_moves_the_source_and_a_failed_publish_leaves_no_temp() {
+        let dir = regia_test_utils::unique_temp_dir("editor-atomic-publish");
+        let src = dir.join("staged.part");
+        let target = dir.join("sub/asset.bin");
+        std::fs::write(&src, b"payload").expect("staged");
+        publish_file(&src, &target).expect("publish");
+        assert_eq!(std::fs::read(&target).expect("target"), b"payload");
+        assert!(!src.exists(), "the source is consumed");
+
+        // A directory at the target refuses both the rename and the copied temp's rename: the
+        // error is reported, the temp is removed and the staged source stays for the caller.
+        let blocked = dir.join("blocked.bin");
+        std::fs::create_dir(&blocked).expect("blocker dir");
+        std::fs::write(&src, b"again").expect("staged again");
+        let err = publish_file(&src, &blocked).expect_err("rename onto a directory must fail");
+        assert!(err.contains("cannot rename"), "unexpected error: {err}");
+        assert!(residue(&dir).is_empty(), "temp residue: {:?}", residue(&dir));
+        assert!(src.exists());
     }
 
     #[test]

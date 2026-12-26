@@ -782,6 +782,8 @@ pub struct OverlayView {
     pub eye: [f32; 3],
     /// A point the camera looks at.
     pub target: [f32; 3],
+    /// Up direction of the picture (+Y without roll).
+    pub up: [f32; 3],
     /// Vertical field of view, radians.
     pub fov_y: f32,
     /// Near plane distance, meters.
@@ -797,6 +799,7 @@ impl OverlayView {
         Self {
             eye: camera.eye,
             target: camera.target,
+            up: camera.up,
             fov_y: camera.fov_y,
             near: camera.near,
             far: camera.far,
@@ -808,7 +811,7 @@ impl OverlayView {
     fn clip_from_world(&self, width: u32, height: u32) -> (Mat4, Mat4, f32) {
         let eye = Vec3::from_array(self.eye);
         let target = Vec3::from_array(self.target);
-        let view = regia_render::view_math::look_at_view(eye, target, Vec3::Y);
+        let view = regia_render::view_math::look_at_view(eye, target, Vec3::from_array(self.up));
         let (fov_y, near, far) = regia_render::view_math::usable_projection(self.fov_y, self.near, self.far);
         let aspect = width.max(1) as f32 / height.max(1) as f32;
         let projection = regia_core::glam::camera::rh::proj::directx::perspective(fov_y, aspect, near, far);
@@ -1123,6 +1126,7 @@ mod tests {
         OverlayView {
             eye: [0.0, 0.0, 5.0],
             target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
             fov_y: 0.9,
             near: 0.1,
             far: 100.0,

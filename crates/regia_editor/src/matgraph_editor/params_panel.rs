@@ -441,6 +441,10 @@ pub type StatsCache = (
 pub struct ParityState {
     /// The render profile the preview draws with (`None`: the editor's own quality).
     pub profile: Option<regia_render::RenderProfilePreset>,
+    /// Quality level the preview labels (`None`: the saved scheme's selected level).
+    pub quality_level: Option<String>,
+    /// Render tier named by [`Self::quality_level`] (or the scheme's selected level).
+    pub quality_tier: String,
     /// The node pinned in the preview (its value drawn on the shape instead of the material).
     pub pinned: Option<String>,
     /// The Stats strip: (code key, profile name) it was counted for, and the count.
@@ -471,6 +475,7 @@ impl ParityState {
         self.profile
             .map(regia_render::RenderProfilePreset::name)
             .hash(&mut h);
+        self.quality_level.hash(&mut h);
         self.pinned.hash(&mut h);
         h.finish()
     }
@@ -543,7 +548,7 @@ pub fn params_ui(ui: &mut egui::Ui, editor: &mut MatGraphEditor, pending: &mut V
     }
     ui.horizontal(|ui| {
         let field = ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.parity.add_name)
+            crate::controls::floor_singleline(ui, &mut editor.ui.parity.add_name)
                 .hint_text(tr!("ed-matgraph-editor-name-2", "name"))
                 .desired_width(110.0),
         );
@@ -646,7 +651,10 @@ fn decl_row_ui(
                 pending.push(reorder_edit(kind, &row.name, to));
             }
             let remove_button = crate::a11y_audit::name(
-                ui.small_button(tr!("ed-matgraph-editor-remove", "Remove")),
+                ui.add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-matgraph-editor-remove", "Remove"),
+                )),
                 egui::WidgetType::Button,
                 &tr!("ed-matgraph-editor-remove-2", "Remove { $name }", name = row.name),
             );
@@ -717,7 +725,7 @@ fn meta_ui(ui: &mut egui::Ui, row: &DeclRow, pending: &mut Vec<PendingEdit>) {
         ui.horizontal(|ui| {
             let label = ui.label(tr!("ed-matgraph-editor-category", "Category"));
             let field = ui
-                .add(egui::TextEdit::singleline(&mut draft.category).desired_width(140.0))
+                .add(crate::controls::floor_singleline(ui, &mut draft.category).desired_width(140.0))
                 .labelled_by(label.id);
             let field = crate::a11y_audit::name(
                 field,
@@ -738,7 +746,7 @@ fn meta_ui(ui: &mut egui::Ui, row: &DeclRow, pending: &mut Vec<PendingEdit>) {
         ui.horizontal(|ui| {
             let label = ui.label(tr!("ed-matgraph-editor-tooltip", "Tooltip"));
             let field = ui
-                .add(egui::TextEdit::singleline(&mut draft.tooltip).desired_width(200.0))
+                .add(crate::controls::floor_singleline(ui, &mut draft.tooltip).desired_width(200.0))
                 .labelled_by(label.id);
             let field = crate::a11y_audit::name(
                 field,
@@ -1002,7 +1010,7 @@ fn row_value_ui(ui: &mut egui::Ui, editor: &MatGraphEditor, row: &DeclRow, pendi
             };
             let before = path.clone();
             let response = ui.add(
-                egui::TextEdit::singleline(&mut path)
+                crate::controls::floor_singleline(ui, &mut path)
                     .hint_text(tr!("ed-matgraph-editor-assets-png", "assets/….png"))
                     .desired_width(140.0),
             );

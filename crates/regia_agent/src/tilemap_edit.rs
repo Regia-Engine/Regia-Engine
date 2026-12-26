@@ -245,6 +245,9 @@ pub fn set_tile(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     if !map.set_tile(layer, x, y, raw) {
         return Err(RpcError::internal("set_tile refused a checked write"));
     }
+    if let Some(mut cache) = world.get_resource_mut::<regia_2d::OccluderCache>() {
+        cache.mark_tile_dirty(&path, x, y);
+    }
     Ok(json!({ "cell": [x, y], "layer": layer, "before": before, "after": raw }))
 }
 
@@ -416,6 +419,11 @@ pub fn paint(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let changes = bound
         .paint(map, layer, brush, &cells)
         .map_err(|e| from_autotile(&e))?;
+    if !changes.is_empty()
+        && let Some(mut cache) = world.get_resource_mut::<regia_2d::OccluderCache>()
+    {
+        cache.mark_cells_dirty(&path, changes.iter().map(|c| (c.x, c.y)));
+    }
     Ok(json!({
         "count": changes.len(),
         "truncated": changes.len() > MAX_LISTED_CHANGES,
@@ -440,6 +448,11 @@ pub fn autotile(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         .ok_or_else(|| RpcError::internal("the tilemap vanished"))?;
     let bound = set.bind(map).map_err(|e| from_autotile(&e))?;
     let changes = bound.apply_layer(map, layer).map_err(|e| from_autotile(&e))?;
+    if !changes.is_empty()
+        && let Some(mut cache) = world.get_resource_mut::<regia_2d::OccluderCache>()
+    {
+        cache.mark_cells_dirty(&path, changes.iter().map(|c| (c.x, c.y)));
+    }
     Ok(json!({ "changed": changes.len() }))
 }
 
@@ -582,6 +595,11 @@ pub fn stamp_paste(world: &mut World, params: &Value) -> Result<Value, RpcError>
     let changes = stamp
         .paste(map, layer, (x, y), skip_empty)
         .map_err(|e| from_stamp(&e))?;
+    if !changes.is_empty()
+        && let Some(mut cache) = world.get_resource_mut::<regia_2d::OccluderCache>()
+    {
+        cache.mark_cells_dirty(&path, changes.iter().map(|c| (c.x, c.y)));
+    }
     Ok(json!({
         "stamp": { "width": stamp.width, "height": stamp.height },
         "count": changes.len(),

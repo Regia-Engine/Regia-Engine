@@ -33,8 +33,29 @@ without one falls through to the other material, then the bank's `default_materi
   descendant of either. A character whose capsule `Collider` sits on the walker, on a child of it, or on the body a
   child "feet" walker hangs under still reads the floor under it.
 
-The set a contact uses: the pair's entry (either order), then the faster body's material, then the other's, then
-`default_material`.
+### Give a prefab its own recordings
+
+In the active `.impactbank.ron`, add a named set under `materials`. A key such as `props/car_door` can be used only for audio. For example, this bank entry supplies an impact and a break:
+
+```ron
+"props/car_door": (impacts: ["door/panel_hit"], breaks: ["door/hinge_snap"]),
+```
+
+In the prefab collider entity's `components` map add:
+
+```ron
+"regia_audio::impacts::ImpactSetRef": (set: "props/car_door"),
+```
+
+Every instance inherits the reference. Set the component's `set` field on an instance to give that instance different recordings. For compound bodies, put the reference on the rigid body to cover its colliders. A reference on an individual collider replaces the body's reference for that side. On a placed destructible, put the reference beside `DestructibleSource`.
+
+The bank resolves impacts, scrapes and rolls independently (ADR-15953):
+
+1. Try the struck side's named set. The struck side has the lower pre-step linear speed. At equal speeds, the collider with the lower entity bits goes first.
+2. If the name is unknown or the set has no entry for this sound kind, try the other side's set.
+3. Use the material pair (either order), then the faster material, the other material, and finally `default_material`. Once a material set wins, its empty entries retain their usual silence.
+
+In the example, impacts play `door/panel_hit`; a rolling contact can still use the other body's roll or the pair's roll. A break uses the destructible's explicit `breaks`. If absent, its tag-mapped material supplies the usual break or impact variants. A missing registered clip in a selected list is visible through `missing_sounds` and the play's `started` field.
 
 ## Read the bank and the live pairs
 
@@ -45,27 +66,30 @@ The set a contact uses: the pair's entry (either order), then the faster body's 
       "default_material": "default", "destruction_materials": {}, "curves": { ... }, "budget": { "cooldown_steps": 6,
       "max_new_impacts_per_step": 8, "fade_steps": 6, "max_loop_voices": 16 }, "bus": "World", "max_distance_m": 40.0,
       "played": 12, "breaks_played": 1, "recent": [ { "kind": "impact", "materials": ["wood", "concrete"], "source": "first",
-      "variant": 2, "sound": "impact/wood_3", "curve_db": -6.1, "volume_db": -5.4, "pitch": 0.97, "impulse_ns": 3.1,
+      "set": "wood", "asset_role": null, "variant": 2, "sound": "impact/wood_3", "curve_db": -6.1, "volume_db": -5.4, "pitch": 0.97, "impulse_ns": 3.1,
       "normal_speed_m_s": 6.2, "position": [0, 0, 0], "started": true } ] },
     "state": { "step": 600, "contacts": 980, "impacts": 12, "dropped_by_budget": 192, "dropped_last_step": 0,
       "max_impacts_in_a_step": 8, "cooled_down": 3, "loops_started": 2, "loops_stopped": 1, "loops_over_budget": 0,
       "breaks": 1, "pairs": [ { "a": 4294967301, "b": 4294967298, "kind": "roll", "level_db": 3.5, "gain": 1.49,
-      "pitch": 1.2, "last_active_step": 600, "position": [3.1, 0, 0], "voice": true, "voiced": true } ] } }
+      "set": "wood", "source": "first", "asset_role": null, "pitch": 1.2, "last_active_step": 600, "position": [3.1, 0, 0], "voice": true, "voiced": true } ] } }
 ```
 
 `bank` is null until a bank exists; `state` is null without `PhysicsAudioPlugin`. `wait_until` on
 `state.dropped_by_budget` or a pair's `gain` checks the budget and the fades.
 
+Recent impacts and breaks in `bank.recent` and selected loops in `state.pairs` report `set` (a named key or the two authored pair names), `source` (`asset`, `pair`, `first`, `second` or `default`), and `asset_role` (`struck`, `other` or `destructible` for an asset selection, otherwise null). An unresolved or over-budget loop reports null selection fields. For the door example, look for `{"set":"props/car_door","source":"asset","asset_role":"struck"}` on the impact.
+
 ## Probe the curves offline
 
 `audio.impact_probe` answers what one contact would do, on a copy of the bank (or of the `ron` text given): nothing
-plays and the live history does not move.
+plays and the live history does not move. Pass optional string keys `struck_set` and `other_set` to try prefab references. The impact and loop can report different sources in the same probe.
 
 ```json
 { "method": "audio.impact_probe", "params": { "a": "wood", "b": "concrete", "impulse_ns": 10.0, "normal_speed_m_s": 5.0,
-  "slip_m_s": 0.0, "rolling_speed_m_s": 2.0, "seed": 7 } }
-→ { "source": "first", "impact_db": 0.0, "impact_pitch": 1.0, "impact": { "variant": 1, "sound": "impact/wood_2", ... },
-    "loop": { "kind": "roll", "level_db": 0.0, "pitch": 1.0, "sound": "impact/wood_roll" } }
+  "struck_set": "props/car_door", "slip_m_s": 0.0, "rolling_speed_m_s": 2.0, "seed": 7 } }
+→ { "source": "asset", "impact_db": 0.0, "impact_pitch": 1.0,
+    "impact": { "set": "props/car_door", "source": "asset", "asset_role": "struck", "sound": "door/panel_hit", ... },
+    "loop": { "kind": "roll", "set": "wood", "source": "first", "asset_role": null, "sound": "impact/wood_roll", ... } }
 ```
 
 ## Set the bank
@@ -81,7 +105,7 @@ plays and the live history does not move.
 | `F0013` | No `Audio` in the app (`audio.impacts`, `audio.impacts_set`). |
 | `impacts_bad_param` | A number outside its range or a value of the wrong type. Ranges: `impulse_ns` 0..=1e6, `normal_speed_m_s`, `slip_m_s`, `rolling_speed_m_s` 0..=1e4, `normal_force_n` 0..=1e9; `seed` a non-negative integer. |
 | `impacts_no_bank` | No `ImpactBank` and no `ron` given. |
-| `impacts_no_set` | Neither material, their pair nor `default_material` has a set (`audio.impact_probe`). |
+| `impacts_no_set` | The requested asset entries and material fallback resolve neither an impact set nor the requested loop (`audio.impact_probe`). |
 | `impactbank_parse` | The `ron` text does not parse. |
 | `impactbank_version` | Its `format_version` is not 1. |
 | `impactbank_name` | An empty material, pair, tag, default material or bus name. |

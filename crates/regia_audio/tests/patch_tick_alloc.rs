@@ -43,6 +43,7 @@ fn engine_patch() -> AudioPatch {
             max: 100.0,
             smoothing_secs: 0.08,
             binding: None,
+            derivative: None,
         }],
         layers: vec![PatchLayerDef {
             name: "engine_set".into(),
@@ -133,4 +134,30 @@ fn a_settled_patch_ticks_without_allocating_and_still_changes_pitch() {
         early > 0 && late > early * 3 / 2,
         "the mix still moves when speed changes (zero crossings {early} idle, {late} fast)"
     );
+}
+
+#[test]
+fn signed_rate_on_a_changing_input_allocates_nothing_per_control_tick() {
+    let mut patch = engine_patch();
+    patch.def.version = regia_audio::PATCH_VERSION;
+    patch.def.parameters.push(PatchParamDef {
+        name: "acceleration".into(),
+        min: -1000.0,
+        max: 1000.0,
+        smoothing_secs: 0.05,
+        derivative: Some("speed".into()),
+        binding: None,
+    });
+    let mut audio = headless();
+    let id = audio.spawn_patch(patch).expect("resolved");
+    audio.tick(0.01);
+    let before = allocations();
+    for i in 0..200 {
+        audio
+            .patch_set_param(id, "speed", (i % 60) as f32)
+            .expect("speed");
+        audio.tick(0.01);
+    }
+    assert_eq!(allocations() - before, 0);
+    assert!(audio.patch_state()[0].parameters[1].value.abs() > 0.0);
 }

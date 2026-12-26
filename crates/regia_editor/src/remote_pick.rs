@@ -1353,6 +1353,7 @@ fn fly_param(value: &Value) -> Result<(FlyInput, f32), RpcError> {
 
 /// `editor.game_free_camera { process, on?, move?, speed? }`.
 fn editor_game_free_camera(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    crate::launch_grant::refuse_assistant_edit(world)?;
     let role = role_param(params)?;
     let on = optional_bool(params, "on")?;
     let speed = match params.get("speed") {
@@ -1485,6 +1486,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 description: "A separate-process Game tab's Free camera: `on: true` spawns an editor camera in the \
                     game over the game camera (its Camera copied with a higher order, placed where the game camera \
                     looks from); `move` flies it; `on: false` despawns it. It ends with the process. No undo step. \
+                    An assistant needs the drive seat: seat_staging_unsupported. \
                     game_pick_bad_process, game_pick_no_process, free_camera_no_camera, free_camera_off, \
                     free_camera_bad_move, remote_not_connected, remote_call_failed.",
                 params: &[

@@ -61,6 +61,48 @@ pub(super) struct ShadowCasterInputs<'a> {
     pub(super) vis_shadow_state: bool,
 }
 
+/// Per-cascade redraw flags, view-projections, and extra-directional / shared local-light plan
+/// passed from caster planning to job building.
+pub(super) struct ShadowCascadePlan {
+    /// Light view-projection per drawn sun cascade; the first `vp_count` are set.
+    pub(super) cascade_vps: [[[f32; 4]; 4]; crate::forward::CASCADE_COUNT as usize],
+    /// Drawn sun cascades with a matrix in `cascade_vps`.
+    pub(super) vp_count: usize,
+    /// Per sun cascade: whole-cascade redraw for meshes.
+    pub(super) mesh_full: Vec<bool>,
+    /// Per sun cascade: the UV union of the mesh pages redrawn otherwise.
+    pub(super) shadow_regions: [[f32; 4]; 4],
+    /// Per active extra directional cascade: whole-cascade redraw for meshes (ADR-16567).
+    pub(super) extra_full: Vec<bool>,
+    /// Per extra directional cascade: the UV union of dirty pages redrawn (`[0,0,1,1]` = whole).
+    pub(super) extra_shadow_regions: [[f32; 4]; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
+    /// Dirty pages reported by `extra_pages` for kept extra directional cascades.
+    pub(super) extra_dirty_pages: Vec<crate::paged_shadow::PageId>,
+    /// Per shadow caster (parallel to `shadow_ix`): bitmask of extra directional cascades it casts into.
+    pub(super) extra_caster_masks: Vec<u8>,
+    /// Per active extra directional cascade: each caster's light-space UV footprint.
+    pub(super) extra_uv: Vec<Vec<scratch::Footprint>>,
+    /// The shared draw's local-light shadow casters changed since the previous frame.
+    pub(super) local_shared_changed: bool,
+}
+
+impl Default for ShadowCascadePlan {
+    fn default() -> Self {
+        Self {
+            cascade_vps: [[[0.0; 4]; 4]; crate::forward::CASCADE_COUNT as usize],
+            vp_count: 0,
+            mesh_full: Vec::new(),
+            shadow_regions: [[0.0; 4]; 4],
+            extra_full: Vec::new(),
+            extra_shadow_regions: [[0.0; 4]; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
+            extra_dirty_pages: Vec::new(),
+            extra_caster_masks: Vec::new(),
+            extra_uv: Vec::new(),
+            local_shared_changed: false,
+        }
+    }
+}
+
 /// The casters' plan: targets, caster bounds and cascades, translucent casters, cache report.
 pub(super) struct ShadowCasters {
     /// Sun cascades drawn this frame (0 without directional shadows).
@@ -87,10 +129,6 @@ pub(super) struct ShadowCasters {
     pub(super) vis_shadows: bool,
     /// Each caster's footprint per cascade.
     pub(super) cascade_uv_lists: scratch::ListOfLists<scratch::Footprint>,
-    /// Light view-projection per drawn cascade; the first `vp_count` are set.
-    pub(super) cascade_vps: [[[f32; 4]; 4]; crate::forward::CASCADE_COUNT as usize],
-    /// Drawn cascades with a matrix in `cascade_vps`.
-    pub(super) vp_count: usize,
     /// Bounded casters for the page and atlas caches.
     pub(super) casters: Vec<crate::paged_shadow::ShadowCaster>,
     /// `caster_info` index of each entry of `casters`.
@@ -99,10 +137,8 @@ pub(super) struct ShadowCasters {
     pub(super) report: ShadowCacheReport,
     /// MSAA sample count.
     pub(super) samples: u32,
-    /// Per cascade: whole-cascade redraw for meshes.
-    pub(super) mesh_full: Vec<bool>,
-    /// Per cascade: the UV union of the mesh pages redrawn otherwise.
-    pub(super) shadow_regions: [[f32; 4]; 4],
+    /// Per-cascade matrices, redraw regions, and extra/local shared plan (ADR-16567).
+    pub(super) cascade_plan: ShadowCascadePlan,
 }
 
 /// What the shadow jobs and caster lists read from the frame.
@@ -119,8 +155,6 @@ pub(super) struct ShadowJobInputs<'a> {
     pub(super) caster_info: &'a [(Option<crate::paged_shadow::Aabb3>, u8)],
     /// Each caster's footprint per cascade.
     pub(super) cascade_uv: &'a [Vec<scratch::Footprint>],
-    /// Light view-projection per drawn cascade.
-    pub(super) vps: &'a [[[f32; 4]; 4]],
     /// Sun cascade map edge in texels.
     pub(super) csm_size: u32,
     /// Sun cascades drawn this frame, as an index bound.
@@ -129,12 +163,12 @@ pub(super) struct ShadowJobInputs<'a> {
     pub(super) paging: bool,
     /// MSAA sample count.
     pub(super) samples: u32,
-    /// Per cascade: whole-cascade redraw for meshes.
-    pub(super) mesh_full: &'a [bool],
     /// Visibility-buffer casters draw as clusters this frame.
     pub(super) vis_shadows: bool,
     /// `caster_info` slot of each page-cache caster (`ShadowCasters::caster_slot`).
     pub(super) caster_slot: &'a [usize],
+    /// Per-cascade matrices, redraw flags, and extra/local shared shadow plan.
+    pub(super) cascade_plan: &'a ShadowCascadePlan,
 }
 
 /// Cache key of the "every non-cluster caster" list. Cascades are `0..4`, so `u32::MAX`
@@ -282,6 +316,12 @@ impl FrameRenderer {
             self.atlas = Some((plan.atlas_size, view));
             self.atlas_valid = false;
             self.atlas_tiles = crate::paged_shadow::AtlasTileCache::new();
+            self.extra_pages = crate::paged_shadow::SunPageCache::new(
+                self.extra_pages_count.max(1) as u32,
+                crate::paged_shadow::SUN_PAGES_PER_AXIS,
+            );
+            self.extra_tile_rects = [None; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES];
+            self.shared_extra_shadow_keys = [None; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES];
         }
 
         // Page invalidation before any pipeline borrow: a moving caster dirties
@@ -361,7 +401,9 @@ impl FrameRenderer {
                 })
             });
             if !live {
-                plan.tiles.truncate(near_index);
+                if near_index + 1 == plan.tiles.len() {
+                    plan.tiles.truncate(near_index);
+                }
                 plan.near_tile = None;
                 self.near_tile_vp = None;
             }
@@ -830,6 +872,197 @@ impl FrameRenderer {
             report.dynamic.dynamic_atlas_tiles = dynamic_tiles;
         }
         drop(span);
+        // Extra directional shadow cascade page cache (ADR-16567): each extra cascade gets its own
+        // page cache grid (independent of the sun cascades' splits) and reuses atlas depth across
+        // frames until its matrix, atlas rectangle, casters or shared terrain/grass key change.
+        let extra_count = plan
+            .extra_tile_meta
+            .len()
+            .min(crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES);
+        let mut extra_caster_masks = Vec::new();
+        let mut extra_uv: Vec<Vec<scratch::Footprint>> = Vec::new();
+        let mut extra_full = vec![true; extra_count];
+        let mut extra_shadow_regions = [[0.0f32; 4]; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES];
+        let mut extra_dirty_pages = Vec::new();
+        if extra_count > 0 {
+            // Split distances of one extra directional light (same across every extra light).
+            let mut per_light_splits = [0.0f32; crate::EXTRA_DIRECTIONAL_SHADOW_CASCADES];
+            let mut splits_len = 0usize;
+            for &(_, c_in_light, split) in plan.extra_tile_meta.iter().take(extra_count) {
+                let c = c_in_light as usize;
+                if c < per_light_splits.len() {
+                    per_light_splits[c] = split;
+                    splits_len = splits_len.max(c + 1);
+                }
+            }
+            let light_splits = &per_light_splits[..splits_len];
+            extra_caster_masks.reserve(shadow_ix.len());
+            for (&index, &(aabb, _)) in shadow_ix.iter().zip(&caster_info) {
+                let draw = &draws[index];
+                let light_mask = match aabb {
+                    Some(aabb) => {
+                        let c = regia_core::glam::Vec3::new(
+                            (aabb.min[0] + aabb.max[0]) * 0.5,
+                            (aabb.min[1] + aabb.max[1]) * 0.5,
+                            (aabb.min[2] + aabb.max[2]) * 0.5,
+                        );
+                        let radius = (aabb.max[0] - aabb.min[0]) * 0.5;
+                        let centre = match draw.shadow {
+                            ShadowCast::Local { anchor: Some(a), .. } => {
+                                regia_core::glam::Vec3::from_array(a)
+                            }
+                            _ => c,
+                        };
+                        cascade_mask(draw.shadow, centre.distance(eye_v), radius, light_splits)
+                    }
+                    None => u8::MAX,
+                };
+                let mut flat_mask = 0u8;
+                for (k, &(_, c_in_light, _)) in plan.extra_tile_meta.iter().enumerate().take(extra_count) {
+                    if light_mask & (1u8 << c_in_light.min(7)) != 0 {
+                        flat_mask |= 1u8 << k.min(7);
+                    }
+                }
+                extra_caster_masks.push(flat_mask);
+            }
+            let mut extra_vps = Vec::with_capacity(extra_count);
+            for (k, &(tile_index, _, _)) in plan.extra_tile_meta.iter().enumerate().take(extra_count) {
+                let vp = plan.tiles[tile_index].gpu.view_proj;
+                extra_vps.push(vp);
+                let bit = 1u8 << k.min(7);
+                let footprints: Vec<scratch::Footprint> = caster_info
+                    .iter()
+                    .zip(&extra_caster_masks)
+                    .map(|(&(aabb, _), &mask)| {
+                        aabb.filter(|_| mask & bit != 0)
+                            .map(|aabb| crate::paged_shadow::project_aabb_to_shadow_uv(aabb, vp))
+                    })
+                    .collect();
+                extra_uv.push(footprints);
+            }
+            if paging {
+                if self.extra_pages_count != extra_count {
+                    self.extra_pages = crate::paged_shadow::SunPageCache::new(
+                        extra_count as u32,
+                        crate::paged_shadow::SUN_PAGES_PER_AXIS,
+                    );
+                    self.extra_pages_count = extra_count;
+                    self.extra_tile_rects = [None; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES];
+                    self.shared_extra_shadow_keys = [None; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES];
+                }
+                let mut extra_dynamic_mask = 0u8;
+                for (k, &(_, c_in_light, _)) in plan.extra_tile_meta.iter().enumerate().take(extra_count) {
+                    if dynamic_policy.cascade_mask & (1u8 << c_in_light.min(7)) != 0 {
+                        extra_dynamic_mask |= 1u8 << k.min(7);
+                    }
+                }
+                let mut extra_casters: Vec<crate::paged_shadow::ShadowCaster> =
+                    Vec::with_capacity(casters.len());
+                let mut extra_slots: Vec<usize> = Vec::with_capacity(casters.len());
+                for (i, caster) in casters.iter().enumerate() {
+                    let slot = caster_slot[i];
+                    if slot < extra_caster_masks.len() {
+                        let mut c = *caster;
+                        c.cascades = extra_caster_masks[slot];
+                        extra_casters.push(c);
+                        extra_slots.push(slot);
+                    } else if caster.dynamic && extra_dynamic_mask != 0 {
+                        let mut c = *caster;
+                        c.cascades = extra_dynamic_mask;
+                        extra_casters.push(c);
+                        extra_slots.push(usize::MAX);
+                    }
+                }
+                self.extra_pages
+                    .set_parallel(scene.quality.frame_pipelining.effective().parallel_shadow_plan);
+                let mut extra_update = self.extra_pages.update_with_footprints(
+                    &extra_casters,
+                    &extra_vps,
+                    extra_dynamic_mask,
+                    |cascade, index| {
+                        extra_uv
+                            .get(cascade)
+                            .and_then(|uv| uv.get(extra_slots.get(index).copied()?).copied().flatten())
+                            .unwrap_or_else(|| {
+                                crate::paged_shadow::project_aabb_to_shadow_uv(
+                                    extra_casters[index].aabb,
+                                    extra_vps[cascade],
+                                )
+                            })
+                    },
+                );
+                if unbounded || self.had_unbounded_caster {
+                    extra_update.cascade_full_redraw = vec![true; extra_count];
+                }
+                let extra_page_n = self.extra_pages.pages_per_axis().max(1) as f32;
+                for (k, &(tile_index, _, _)) in plan.extra_tile_meta.iter().enumerate().take(extra_count) {
+                    let tile = &plan.tiles[tile_index];
+                    let rect = [tile.x, tile.y, tile.size, tile.size];
+                    let moved_rect = self.extra_tile_rects[k] != Some(rect);
+                    let full = !self.atlas_valid
+                        || moved_rect
+                        || extra_update.cascade_full_redraw.get(k).copied().unwrap_or(true);
+                    extra_full[k] = full;
+                    if full {
+                        extra_shadow_regions[k] = [0.0, 0.0, 1.0, 1.0];
+                    } else {
+                        let mut r = [1.0f32, 1.0, 0.0, 0.0];
+                        for page in extra_update.dirty.iter().filter(|page| page.cascade == k as u32) {
+                            r[0] = r[0].min(page.x as f32 / extra_page_n);
+                            r[1] = r[1].min(page.y as f32 / extra_page_n);
+                            r[2] = r[2].max((page.x + 1) as f32 / extra_page_n);
+                            r[3] = r[3].max((page.y + 1) as f32 / extra_page_n);
+                        }
+                        extra_shadow_regions[k] = if r[2] > r[0] { r } else { [0.0; 4] };
+                    }
+                }
+                extra_dirty_pages = extra_update.dirty;
+            } else {
+                for region in extra_shadow_regions.iter_mut().take(extra_count) {
+                    *region = [0.0, 0.0, 1.0, 1.0];
+                }
+            }
+        }
+        // Shared local-light shadow casters (terrain underside over caves, ADR-16567): if the
+        // underside mask or heights changed, dirty every shadowed local light overlapping the
+        // old or new underside bounds so its atlas tiles redraw.
+        let local_stamp = self
+            .shared_draw
+            .as_ref()
+            .filter(|d| d.has_local_shadow_casters())
+            .map(|d| (d.local_shadow_key(), d.local_shadow_bounds()));
+        let local_shared_changed = local_stamp != self.shared_local_shadow_stamp;
+        if local_shared_changed && paging {
+            let old_bounds = self.shared_local_shadow_stamp.and_then(|(_, b)| b);
+            let new_bounds = local_stamp.and_then(|(_, b)| b);
+            let offset = self.origin_offset;
+            let overlaps = |center: [f32; 3], radius: f32, bounds: Option<([f32; 3], [f32; 3])>| {
+                let Some((lo, hi)) = bounds else {
+                    return true;
+                };
+                let lo_l: [f32; 3] = std::array::from_fn(|a| lo[a] - offset[a]);
+                let hi_l: [f32; 3] = std::array::from_fn(|a| hi[a] - offset[a]);
+                let mut d2 = 0.0f32;
+                for a in 0..3 {
+                    let c = center[a].clamp(lo_l[a], hi_l[a]);
+                    let d = center[a] - c;
+                    d2 += d * d;
+                }
+                let reach = radius * (1.0 + super::shadow_plan::FACE_CULL_MARGIN) + 0.25;
+                d2.is_nan() || d2 <= reach * reach
+            };
+            for (light_idx, faces) in plan.light_faces.iter().enumerate() {
+                if overlaps(faces.center, faces.radius, old_bounds)
+                    || overlaps(faces.center, faces.radius, new_bounds)
+                {
+                    let idx = light_idx as u32;
+                    if !report.dirty_atlas_tiles.contains(&idx) {
+                        report.dirty_atlas_tiles.push(idx);
+                    }
+                }
+            }
+        }
+        self.shared_local_shadow_stamp = local_stamp;
         self.weather.dirty = self.precip_tile_dirty(plan, &casters, unbounded, paging);
         self.bind_shared_precip_atlas();
         let samples = if scene.quality.msaa_samples >= 4 { 4 } else { 1 };
@@ -867,14 +1100,22 @@ impl FrameRenderer {
             trans_info,
             vis_shadows,
             cascade_uv_lists,
-            cascade_vps,
-            vp_count,
             casters,
             caster_slot,
             report,
             samples,
-            mesh_full,
-            shadow_regions,
+            cascade_plan: ShadowCascadePlan {
+                cascade_vps,
+                vp_count,
+                mesh_full,
+                shadow_regions,
+                extra_full,
+                extra_shadow_regions,
+                extra_dirty_pages,
+                extra_caster_masks,
+                extra_uv,
+                local_shared_changed,
+            },
         }
     }
 
@@ -893,15 +1134,21 @@ impl FrameRenderer {
             shadow_ix,
             caster_info,
             cascade_uv,
-            vps,
             csm_size,
             cascade_count,
             paging,
             samples,
-            mesh_full,
             vis_shadows,
             caster_slot,
+            cascade_plan,
         } = inputs;
+        let vps = &cascade_plan.cascade_vps[..cascade_plan.vp_count];
+        let mesh_full = cascade_plan.mesh_full.as_slice();
+        let extra_full = cascade_plan.extra_full.as_slice();
+        let extra_dirty_pages = cascade_plan.extra_dirty_pages.as_slice();
+        let extra_caster_masks = cascade_plan.extra_caster_masks.as_slice();
+        let extra_uv = cascade_plan.extra_uv.as_slice();
+        let local_shared_changed = cascade_plan.local_shared_changed;
         // A retained cascade whose shared geometry changed (terrain LOD under it, a new
         // node in its box) is cleared and redrawn with its meshes, so no stale depth stays.
         let shared_changed: Vec<bool> = (0..cascade_count)
@@ -961,9 +1208,11 @@ impl FrameRenderer {
                         slot: i,
                         kind: i as u8,
                         rect: [0, 0, csm_size, csm_size],
+                        tile_rect: [0, 0, csm_size, csm_size],
                         page: None,
                         page_clear: false,
                         overlay: false,
+                        extra_cascade: None,
                     });
                 } else {
                     let jobs_before = shadow_jobs.len();
@@ -981,9 +1230,11 @@ impl FrameRenderer {
                                 self.sun_pages.pages_per_axis(),
                                 csm_size,
                             ),
+                            tile_rect: [0, 0, csm_size, csm_size],
                             page: Some((page.x, page.y)),
                             page_clear: true,
                             overlay: false,
+                            extra_cascade: None,
                         });
                     }
                     if shadow_jobs.len() == jobs_before {
@@ -998,9 +1249,11 @@ impl FrameRenderer {
                             slot: i,
                             kind: i as u8,
                             rect: [0, 0, csm_size, csm_size],
+                            tile_rect: [0, 0, csm_size, csm_size],
                             page: None,
                             page_clear: false,
                             overlay: true,
+                            extra_cascade: None,
                         });
                     }
                     for &(x, y) in overlay_pages {
@@ -1008,9 +1261,11 @@ impl FrameRenderer {
                             slot: i,
                             kind: i as u8,
                             rect: crate::paged_shadow::page_texel_rect(x, y, pages_per_axis, csm_size),
+                            tile_rect: [0, 0, csm_size, csm_size],
                             page: Some((x, y)),
                             page_clear: false,
                             overlay: true,
+                            extra_cascade: None,
                         });
                         report.overlay_pages.push(crate::paged_shadow::PageId {
                             cascade: i as u32,
@@ -1040,13 +1295,27 @@ impl FrameRenderer {
                 if Some(i) == keep_precip {
                     continue;
                 }
+                let extra_cascade = plan
+                    .extra_tile_meta
+                    .iter()
+                    .position(|&(tile_idx, _, _)| tile_idx == i)
+                    .map(|k| k as u8);
+                let tile_rect = [tile.x, tile.y, tile.size, tile.size];
+                if let Some(k) = extra_cascade {
+                    report.extra_cascades_drawn += 1;
+                    if let Some(slot) = self.extra_tile_rects.get_mut(usize::from(k)) {
+                        *slot = Some(tile_rect);
+                    }
+                }
                 shadow_jobs.push(ShadowJob {
                     slot: cascade_count + i,
                     kind: 4,
-                    rect: [tile.x, tile.y, tile.size, tile.size],
+                    rect: tile_rect,
+                    tile_rect,
                     page: None,
                     page_clear: plan.precip_tile.is_some(),
                     overlay: false,
+                    extra_cascade,
                 });
             }
             report.atlas_tiles_drawn = (plan.tiles.len() - usize::from(keep_precip.is_some())) as u32;
@@ -1054,13 +1323,16 @@ impl FrameRenderer {
         } else if paging && !plan.tiles.is_empty() {
             if let Some(index) = plan.precip_tile.filter(|_| self.weather.dirty) {
                 let tile = &plan.tiles[index];
+                let tile_rect = [tile.x, tile.y, tile.size, tile.size];
                 shadow_jobs.push(ShadowJob {
                     slot: cascade_count + index,
                     kind: 4,
-                    rect: [tile.x, tile.y, tile.size, tile.size],
+                    rect: tile_rect,
+                    tile_rect,
                     page: None,
                     page_clear: true,
                     overlay: false,
+                    extra_cascade: None,
                 });
                 report.atlas_tiles_drawn += 1;
             }
@@ -1074,31 +1346,76 @@ impl FrameRenderer {
                     || report.dirty_pages.iter().any(|page| page.cascade == 0);
                 if cascade0_dirty || self.near_tile_vp != Some(tile.gpu.view_proj) {
                     report.near_sun_tile_drawn = true;
+                    let tile_rect = [tile.x, tile.y, tile.size, tile.size];
                     shadow_jobs.push(ShadowJob {
                         slot: cascade_count + near_index,
                         kind: 4,
-                        rect: [tile.x, tile.y, tile.size, tile.size],
+                        rect: tile_rect,
+                        tile_rect,
                         page: None,
                         page_clear: true,
                         overlay: false,
+                        extra_cascade: None,
                     });
                     report.atlas_tiles_drawn += 1;
                 }
             }
-            // The extra directional lights' cascades (ADR-10214) follow the camera and have no page
-            // cache: redrawn every frame.
-            for tile_index in plan.extra_tile_indices() {
+            // Extra directional light cascades (ADR-10214, ADR-16567): cached per page in the
+            // atlas. Unchanged cascades skip redraw; a moving caster redraws only its dirty pages.
+            let extra_pages_axis = self.extra_pages.pages_per_axis().max(1);
+            for (k, &(tile_index, _, _)) in plan
+                .extra_tile_meta
+                .iter()
+                .enumerate()
+                .take(crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES)
+            {
                 let tile = &plan.tiles[tile_index];
-                shadow_jobs.push(ShadowJob {
-                    slot: cascade_count + tile_index,
-                    kind: 4,
-                    rect: [tile.x, tile.y, tile.size, tile.size],
-                    page: None,
-                    page_clear: true,
-                    // A full redraw every frame: never a dynamic-caster overlay (ADR-10118).
-                    overlay: false,
-                });
-                report.atlas_tiles_drawn += 1;
+                let tile_rect = [tile.x, tile.y, tile.size, tile.size];
+                let shared_changed_k = samples == 1
+                    && self.shared_draw.as_ref().is_some_and(|draw| {
+                        draw.extra_cascade_shadow_key(k as u32).is_some_and(|key| {
+                            self.shared_extra_shadow_keys[k] != Some((tile.gpu.view_proj, key))
+                        })
+                    });
+                let full_k = extra_full.get(k).copied().unwrap_or(true) || shared_changed_k;
+                if full_k {
+                    shadow_jobs.push(ShadowJob {
+                        slot: cascade_count + tile_index,
+                        kind: 4,
+                        rect: tile_rect,
+                        tile_rect,
+                        page: None,
+                        page_clear: true,
+                        overlay: false,
+                        extra_cascade: Some(k as u8),
+                    });
+                    report.extra_cascades_drawn += 1;
+                    report.atlas_tiles_drawn += 1;
+                } else {
+                    let jobs_before = shadow_jobs.len();
+                    for page in extra_dirty_pages.iter().filter(|page| page.cascade == k as u32) {
+                        let [px0, py0, pw, ph] =
+                            crate::paged_shadow::page_texel_rect(page.x, page.y, extra_pages_axis, tile.size);
+                        shadow_jobs.push(ShadowJob {
+                            slot: cascade_count + tile_index,
+                            kind: 4,
+                            rect: [tile.x + px0, tile.y + py0, pw, ph],
+                            tile_rect,
+                            page: Some((page.x, page.y)),
+                            page_clear: true,
+                            overlay: false,
+                            extra_cascade: Some(k as u8),
+                        });
+                        report.extra_dirty_pages.push(*page);
+                    }
+                    if shadow_jobs.len() == jobs_before {
+                        report.extra_cascades_skipped += 1;
+                    } else {
+                        report.extra_cascades_drawn += 1;
+                        report.atlas_tiles_drawn += 1;
+                    }
+                }
+                self.extra_tile_rects[k] = Some(tile_rect);
             }
             if report.dirty_atlas_tiles.is_empty() {
                 report.atlas_skipped = true;
@@ -1118,6 +1435,7 @@ impl FrameRenderer {
                         };
                         let view_proj = tile.gpu.view_proj;
                         if named
+                            && !local_shared_changed
                             && !self
                                 .atlas_tiles
                                 .face_dirty(index as usize, |aabb, center, radius| {
@@ -1132,13 +1450,16 @@ impl FrameRenderer {
                             report.atlas_faces_kept += 1;
                             continue;
                         }
+                        let tile_rect = [tile.x, tile.y, tile.size, tile.size];
                         shadow_jobs.push(ShadowJob {
                             slot: cascade_count + tile_index,
                             kind: 4,
-                            rect: [tile.x, tile.y, tile.size, tile.size],
+                            rect: tile_rect,
+                            tile_rect,
                             page: None,
                             page_clear: true,
                             overlay: false,
+                            extra_cascade: None,
                         });
                         report.atlas_tiles_drawn += 1;
                     }
@@ -1345,6 +1666,44 @@ impl FrameRenderer {
                         .faces
                         .insert(tile_index, (stamp, std::sync::Arc::clone(&list)));
                     return list;
+                }
+                if job.kind >= 4
+                    && let Some(extra_k) = job.extra_cascade
+                {
+                    let k = usize::from(extra_k);
+                    let extra_pages_f = self.extra_pages.pages_per_axis().max(1) as f32;
+                    let (u0, v0, u1, v1) = match job.page {
+                        Some((x, y)) => (
+                            x as f32 / extra_pages_f,
+                            y as f32 / extra_pages_f,
+                            (x + 1) as f32 / extra_pages_f,
+                            (y + 1) as f32 / extra_pages_f,
+                        ),
+                        None => (0.0, 0.0, 1.0, 1.0),
+                    };
+                    rebuilt += 1;
+                    return shadow_ix
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, &index)| {
+                            if clustered(index) {
+                                return false;
+                            }
+                            if extra_caster_masks
+                                .get(i)
+                                .is_some_and(|&mask| mask & (1u8 << k.min(7)) == 0)
+                            {
+                                return false;
+                            }
+                            match extra_uv.get(k).and_then(|uv| uv.get(i).copied().flatten()) {
+                                Some((min, max)) => {
+                                    max[0] >= u0 && min[0] <= u1 && max[1] >= v0 && min[1] <= v1
+                                }
+                                None => true,
+                            }
+                        })
+                        .map(|(_, &index)| index)
+                        .collect();
                 }
                 if job.kind >= 4 {
                     // Every local-light tile the plan names no light for draws the same
@@ -1564,6 +1923,7 @@ mod perfaud_tests {
             clock: [0.0; 4],
             clock_live: false,
             extra_dir_tiles: [None; crate::MAX_EXTRA_DIRECTIONAL],
+            extra_tile_meta: Vec::new(),
         };
         let scene = FrameScene {
             width: 64,
@@ -1589,8 +1949,6 @@ mod perfaud_tests {
         let draws: &[super::super::Draw] = &[];
         let caster_info: &[(Option<crate::paged_shadow::Aabb3>, u8)] = &[];
         let cascade_uv: &[Vec<crate::frame::scratch::Footprint>] = &[];
-        let vps: &[[[f32; 4]; 4]] = &[];
-        let mesh_full: &[bool] = &[];
         let run = |renderer: &mut FrameRenderer| {
             let mut report = ShadowCacheReport::default();
             let mut shadow_cpu = ShadowCpuTimings::default();
@@ -1602,14 +1960,13 @@ mod perfaud_tests {
                     shadow_ix: &shadow_ix,
                     caster_info,
                     cascade_uv,
-                    vps,
                     csm_size: 4,
                     cascade_count: 0,
                     paging: false,
                     samples: 1,
-                    mesh_full,
                     vis_shadows: false,
                     caster_slot: &[],
+                    cascade_plan: &super::ShadowCascadePlan::default(),
                 },
                 &mut report,
                 &mut shadow_cpu,

@@ -86,6 +86,8 @@ mod match_rules;
 mod ruleset;
 // `anim.gait_simulate` and `anim.foot_plant_simulate` parameters (ADR-8708).
 mod locomotion;
+// The parameters of a live retarget session: `anim.retarget_live_start`, `_push` and `_stop`.
+mod retarget_live;
 // The match-save container (`.matchsave` v1, ADR-10372).
 mod match_save;
 // Foliage dynamics: `.plantdyn.ron` and `.plantdyn.bin` v1 (spec 141 § 11.2, ADR-10974).
@@ -117,6 +119,11 @@ mod net_wire_fuzz;
 mod tune;
 // Host hand-off announcements and rosters with a relay route (ADR-16153).
 mod handoff_route;
+// Crowd agents: `.crowdbrain.ron`, `.motiontree.ron`, `.crowdplace.ron`, `.crowdarchetype.ron` and
+// `.crowdbake.bin` v1 (spec 146, ADR-15606, ADR-16641).
+mod crowd;
+// Socket tile sets: `.wfctiles.ron` v1 (ADR-15572).
+mod wfc_tileset;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -230,6 +237,7 @@ pub fn targets() -> &'static [FuzzTarget] {
         all.extend(match_rules::targets());
         all.extend(ruleset::targets());
         all.extend(locomotion::targets());
+        all.extend(retarget_live::targets());
         all.extend(match_save::targets());
         all.extend(plantdyn::targets());
         all.extend(net_hub_policy::targets());
@@ -247,6 +255,20 @@ pub fn targets() -> &'static [FuzzTarget] {
         all.extend(tune::targets());
         all.extend(net_payload::targets());
         all.extend(handoff_route::targets());
+        all.push(FuzzTarget {
+            name: "collision_decompose_mesh",
+            format: None,
+            format_version: 0,
+            round_trip: true,
+            input: FuzzInput::Text {
+                fixture: crate::collision_decompose::fuzz_fixture,
+                load: crate::collision_decompose::fuzz_load,
+            },
+        });
+        all.push(geometry_graph::target());
+        all.extend(gaussian_splats::targets());
+        all.extend(crowd::targets());
+        all.extend(wfc_tileset::targets());
         all
     })
 }
@@ -590,3 +612,7 @@ mod tests {
         assert!(!report.is_clean());
     }
 }
+
+mod geometry_graph;
+
+mod gaussian_splats;

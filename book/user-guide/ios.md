@@ -97,10 +97,15 @@ Pick **iOS Simulator** or **iOS device** in the Launch menu (on a Mac). The edit
 then connects the agent: over loopback on the Simulator, over Wi-Fi on a device (the device asks once for Local
 Network access; tap *Allow*).
 
+A saved launch profile can target either one (Window → Launch Profiles): it keeps the build profile, the device, the
+start level and the game's arguments. While a dev build runs, edited assets reach the app without packaging again;
+**Ctrl+Alt+U** pushes everything that changed at once.
+
 ## Limits
 
-- The executable's linked-SDK field is stamped to 26.0 until the window layer supports UIKit scenes (ADR-10753);
-  such a build cannot be submitted to the App Store. App Store and TestFlight upload are not part of Regia Engine yet.
+- App Store and TestFlight upload are not part of Regia Engine yet. The executable declares the SDK it was built
+  with, and the package declares UIKit's scene life cycle, which the iOS 27 SDK requires.
+- One window: iPad multiple-window (several scenes of one game) is not supported.
 - Icons are loose PNG files, enough for development installs.
 - No hot reload, native plugins, Steam, DLSS, XeSS or OpenXR on iOS (spec 140 § 11).
 

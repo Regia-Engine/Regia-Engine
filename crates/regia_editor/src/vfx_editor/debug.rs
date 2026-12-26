@@ -432,7 +432,7 @@ fn tab_body(ui: &mut egui::Ui, debug: &mut VfxDebug, effect: Option<&(String, u3
         let label = ui.label(tr!("ed-vfx-editor-debug-filter", "Filter"));
         let edit = ui
             .add(
-                egui::TextEdit::singleline(&mut debug.filter)
+                crate::controls::floor_singleline(ui, &mut debug.filter)
                     .desired_width(160.0)
                     .hint_text(tr!("ed-vfx-editor-debug-filter-hint", "effect or state")),
             )

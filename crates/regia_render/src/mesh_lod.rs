@@ -974,6 +974,7 @@ pub fn select_mesh_lods(
         push_draws(&mut next, mesh, snap, color, shadow_lod);
     }
     *spare = std::mem::replace(&mut extracted.meshes, next);
+    extracted.add_lod_curvatures();
     memory.retain(|_, mem| frame.saturating_sub(mem.seen) < MEMORY_FRAMES);
     draw_memory.retain(|_, mem| frame.saturating_sub(mem.seen) < MEMORY_FRAMES);
     skinned_memory.retain(|_, mem| frame.saturating_sub(mem.seen) < MEMORY_FRAMES);
@@ -1022,6 +1023,7 @@ fn clamp_bias(value: f32) -> f32 {
 struct ViewSnap {
     eye: [f32; 3],
     target: [f32; 3],
+    up: [f32; 3],
     fov_y: f32,
     near: f32,
     far: f32,
@@ -1037,6 +1039,7 @@ fn primary_view(frame: &ExtractedFrame) -> Option<ViewSnap> {
     Some(ViewSnap {
         eye: view.camera.eye,
         target: view.camera.target,
+        up: view.camera.up,
         fov_y: view.camera.fov_y,
         near: view.camera.near,
         far: view.camera.far,
@@ -1048,7 +1051,7 @@ fn view_frustum(view: &ViewSnap, width: u32, height: u32) -> Frustum {
     let aspect = width.max(1) as f32 / height.max(1) as f32;
     let eye = Vec3::from_array(view.eye);
     let target = Vec3::from_array(view.target);
-    let view_m = crate::view_math::look_at_view(eye, target, Vec3::Y);
+    let view_m = crate::view_math::look_at_view(eye, target, Vec3::from_array(view.up));
     // The renderer's frustum planes are the DirectX 0..1 clip range (Gribb–Hartmann).
     // `Mat4::perspective_rh` is OpenGL −1..1 and would mark an on-screen mesh as outside.
     // The frame's own repair of a degenerate camera (ADR-869), so LOD selection sees the frustum
@@ -1340,6 +1343,41 @@ mod tests {
         let far = drawn(&app);
         let incoming = far.iter().find(|row| row.lod_dither > 0.0).expect("fade in");
         assert_eq!(incoming.indices, 3, "far camera draws the 1-triangle LOD");
+    }
+
+    /// A coarser LOD draws the same vertices under its own mesh key, so the `CURVATURE` stream has
+    /// to be registered under that key too: without it a curved silhouette turns flat at the switch.
+    #[test]
+    fn a_coarser_lod_keeps_its_mesh_curvature() {
+        let (mut app, entity, camera, key) = app_with(Some(chain(&[(2, 0.5), (1, 0.0)])), false);
+        let stream = Arc::new(vec![[2.0_f32, 0.5]]);
+        app.world_mut()
+            .entity_mut(entity)
+            .insert(crate::MeshCurvature(Arc::clone(&stream)));
+        set_distance(&mut app, camera, distance_for(1.0));
+        app.update();
+        set_distance(&mut app, camera, distance_for(0.2));
+        app.update();
+        let rows = drawn(&app);
+        let color: Vec<u64> = rows
+            .iter()
+            .map(|row| row.mesh_key)
+            .filter(|key| !is_shadow_lod_key(*key))
+            .collect();
+        assert!(color.iter().any(|drawn| *drawn != key), "a coarser LOD is drawn");
+        let curvatures = &app.world().resource::<ExtractedFrame>().mesh_curvatures;
+        for drawn in color {
+            assert!(
+                curvatures
+                    .iter()
+                    .any(|(key, data)| *key == drawn && Arc::ptr_eq(data, &stream)),
+                "draw {drawn:#x} has no curvature"
+            );
+        }
+        assert!(
+            curvatures.iter().all(|(key, _)| !is_shadow_lod_key(*key)),
+            "shadow draws do not march"
+        );
     }
 
     #[test]
@@ -2645,6 +2683,7 @@ mod tests {
         let view = ViewSnap {
             eye: [0.0, 0.0, 0.0],
             target: [0.0, 0.0, -1.0],
+            up: [0.0, 1.0, 0.0],
             fov_y: 0.8,
             near: 0.1,
             far: 1000.0,

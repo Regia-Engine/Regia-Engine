@@ -33,6 +33,10 @@ pub const FRACTURE_COOK_VERSION: u32 = 1;
 
 const MESH_TYPE_PATH: &str = "regia_asset::CookedMesh";
 
+/// Code of the refusal for a source mesh with a deform weight channel (`_DEFORM`): fracture chunks
+/// add cut faces with no source vertex, so the channel cannot be carried onto them.
+pub const FRACTURE_DEFORM_UNSUPPORTED: &str = "fracture_deform_unsupported";
+
 /// The sub-asset path of the runtime asset.
 pub const FRACTURE_DESTRUCTIBLE_SUB_PATH: &str = "fracture/destructible";
 
@@ -585,10 +589,19 @@ fn build(
         source_path: source_path(),
         reason,
     };
-    let mesh = CookedMesh::from_postcard(payload)
-        .map_err(|e| bad_mesh(e.to_string()))?
-        .to_cpu_mesh()
-        .map_err(|e| bad_mesh(e.to_string()))?;
+    let cooked = CookedMesh::from_postcard(payload).map_err(|e| bad_mesh(e.to_string()))?;
+    // Chunks are new geometry (cut faces have no source vertex), so a per-vertex deform channel
+    // has no defined value on them; refuse rather than let every chunk read as free.
+    if !cooked.deform_weights.is_empty() {
+        return Err(FractureCookError::Fracture {
+            source_path: source_path(),
+            code: FRACTURE_DEFORM_UNSUPPORTED,
+            reason: "the mesh carries a _DEFORM channel; fracture chunks cannot carry it, remove the \
+                     attribute from the destructible mesh"
+                .to_string(),
+        });
+    }
+    let mesh = cooked.to_cpu_mesh().map_err(|e| bad_mesh(e.to_string()))?;
     settings
         .validate()
         .map_err(|(code, reason)| FractureCookError::Fracture {
@@ -856,6 +869,45 @@ mod tests {
         assert!(run(b"not a mesh").is_err());
         // Back to the first input: the cache cannot be trusted any more.
         assert!(run(&good).expect("third").built);
+    }
+
+    #[test]
+    fn a_mesh_with_deform_weights_is_refused_by_name() {
+        let dir = regia_test_utils::unique_temp_dir("fracture-deform");
+        let (p, i) = box_mesh([1.0, 1.0, 1.0]).expect("box");
+        let n = p.len();
+        let cpu = CpuMesh {
+            positions: p,
+            normals: vec![[0.0, 1.0, 0.0]; n],
+            uvs: vec![[0.0, 0.0]; n],
+            indices: i,
+            ..Default::default()
+        };
+        let payload = crate::mesh_cook::pack_cooked_mesh_with_deform(&cpu, None, &vec![0.5; n])
+            .expect("pack")
+            .to_postcard()
+            .expect("postcard");
+        let settings = FractureCookSettings::default();
+        let err = cook_fracture_sub_assets(
+            &dir,
+            "assets/a.glb",
+            1,
+            AssetId::new_random(),
+            &settings,
+            &payload,
+            std::iter::empty(),
+        )
+        .expect_err("refused");
+        assert!(
+            matches!(
+                err,
+                FractureCookError::Fracture {
+                    code: FRACTURE_DEFORM_UNSUPPORTED,
+                    ..
+                }
+            ),
+            "{err}"
+        );
     }
 
     #[test]

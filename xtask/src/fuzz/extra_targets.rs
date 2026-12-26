@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Targets the guided fuzzer runs beyond `regia_agent::fuzz_targets::targets()` (ADR-2723), shared by source (`#[path]`)
-//! with `xtask`, which lists, seeds and replays them on stable. Two kinds:
+//! with `xtask`, which lists, seeds and replays them on stable:
 //!
 //! - The `FuzzTargetExtensions` a crate above `regia_agent` adds and `xtask` can link: `lua.luamod`, `lua.luastate`,
 //!   `import.gltf`, `import.obj`, `import.usd` and `import.usdz` (ADR-3235). The editor's `import.*` wrap `regia_asset_pipeline::fuzz_entry`, called directly here;
 //!   `editor.prefs`, `editor.keymap` and `editor.layout` stay out, because `regia_editor` is not in `xtask`'s graph.
+//! - `alembic.read`: the Alembic reader (`regia_alembic`, ADR-17180), an external format without an engine version.
 //! - The frozen formats the registry leaves to per-crate tests because their fixtures have several parts (spec 97
 //!   § 2.3), the loaders `docs/06` § 1 names: `pak.read`, `cooked.mesh`, `cooked.clip`, `save.payload`. They are
 //!   `round_trip: false`: the loaders have no writer to compare with.
 
 use regia_agent::fuzz_targets::{FuzzInput, FuzzTarget};
+use regia_alembic::{ArchiveReader, ObjectKind};
 use regia_animation::AnimationClip;
 use regia_animation::clip::{JointTrack, TrackCurve};
 use regia_animation::cooked::{clip_type_tag, load_cooked_clip};
@@ -152,6 +154,9 @@ fn mesh_fixture() -> Vec<u8> {
         stream_color0: Vec::new(),
         morph_targets: Vec::new(),
         skin_influences: regia_asset::DEFAULT_SKIN_INFLUENCES,
+        stream_uv1: Vec::new(),
+        deform_weights: Vec::new(),
+        stream_curvature: Vec::new(),
     };
     match mesh.to_postcard() {
         Ok(payload) => cooked(AssetTypeTag::mesh().0, &payload),
@@ -351,6 +356,79 @@ fn archive_names_load(text: &str) -> Result<String, String> {
     Ok(String::new())
 }
 
+/// An archive with a transform, a mesh, curves and points, each with two samples.
+fn alembic_fixture() -> Vec<u8> {
+    or_empty(alembic_archive())
+}
+
+fn alembic_archive() -> regia_alembic::Result<Vec<u8>> {
+    use regia_alembic::{
+        ArchiveWriter, CurvesSample, ObjectId, PointsSample, PolyMeshSample, TimeSampling, XformSample,
+    };
+    let mut archive = ArchiveWriter::new(std::io::Cursor::new(Vec::new()))?;
+    let time = archive.add_time_sampling(TimeSampling::uniform(1.0 / 24.0, 0.0)?)?;
+    let xform = archive.add_xform(ObjectId::ROOT, "xform", time)?;
+    let mesh = archive.add_poly_mesh(xform, "mesh", time)?;
+    let curves = archive.add_curves(xform, "curves", time)?;
+    let points = archive.add_points(xform, "points", time)?;
+    for frame in [0.0, 1.0] {
+        let positions = vec![
+            [0.0, 0.0, frame],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        archive.write_xform(xform, &XformSample::default())?;
+        archive.write_poly_mesh(
+            mesh,
+            &PolyMeshSample {
+                positions: positions.clone(),
+                face_counts: vec![4],
+                face_indices: vec![0, 1, 2, 3],
+                ..PolyMeshSample::default()
+            },
+        )?;
+        archive.write_curves(
+            curves,
+            &CurvesSample {
+                positions: positions.clone(),
+                vertex_counts: vec![2, 2],
+                ..CurvesSample::default()
+            },
+        )?;
+        archive.write_points(
+            points,
+            &PointsSample {
+                positions,
+                ..PointsSample::default()
+            },
+        )?;
+    }
+    Ok(archive.finish()?.into_inner())
+}
+
+/// Reads the hierarchy, then up to four samples of every object: a damaged sample count can be huge.
+fn alembic_load(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut archive = ArchiveReader::new(std::io::Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    let objects: Vec<_> = archive
+        .objects()
+        .map(|(id, object)| (id, object.kind(), object.sample_count()))
+        .collect();
+    for (id, kind, count) in objects {
+        for sample in (0..count).take(4) {
+            match kind {
+                ObjectKind::Xform => archive.read_xform(id, sample).map(drop),
+                ObjectKind::PolyMesh => archive.read_poly_mesh(id, sample).map(drop),
+                ObjectKind::Curves => archive.read_curves(id, sample).map(drop),
+                ObjectKind::Points => archive.read_points(id, sample).map(drop),
+                _ => Ok(()),
+            }
+            .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(Vec::new())
+}
+
 /// A byte target whose loader has no writer.
 fn bytes_target(
     name: &'static str,
@@ -399,6 +477,7 @@ pub fn targets() -> Vec<FuzzTarget> {
             fuzz_entry::usdz_fixture,
             fuzz_entry::usdz_load,
         ),
+        bytes_target("alembic.read", None, alembic_fixture, alembic_load),
         bytes_target("pak.read", Some("pak"), pak_fixture, pak_load),
         bytes_target("cooked.mesh", Some("cooked-mesh"), mesh_fixture, mesh_load),
         bytes_target("cooked.clip", Some("cooked-clip"), clip_fixture, clip_load),

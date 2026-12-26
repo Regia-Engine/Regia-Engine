@@ -22,7 +22,7 @@ fn not_installed() -> RpcError {
 
 /// `net.conversation_state { history? }`: the server's runs (state, audience, line, choice with
 /// votes) and counters, and the presenting side's runs, the last `history` shown lines (default 16,
-/// at most 256) and counters.
+/// at most 256), voice seek outcomes and counters.
 pub(crate) fn conversation_state(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let history = match params.get("history") {
         None => 16,
@@ -54,6 +54,12 @@ pub(crate) fn conversation_state(world: &mut World, params: &Value) -> Result<Va
             "runs": c.runs(),
             "history": &shown[skip..],
             "last_refusal": last_refusal,
+            "last_voice_seek": c.last_voice_seek(),
+            "voice_seeks": {
+                "unsupported": c.voice_seek_unsupported(),
+                "past_end": c.voice_seek_past_end(),
+                "failed": c.voice_seek_failed(),
+            },
             "stats": c.stats(),
         })
     });
@@ -128,5 +134,10 @@ mod tests {
         let v = conversation_state(&mut world, &json!({})).expect("state");
         assert!(v["server"].is_null());
         assert!(v["client"]["stats"]["lines_presented"].is_u64());
+        assert_eq!(v["client"].get("last_voice_seek"), Some(&Value::Null));
+        assert_eq!(
+            v["client"]["voice_seeks"],
+            json!({ "unsupported": 0, "past_end": 0, "failed": 0 })
+        );
     }
 }

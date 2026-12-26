@@ -868,7 +868,7 @@ pub fn camera_menu(ui: &mut egui::Ui, world: &mut World, pane: PaneKey, perspect
                 .ctx()
                 .data(|data| data.get_temp::<String>(search_id()))
                 .unwrap_or_default();
-            let search = ui.add(egui::TextEdit::singleline(&mut query).hint_text(tr!("ed-viewport-pilot-search-cameras", "Search cameras")));
+            let search = ui.add(crate::controls::floor_singleline(ui, &mut query).hint_text(tr!("ed-viewport-pilot-search-cameras", "Search cameras")));
             let search = crate::a11y_audit::spoken_only(search, egui::WidgetType::TextEdit, &tr!("ed-viewport-pilot-search-cameras", "Search cameras"));
             if search.changed() {
                 ui.ctx().data_mut(|data| data.insert_temp(search_id(), query.clone()));

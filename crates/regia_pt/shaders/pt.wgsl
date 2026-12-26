@@ -71,14 +71,15 @@ const COMP_SUN: u32 = 0u;
 const COMP_SKY: u32 = 1u;
 const COMP_FILL: u32 = 2u;
 const COMP_EMISSIVE: u32 = 3u;
-// Probe accumulator layout (vec4s per probe): 12 SH sums (component × channel, coefficients
+const COMP_EXTRA_SUNS: u32 = 4u;
+// Probe accumulator layout (vec4s per probe): 15 SH sums (5 components × rgb, coefficients
 // L00, L1x, L1y, L1z), then stats, closest back face, closest front face, clamp sums (luminance
 // removed, contributions clamped), then the moment texels.
-const PROBE_STATS: u32 = 12u;
-const PROBE_BACK: u32 = 13u;
-const PROBE_FRONT: u32 = 14u;
-const PROBE_CLAMP: u32 = 15u;
-const PROBE_MOMENTS: u32 = 16u;
+const PROBE_STATS: u32 = 15u;
+const PROBE_BACK: u32 = 16u;
+const PROBE_FRONT: u32 = 17u;
+const PROBE_CLAMP: u32 = 18u;
+const PROBE_MOMENTS: u32 = 19u;
 const SH_Y00: f32 = 0.2820948;
 const SH_Y1: f32 = 0.4886025;
 
@@ -3268,8 +3269,11 @@ fn add_probe(comp: u32, c_in: vec3<f32>, scattered: bool) {
         case 2u: {
             path_ind_s = vec4<f32>(path_ind_s.rgb + c, 0.0);
         }
-        default: {
+        case 3u: {
             path_emis = vec4<f32>(path_emis.rgb + c, 0.0);
+        }
+        default: {
+            path_vol = vec4<f32>(path_vol.rgb + c, 0.0);
         }
     }
 }
@@ -3828,7 +3832,7 @@ fn shade(
             if (facing && !occluded(vtx.p_off, l, INF)) {
                 let r = vertex_response(vtx, sh, l);
                 let c = (r.diffuse + r.specular) * globals.extra_sun[2u * xi + 1u].rgb * escape_transmittance(vtx.p_off, l);
-                credit(COMP_SUN, bounce, thr * c);
+                credit(COMP_EXTRA_SUNS, bounce, thr * c);
             }
         }
     }
@@ -4072,7 +4076,7 @@ fn probe_accumulate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
     let far = globals.probe_f.x;
     if (idx < probes) {
         let base = idx * stride;
-        // The 12 SH sums (4 components × rgb, `base + 0..12`), one variable each: a Function
+        // The 15 SH sums (5 components × rgb, `base + 0..15`), one variable each: a Function
         // array would carry an explicit layout (VUID-10684, ADR-7879).
         var sh0 = vec4<f32>(0.0);
         var sh1 = vec4<f32>(0.0);
@@ -4086,6 +4090,9 @@ fn probe_accumulate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
         var sh9 = vec4<f32>(0.0);
         var sh10 = vec4<f32>(0.0);
         var sh11 = vec4<f32>(0.0);
+        var sh12 = vec4<f32>(0.0);
+        var sh13 = vec4<f32>(0.0);
+        var sh14 = vec4<f32>(0.0);
         var stats = accum[base + PROBE_STATS];
         var back = accum[base + PROBE_BACK];
         var front = accum[base + PROBE_FRONT];
@@ -4096,7 +4103,8 @@ fn probe_accumulate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
             let c1 = path.ind_d.rgb;
             let c2 = path.ind_s.rgb;
             let c3 = path.emis.rgb;
-            if (!finite(c0 + c1 + c2 + c3)) {
+            let c4 = path.vol.rgb;
+            if (!finite(c0 + c1 + c2 + c3 + c4)) {
                 stats.w = stats.w + 1.0;
                 continue;
             }
@@ -4115,6 +4123,9 @@ fn probe_accumulate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
             sh9 = sh9 + c3.r * y;
             sh10 = sh10 + c3.g * y;
             sh11 = sh11 + c3.b * y;
+            sh12 = sh12 + c4.r * y;
+            sh13 = sh13 + c4.g * y;
+            sh14 = sh14 + c4.b * y;
             let dist = path.normal.w;
             stats.x = stats.x + 1.0;
             if (dist < INF) {
@@ -4141,6 +4152,9 @@ fn probe_accumulate(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_
         accum[base + 9u] = accum[base + 9u] + sh9;
         accum[base + 10u] = accum[base + 10u] + sh10;
         accum[base + 11u] = accum[base + 11u] + sh11;
+        accum[base + 12u] = accum[base + 12u] + sh12;
+        accum[base + 13u] = accum[base + 13u] + sh13;
+        accum[base + 14u] = accum[base + 14u] + sh14;
         accum[base + PROBE_STATS] = stats;
         accum[base + PROBE_BACK] = back;
         accum[base + PROBE_FRONT] = front;

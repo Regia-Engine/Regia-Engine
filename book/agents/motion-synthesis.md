@@ -225,6 +225,8 @@ Every refusal is `F0002` with a bracketed reason at the start of the message (a 
 
 ## Not yet
 
-A path track lane in the sequencer's timeline UI (today a path track is keyed like any Vec3 track), a
-project-editable verb table (walk, run, crouch, turn mapped to
-tags), the saved constraint asset and `speed_profile` are the next phase.
+Phase B sequencer path-track authoring — the dedicated timeline path-track lane UI, `speed_profile`,
+the project-editable typed verb table (`walk`, `run`, `crouch`, `turn`, and custom verbs mapped to
+tags), and the saved `.synth.ron` constraint asset — is now implemented in
+[Sequence path-track authoring](kib-sequence-path-authoring.md) (ADR-15747). Parented-root
+interpolation across moving parents (ADR-10991) remains out of scope.

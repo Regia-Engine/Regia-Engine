@@ -1,0 +1,17 @@
+(
+    format: "geometry-graph",
+    entries: [
+        (
+            version: 0,
+            file: "v0.geonodes.json",
+            origin: "handwritten from the version 0 prototype layout (ADR-15480)",
+            exercises: "a cube wired to the output at version 0: migrate_json validates it and stamps version 1",
+        ),
+        (
+            version: 1,
+            file: "v1.geonodes.json",
+            origin: "handwritten for format version 1 (ADR-15480)",
+            exercises: "the current version: the same cube graph loads to the same document as v0",
+        ),
+    ],
+)

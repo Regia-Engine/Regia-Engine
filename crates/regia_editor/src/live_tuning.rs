@@ -71,6 +71,22 @@ pub fn show(ui: &mut egui::Ui, world: &mut World) {
     world.insert_resource(dock);
 }
 
+/// The error text of a pull that finds no running game (`tune_no_game`).
+const NO_GAME: &str = "No running game is attached.";
+
+/// The error text of a pull that finds several running games (`tune_ambiguous_source`).
+const MANY_GAMES: &str = "More than one game is running.";
+
+/// The text the dock draws for `message`. The dock keeps the protocol's English error text because
+/// [`refresh`] compares it; the two texts a pull sets without any user action are drawn translated.
+fn shown_message(message: &str) -> String {
+    match message {
+        NO_GAME => tr!("ed-live-tuning-no-game", "No running game is attached."),
+        MANY_GAMES => tr!("ed-live-tuning-many-games", "More than one game is running."),
+        other => other.to_owned(),
+    }
+}
+
 fn refresh(world: &mut World, dock: &mut LiveTuningDock) {
     match pull(world, dock.runtime.as_deref()) {
         Ok(list) => {
@@ -118,7 +134,7 @@ fn draw(ui: &mut egui::Ui, world: &mut World, dock: &mut LiveTuningDock) {
     source_row(ui, world, dock);
     ui.horizontal(|ui| {
         ui.label(tr!("ed-live-tuning-search", "Search"));
-        ui.text_edit_singleline(&mut dock.query);
+        ui.add(crate::controls::floor_text_line(ui, &mut dock.query));
         ui.checkbox(&mut dock.changed_only, tr!("ed-live-tuning-changed", "Changed"));
     });
     group_tabs(ui, dock, &list);
@@ -130,7 +146,7 @@ fn draw(ui: &mut egui::Ui, world: &mut World, dock: &mut LiveTuningDock) {
         dock.message = crate::tune_pins::offer_message(changed);
     }
     if !dock.message.is_empty() {
-        ui.label(dock.message.clone());
+        ui.label(shown_message(&dock.message));
     }
     if !allow_save {
         ui.label(tr!(
@@ -181,7 +197,7 @@ fn source_row(ui: &mut egui::Ui, world: &mut World, dock: &mut LiveTuningDock) {
                     }
                 }
             });
-        ui.text_edit_singleline(&mut dock.attach_dir);
+        ui.add(crate::controls::floor_text_line(ui, &mut dock.attach_dir));
         if action_button(ui, &crate::agent_parity::LIVE_TUNING_ATTACH).clicked() {
             let params = json!({ "dir": dock.attach_dir, "label": "Manual" });
             match tune_attach(world, &params) {
@@ -355,7 +371,7 @@ fn action_row(ui: &mut egui::Ui, world: &mut World, dock: &mut LiveTuningDock, a
         }
     });
     ui.horizontal(|ui| {
-        ui.text_edit_singleline(&mut dock.preset_name);
+        ui.add(crate::controls::floor_text_line(ui, &mut dock.preset_name));
         if action_button(ui, &crate::agent_parity::LIVE_TUNING_PRESET).clicked() {
             let mut params = runtime_params(dock);
             params["name"] = json!(dock.preset_name);
@@ -417,10 +433,14 @@ fn journal_view(ui: &mut egui::Ui, world: &World, journal: &Value) {
         let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
         let source = entry.get("source").and_then(Value::as_str).unwrap_or("");
         let when = entry.get("wall_unix_ms").and_then(Value::as_u64).unwrap_or(0);
-        ui.label(format!(
-            "{id} {old} -> {new} from {source} at {when}",
+        ui.label(tr!(
+            "ed-live-tuning-journal-line",
+            "{ $id } { $old } -> { $new } from { $source } at { $when }",
+            id = id,
             old = entry.get("old").map(|v| v.to_string()).unwrap_or_default(),
             new = entry.get("new").map(|v| v.to_string()).unwrap_or_default(),
+            source = source,
+            when = when
         ));
     }
 }
@@ -591,14 +611,10 @@ fn pull(world: &mut World, runtime: Option<&str>) -> Result<Value, RpcError> {
 
 fn pick_error(code: &'static str) -> RpcError {
     match code {
-        "tune_ambiguous_source" => tune_err(
-            code,
-            "More than one game is running.",
-            "pass runtime, or attach one agent directory",
-        ),
+        "tune_ambiguous_source" => tune_err(code, MANY_GAMES, "pass runtime, or attach one agent directory"),
         _ => tune_err(
             "tune_no_game",
-            "No running game is attached.",
+            NO_GAME,
             "launch an external program or attach its agent directory",
         ),
     }

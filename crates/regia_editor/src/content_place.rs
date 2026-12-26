@@ -297,9 +297,10 @@ fn placeable_file(project_root: &Path, path: &str) -> Result<std::path::PathBuf,
     Ok(full)
 }
 
-/// Spawns the mesh, prefab or sound at `path` with its origin at the world point `at`, as one
-/// undo step. Under `parent` its local transform puts it at `at` in the parent's space and it
-/// joins the parent's level; without one it lands at the level root of the active level.
+/// Spawns the mesh, prefab or sound at `path` as one undo step. Under `parent` its local
+/// transform puts the world point `at` in the parent's space and it joins the parent's level.
+/// Without one it lands at the level root of the active level, and the stored translation is
+/// `at` in that level's file meters.
 ///
 /// # Errors
 /// `place_not_placeable`, `place_asset_not_found` or `place_spawn_failed`.
@@ -318,7 +319,7 @@ pub fn place_asset(
         Some(parent) => {
             Transform::from_affine(world_affine(world, parent).inverse() * placed.compute_affine())
         }
-        None => placed,
+        None => Transform::from_translation(crate::level_io::file_meters_of_viewport_point(world, at)),
     };
     let level = match parent {
         Some(parent) => world.get::<LevelMember>(parent).map(LevelMember::level),

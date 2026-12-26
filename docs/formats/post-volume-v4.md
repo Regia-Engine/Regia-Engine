@@ -29,6 +29,19 @@ A post volume stored inside `.level.ron` / `.prefab.ron` files like any reflecte
 | photographic overrides in `overrides` (ADR-15276) | see spec 30 § 10.5 | unset | Parametric tone amounts and splits, four point curves, the 8-band mixer, vibrance, three wheels, whites, blacks, local highlights and shadows, clarity, and the `local_tone` switch. An unset field is the identity grade. |
 | `overrides.tonemap` value `None` (ADR-16927) | `Some(AgX)`, `Some(AcesFitted)`, `Some(Neutral)`, `Some(None)` | unset | `Some(None)` selects the identity tone curve: the exposed color is clamped to `0..=1` and encoded, with no highlight roll-off and no default look. A plain `None` still means that the volume leaves the tone curve alone. |
 
+The photographic overrides, every one optional and unset by default:
+
+| Field | Type | Range |
+|---|---|---|
+| `curve_shadows`, `curve_darks`, `curve_lights`, `curve_highlights` | `Option<f32>` | −100 to 100 |
+| `split_shadows`, `split_darks`, `split_lights` | `Option<f32>` | percent |
+| `curve_master`, `curve_red`, `curve_green`, `curve_blue` | `Option<[f32; 8]>` | eight Y values, blended by value and then made non-decreasing |
+| `mixer_hue`, `mixer_sat`, `mixer_lum` | `Option<[f32; 8]>` | −100 to 100 per color band |
+| `vibrance`, `whites`, `blacks`, `local_highlights`, `local_shadows`, `clarity`, `wheel_balance` | `Option<f32>` | −100 to 100 |
+| `wheel_shadows`, `wheel_midtones`, `wheel_highlights` | `Option<[f32; 3]>` | hue in degrees, saturation 0 to 100, luminance −100 to 100 |
+| `wheel_blending` | `Option<f32>` | 0 to 100 |
+| `local_tone` | `Option<bool>` | forces the local pass on or off; switches at half weight, like `tonemap` |
+
 Every other field is unchanged from version 3.
 
 **Versioning** (`docs/specs/12-assets.md` § 4a): versions 0 to 3 are read as 4 by `PostVolume::migrate`

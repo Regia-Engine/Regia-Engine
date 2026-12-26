@@ -14,6 +14,8 @@ pub(in crate::frame) struct FrameModes {
     pub(in crate::frame) _bind_epoch: crate::bind_cache::EpochScope,
     /// A shadow diagnostic frame (a direct LDR image).
     pub(in crate::frame) shadow_debug: bool,
+    /// A matcap viewport frame (direct LDR image bypassing lights, exposure and post, ADR-15975).
+    pub(in crate::frame) matcap_view: bool,
     /// The target is not sRGB: the shader encodes.
     pub(in crate::frame) encode_target: bool,
     /// Viewport rectangle clamped to the target.
@@ -97,6 +99,13 @@ pub(in crate::frame) struct FrameModes {
     pub(in crate::frame) clear: crate::frame::forward_pass::FrameClear,
 }
 
+impl FrameModes {
+    /// True when the frame renders direct LDR bypassing post-processing and temporal upscaling.
+    pub(in crate::frame) const fn direct_ldr(&self) -> bool {
+        self.shadow_debug || self.matcap_view
+    }
+}
+
 /// What the modes step reads from the frame's opening.
 pub(in crate::frame) struct ModeInputs {
     /// Output width.
@@ -112,6 +121,14 @@ pub(in crate::frame) struct ModeInputs {
 }
 
 impl FrameRenderer {
+    /// The camera's aspect. A still tile projects a window of the full camera; camera-derived
+    /// lights and shader inputs must use that complete aspect, not the tile's shape.
+    pub(in crate::frame) fn camera_aspect(&self, width: u32, height: u32) -> f32 {
+        self.stereo
+            .capture_size
+            .map_or(width as f32 / height as f32, |[w, h]| w as f32 / h as f32)
+    }
+
     /// Computes the frame's modes and matrices; renews the bind epoch on a new extent, records
     /// the extent, the texture LOD bias and the pre-exposure, and prepares the post exposure.
     #[tracing::instrument(skip_all)]
@@ -130,10 +147,13 @@ impl FrameRenderer {
             view_pass,
             temporal_index,
         } = inputs;
-        // A shadow diagnostic is a direct LDR image. Post and TAAU would tonemap
-        // the debug colour and hide the factor.
+        // A shadow diagnostic or matcap view is a direct LDR image. Post and TAAU would tonemap
+        // or expose the image and distort it (ADR-15975).
         let shadow_debug = scene.quality.shadow_debug != 0;
-        let post_enabled = !shadow_debug && scene.post.is_some_and(|settings| settings.enabled);
+        let matcap_view =
+            !self.capturing_probe && crate::lights_views::is_matcap_code(self.lights_views.view_mode[0]);
+        let direct_ldr = shadow_debug || matcap_view;
+        let post_enabled = !direct_ldr && scene.post.is_some_and(|settings| settings.enabled);
         let encode_target = !target.format.is_srgb();
         // Viewport rectangle clamped to the target (full target by default).
         let vp = target.viewport;
@@ -148,7 +168,7 @@ impl FrameRenderer {
         let viewport = [vp_x as f32, vp_y as f32, vp_w as f32, vp_h as f32];
 
         // ---- View matrices ----
-        // `camera_up` is +Y for every ordinary view. A cubemap face passes its
+        // `view_up` is +Y for every camera without roll. A cubemap face passes its
         // own up: ±Y is parallel to world up, and that look-at does not frame
         // the face.
         let eye_camera = self.stereo.camera;
@@ -157,7 +177,7 @@ impl FrameRenderer {
                 look_at_view(
                     regia_core::glam::Vec3::from_array(scene.eye),
                     regia_core::glam::Vec3::from_array(scene.target),
-                    camera_up_vector(self.camera_up),
+                    camera_up_vector(self.view_up),
                 )
             },
             |eye| eye.view,
@@ -169,10 +189,10 @@ impl FrameRenderer {
         };
         // `render_scale` changes the HDR size only when something will upscale it
         // (the post stack, or TAAU). Native LAB frames stay at the output size.
-        let (internal_w, internal_h) = if post_enabled || (scene.quality.taau && !shadow_debug) {
+        let (internal_w, internal_h) = if post_enabled || (scene.quality.taau && !direct_ldr) {
             // A selected vendor upscaler renders at the size its runtime asks for (ADR-2679); every
             // other frame gets `requested` back.
-            let vendor_frame = scene.quality.taau && !shadow_debug && scene.quality.msaa_samples < 4;
+            let vendor_frame = scene.quality.taau && !direct_ldr && scene.quality.msaa_samples < 4;
             let requested = scene.quality.scaled_extent(width, height);
             self.vendor_upscaler
                 .render_extent(d, requested, (width, height), &scene.quality, vendor_frame)
@@ -181,7 +201,7 @@ impl FrameRenderer {
         };
         let scaled = internal_w != width || internal_h != height;
         if !self.scale_drop_warned
-            && !shadow_debug
+            && !direct_ldr
             && render_scale_dropped(
                 scene.quality.render_scale_permille,
                 post_enabled || scene.quality.taau,
@@ -196,7 +216,7 @@ impl FrameRenderer {
             );
         }
         // Native-scale TAA resolves 1:1; a scaled frame upsamples as before.
-        let taau_on = scene.quality.taau && !shadow_debug;
+        let taau_on = scene.quality.taau && !direct_ldr;
         // A scaled frame without TAAU on the SGSR profile skips the HDR bilinear upsample: the
         // post stack runs at the internal size and its last pass upscales the display image.
         let sgsr_on =
@@ -264,7 +284,9 @@ impl FrameRenderer {
         // exposure included), and a translucent layer drawing into it divides by that.
         // TAAU already rejected history; the single-frame post TAA must not run as well.
         // A scaled frame with post disabled still tonemaps here so the swapchain gets LDR.
-        let mut forced_post = scene.post.filter(|settings| settings.enabled).cloned();
+        let mut forced_post = post_enabled
+            .then(|| scene.post.filter(|settings| settings.enabled).cloned())
+            .flatten();
         if let Some(settings) = forced_post.as_mut() {
             if taau_on {
                 settings.taa = false;
@@ -309,13 +331,17 @@ impl FrameRenderer {
         };
         self.prev_pre_exposure = pre_exposure;
         let solid = scene.post.and_then(|post| post.clear_color);
-        let clear_color = crate::frame::forward_pass::background_clear(
-            solid,
-            linear_hdr,
-            post_exposure,
-            pre_exposure,
-            encode_target,
-        );
+        let clear_color = if matcap_view {
+            crate::frame::forward_pass::matcap_background_clear(solid, encode_target)
+        } else {
+            crate::frame::forward_pass::background_clear(
+                solid,
+                linear_hdr,
+                post_exposure,
+                pre_exposure,
+                encode_target,
+            )
+        };
         // Indirect object storage needs single-sample colour. MSAA stays on the
         // uniform path so the resolve and the golden pixels stay unchanged.
         let samples_early = if scene.quality.msaa_samples >= 4 { 4 } else { 1 };
@@ -451,6 +477,7 @@ impl FrameRenderer {
         FrameModes {
             _bind_epoch: bind_epoch,
             shadow_debug,
+            matcap_view,
             encode_target,
             viewport,
             view,
@@ -492,7 +519,7 @@ impl FrameRenderer {
             prev_vp,
             clear: crate::frame::forward_pass::FrameClear {
                 color: clear_color,
-                solid: solid.is_some(),
+                solid: solid.is_some() || matcap_view,
             },
         }
     }

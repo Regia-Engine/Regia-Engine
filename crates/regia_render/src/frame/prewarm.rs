@@ -136,6 +136,7 @@ impl FrameRenderer {
         targets: &[crate::GraphTarget],
         options: crate::GraphWarmOptions,
     ) -> Result<usize, RenderError> {
+        let _brdf_frame = crate::brdf_energy::begin_brdf_frame();
         let d = &device.device;
         if self.pipes.is_none() {
             let q = crate::device::TrackedQueue::observe(&device.queue);
@@ -644,6 +645,9 @@ impl FrameRenderer {
         max_instances: u32,
     ) -> Result<(), RenderError> {
         self.forward_card_maps = meshes.iter().any(|mesh| mesh.material.hair.enabled);
+        // The same latch as `render_into`: a prewarm inside an open frame keeps that frame's
+        // model, and a prewarm on its own holds one model until it returns (ADR-15816).
+        let _brdf_frame = crate::brdf_energy::begin_brdf_frame();
         let d = &device.device;
         let q = crate::device::TrackedQueue::observe(&device.queue);
         crate::pipeline_warm::warm_checkpoint()?;
@@ -933,6 +937,7 @@ impl FrameRenderer {
                     studio_off,
                     restir_di: false,
                     extras,
+                    brdf: crate::brdf_energy::stamp_brdf(),
                 };
                 if !pipes.sets.contains_key(&key) {
                     let built = build_pipeline_set(d, pipes, key);
@@ -1055,8 +1060,17 @@ impl FrameRenderer {
                 &mat_bgl,
             )?;
             crate::pipeline_warm::warm_checkpoint()?;
-            self.culler
-                .instanced_depth_pipeline(d, &view_bgl, &mat_bgl, true, samples, mask)?;
+            self.culler.instanced_depth_pipeline(
+                d,
+                &view_bgl,
+                &mat_bgl,
+                crate::gpu_driven::DepthPipeKey {
+                    double_sided: true,
+                    samples,
+                    alpha_test: mask,
+                    silhouette: 0,
+                },
+            )?;
             crate::pipeline_warm::warm_checkpoint()?;
         }
         Ok(4)
@@ -1107,6 +1121,7 @@ impl FrameRenderer {
                 restir_di: false,
                 // The per-frame forward blocks the next frame composes (ADR-10861).
                 extras,
+                brdf: crate::brdf_energy::stamp_brdf(),
             },
         )
     }

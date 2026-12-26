@@ -76,6 +76,13 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             fingerprint: regia_asset::opaque_blob::opaque_blob_schema_fingerprint(),
             migration_sources: regia_asset::opaque_blob::opaque_blob_migration_sources(),
         },
+        // Hair groom assets (`.groom.ron` v1, format batch 4; ADR-15803).
+        LiveFormat {
+            name: regia_asset::groom::GROOM_FORMAT,
+            version: regia_asset::groom::GROOM_FORMAT_VERSION,
+            fingerprint: regia_asset::groom::groom_schema_fingerprint(),
+            migration_sources: regia_asset::groom::groom_migration_sources(),
+        },
         LiveFormat {
             name: "world-index",
             version: regia_world::format::WORLD_INDEX_FORMAT_VERSION,
@@ -529,6 +536,13 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             version: regia_physics::cloth::asset::COOKED_SOFT_FORMAT_VERSION,
             fingerprint: regia_physics::cloth::asset::cooked_soft_schema_fingerprint(),
             migration_sources: Vec::new(),
+        },
+        // Multi-layer garment sources (`.garment.ron`, ADR-16642).
+        LiveFormat {
+            name: "garment",
+            version: regia_physics::cloth::garment::GARMENT_FORMAT_VERSION,
+            fingerprint: regia_physics::cloth::garment::garment_schema_fingerprint(),
+            migration_sources: regia_physics::cloth::garment::garment_migration_sources(),
         },
         // Destruction level 2 chunk assets (`.destructible.ron`, ADR-1597).
         LiveFormat {
@@ -1848,6 +1862,37 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
             fingerprint: regia_render::pipeline_manifest::pipeline_manifest_schema_fingerprint(),
             migration_sources: regia_render::pipeline_manifest::pipeline_manifest_migration_sources(),
         },
+        // Crowd agents (spec 146, ADR-15606, ADR-16641, format batch 4). v1 is the first version of each.
+        LiveFormat {
+            name: regia_ai::crowd_brain::CROWD_BRAIN_FORMAT,
+            version: regia_ai::crowd_brain::CROWD_BRAIN_FORMAT_VERSION,
+            fingerprint: regia_ai::crowd_brain::crowd_brain_schema_fingerprint(),
+            migration_sources: regia_ai::crowd_brain::crowd_brain_migration_sources(),
+        },
+        LiveFormat {
+            name: regia_animation::crowd_motion::CROWD_MOTION_FORMAT,
+            version: regia_animation::crowd_motion::CROWD_MOTION_FORMAT_VERSION,
+            fingerprint: regia_animation::crowd_motion::crowd_motion_schema_fingerprint(),
+            migration_sources: regia_animation::crowd_motion::crowd_motion_migration_sources(),
+        },
+        LiveFormat {
+            name: regia_framework::crowd_placement::CROWD_PLACE_FORMAT,
+            version: regia_framework::crowd_placement::CROWD_PLACE_FORMAT_VERSION,
+            fingerprint: regia_framework::crowd_placement::crowd_place_schema_fingerprint(),
+            migration_sources: regia_framework::crowd_placement::crowd_place_migration_sources(),
+        },
+        LiveFormat {
+            name: regia_animation::crowd_archetype::CROWD_ARCHETYPE_FORMAT,
+            version: regia_animation::crowd_archetype::CROWD_ARCHETYPE_FORMAT_VERSION,
+            fingerprint: regia_animation::crowd_archetype::crowd_archetype_schema_fingerprint(),
+            migration_sources: regia_animation::crowd_archetype::crowd_archetype_migration_sources(),
+        },
+        LiveFormat {
+            name: regia_asset::crowd_bake::CROWD_BAKE_FORMAT,
+            version: regia_asset::crowd_bake::CROWD_BAKE_FORMAT_VERSION,
+            fingerprint: regia_asset::crowd_bake::crowd_bake_schema_fingerprint().to_owned(),
+            migration_sources: regia_asset::crowd_bake::crowd_bake_migration_sources(),
+        },
     ];
     // The editor's persisted files (ADR-7902): their types live in the desktop-only `regia_editor`,
     // so the descriptors come from `regia_core::editor_formats` (kept equal to the types by
@@ -1948,7 +1993,72 @@ pub(crate) fn live_formats() -> Vec<LiveFormat> {
         fingerprint: regia_tune::tune_schema_fingerprint(),
         migration_sources: regia_tune::tune_migration_sources(),
     });
+    formats.push(LiveFormat {
+        name: "geometry-graph",
+        version: regia_gen::geometry_graph::FORMAT_VERSION,
+        fingerprint: regia_gen::geometry_graph::schema_fingerprint(),
+        migration_sources: vec![0],
+    });
+    formats.push(LiveFormat {
+        name: "gaussian-splat",
+        version: regia_asset::gaussian_splats::SPLAT_FORMAT_VERSION,
+        fingerprint: regia_asset::gaussian_splats::splat_schema_fingerprint(),
+        migration_sources: regia_asset::gaussian_splats::splat_migration_sources(),
+    });
+    // Socket tile sets (`.wfctiles.ron`, ADR-15572). Version 0 is a versionless `edge` file.
+    formats.push(LiveFormat {
+        name: regia_procgen::wfc_tileset::WFC_TILESET_FORMAT,
+        version: regia_procgen::wfc_tileset::WFC_TILESET_FORMAT_VERSION,
+        fingerprint: regia_procgen::wfc_tileset::wfc_tileset_schema_fingerprint(),
+        migration_sources: regia_procgen::wfc_tileset::wfc_tileset_migration_sources(),
+    });
+    // Mesh-map sidecar (`.meshbake.ron` v1) and the `MBK1` map image (ADR-15461).
+    formats.push(LiveFormat {
+        name: regia_asset_pipeline::mesh_map_bake::MESHBAKE_FORMAT,
+        version: regia_asset_pipeline::mesh_map_bake::MESHBAKE_FORMAT_VERSION,
+        fingerprint: regia_asset_pipeline::mesh_map_bake::meshbake_schema_fingerprint(),
+        migration_sources: regia_asset_pipeline::mesh_map_bake::meshbake_migration_sources(),
+    });
+    formats.push(LiveFormat {
+        name: regia_asset_pipeline::mesh_map_bake::MBK1_FORMAT,
+        version: regia_asset_pipeline::mesh_map_bake::MBK1_FORMAT_VERSION,
+        fingerprint: regia_asset_pipeline::mesh_map_bake::mbk1_schema_fingerprint(),
+        migration_sources: regia_asset_pipeline::mesh_map_bake::mbk1_migration_sources(),
+    });
+    // Mesh-map batch manifest and report (`meshbakebatch` v1, ADR-16813).
+    formats.push(LiveFormat {
+        name: regia_asset_pipeline::mesh_map_bake::BATCH_FORMAT,
+        version: regia_asset_pipeline::mesh_map_bake::BATCH_FORMAT_VERSION,
+        fingerprint: regia_asset_pipeline::mesh_map_bake::batch_schema_fingerprint(),
+        migration_sources: regia_asset_pipeline::mesh_map_bake::batch_migration_sources(),
+    });
+    // Template descriptors (`templates/<id>/template.ron`, spec 143 § 3.4). v1 is the first version.
+    formats.push(LiveFormat {
+        name: regia_templates::TEMPLATE_DESCRIPTOR_FORMAT,
+        version: regia_templates::TEMPLATE_DESCRIPTOR_FORMAT_VERSION,
+        fingerprint: template_descriptor_fingerprint(),
+        migration_sources: Vec::new(),
+    });
     formats
+}
+
+/// The serde shape of `template.ron`: the descriptor and constraint fields, every enum's variant names, and the
+/// dimension tags (a string on the wire, so serde cannot list them as variants).
+fn template_descriptor_fingerprint() -> String {
+    use regia_core::schema::{join_field_lists, serde_field_names, serde_variant_names};
+    use regia_templates::{
+        ConstraintRule, Dimension, Gameplay, StarterDefault, TemplateConstraint, TemplateDescriptor,
+        TemplateKind,
+    };
+    join_field_lists(&[
+        serde_field_names::<TemplateDescriptor>(),
+        serde_field_names::<TemplateConstraint>(),
+        serde_variant_names::<TemplateKind>(),
+        Dimension::ALL.iter().map(|d| d.as_str().to_owned()).collect(),
+        serde_variant_names::<Gameplay>(),
+        serde_variant_names::<StarterDefault>(),
+        serde_variant_names::<ConstraintRule>(),
+    ])
 }
 
 /// `terrain-mesh-layers`: the document, every struct and enum it reaches, and the passages file it names
@@ -2987,6 +3097,33 @@ mod tests {
         );
         let errors = check_since_release(&baseline, &committed, &label);
         assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// Authoring handles take a single step from v2. Comparing to a v1 table must still
+    /// detect a skipped migration, and v4 would skip a step from v2.
+    #[test]
+    fn animedit_handles_take_one_step_from_the_v2_table() {
+        let root = repo_root();
+        let (v1, old_label) = load_baseline(&root, V081_BASELINE).expect("v0.8.1 table");
+        let (v2, label) =
+            load_baseline(&root, "docs/formats/format-hashes-v0.9.1.ron").expect("v0.9.1 table");
+        assert_eq!(v1.formats["animedit"].version, 1);
+        assert_eq!(v2.formats["animedit"].version, 2);
+        let mut live = load_committed(&root).expect("committed table");
+        live.formats.get_mut("animedit").expect("animedit").version = 3;
+        let errors = check_since_release(&v2, &live, &label);
+        assert!(errors.iter().all(|e| !e.starts_with("animedit:")), "{errors:#?}");
+        let errors = check_since_release(&v1, &live, &old_label);
+        assert!(
+            errors.iter().any(|e| e.starts_with("animedit: v1 in")),
+            "{errors:#?}"
+        );
+        live.formats.get_mut("animedit").expect("animedit").version = 4;
+        let errors = check_since_release(&v2, &live, &label);
+        assert!(
+            errors.iter().any(|e| e.starts_with("animedit: v2 in")),
+            "{errors:#?}"
+        );
     }
 
     /// The baseline is the last tagged minor release (v0.7.0, ADR-10373), not an older one: the formats v0.7

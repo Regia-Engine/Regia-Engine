@@ -635,8 +635,10 @@ impl DdgiGpu {
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
         );
-        // Zero-filled at creation: the budget is off until `upload_young` writes one.
-        let young = buffer(d, "ddgi young budget", crate::ddgi::YOUNG_WORDS * 4, su);
+        // Zero-filled at creation: the budget is off until `upload_young` writes one, and every probe's
+        // persistent `since` word starts at 0 (ADR-15791).
+        let young_words = crate::ddgi::YOUNG_WORDS + settings.probe_count();
+        let young = buffer(d, "ddgi young budget", young_words * 4, su);
         let sdf_values = buffer(d, "ddgi sdf values", settings.sdf_pool_values() * 4, su);
         let instances = buffer(
             d,
@@ -1162,6 +1164,7 @@ impl DdgiGpu {
         if self.clear_data {
             self.clear_data = false;
             encoder.clear_buffer(&self.data, 0, None);
+            encoder.clear_buffer(&self.young, crate::ddgi::YOUNG_PARAM_WORDS * 4, None);
         }
         if let Some((view, info, key)) = heights {
             self.record_pyramid(d, encoder, view, info, key);
@@ -1255,7 +1258,11 @@ impl DdgiGpu {
                     &self.pipes.args_bgl,
                 )
             });
-            encoder.clear_buffer(&self.young, crate::ddgi::YOUNG_PARAM_WORDS * 4, None);
+            encoder.clear_buffer(
+                &self.young,
+                crate::ddgi::YOUNG_PARAM_WORDS * 4,
+                Some(crate::ddgi::YOUNG_CLEAR_WORDS * 4),
+            );
         }
         let young_passes = !self.young_passes_off
             && if self.young_budget_override > 0 && self.settings.young_budget == 0 {

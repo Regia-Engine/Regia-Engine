@@ -185,7 +185,7 @@ The renderer never draws an arbitrary default material in place of a refused one
 A Low-tier skinned draw reads at most 64 joints from a uniform palette. The web cook splits a skin with more joints
 into submeshes of at most 64 joints each (`split_skin_palettes`): shared vertices are duplicated, joint indices are
 rewritten to palette slots and weights are unchanged, so every vertex skins to exactly the same position. Both the GPU
-`blend_skin` shader helper (used by `vs_skinned` and `vs_shadow_skinned`) and `cpu_skin_positions` normalize positive
+`blend_skin` shader helper (used by `vs_skinned`, `vs_shadow_skinned` and `vs_shadow_skinned_masked`) and `cpu_skin_positions` normalize positive
 weights by their sum and keep the bind pose when the weight sum is zero or a positive-weight joint is out of range.
 Meshes that cannot use a palette are skinned on the CPU (`cpu_skin_positions`). Codes: `skin_palette_bad_mesh` (the index
 or vertex arrays are inconsistent), `skin_palette_triangle_too_wide` (one triangle alone needs more joints than a
@@ -203,7 +203,7 @@ kernel, so gameplay that reads a particle's position or its death sees the same 
 oldest particle; `LowParticleStats` keeps exact counts of `spawned`, `overwritten`, `died` and `refused` (a lifetime
 that is not positive and finite), so the cap reduces only visual density, never the event count.
 
-The browser host creates the Low tier's ten pipelines with `LowPipelines::new`, which gates every pipeline's
+The browser host creates the Low tier's eleven pipelines with `LowPipelines::new`, which gates every pipeline's
 layout against the probed device first and creates nothing when one is refused (`web_low_pipeline_refused`).
 `LowPipelineKind::for_draw` maps a draw-list entry to its pipeline; a skinned mesh that is not opaque is skinned on
 the CPU and drawn with the static pipeline of its class.
@@ -217,8 +217,8 @@ post) into the caller's encoder and returns `LowFrameStats`:
 | Counter | Meaning |
 |---|---|
 | `shadows` | The sun's cascades are on (`cascade_params.y > 0`), so the shadow pass ran |
-| `shadow_draws` | Casters recorded per cascade (opaque, alpha-tested and palette-skinned opaque draws with `casts_shadow`, culled per cascade; alpha-tested casters apply their cutoff, so a cut-out card casts only its kept texels; skinned casters cast in their skinned pose) |
-| `shadow_palette_refused` | Alpha-tested casters skipped because they carry a palette (no skinned masked shadow pipeline; CPU-skin a cut-out mesh that must cast) |
+| `shadow_draws` | Casters recorded per cascade (opaque, alpha-tested, palette-skinned opaque and palette-skinned alpha-tested draws with `casts_shadow`, culled per cascade; alpha-tested casters apply their cutoff, so a cut-out card casts only its kept texels; skinned casters cast in their skinned pose) |
+| `shadow_palette_refused` | Palette-skinned casters skipped because no shadow pipeline existed for their class (retained for schema stability; `0` now that both opaque and alpha-tested palette casters cast shadows) |
 | `opaque_draws`, `blended_draws`, `instances` | What the forward pass recorded |
 | `frustum_culled`, `distance_culled`, `unbounded` | From the CPU draw list |
 | `palette_refused` | Non-opaque draws skipped because they carried a palette; such a draw is never drawn in the bind pose |

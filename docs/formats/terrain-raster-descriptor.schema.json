@@ -2,14 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://regia.engine/schemas/terrain-raster-descriptor.schema.json",
   "title": "Terrain count-raster descriptor",
-  "description": "Engine-owned layout of a count raster (CT-21, ADR-8542, docs/formats/terrain.md § 14): spacing on X and Z, stored row/column order, sample-center or cell-edge registration, nodata value and valid mask. External schema-2 JSON is unchanged and equals {raster_descriptor: 1, spacing_m: [cell_m, cell_m], registration: center}. Unknown fields are an error. Kept in step with the serde fields by regia_terrain's test `the_json_schema_names_every_descriptor_field`.",
+  "description": "Engine-owned layout of a count raster (CT-21, ADR-8542, ADR-16594, docs/formats/terrain.md § 14): spacing on X and Z, stored row/column order, sample-center or cell-edge registration, origin, nodata value, valid mask and missing-data cook/runtime policy. External schema-2 JSON is unchanged and equals {raster_descriptor: 2, spacing_m: [cell_m, cell_m], registration: center, missing_data: refuse}. Version 1 documents still load and migrate with missing_data = refuse. Unknown fields are an error. Kept in step with the serde fields by regia_terrain's test `the_json_schema_names_every_descriptor_field`.",
   "type": "object",
   "additionalProperties": false,
   "required": ["raster_descriptor", "spacing_m", "registration"],
   "properties": {
     "raster_descriptor": {
-      "const": 1,
-      "description": "Descriptor version. Another version is refused with terrain_raster_version before any other field is read."
+      "const": 2,
+      "description": "Descriptor version. Version 1 documents still load with missing_data = refuse; any other version is refused with terrain_raster_version before any other field is read."
     },
     "spacing_m": {
       "type": "array",
@@ -70,6 +70,11 @@
         }
       },
       "description": "Explicit valid-data mask, combined with nodata_counts."
+    },
+    "missing_data": {
+      "enum": ["refuse", "holes"],
+      "default": "refuse",
+      "description": "Cook and runtime policy for samples without data (version 2, ADR-16594): refuse = cook refuses any missing sample with terrain_source_grid_unsupported; holes = cook records the valid mask in TerrainIndex v3 and runtime installs it as a raster hole cut (no height is fabricated)."
     }
   }
 }

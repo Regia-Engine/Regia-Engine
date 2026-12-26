@@ -122,10 +122,10 @@ fn patch_example_parses_and_resolves() {
 
 #[test]
 fn wrong_patch_version_is_rejected() {
-    // Version 3 is current since ADR-10469; the first unknown version is 4.
-    let rejected = PATCH_EXAMPLE.replace("version: 1,", "version: 4,");
-    let error = AudioPatchDef::from_ron(&rejected).expect_err("v4 is rejected");
-    assert!(error.to_string().contains("version 4"), "{error}");
+    // Version 5 exceeds the latest registered migration.
+    let rejected = PATCH_EXAMPLE.replace("version: 1,", "version: 5,");
+    let error = AudioPatchDef::from_ron(&rejected).expect_err("v5 is rejected");
+    assert!(error.to_string().contains("version 5"), "{error}");
 }
 
 /// A newer patch version whose body no longer deserialises (the required `name` field is absent)
@@ -133,9 +133,9 @@ fn wrong_patch_version_is_rejected() {
 #[test]
 fn patch_rejects_newer_version_even_when_body_changed() {
     let error =
-        AudioPatchDef::from_ron("(version: 4, parameters: [], layers: [])").expect_err("v4 is rejected");
+        AudioPatchDef::from_ron("(version: 5, parameters: [], layers: [])").expect_err("v5 is rejected");
     assert!(
-        matches!(error, AudioError::UnsupportedPatchVersion(4)),
+        matches!(error, AudioError::UnsupportedPatchVersion(5)),
         "expected a version error, got: {error}"
     );
 }

@@ -45,6 +45,8 @@ pub struct LightView {
     pub eye: [f32; 3],
     /// Look-at point, world metres.
     pub target: [f32; 3],
+    /// Up direction of the picture (+Y without roll).
+    pub up: [f32; 3],
     /// Vertical field of view, radians.
     pub fov_y: f32,
     /// Width / height.
@@ -73,6 +75,7 @@ impl LightView {
         Self {
             eye,
             target,
+            up: [0.0, 1.0, 0.0],
             fov_y: if fov_y.is_finite() && fov_y > 0.05 {
                 fov_y
             } else {
@@ -86,6 +89,17 @@ impl LightView {
             near,
             far,
         }
+    }
+
+    /// This view with the picture's up along `up` (a rolled camera). A zero or non-finite vector
+    /// keeps +Y.
+    #[must_use]
+    pub fn with_up(mut self, up: [f32; 3]) -> Self {
+        let v = Vec3::from_array(up);
+        if v.is_finite() && v.length_squared() > 1.0e-8 {
+            self.up = up;
+        }
+        self
     }
 
     fn forward(self) -> Vec3 {
@@ -163,9 +177,9 @@ pub fn screen_importance(light: &LabLocalLight, view: &LightView) -> f32 {
     // View-space lateral offset, axis by axis: the frustum cross-section is a
     // rectangle (half-height × half-width at the light's depth), not the
     // circle of the longer axis, so a corner of the frame is tested against
-    // the true edges. The view frame is the same +Y-up frame `assign` uses.
+    // the true edges. The view frame is the one `assign` uses.
     let lateral = to - forward * depth;
-    let right = forward.cross(Vec3::Y);
+    let right = forward.cross(Vec3::from_array(view.up));
     let (right, up) = if right.length_squared() > 1.0e-8 {
         let right = right.normalize();
         (right, right.cross(forward))
@@ -307,7 +321,11 @@ fn assign_into(
     scratch: &mut ScanScratch<'_>,
 ) -> u32 {
     let max_per = max_per.max(1);
-    let view_mat = look_at_view(Vec3::from_array(view.eye), Vec3::from_array(view.target), Vec3::Y);
+    let view_mat = look_at_view(
+        Vec3::from_array(view.eye),
+        Vec3::from_array(view.target),
+        Vec3::from_array(view.up),
+    );
     let placed = &mut *scratch.placed;
     placed.clear();
     placed.extend(lights.iter().map(|light| {
@@ -445,6 +463,7 @@ struct ClusterCache {
     bounds: Vec<(Vec3, Vec3)>,
     eye: [u32; 3],
     target: [u32; 3],
+    up: [u32; 3],
     max_per: u32,
     lights: Vec<LightScanKey>,
     stored: Vec<bool>,
@@ -469,6 +488,7 @@ impl ClusterCache {
         bounds: Vec::new(),
         eye: [0; 3],
         target: [0; 3],
+        up: [0; 3],
         max_per: 0,
         lights: Vec::new(),
         stored: Vec::new(),
@@ -513,6 +533,7 @@ fn scan_matches(cache: &ClusterCache, view: &LightView, max_per: u32, lights: &[
         && cache.max_per == max_per
         && cache.eye == view.eye.map(f32::to_bits)
         && cache.target == view.target.map(f32::to_bits)
+        && cache.up == view.up.map(f32::to_bits)
         && cache.lights.len() == lights.len()
         && cache
             .lights
@@ -546,7 +567,7 @@ pub struct LightDropWarnings {
     #[cfg(test)]
     panic_mid_scan: std::sync::atomic::AtomicBool,
     /// Last froxel grid and last scan. The grid is reused when the projection matches; the scan
-    /// is reused when the eye, the target, the cap and the lights that affect it match.
+    /// is reused when the eye, the target, the up, the cap and the lights that affect it match.
     cache: Mutex<ClusterCache>,
 }
 
@@ -685,6 +706,7 @@ impl LightDropWarnings {
             self.froxel_visits.fetch_add(walked as u64, Ordering::Relaxed);
             cache.eye = view.eye.map(f32::to_bits);
             cache.target = view.target.map(f32::to_bits);
+            cache.up = view.up.map(f32::to_bits);
             cache.max_per = max_per;
             cache.lights.clear();
             cache.lights.extend(lights.iter().map(light_scan_key));

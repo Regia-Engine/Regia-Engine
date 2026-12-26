@@ -1,0 +1,29 @@
+[package]
+name = "regia_mesh_bool_fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+regia_mesh_bool = { path = ".." }
+
+[[bin]]
+name = "adapter"
+path = "fuzz_targets/adapter.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+[[bin]]
+name = "cutters"
+path = "fuzz_targets/cutters.rs"
+test = false
+doc = false
+bench = false

@@ -20,10 +20,16 @@ use serde_json::{Value, json};
 
 #[path = "headless_editor/autosave_acceptance.rs"]
 mod autosave_acceptance;
+#[path = "headless_editor/camera_roll_acceptance.rs"]
+mod camera_roll_acceptance;
 #[path = "headless_editor/designer_acceptance.rs"]
 mod designer_acceptance;
 #[path = "headless_editor/matgraph_ki_acceptance.rs"]
 mod matgraph_ki_acceptance;
+#[path = "headless_editor/path_shot_acceptance.rs"]
+mod path_shot_acceptance;
+#[path = "headless_editor/render_job_setup_acceptance.rs"]
+mod render_job_setup_acceptance;
 #[path = "headless_editor/render_out_acceptance.rs"]
 mod render_out_acceptance;
 #[path = "headless_editor/tools_acceptance.rs"]
@@ -61,7 +67,7 @@ impl Fixture {
         std::fs::create_dir_all(dir.join(".regia")).expect(".regia");
         std::fs::write(
             dir.join("Regia.toml"),
-            "[project]\nname = \"Headless\"\nid = \"com.example.headless\"\n",
+            "[project]\nname = \"Headless\"\nid = \"com.example.headless\"\n[agent]\nseat = \"drive\"\n",
         )
         .expect("manifest");
         // `gen.run` / `gen.verify` run project code: the fixture grants `build`.
@@ -195,6 +201,68 @@ fn call(client: &mut Client, method: &str, params: Value) -> Value {
     client
         .call(method, params)
         .unwrap_or_else(|e| panic!("{method}: {e}"))
+}
+
+/// IDE files and play preferences are available through the real editor's agent socket.
+#[test]
+fn edui148_ide_files_and_play_preferences_over_the_live_agent() {
+    let fixture = Fixture::new("headless-editor-ide-play-preferences");
+    regia_test_utils::write_atomic(
+        &fixture.0.join("Cargo.toml"),
+        b"[package]\nname = \"fixture_game\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("game manifest");
+    std::fs::create_dir_all(fixture.0.join("src")).expect("game source directory");
+    regia_test_utils::write_atomic(&fixture.0.join("src/main.rs"), b"fn main() {}\n").expect("game source");
+    let mut editor = Editor::start(&fixture);
+    editor.event("ready", &fixture);
+    let mut client = connect(&fixture);
+
+    let preview = call(&mut client, "editor.ide_files", json!({ "dry_run": true }));
+    assert_eq!(preview["package"], "fixture_game", "{preview}");
+    assert_eq!(preview["files"].as_array().map(Vec::len), Some(5), "{preview}");
+    assert!(!fixture.0.join(".vscode").exists(), "dry run writes nothing");
+    let written = call(&mut client, "editor.ide_files", json!({}));
+    assert!(
+        written["files"]
+            .as_array()
+            .expect("file outcomes")
+            .iter()
+            .all(|file| file["action"] == "created"),
+        "{written}"
+    );
+    let launch: Value =
+        serde_json::from_str(&level_text(&fixture, ".vscode/launch.json")).expect("written launch JSON");
+    assert_eq!(
+        launch["configurations"][0]["cargo"]["filter"]["name"],
+        "fixture_game"
+    );
+    assert!(fixture.0.join(".zed/debug.json").is_file());
+    assert!(fixture.0.join(".run/regia-fixture_game.run.xml").is_file());
+
+    call(
+        &mut client,
+        "editor.play_window_placement",
+        json!({ "placement": "centered", "monitor": 1, "on_top": true }),
+    );
+    let placement = call(&mut client, "editor.play_window_placement", json!({}));
+    assert_eq!(placement["placement"], "centered", "{placement}");
+    assert_eq!(placement["monitor"], 1, "{placement}");
+    assert_eq!(placement["on_top"], true, "{placement}");
+    assert_eq!(placement["open"], false, "headless has no window: {placement}");
+    call(
+        &mut client,
+        "editor.play_dock",
+        json!({ "tab_on_play": "output_log", "tab_on_stop": "inspector", "clear_log_on_play": true }),
+    );
+    let dock = call(&mut client, "editor.play_dock", json!({}));
+    assert_eq!(dock["tab_on_play"], "output_log", "{dock}");
+    assert_eq!(dock["tab_on_stop"], "inspector", "{dock}");
+    assert_eq!(dock["clear_log_on_play"], true, "{dock}");
+
+    let out = call(&mut client, "agent.shutdown", json!({ "save": false }));
+    assert_eq!(out["exiting"], true, "{out}");
+    assert_eq!(editor.wait().code(), Some(0), "stderr:\n{}", fixture.log());
 }
 
 fn error_code(result: Result<Value, ClientError>) -> String {
@@ -1464,4 +1532,56 @@ fn repeated_unclean_markers_log_a_warning_naming_markers_and_normal_mode() {
         !normal_log.contains("starting in safe mode after repeated unclean exits"),
         "did not expect safe-mode warning under --normal-mode; stderr:\n{normal_log}"
     );
+}
+
+#[test]
+fn floating_window_and_overflow_controls_agent_smoke() {
+    let fixture = Fixture::new("floating-window-overflow-agent");
+    let mut editor = Editor::start_with(&fixture, &[], &[]);
+    let ready = editor.event("ready", &fixture);
+    assert!(ready["adapter"].is_object(), "GPU adapter required: {ready}");
+    let mut client = connect(&fixture);
+    let layout = call(
+        &mut client,
+        "editor.viewport_overlays",
+        json!({
+            "action":"set", "group":"snap", "dock":"bottom", "collapsed":true
+        }),
+    );
+    assert_eq!(layout["groups"]["snap"]["dock"], "bottom");
+    assert_eq!(layout["groups"]["snap"]["collapsed"], true);
+    assert_eq!(call(&mut client, "editor.viewport_overlays", json!({})), layout);
+    let queued = call(
+        &mut client,
+        "editor.panel_float",
+        json!({
+            "panel":"content", "dock":true, "target":"inspector"
+        }),
+    );
+    assert_eq!(queued["queued"]["target"], "inspector");
+    let condition = json!({"resource":"Time", "path":"frame", "op":"gte", "value":1});
+    let waited = call(
+        &mut client,
+        "play.wait_until",
+        json!({"condition":condition, "timeout_ms":120_000}),
+    );
+    assert_eq!(waited["satisfied"], true, "{waited}");
+    let checked = call(
+        &mut client,
+        "play.expect",
+        json!({
+            "assertions":[{"name":"editor frames advance", "condition":condition}]
+        }),
+    );
+    assert_eq!(checked["pass"], true, "{checked}");
+    let shot = call(
+        &mut client,
+        "seeing.screenshot",
+        json!({"target":"window", "timeout_ms":600_000}),
+    );
+    assert_eq!(shot["width"], 1280);
+    assert_eq!(shot["height"], 720);
+    assert!(shot["png_base64"].as_str().is_some_and(|png| !png.is_empty()));
+    call(&mut client, "agent.shutdown", json!({"save":false}));
+    assert_eq!(editor.wait().code(), Some(0), "stderr:\n{}", fixture.log());
 }

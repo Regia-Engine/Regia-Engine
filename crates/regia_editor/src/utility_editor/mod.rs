@@ -22,6 +22,10 @@
 //! While the game plays, the panel lists the play world's utility reasoners and shows the watched
 //! one's last decision; saving a `.utility.ron` that a running reasoner uses hands the new definition
 //! to the play world's `UtilityDefs`, so the agents pick it up on the next step with their state kept.
+//! A `.detutility.ron` has no play-world reasoner here: its live section shows
+//! `UtilityCatalogue::explain` for the typed inputs.
+//! A `Piecewise` curve's points are edited on the panel through [`apply_piecewise_edit`] (add, move,
+//! delete; an order that is not strictly increasing is refused and the document stays).
 //! Agent surface: `editor.utility_*` ([`agent`], `book/agents/utility-editor.md`).
 
 pub mod agent;
@@ -249,11 +253,12 @@ impl UtilityDoc {
         }
         match self {
             Self::Utility(def) => def.to_ron().map_err(|e| (e.reason().to_string(), e.to_string())),
-            // The catalogue writer's pretty config ends lines with `\r\n` on Windows; the editor
-            // saves `\n` on every host (`regia_core::ron_pretty`), so one file has one byte form.
-            // RON escapes a carriage return inside a string, so only line ends change.
+            // `UtilityCatalogue::to_ron` sets `new_line("\n")` (the same line ending as
+            // `regia_core::ron_pretty` for this shape). The editor saves that text unchanged, so a
+            // Windows host and a Unix host write the same bytes. Unknown fields never reach the
+            // writer: the file types refuse them at parse.
             Self::DetUtility(file) => UtilityCatalogue::from_file(file)
-                .map(|c| c.to_ron().replace("\r\n", "\n"))
+                .map(|c| c.to_ron())
                 .map_err(|e| (e.code().to_string(), e.to_string())),
         }
     }
@@ -1953,6 +1958,163 @@ pub fn report_preview(report: &DecisionReport) -> Preview {
             .collect(),
         winner: report.selected.clone(),
     }
+}
+
+/// Why a piecewise point edit was refused. The document is left unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PiecewiseEditError {
+    /// `index` or `to` is outside the point list.
+    Missing,
+    /// A delete would leave fewer than two points.
+    TooFew,
+    /// A coordinate is not finite.
+    NonFinite,
+    /// The x values would not be strictly increasing.
+    InvalidOrder,
+}
+
+impl PiecewiseEditError {
+    /// The sentence the panel shows for this refusal.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Missing => "that point is not on the curve",
+            Self::TooFew => "a piecewise curve needs at least two points",
+            Self::NonFinite => "a piecewise point must be finite",
+            Self::InvalidOrder => "piecewise x values must be strictly increasing",
+        }
+    }
+}
+
+/// One typed edit of a piecewise curve's points (`[x, y]`, x strictly increasing).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PiecewiseEdit {
+    /// Set point `index` to `(x, y)`.
+    Set {
+        /// Which point to replace.
+        index: usize,
+        /// The new x. It must stay strictly between the neighboring x values.
+        x: f32,
+        /// The new y.
+        y: f32,
+    },
+    /// Append a point that keeps x strictly increasing. An empty list becomes `(0, 0), (1, 1)`.
+    Add,
+    /// Remove point `index`.
+    Delete {
+        /// Which point to remove.
+        index: usize,
+    },
+    /// Move the point at `index` to position `to` (the index after the point is removed).
+    Move {
+        /// Which point to move.
+        index: usize,
+        /// Where it lands after the point is removed from its old index.
+        to: usize,
+    },
+}
+
+/// Applies `edit` to `points`. The result has at least two finite points and strictly increasing x.
+///
+/// # Errors
+///
+/// [`PiecewiseEditError`] when the edit would break that rule, or names a missing point. `points`
+/// itself is not modified; the caller keeps the previous list.
+pub fn apply_piecewise_edit(
+    points: &[[f32; 2]],
+    edit: PiecewiseEdit,
+) -> Result<Vec<[f32; 2]>, PiecewiseEditError> {
+    match edit {
+        PiecewiseEdit::Add => append_piecewise_point(points),
+        PiecewiseEdit::Delete { index } => {
+            if points.len() <= 2 {
+                return Err(PiecewiseEditError::TooFew);
+            }
+            if index >= points.len() {
+                return Err(PiecewiseEditError::Missing);
+            }
+            let mut out = points.to_vec();
+            out.remove(index);
+            check_piecewise_points(&out)?;
+            Ok(out)
+        }
+        PiecewiseEdit::Set { index, x, y } => {
+            if index >= points.len() {
+                return Err(PiecewiseEditError::Missing);
+            }
+            if !x.is_finite() || !y.is_finite() {
+                return Err(PiecewiseEditError::NonFinite);
+            }
+            let mut out = points.to_vec();
+            out[index] = [x, y];
+            check_piecewise_points(&out)?;
+            Ok(out)
+        }
+        PiecewiseEdit::Move { index, to } => {
+            if index >= points.len() || to >= points.len() {
+                return Err(PiecewiseEditError::Missing);
+            }
+            let mut out = points.to_vec();
+            let point = out.remove(index);
+            out.insert(to, point);
+            check_piecewise_points(&out)?;
+            Ok(out)
+        }
+    }
+}
+
+fn append_piecewise_point(points: &[[f32; 2]]) -> Result<Vec<[f32; 2]>, PiecewiseEditError> {
+    if points.is_empty() {
+        return Ok(vec![[0.0, 0.0], [1.0, 1.0]]);
+    }
+    check_piecewise_finite(points)?;
+    let last = points[points.len() - 1];
+    let x = next_piecewise_x(last[0])?;
+    let mut out = points.to_vec();
+    out.push([x, last[1]]);
+    check_piecewise_points(&out)?;
+    Ok(out)
+}
+
+/// The next x strictly above `prev`: `prev + 0.1` when that value is finite and greater, otherwise
+/// the next representable finite `f32` above `prev`.
+fn next_piecewise_x(prev: f32) -> Result<f32, PiecewiseEditError> {
+    let stepped = prev + 0.1;
+    if stepped.is_finite() && stepped > prev {
+        return Ok(stepped);
+    }
+    let bits = prev.to_bits();
+    let next = if prev.is_sign_negative() {
+        f32::from_bits(bits.saturating_sub(1))
+    } else {
+        f32::from_bits(bits.saturating_add(1))
+    };
+    if next.is_finite() && next > prev {
+        Ok(next)
+    } else {
+        Err(PiecewiseEditError::NonFinite)
+    }
+}
+
+fn check_piecewise_finite(points: &[[f32; 2]]) -> Result<(), PiecewiseEditError> {
+    if points.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+        Err(PiecewiseEditError::NonFinite)
+    } else {
+        Ok(())
+    }
+}
+
+fn check_piecewise_points(points: &[[f32; 2]]) -> Result<(), PiecewiseEditError> {
+    if points.len() < 2 {
+        return Err(PiecewiseEditError::TooFew);
+    }
+    check_piecewise_finite(points)?;
+    for pair in points.windows(2) {
+        if pair[0][0] >= pair[1][0] {
+            return Err(PiecewiseEditError::InvalidOrder);
+        }
+    }
+    Ok(())
 }
 
 /// Every input name the preview asks a value for: the `.utility.ron` blackboard keys the

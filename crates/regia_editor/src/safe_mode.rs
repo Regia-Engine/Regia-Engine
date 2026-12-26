@@ -204,7 +204,7 @@ fn state(world: &mut World, _: &Value) -> Result<Value, RpcError> {
     let state = world.get_resource::<SafeMode>().cloned().unwrap_or_default();
     Ok(
         json!({"enabled": state.enabled, "startup_prompt": state.startup_prompt, "restart_requested": state.restart_requested,
-        "skipped": if state.enabled { vec!["extensions", "lua_mods", "autosave_restore", "level_restore", "tab_restore", "agent_autostart"] } else { vec![] }}),
+        "skipped": if state.enabled { vec!["extensions", "lua_mods", "autosave_restore", "level_restore", "tab_restore", "agent_autostart", "addon_start_on_open"] } else { vec![] }}),
     )
 }
 

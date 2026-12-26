@@ -117,7 +117,9 @@ pub use settings::{
 };
 pub use simulator::{SimulatorSettings, SimulatorStats, VoiceChatSimulator};
 pub use source::TestSource;
-pub use speaker::{SPEAKER_TIMEOUT_FRAMES, SpeakerState, SpeakerStats, VoiceSpeaker};
+pub use speaker::{
+    PARKED_ENERGY_SAMPLE_INTERVAL_FRAMES, SPEAKER_TIMEOUT_FRAMES, SpeakerState, SpeakerStats, VoiceSpeaker,
+};
 pub use timescale::{lengthen, shorten, tail_period};
 pub use transmit::{
     ADAPTIVE_OFF_MARGIN_DB, ADAPTIVE_ON_MARGIN_DB, FrameVad, FrameVadSettings, HANGOVER_FRAMES,

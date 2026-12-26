@@ -27,19 +27,39 @@ fn https_through_the_facade_reaches_the_tls_client() {
     );
 }
 
-/// The facade's feature table: `crash` carries `regia_crash/tls` and `steamworks` carries
-/// `regia_steam/steamworks`, so each integration is one feature in a game's `Cargo.toml`.
+/// The facade forwards `crash` and `steamworks` into the umbrella, and the umbrella still turns on
+/// `regia_crash/tls` and `regia_steam/steamworks`, so each integration is one feature in a game's
+/// `Cargo.toml`.
 #[test]
 fn facade_features_forward_the_integrations() {
-    let manifest = include_str!("../Cargo.toml");
-    let crash = feature_members(manifest, "crash");
-    assert!(crash.contains(&"dep:regia_crash".to_owned()), "{crash:?}");
-    assert!(crash.contains(&"regia_crash/tls".to_owned()), "{crash:?}");
-    let steamworks = feature_members(manifest, "steamworks");
+    let facade = include_str!("../Cargo.toml");
+    let internal = include_str!("../../regia_internal/Cargo.toml");
+    let crash = feature_members(facade, "crash");
+    assert!(crash.contains(&"regia_internal?/crash".to_owned()), "{crash:?}");
+    assert!(crash.contains(&"regia_dylib?/crash".to_owned()), "{crash:?}");
+    let crash_internal = feature_members(internal, "crash");
+    assert!(
+        crash_internal.contains(&"dep:regia_crash".to_owned()),
+        "{crash_internal:?}"
+    );
+    assert!(
+        crash_internal.contains(&"regia_crash/tls".to_owned()),
+        "{crash_internal:?}"
+    );
+    let steamworks = feature_members(facade, "steamworks");
     assert!(steamworks.contains(&"steam".to_owned()), "{steamworks:?}");
     assert!(
-        steamworks.contains(&"regia_steam/steamworks".to_owned()),
+        steamworks.contains(&"regia_internal?/steamworks".to_owned()),
         "{steamworks:?}"
+    );
+    assert!(
+        steamworks.contains(&"regia_dylib?/steamworks".to_owned()),
+        "{steamworks:?}"
+    );
+    let steamworks_internal = feature_members(internal, "steamworks");
+    assert!(
+        steamworks_internal.contains(&"regia_steam/steamworks".to_owned()),
+        "{steamworks_internal:?}"
     );
 }
 

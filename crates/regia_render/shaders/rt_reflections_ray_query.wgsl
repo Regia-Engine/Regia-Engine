@@ -17,8 +17,7 @@
 // `r = d - 2 (d . n) n` (Pharr, Jakob and Humphreys, "Physically Based Rendering", 4th ed., § 9.2);
 // the Lambertian hit `rho / pi * E` (ibid. § 9.1). The normal from depth differences and the
 // half float roughness code are the engine's own (`ssr.wgsl`, `sssr_common.wgsl`).
-
-enable wgpu_ray_query;
+// Composed after `enable wgpu_ray_query;` and `rt_hit_attributes.wgsl` (`RT_REFLECTIONS_WGSL`).
 
 struct RtParams {
     world_from_clip: mat4x4<f32>,
@@ -50,6 +49,10 @@ struct HitMaterial {
 @group(0) @binding(3) var rt_tlas: acceleration_structure;
 @group(0) @binding(4) var<storage, read> rt_materials: array<HitMaterial>;
 @group(0) @binding(5) var rt_out: texture_storage_2d<rgba16float, write>;
+// Global hit-attribute buffers (`rt_hit_attributes.wgsl`, ADR-16043, ADR-16679).
+@group(0) @binding(25) var<storage, read> rt_hit_records: array<RtHitRecord>;
+@group(0) @binding(26) var<storage, read> rt_hit_indices: array<u32>;
+@group(0) @binding(27) var<storage, read> rt_hit_vertices: array<f32>;
 // The composite's own bindings (binding 0 is shared).
 @group(0) @binding(6) var rt_reflection: texture_2d<f32>;
 @group(0) @binding(7) var rt_sampler: sampler;
@@ -149,15 +152,23 @@ fn rt_trace(origin: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     if hit.kind == RAY_QUERY_INTERSECTION_NONE {
         return rt_sky();
     }
-    let material = rt_material(hit.instance_custom_data);
+    let attrs = rt_fetch_hit_attributes(
+        hit.instance_custom_data,
+        hit.primitive_index,
+        hit.barycentrics,
+        hit.object_to_world,
+        hit.world_to_object,
+        dir,
+    );
+    let material = rt_material(attrs.material_index);
     let point = origin + dir * hit.t;
-    // No hit normal in this slice (no vertex return): the hit is shaded as facing the ray.
-    let n = -dir;
+    let n = attrs.shading_normal;
+    let geo_n = attrs.geo_normal;
     var irradiance = rp.ambient_tint.rgb * rp.sun_color.w;
     let nol = dot(n, rp.to_sun.xyz);
     if rp.to_sun.w > 0.0 && nol > 0.0 {
         let offset = rp.tune.y + rp.tune.z * distance(point, rp.eye.xyz);
-        if !rt_sun_blocked(point + n * offset) {
+        if !rt_sun_blocked(point + geo_n * offset) {
             irradiance += rp.sun_color.rgb * (rp.to_sun.w * nol);
         }
     }

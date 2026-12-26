@@ -409,6 +409,9 @@ struct WinitRunner {
     /// `Window` entities without an OS id, reused every frame so a frame with nothing to open
     /// allocates nothing.
     awaiting_windows: Vec<Entity>,
+    /// The [`crate::MobileScreen`] each OS window has.
+    #[cfg(target_os = "ios")]
+    mobile_screen: crate::mobile_screen::MobileScreenSync<WindowId>,
 }
 
 /// The scale factor of an Android density in dpi (`densityDpi / 160`, winit's formula); `None`
@@ -489,6 +492,29 @@ impl WinitRunner {
             if event == crate::LifecycleEvent::Suspended {
                 crate::set_gpu_suspended(true);
             }
+        }
+    }
+
+    /// Applies a [`crate::MobileScreen`] change to the open windows. The event loop is on the main
+    /// thread, so the UIKit calls run in place.
+    #[cfg(target_os = "ios")]
+    fn sync_mobile_screen(&mut self) {
+        let world = self.app.world_mut();
+        let Some(wanted) = world.get_resource::<crate::MobileScreen>().copied() else {
+            return;
+        };
+        let mut changed = false;
+        if let Some(handles) = world.get_resource::<WindowHandles>() {
+            for (_, window) in handles.iter() {
+                changed |= self.mobile_screen.sync(window.id(), wanted, window.as_ref());
+            }
+        }
+        if changed {
+            tracing::info!(target: "regia_platform", "mobile screen applied: {wanted:?}");
+        }
+        let applied = crate::MobileScreenApplied(self.mobile_screen.applied());
+        if world.get_resource::<crate::MobileScreenApplied>() != Some(&applied) {
+            world.insert_resource(applied);
         }
     }
 
@@ -727,6 +753,8 @@ impl WinitRunner {
         // Windows: the exe's icon resource 1 on the title bar and taskbar (no-op elsewhere).
         crate::platform::apply_exe_icon(&os_window);
         self.windows.insert(os_window.id(), entity);
+        #[cfg(target_os = "ios")]
+        self.mobile_screen.opened(os_window.id(), screen);
         self.primary = Some(entity);
         // iOS draws on UIKit's update cycle, which a ProMotion panel runs at 60 Hz unless something
         // asks for more: ask for the panel's full rate (ADR-10913); the pacer's hint lowers it.
@@ -950,6 +978,8 @@ impl WinitRunner {
             .collect();
         for (id, entity) in stale {
             self.windows.remove(&id);
+            #[cfg(target_os = "ios")]
+            self.mobile_screen.closed(id);
             self.hidden.remove(&id);
             self.zero_sized.remove(&id);
             if let Some(mut handles) = self.app.world_mut().get_resource_mut::<WindowHandles>() {
@@ -1177,6 +1207,8 @@ impl WinitRunner {
             self.note_poll_cost(self.last_frame.elapsed());
         }
         self.apply_cursor_images(event_loop);
+        #[cfg(target_os = "ios")]
+        self.sync_mobile_screen();
         // Browser callbacks own cadence; never sleep or spin on the browser main thread.
         // A frozen native loop is paced by the event loop's wake-up time (`about_to_wait`).
         if !cfg!(target_arch = "wasm32")
@@ -2210,6 +2242,8 @@ impl ApplicationHandler for WinitRunner {
             }
             WindowEvent::Destroyed => {
                 self.windows.remove(&id);
+                #[cfg(target_os = "ios")]
+                self.mobile_screen.closed(id);
                 if self.primary == Some(window) {
                     self.focused = false;
                 }
@@ -2473,6 +2507,8 @@ pub(crate) fn run(mut app: App) -> AppExit {
         cursor_images: Default::default(),
         window_query: None,
         awaiting_windows: Vec::new(),
+        #[cfg(target_os = "ios")]
+        mobile_screen: crate::mobile_screen::MobileScreenSync::default(),
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -2678,6 +2714,8 @@ mod tests {
             cursor_images: Default::default(),
             window_query: None,
             awaiting_windows: Vec::new(),
+            #[cfg(target_os = "ios")]
+            mobile_screen: crate::mobile_screen::MobileScreenSync::default(),
         }
     }
 

@@ -11,7 +11,20 @@ beach when none is present: 32 by 16 cells of 0.25 m, origin at `(0, 0)`. `{}` o
 takes one frame with no water, no rain and no weather wetness.
 
 ```json
+{"jsonrpc":"2.0","id":1,"method":"terrain.wave_wet","params":{}}
+```
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"terrain.wave_wet_set","params":{"dry":true}}
+```
+
+```json
 {"jsonrpc":"2.0","id":1,"method":"terrain.wave_wet_step","params":{"runup":2,"frames":1,"dt":0.05}}
+```
+
+```text
+terrain.wave_wet { "points": [[1.0, 1.0]] }
+terrain.wave_wet_set { "width": 32, "rows": 16, "cell_m": 0.25 }
 ```
 
 ## The film

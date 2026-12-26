@@ -127,6 +127,10 @@ pub struct PostSettings {
     /// `LensEffects` component replaces it, post volumes override its fields, and the quality
     /// preset must allow the pass ([`crate::RenderProfile::lens_effects`]).
     pub lens_effects: crate::LensEffects,
+    /// Multi-scale optical veiling glare ([`crate::LensGlare`], ADR-15937);
+    /// [`crate::LensGlare::OFF`] (the default) adds no glare and no GPU work. Gated alongside
+    /// [`Self::lens_effects`] by [`crate::RenderProfile::lens_effects`].
+    pub lens_glare: crate::LensGlare,
     /// The auto-exposure band ([`Self::auto_exposure_min_ev100`]..[`Self::auto_exposure_max_ev100`])
     /// bounds the final exposure (ADR-7969). Off (the default) keeps the photographer's order:
     /// the meter is clamped to the band, then [`Self::exposure_compensation`] and the meter's
@@ -475,6 +479,7 @@ impl Default for PostSettings {
             ao_intensity: 1.0,
             fog_tint: [1.0; 3],
             lens_effects: crate::LensEffects::OFF,
+            lens_glare: crate::LensGlare::OFF,
             band_bounds_final_exposure: false,
             clear_color: None,
             lens_weather: None,
@@ -566,6 +571,7 @@ impl PostSettings {
             ao_intensity: 1.0,
             fog_tint: [1.0; 3],
             lens_effects: crate::LensEffects::OFF,
+            lens_glare: crate::LensGlare::OFF,
             band_bounds_final_exposure: false,
             clear_color: None,
             lens_weather: None,

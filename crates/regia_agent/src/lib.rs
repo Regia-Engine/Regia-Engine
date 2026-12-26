@@ -103,6 +103,7 @@ mod level_baked_gi_stream;
 mod lightmaps;
 mod loading;
 mod look;
+pub mod manifest_edit;
 mod mask_decals;
 mod material;
 mod material_clock;
@@ -247,6 +248,8 @@ mod post_volumes;
 mod profiler;
 // Ranked profiler causes (book/agents/profiler.md, ADR-16416).
 pub mod profiler_advise;
+// Material physical tile size and 16-bit height-map inspection (ADR-15974).
+mod material_real_size;
 // Montages, sync groups and motion warping (book/agents/montages.md, ADR-1465).
 mod anim_montage;
 mod anim_warps;
@@ -399,6 +402,8 @@ mod net_lagcomp;
 mod anim_montage_edit;
 // Retarget quality report and crowd animation status (book/agents/retarget-crowds.md, ADR-1857).
 mod anim_crowd;
+// Live retargeting sessions (book/agents/bvh-import.md).
+mod anim_retarget_live;
 // Runtime lens effects: ghost flare, dirt, chromatic aberration (book/agents/lens-effects.md, ADR-1863).
 mod lens_effects;
 // The crash fireball as a level camera sees it (book/agents/crash-fireball.md, ADR-1498).
@@ -449,6 +454,8 @@ mod photo;
 mod debug_layers;
 // Bounded frame summary for a separate process (book/agents/remote-profiling.md, ADR-15242).
 mod frame_capture_remote;
+// Silhouette-clipped parallax occlusion (book/agents/silhouette-pom.md, ADR-16683).
+mod material_silhouette_pom;
 pub use frame_capture_remote::PreparedFrameSummary;
 // Playtest detectors and the replay evidence frame (spec 41 §§ 14.1 and 14.4, ADR-16403).
 mod play_detect;
@@ -470,6 +477,7 @@ pub use dispatch::{LocalReply, call_local};
 pub use events::AgentEventLog;
 pub use hitch::{HitchDrive, HitchSessions};
 pub use net_session::{stats_value as net_stats_value, traffic_value as net_traffic_value};
+pub use pick::{Pick2dHandler, Pick2dHook};
 pub use playtest::{AgentTimeControl, INJECTED_PAD_DEVICE, INJECTED_PADS, evaluate_predicate};
 pub use procgen::{PlantExportHook, ProcGraphDocRoute, ProcGraphRouteDeny};
 pub use safety::params_hash;
@@ -592,6 +600,7 @@ impl Plugin for AgentPlugin {
                 // bridge in the same frame; the drain is conditional, so without this edge it can
                 // be skipped before the queue is filled and the input arrives a frame late.
                 (
+                    seat::refresh_network,
                     dispatch::process_requests,
                     // Scoped tokens (out-of-process tools, ADR-1523): no-op without a ScopedInbox.
                     dispatch::process_scoped_requests,
@@ -644,7 +653,10 @@ impl Plugin for AgentPlugin {
                     .run_if(stream::overlay_on)
                     .run_if(resource_exists::<regia_render::gizmos::GizmoConfigStore>),
             )
-            .add_systems(Lifecycle, remove_endpoint_on_exit)
+            .add_systems(
+                Lifecycle,
+                (remove_endpoint_on_exit, follow_lifecycle_with_advertiser),
+            )
             .add_systems(Last, remove_endpoint_on_headless_exit);
         // `project.describe` runs inside `PreUpdate`: `Last` records that schedule's system access
         // once, after the first request asks for it (spec 101 § 6.3). Idle until then.
@@ -735,6 +747,8 @@ impl Plugin for AgentPlugin {
         regia_app::stage::carry_resource::<playtest::WaitQueue>(app);
         regia_app::stage::carry_resource::<render_out::RenderOutBoard>(app);
         regia_app::stage::carry_resource::<AgentEndpoint>(app);
+        regia_app::stage::carry_resource::<regia_platform::bonjour::ServiceAdvertiser>(app);
+        regia_app::stage::carry_resource::<server::ListenerBinding>(app);
         regia_app::stage::carry_resource::<local::LocalServer>(app);
         regia_app::stage::carry_resource::<safety::AuditLog>(app);
         // The connection's identity and its `events.read` / `agent.changes` cursors stay valid.
@@ -742,6 +756,8 @@ impl Plugin for AgentPlugin {
         regia_app::stage::carry_resource::<safety::ChangeLog>(app);
         // A collision observed at startup stays on `agent.hello` after a stage change.
         regia_app::stage::carry_resource::<endpoint_conflict::EndpointConflict>(app);
+        regia_app::stage::carry_resource::<automation::AutomationTokens>(app);
+        regia_app::stage::carry_resource::<seat::ProjectSeat>(app);
         events::AgentEventLog::carry_across_stages(app);
         // A running `play.step` is answered `stage_changed` before its world drops.
         playtest::answer_step_at_stage_change(app);
@@ -756,16 +772,31 @@ impl Plugin for AgentPlugin {
             .get_resource::<regia_framework::dev_launch::DevLaunch>()
             .and_then(|launch| launch.agent.clone())
             .filter(|_| regia_framework::dev_launch::ENABLED);
+        let dev_grant = dev_agent.as_ref().map(|agent| agent.token.clone());
         let (token, port, lan_host) = match dev_agent {
-            Some(agent) => (agent.token, agent.port, agent.host),
+            Some(agent) => (endpoint::new_token(), agent.port, agent.host),
             None => (endpoint::new_token(), 0, None),
+        };
+        let lan_host = if seat::current(app.world_mut()) == seat::Seat::Off {
+            None
+        } else {
+            lan_host
         };
         // A dev launch that names its host (iOS, no port forward; spec 140 § 6.5) gets the LAN
         // listener that admits only that host; everything else keeps loopback.
-        let started = match lan_host {
-            Some(host) => server::start_lan_with_policy(token.clone(), port, host, allow_fast_quit),
-            None => server::start_at_with_policy(token.clone(), port, allow_fast_quit),
-        };
+        let grants = automation::AutomationTokens::from_launch(seat::root(app.world()));
+        if let Some(token) = dev_grant {
+            grants.issue_device_launch(token);
+        }
+        app.insert_resource(grants.clone());
+        let started = server::start_project_grants(
+            token.clone(),
+            port,
+            lan_host,
+            allow_fast_quit,
+            dir.clone(),
+            grants,
+        );
         let server = match started {
             Ok(s) => s,
             Err(err) => {
@@ -779,16 +810,15 @@ impl Plugin for AgentPlugin {
             // An agent-driven device gets no touches, so the OS idle timer would lock the screen
             // and suspend the app mid-run (iPhone, ADR-10786): keep it on for the dev session.
             app.insert_resource(regia_platform::KeepScreenOn(true));
+            // The Mac also finds the listener without the console (spec 140 § 6.5).
+            if let Some(id) = regia_platform::bonjour::bundle_id() {
+                advertise_lan_listener(app, &id, server.addr.port());
+            }
         }
         // The local transport (spec 23 § 2): a Unix domain socket or a Windows named pipe in
         // the agent directory, same messages, no TCP port. Failure never takes the WebSocket
         // listener down; an unwritable advertisement just leaves the transport undiscoverable.
-        let local = local::start_with_policy(
-            token.clone(),
-            &dir,
-            Some(server.progress.clone()),
-            allow_fast_quit,
-        );
+        let local = local::start_project(token.clone(), &dir, Some(server.progress.clone()));
         let url = format!("ws://{}", server.addr);
         let advertised = protocol::Endpoint {
             url: url.clone(),
@@ -824,7 +854,8 @@ impl Plugin for AgentPlugin {
             protocol::PROTOCOL_VERSION,
             endpoint_file.display()
         );
-        app.insert_resource(AgentInbox(server.inbox))
+        app.insert_resource(server.binding)
+            .insert_resource(AgentInbox(server.inbox))
             .insert_resource(server.progress)
             .insert_resource(AgentEndpoint { dir, url });
     }
@@ -874,6 +905,30 @@ fn android_data_dir(world: &World) -> Option<PathBuf> {
 #[cfg(not(target_os = "android"))]
 fn android_data_dir(_world: &World) -> Option<PathBuf> {
     None
+}
+
+/// Advertises the LAN listener over Bonjour. The listener works without it, so a refusal is only
+/// reported (`lifecycle.get`).
+fn advertise_lan_listener(app: &mut App, bundle_id: &str, port: u16) {
+    use regia_platform::bonjour::{ServiceAdvert, ServiceAdvertiser, system_registrar};
+    match ServiceAdvert::agent(bundle_id, port) {
+        Ok(advert) => {
+            app.insert_resource(ServiceAdvertiser::new(advert, system_registrar()));
+        }
+        Err(code) => {
+            tracing::warn!(target: "regia_agent", code, "the agent listener is not advertised");
+        }
+    }
+}
+
+/// Withdraws the Bonjour advertisement while the app is suspended.
+fn follow_lifecycle_with_advertiser(
+    lifecycle: Res<regia_platform::AppLifecycle>,
+    advertiser: Option<ResMut<regia_platform::bonjour::ServiceAdvertiser>>,
+) {
+    if let (Some(event), Some(mut advertiser)) = (lifecycle.last_event, advertiser) {
+        advertiser.on_lifecycle(event);
+    }
 }
 
 fn remove_endpoint_on_exit(
@@ -1582,6 +1637,8 @@ mod foliage_dynamics;
 mod capsule_occlusion;
 // Crowd promotion: `crowd.promote`, `crowd.demote`, `crowd.promotion_status` (ADR-10992).
 mod crowd_promotion;
+// Crowd file checks: `crowd.validate` and `regia crowd check` (book/agents/crowd-files.md, ADR-16641).
+pub mod crowd_files;
 // The wind field: `wind.field`, `wind.sample`, `wind.set_field`, `wind.gust`, `wind.add_source`,
 // `wind.remove_source` (book/agents/wind-field.md, ADR-11450).
 mod wind_field;
@@ -1680,6 +1737,8 @@ mod weather_volumes;
 // `feel.compare`, `feel.record`: feel recordings against tolerances, the in-game feel recorder
 // (book/agents/feel.md, ADR-14792).
 mod feel;
+// MCP image content blocks for image tools and for `call_tool` of those tools.
+pub mod mcp_content;
 
 // Focus-loss audio policy: audio.state and audio.set_focus_policy (book/agents/audio-focus.md).
 mod audio_focus;
@@ -1802,3 +1861,62 @@ mod net_play_feel;
 // Per-seat client health and host-side slow-seat degradation: net.seat_health
 // (book/agents/net-seat-health.md, ADR-17190).
 mod net_seat_health;
+
+mod collision_decompose;
+
+/// Desktop deformation decomposition jobs and backend registration.
+pub mod skin_decompose;
+
+mod sculpt;
+
+/// Explicit editable-mesh processing shared with editor mesh tools.
+pub mod geometry_processing;
+
+/// Gaussian capture loading and runtime render settings.
+pub mod gaussian_splats;
+// Compact agent surface: look, query, act and undo (ADR-15789).
+// Compiled only with the `compact-surface` feature.
+#[cfg(feature = "compact-surface")]
+pub mod compact_surface;
+// mesh.bake_maps, mesh.bake_batch, mesh.bake_status and mesh.bake_cancel
+// (book/agents/mesh-map-bake.md, ADR-15356, ADR-16813).
+pub mod mesh_map_bake;
+pub use mesh_map_bake::{MeshBakeFn, MeshBakeHook, MeshBakeStaleFn};
+// First-person weapon feel kit: fps_kit.state, fps_kit.set_params, fps_kit.action (book/agents/fps-kit.md, ADR-16614).
+mod fps_kit;
+// Lava heat haze: render.lava_heat_haze (book/agents/lava-haze.md, ADR-16606).
+mod render_lava_heat_haze;
+// Tier-1 GPU physics status, mode switching, body tagging, and play.expect snapshot
+// (docs/specs/146-gpu-physics.md, book/agents/gpu-physics.md, ADR-15690, ADR-15780).
+pub mod gpu_physics;
+// High-speed camera zoom, stabilized gimbal and shock-wave shake (book/agents/camera-highspeed.md, ADR-15937).
+mod camera_highspeed;
+// Playable multirotor drone: spawn, setpoints, shock impulse, state and gimbal/chase toggle (book/agents/drone-flight.md, ADR-15927).
+mod drone;
+// Simulation-driven sound emitters and event sound hooks (book/agents/sim-event-audio.md, ADR-15931).
+mod sim_event_audio;
+// External foliage force sources and blowdown state: foliage.add_force_source,
+// foliage.remove_force_source, foliage.force_sources, foliage.blowdown_state
+// (book/agents/foliage-blowdown.md, ADR-15928).
+mod foliage_blowdown;
+// Multirotor audio: audio.rotor_audio, audio.rotor_audio_set, audio.rotor_audio_probe (book/agents/rotor-audio.md, ADR-15930).
+mod rotor_audio;
+// Supersonic Doppler, retarded-time propagation, Mach-cone state and sonic booms
+// (book/agents/audio-supersonic.md, ADR-15929).
+mod audio_supersonic;
+// High-speed trails, far flash, shock-front rings, impact sets and persistent fire (book/agents/impact-vfx.md, ADR-15935).
+mod vfx_impact;
+// Off-screen water reflections across every tier (book/agents/water-offscreen-reflections.md, ADR-15932).
+mod text;
+mod water_reflections;
+// `light2d.list`, `light2d.get`, `light2d.occluders`: point, spot, ambient lights and occluders (book/agents/2d.md).
+mod light2d;
+
+pub mod seat;
+
+/// Maker-issued automation grants scoped to a project and a running tool.
+pub mod automation;
+// Hair groom import and inspection: hair.groom_import and hair.groom_get (book/agents/hair-groom.md, ADR-15803).
+pub mod groom;
+
+mod mesh_boolean;

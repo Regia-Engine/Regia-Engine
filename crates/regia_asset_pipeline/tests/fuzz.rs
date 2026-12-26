@@ -402,6 +402,59 @@ fn more_import_entries_never_panic() {
     }
 }
 
+/// ADR-16762: the containers and options of the splat formats the two shared entries do not cover: the gzip SPZ
+/// versions, extension records, and a glTF with a node transform. Bytes inside a gzip stream are mutated before
+/// compression, so the mutations reach the arrays.
+#[test]
+fn splat_imports_never_panic_on_any_container() {
+    use regia_asset_pipeline::splat_import::fixture::{gltf, splats, spz_gzip, spz_streams, spz_v4};
+    use regia_asset_pipeline::splat_import::{import_gaussian_gltf, import_spz};
+    use regia_test_utils::fuzz::{FuzzRng, mutate_bytes};
+    use std::io::Write as _;
+
+    let known = splats(3);
+    let record: Vec<u8> = [0xADBE_0003_u32, 4, 10]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    fuzz_loader(
+        &spz_v4(&spz_streams(&known, 3, 4), 7, 3, 2, &record),
+        0x1676_2000,
+        N,
+        import_spz,
+    );
+    for version in [2, 3] {
+        let file = spz_gzip(&spz_streams(&known, 3, version), 7, 3, version, 2, &record);
+        assert_eq!(
+            import_spz(&file)
+                .expect("the fixture imports")
+                .asset
+                .splats()
+                .len(),
+            7
+        );
+        fuzz_loader(&file, 0x1676_2000 + u64::from(version), N / 2, import_spz);
+
+        let mut plain = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(file.as_slice()), &mut plain)
+            .expect("the fixture decompresses");
+        let mut rng = FuzzRng::new(0x1676_2010 + u64::from(version));
+        for _ in 0..N {
+            let mutated = mutate_bytes(&plain, &mut rng);
+            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(&mutated).expect("compress");
+            let _ = import_spz(&encoder.finish().expect("compress"));
+        }
+    }
+
+    let mut scene = gltf(&known, 3);
+    scene.json["nodes"][0]["rotation"] = serde_json::json!([0.5, 0.5, 0.5, 0.5]);
+    scene.json["nodes"][0]["scale"] = serde_json::json!([1.0, 2.0, 3.0]);
+    fuzz_loader(&scene.glb(), 0x1676_2020, N, |bytes: &[u8]| {
+        import_gaussian_gltf(bytes, None, None)
+    });
+}
+
 /// The soak of the ADR-3262 entries: `REGIA_FUZZ_SOAK_SEEDS` seeds (default 3000) of 4 mutations each per entry, in
 /// process. Prints one line per entry. `cargo test -p regia_asset_pipeline --test fuzz -- --ignored more_import_soak
 /// --nocapture`; `REGIA_FUZZ_SOAK_PREFIX=import.tiled` limits it to the entries with that name prefix, and
@@ -598,4 +651,80 @@ fn modeling_document_ron_never_panics() {
         let text = doc.to_ron().expect("writes");
         modeling_document_load(&text).expect("a seed loads");
     }
+}
+
+fn meshbake_fixture() -> String {
+    let mesh = "a".repeat(400);
+    format!("version 1\nmesh {mesh}.obj\nhigh hero_high.obj\nhigh_hash 1\nmap normal normal.mbk\n")
+}
+
+fn meshbake_load(text: &str) -> Result<String, String> {
+    use regia_asset_pipeline::mesh_map_bake::{encode_link, parse_link_text};
+    let link = parse_link_text(text).map_err(|e| e.to_string())?;
+    let out = encode_link(&link);
+    let again = parse_link_text(&out).map_err(|e| format!("canonical text did not load: {e}"))?;
+    assert_eq!(encode_link(&again), out, "a loaded sidecar round-trips");
+    Ok(out)
+}
+
+/// `.meshbake.ron` (`meshbake` v1, ADR-15461): line-oriented sidecar text. No input may panic.
+#[test]
+fn meshbake_ron_never_panics() {
+    let fixture = meshbake_fixture();
+    meshbake_load(&fixture).expect("the v1 fixture loads");
+    fuzz_text_loader(&fixture, 0x1546_1001, N / 4, meshbake_load);
+}
+
+fn mbk_fixture() -> Vec<u8> {
+    use regia_asset_pipeline::mesh_map_bake::{MbkImage, encode_mbk};
+    encode_mbk(&MbkImage {
+        width: 2,
+        height: 2,
+        channels: 1,
+        bytes: vec![0, 1, 2, 3, 4, 5, 6, 7],
+    })
+    .expect("a 2x2 unorm16 image encodes")
+}
+
+fn mbk_load(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use regia_asset_pipeline::mesh_map_bake::{encode_mbk, parse_mbk};
+    let image = parse_mbk(bytes).map_err(|e| e.to_string())?;
+    let out = encode_mbk(&image).map_err(|e| e.to_string())?;
+    let again = parse_mbk(&out).map_err(|e| format!("canonical bytes did not load: {e}"))?;
+    let twice = encode_mbk(&again).map_err(|e| e.to_string())?;
+    assert_eq!(twice, out, "a loaded MBK1 image round-trips");
+    Ok(out)
+}
+
+/// `MBK1` (`mbk1` v1, ADR-15461): magic, width, height, channel count, then samples.
+#[test]
+fn mbk1_never_panics() {
+    let fixture = mbk_fixture();
+    mbk_load(&fixture).expect("the v1 fixture loads");
+    fuzz_loader(&fixture, 0x1546_1002, N / 4, mbk_load);
+}
+
+fn meshbakebatch_fixture() -> String {
+    let base = "a".repeat(400);
+    format!(
+        r#"{{"format":"meshbakebatch","version":1,"out_dir":"baked","defaults":{{"maps":["normal"]}},"items":[{{"name":"hero","low_path":"{base}_low.obj","high_path":"{base}_high.obj","settings":{{"resolution":256}}}}]}}"#
+    )
+}
+
+fn meshbakebatch_load(text: &str) -> Result<String, String> {
+    use regia_asset_pipeline::mesh_map_bake::parse_batch_manifest;
+    let manifest = parse_batch_manifest(text).map_err(|e| e.to_string())?;
+    let out = serde_json::to_string(&manifest).map_err(|e| e.to_string())?;
+    let again = parse_batch_manifest(&out).map_err(|e| format!("canonical text did not load: {e}"))?;
+    let twice = serde_json::to_string(&again).map_err(|e| e.to_string())?;
+    assert_eq!(twice, out, "a loaded manifest round-trips");
+    Ok(out)
+}
+
+/// The mesh-map batch manifest (`meshbakebatch` v1, ADR-16813): JSON text. No input may panic.
+#[test]
+fn meshbakebatch_json_never_panics() {
+    let fixture = meshbakebatch_fixture();
+    meshbakebatch_load(&fixture).expect("the v1 fixture loads");
+    fuzz_text_loader(&fixture, 0x1681_3001, N / 4, meshbakebatch_load);
 }

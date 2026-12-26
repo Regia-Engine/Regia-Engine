@@ -16,7 +16,7 @@ next to the font files in the engine's source (see the fonts README for the full
 third-party file compiled into the demo is listed with its copyright lines under "Bundled fonts and
 assets" below, followed by the licence text.
 
-427 crates under 31 licence expressions.
+429 crates under 31 licence expressions.
 
 | Crate | Version | Licence | Source |
 |---|---|---|---|
@@ -66,6 +66,7 @@ assets" below, followed by the licence text.
 | bitflags | 2.13.2 | MIT OR Apache-2.0 | https://github.com/bitflags/bitflags |
 | blake3 | 1.8.7 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | https://github.com/BLAKE3-team/BLAKE3 |
 | block-buffer | 0.12.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
+| boolmesh | 0.2.3 | MPL-2.0 | https://github.com/komietty/boolmesh |
 | bumpalo | 3.20.3 | MIT OR Apache-2.0 | https://github.com/fitzgen/bumpalo |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/bytemuck |
 | bytemuck_derive | 1.12.1 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/bytemuck |
@@ -149,6 +150,7 @@ assets" below, followed by the licence text.
 | getrandom | 0.3.4 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom |
 | getrandom | 0.4.3 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom |
 | gilrs-core | 0.6.8 | Apache-2.0/MIT | https://gitlab.com/gilrs-project/gilrs |
+| glam | 0.32.1 | MIT OR Apache-2.0 | https://github.com/bitshifter/glam-rs |
 | glam | 0.33.12 | MIT OR Apache-2.0 | https://github.com/bitshifter/glam-rs |
 | glamx | 0.3.1 | MIT OR Apache-2.0 | https://github.com/dimforge/glamx |
 | glow | 0.17.0 | MIT OR Apache-2.0 OR Zlib | https://github.com/grovesNL/glow |
@@ -891,6 +893,22 @@ file keeps the original copyright and licence notice in its header.
   - into `crates/regia_phys_core/tests/upstream_world.rs`
   - into `crates/regia_phys_core/tests/upstream_pending.rs`
 
+### Brush (d43bd1e6b232c4d85112bdf7ad1c317b3973915e)
+
+- Source: https://github.com/ArthurBrussee/brush at commit `d43bd1e6b232c4d85112bdf7ad1c317b3973915e`
+- Licence: Apache-2.0
+- Copyright Brush contributors
+- Files:
+  - from `crates/brush-render/src/kernels/project_visible.rs`
+  - from `crates/brush-render/src/kernels/helpers.rs`
+  - from `crates/brush-render/src/kernels/sh.rs`
+  - from `crates/brush-render/src/kernels/rasterize.rs`
+  - from `crates/brush-sort/src/kernels.rs`
+  - into `crates/regia_render/src/gaussian_splats/math.rs`
+  - into `crates/regia_render/shaders/gaussian-project.wgsl`
+  - into `crates/regia_render/shaders/gaussian-sort.wgsl`
+  - into `crates/regia_render/shaders/gaussian-raster.wgsl`
+
 ### CORE-MATH (567e1efc10401e672029eeab01a295471324ad3a)
 
 - Source: https://gitlab.inria.fr/core-math/core-math at commit `567e1efc10401e672029eeab01a295471324ad3a`
@@ -901,6 +919,17 @@ file keeps the original copyright and licence notice in its header.
   - from `src/binary32/atan2/atan2f.wc`
   - into `crates/regia_phys_core/src/math/cr_atan2f.rs`
   - into `crates/regia_detsim/tests/fixtures/atan2/hard_vectors.txt`
+
+### CoACD (841fcd66e8720722db48abf633f59172dba5d2f8)
+
+- Source: https://github.com/SarahWeiii/CoACD at commit `841fcd66e8720722db48abf633f59172dba5d2f8`
+- Licence: MIT
+- Copyright (c) 2022 Xinyue Wei, Minghua Liu
+- Files:
+  - from `src/cost.cpp`
+  - from `src/mcts.cpp`
+  - from `src/process.cpp`
+  - into `crates/regia_physics/src/convex_decomposition/collision_aware.rs`
 
 ### FidelityFX SDK (c6efa6b)
 
@@ -962,6 +991,17 @@ file keeps the original copyright and licence notice in its header.
   - into `crates/regia_terrain/src/brush/mod.rs`
   - into `crates/regia_terrain/src/brush/raster.rs`
   - into `crates/regia_terrain/src/brush/chunks.rs`
+
+### Godot Engine (f2547cfeeaad81e43a4537c58ee5b27f2eaa19d7)
+
+- Source: https://github.com/godotengine/godot at commit `f2547cfeeaad81e43a4537c58ee5b27f2eaa19d7`
+- Licence: MIT
+- Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.
+- Files:
+  - from `editor/animation/animation_bezier_editor.cpp`
+  - from `editor/animation/animation_track_editor.cpp`
+  - from `scene/resources/animation.cpp`
+  - into `crates/regia_animation/src/curve_tangents.rs`
 
 ### Jolt Physics (879106b09be5a88bc68a6316ee5acabd5d28934b)
 
@@ -1091,6 +1131,23 @@ file keeps the original copyright and licence notice in its header.
   - from `DetourCrowd/Source/DetourPathCorridor.cpp`
   - into `crates/regia_nav/src/tile_cache.rs`
   - into `crates/regia_nav/src/crowd.rs`
+
+### SOMA Retargeter (cbdb2b494a2af82137bf9b6f15122d60167281c4)
+
+- Source: https://github.com/NVIDIA/soma-retargeter at commit `cbdb2b494a2af82137bf9b6f15122d60167281c4`
+- Licence: Apache-2.0
+- Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+- Files:
+  - from `soma_retargeter/pipelines/ik_solver.py`
+  - from `soma_retargeter/pipelines/ik_objectives.py`
+  - from `soma_retargeter/pipelines/joint_limit_clamper.py`
+  - from `soma_retargeter/pipelines/ik_pass.py`
+  - from `soma_retargeter/pipelines/soma_retargeting_pipeline.py`
+  - from `soma_retargeter/pipelines/limb_stabilizer.py`
+  - from `soma_retargeter/robotics/human_to_robot_scaler.py`
+  - from `soma_retargeter/utils/pose_utils.py`
+  - from `soma_retargeter/animation/ik.py`
+  - into `crates/regia_animation/src/retarget_solve.rs`
 
 ### Swash (339d120)
 
@@ -1246,6 +1303,15 @@ file keeps the original copyright and licence notice in its header.
   - from `excerpts/wetmap_refresh.cpp`
   - into `crates/regia_terrain/src/wave_wet.rs`
   - into `crates/regia_terrain/src/gpu/wave_wet.wgsl`
+
+### bevy_lookup_curve (21e72bb2f55fc45585a5657af5586e66b6c2b6a1)
+
+- Source: https://github.com/villor/bevy_lookup_curve at commit `21e72bb2f55fc45585a5657af5586e66b6c2b6a1`
+- Licence: Apache-2.0
+- Copyright (c) bevy_lookup_curve contributors
+- Files:
+  - from `src/lib.rs`
+  - into `crates/regia_animation/src/curve_tangents.rs`
 
 ### botanic-gen (edf3a8b90a440ac90e0e0e849b318ccdc5a0167d)
 
@@ -1408,6 +1474,37 @@ file keeps the original copyright and licence notice in its header.
   - into `crates/regia_core/src/math/geom/tri.rs`
   - into `crates/regia_core/src/math/geom/vertex.rs`
   - into `crates/regia_core/src/math/geom/util.rs`
+
+### pmp-library (1c0820b19bfbd6eb1e92859f5194e477e044c848)
+
+- Source: https://github.com/pmp-library/pmp-library at commit `1c0820b19bfbd6eb1e92859f5194e477e044c848`
+- Licence: MIT
+- Copyright (C) 2011-2026 the Polygon Mesh Processing Library developers; Copyright (C) 2001-2005 Computer Graphics Group, RWTH Aachen; Copyright 2020 Astrid Bunge, Philipp Herholz, Misha Kazhdan, Mario Botsch
+- Files:
+  - from `src/pmp/algorithms/curvature.cpp`
+  - from `src/pmp/algorithms/laplace.cpp`
+  - from `src/pmp/algorithms/fairing.cpp`
+  - from `src/pmp/algorithms/hole_filling.cpp`
+  - from `src/pmp/algorithms/geodesics.cpp`
+  - from `src/pmp/algorithms/remeshing.cpp`
+  - from `src/pmp/algorithms/decimation.cpp`
+  - into `crates/regia_gen/src/edit/processing/mod.rs`
+  - into `crates/regia_gen/src/edit/processing/topology.rs`
+  - into `crates/regia_gen/src/edit/processing/analysis.rs`
+  - into `crates/regia_gen/src/edit/processing/fairing.rs`
+  - into `crates/regia_gen/src/edit/processing/holes.rs`
+  - into `crates/regia_gen/src/edit/processing/remesh.rs`
+  - into `crates/regia_gen/src/edit/processing/decimation.rs`
+  - into `crates/regia_gen/src/edit/processing/hole_refine.rs`
+
+### subdiv-kernels (5499e3e4e70dbce27a9f1bc5d8461753338a180a)
+
+- Source: https://github.com/virtualritz/subdiv-kernels at commit `5499e3e4e70dbce27a9f1bc5d8461753338a180a`
+- Licence: Apache-2.0
+- Copyright 2026 Moritz Moeller
+- Files:
+  - from `src/sharpness.rs (vertex classification and fractional transition blend)`
+  - into `crates/regia_gen/src/subdivision/rules.rs`
 
 ### MIT licence
 

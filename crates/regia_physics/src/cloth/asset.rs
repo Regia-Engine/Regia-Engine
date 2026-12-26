@@ -442,7 +442,8 @@ impl ClothParams {
         Ok(())
     }
 
-    fn apply(&self, overrides: &ClothParamOverrides) -> Self {
+    /// These parameters with a LOD's overrides applied.
+    pub(super) fn apply(&self, overrides: &ClothParamOverrides) -> Self {
         let mut out = *self;
         if let Some(v) = overrides.damping {
             out.damping = v;

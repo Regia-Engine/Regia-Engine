@@ -103,6 +103,19 @@ or `speed_off`; a looping clip runs a warm-up lap). Group `foot_contact` (1 floa
 Their weights default to 0, so an unset channel leaves every search bit identical (appended zero-weight dimensions
 add exact zeros to the canonical lanes). The labels also drive the runtime foot lock (`FootLocker`).
 
+### 2.2b Custom feature channels (ADR-15797, ADR-15976)
+
+Optional per-clip `custom_features` in `.motiondb.ron` v3 attach named scalar (`1` float) or vector (`1..=64` finite
+floats) descriptors with a build-time weight (`0..=1000`, default `1.0`) to each entry. Unique channel names across the
+database are collected in sorted order into `FeatureSchema::custom_channels` and appended after `foot_phase` (total
+dimensions still capped at `MAX_DIMENSIONS = 192`). Entries that omit a channel contribute `0.0`; mirrored entries
+inherit their source entry's values. Each custom channel is normalized over all frames using the schema's
+`NormalizationMode` (`GroupDeviation` pooled across the channel's dimensions, `PerDimension`, or `None`; constant
+channels divided by `1.0`). At runtime, `MotionQuery::custom_features` and `MotionMatcher::custom_features` supply
+per-channel target values and query-time weights: matching build weights run directly on the cooked k-d tree, dynamic
+weights evaluate the exact canonical 8-lane distance via `query_weight / deviation`, and weight `0.0` (or omitting all
+custom channels) reproduces the v2 baseline frame and cost bit for bit.
+
 ### 2.3 Normalization and weights
 
 Cost of frame `f` against a normalized query `q`: `cost(f) = Σ_d (q_d − n_{f,d})²` where
@@ -474,6 +487,13 @@ list empty. A name the cook does not know is `UnknownClip`. The source format st
 cook argument, not a `.motiondb.ron` field. `MotionDatabase::bake_named_distance_clips` adds those arrays
 without clearing the flagged ones. The player still samples a clip whose array is absent.
 
+*As built (ADR-15976, ADR-16752):* cooked version 5 adds the custom feature channels; v0.9.1 shipped version 4, so
+the change takes its own version. A version-4 payload loads as version 5 without channels, and a database without
+custom channels differs from its version-4 payload only in the version and the hash. Databases with custom channels append a
+postcard-encoded `Vec<CookedCustomChannel>` descriptor tail immediately after `CookedBody` and before the trailing
+8-byte FNV-1a content hash; `from_cooked_payload` decodes and validates the optional tail and recomputes per-channel
+deviation denominators from `raw`.
+
 **Cook step**: runs in `regia_asset_pipeline` (desktop-only), calls `MotionDatabase::build`, writes
 the `.fckd`. The runtime crates only read it. Android and Windows read the same bytes.
 
@@ -485,9 +505,9 @@ gains optional parameters (additive, old calls unchanged). Error codes follow th
 
 | Method | Access | Params | Result | Reason codes (in `F0002`/`F0003` messages) |
 |---|---|---|---|---|
-| `anim.motion_match` (exists) | read | `entity`; optional `speed` or `trajectory` (probe, existing); new `candidates: n` (1..32), `filter: {require:[tag],forbid:[tag]}` | existing object plus `candidates` (when asked): `[ { frame, clip, clip_name, time, mirrored, total, groups: {name: cost}, bias, transition, status } ]`, `warnings`, and per-setting new fields | `bad_probe`, `bad_speed`, `bad_trajectory` (existing); `bad_candidates`, `unknown_tag` |
-| `anim.motion_match_set` | play | `entity`; optional `settings` (any matcher setting), `trajectory`, `filter`, `weights` (group name to value), `search` (`now`), `reset` (bool) | `{ applied: [names], settings, filter }` | `bad_setting`, `bad_weight` (negative or not finite), `unknown_tag`, `bad_trajectory`; weights only change **runtime** query weights via the sample/group multiplier in an overlay on the database's scale (the database file is not modified) |
-| `anim.motion_match_database` | read | `database` (asset path or entity) | `{ frames, dimensions, padded, groups, clips, tags: {name: count}, spans, normalization, mean_scale_hash, content_hash, kd, warnings }` | `unknown_database`, `bad_params` |
+| `anim.motion_match` (exists) | read | `entity`; optional `speed` or `trajectory` (probe, existing); `candidates: n` (1..32), `filter: {require:[tag],forbid:[tag]}`, `custom_features: [{name, value, weight?}]` (ADR-15976) | existing object plus `candidates` (when asked, with `custom_channels` when present), `database.custom_channels`, `playback.custom_features`, active `custom_features`, `warnings`, and per-setting new fields | `bad_probe`, `bad_speed`, `bad_trajectory` (existing); `bad_candidates`, `unknown_tag`, `bad_custom_feature` |
+| `anim.motion_match_set` | play | `entity`; optional `settings` (any matcher setting), `trajectory`, `filter`, `weights` (group name to value), `custom_features` (`[{name, value, weight?}]` or `null`, ADR-15976), `search` (`now`), `reset` (bool) | `{ applied: [names], settings, filter, custom_features? }` | `bad_setting`, `bad_weight` (negative or not finite), `unknown_tag`, `bad_trajectory`, `bad_custom_feature`; weights only change **runtime** query weights via the sample/group multiplier in an overlay on the database's scale (the database file is not modified) |
+| `anim.motion_match_database` | read | `database` (asset path or entity) | `{ frames, dimensions, padded, groups, clips, tags: {name: count}, spans, normalization, mean_scale_hash, content_hash, kd, warnings, cooked_arrays, custom_channels }` | `unknown_database`, `bad_params` |
 
 `anim.motion_match_set` is the scripted-tuning route for the agent (no scripting language is added);
 changes are runtime-only and listed in the next `anim.motion_match` read. The `weights` overlay is

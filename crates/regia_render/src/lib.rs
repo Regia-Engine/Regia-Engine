@@ -261,6 +261,9 @@ pub use staging_flush::{StagingFlushStats, set_staging_flush_cap, staging_flush_
 
 // Swapchain plan and report: DX12 present and HDR rules (ADR-525).
 pub mod swapchain;
+// Runtime 1001-based multi-tile (UDIM) texture sets and atlas sampling (ADR-16593).
+pub mod uv_tiles;
+pub use uv_tiles::{UvTileError, UvTileGrid, UvTileSet, UvTileSlot};
 // Light source size (ADR-1367): the optional component and its CPU mirrors.
 pub mod light_source;
 pub use light_profiles::LightProfileLibrary;
@@ -525,14 +528,15 @@ pub use interior::{INTERIOR_FACE_MARGIN_M, interior_shade_rows};
 pub use lab_frame::SkyLayerStats;
 pub use lab_frame::{
     ALPHA_ADDITIVE, ALPHA_BLEND, ALPHA_MASK, ALPHA_OPAQUE, ALPHA_PREMULTIPLIED, HardSurfaceFactors,
-    LabLocalLight, LabMaterial, LabMesh, LabPointLight, LabScene, LabSpotLight, LabTexture, LabVertex,
-    SKY_IBL_SCALE, render_lab_scene, volume_transmittance,
+    LabHeight16, LabLocalLight, LabMaterial, LabMesh, LabPointLight, LabScene, LabSpotLight, LabTexture,
+    LabVertex, SKY_IBL_SCALE, render_lab_scene, volume_transmittance,
 };
 pub use lens::PhysicalCamera;
 pub use lens::{
     PHYSICAL_CAMERA_FORMAT_VERSION, PhysicalCameraError, physical_camera_migration_sources,
     physical_camera_schema_fingerprint, register_physical_camera_types,
 };
+pub use regia_asset::real_size_mm_to_uv_scale;
 /// The `post_volumes` debug overlay: volume shapes and blend bands (ADR-2323).
 pub mod post_volume_gizmos;
 pub use light_budget::{
@@ -608,6 +612,7 @@ pub use output::{
     encode_scrgb, horizontal_fov, horizontal_plus_fov_y, select_present_mode, select_surface_format,
 };
 pub use overlay::{OverlayDraw, SharedOverlay, WindowOverlay};
+pub use overlay::{OverlayRedirect, VirtualUiPixels, clear_overlay_redirect, set_overlay_redirect};
 pub use paged_shadow::{PageId, sequence_flicker, temporal_flicker};
 /// Test hook (`test-hooks`): the `PreUpdate` system that queues a boot-tier warm job for the
 /// [`WindowOverlay`] layers installed after the [`PipelineWarmQueue`] started (ADR-5131), to run on a
@@ -675,12 +680,12 @@ pub use resource_inspector::{
 };
 pub use runtime::{
     CpuMaterial, CpuMesh, Environment, ExtractedCamera, ExtractedFrame, ExtractedMesh, ExtractedTarget,
-    ExtractedView, LevelColorLut, MESH_ID_KEY_TAG, MeshLodFade, MeshRefresh, MeshRenderer, MeshSource,
-    MeshUv1, NotShadowCaster, RUNTIME_INSTANCE_RESERVE, RenderSettings, RuntimeRenderer, SkinJoints, SkyMesh,
-    TEXTURE_TARGET_SIZE, ViewTables, alias_mesh_key, extract_frame, extract_glass, load_level_lut,
-    mesh_content_revision, mesh_key, mesh_refresh, note_mesh_content_changed, register_render_types,
-    render_extracted_into, render_texture_views, spawn_lab_scene, sync_view_tables, take_released_mesh_keys,
-    with_unique_mesh_mut,
+    ExtractedView, LevelColorLut, MESH_ID_KEY_TAG, MeshCurvature, MeshLodFade, MeshRefresh, MeshRenderer,
+    MeshSource, MeshUv1, NotShadowCaster, RUNTIME_INSTANCE_RESERVE, RenderSettings, RuntimeRenderer,
+    SkinJoints, SkyMesh, TEXTURE_TARGET_SIZE, ViewTables, alias_mesh_key, extract_frame, extract_glass,
+    load_level_lut, mesh_content_revision, mesh_key, mesh_refresh, note_mesh_content_changed,
+    register_render_types, render_extracted_into, render_texture_views, spawn_lab_scene, sync_view_tables,
+    take_released_mesh_keys, with_unique_mesh_mut,
 };
 pub use scalar_overlay::{
     BrushFalloff, BrushMode, BrushSeed, ExtractedScalarOverlays, OverlayFit, RAMP_LUT_SIZE, RAMP_NAMES, Ramp,
@@ -709,8 +714,8 @@ pub use shadow::{
     layout_shadow_tiles_reserved, snap_ortho_center, snap_to_texels,
 };
 pub use shared_draw::{
-    GROUND_BOUNCE_LEVELS, GROUND_BOUNCE_MAX, GroundBounce, GroundBounceLevel, SharedFrameInfo, SharedPass,
-    SharedPassDraw, SharedUpload,
+    GROUND_BOUNCE_LEVELS, GROUND_BOUNCE_MAX, GroundBounce, GroundBounceLevel, SharedExtraCascade,
+    SharedFrameInfo, SharedLocalShadowTile, SharedPass, SharedPassDraw, SharedUpload,
 };
 pub use shared_lights::{
     EngineLights, SHARED_LIGHTS_BINDINGS, SHARED_LIGHTS_FRAME_BYTES, SHARED_LIGHTS_LIGHT_BYTES,
@@ -821,6 +826,13 @@ pub use lens_effects::{
     lens_effects_schema_fingerprint, register_lens_effects_types,
 };
 pub use lens_effects::{LensEffects, LensEffectsPass, gate_lens_effects};
+// Screen-space heat haze above lava (ADR-16606).
+pub mod lava_haze;
+pub use lava_haze::{
+    COLUMN_HEIGHT_M, CRUST_EPS_M, LAVA_HAZE_PASS_NAME, LavaHazeColumn, LavaHazePass, MAX_COLUMNS,
+    MAX_OFFSET_PX, ZERO_OFFSET_FIELD_FNV, column_weight, distortion_offset, fnv1a64, heat_weight, publish,
+    read_last_pass_ms,
+};
 // Two-phase occlusion of the shadow casters (specs/98 § 10a, ADR-2072).
 mod shadow_occlusion;
 pub use shadow_occlusion::{
@@ -1026,12 +1038,14 @@ impl Plugin for RenderPlugin {
         app.add_systems(PreUpdate, morph::name_morph_targets);
         app.init_resource::<skinning::ExtractedSkinning>();
         // Debug view modes (wireframe) append to the extracted gizmos once they are final.
-        app.init_resource::<debug_view::DebugView>().add_systems(
-            Render,
-            debug_view::apply_debug_view
-                .after(gizmos::GizmoSystems::Finish)
-                .before(runtime::render_texture_views),
-        );
+        app.init_resource::<debug_view::DebugView>()
+            .init_resource::<matcap::MatcapSettings>()
+            .add_systems(
+                Render,
+                debug_view::apply_debug_view
+                    .after(gizmos::GizmoSystems::Finish)
+                    .before(runtime::render_texture_views),
+            );
         // Local reflection captures on entities (ADR-2000), before the frame that bakes them.
         app.add_systems(
             Render,
@@ -1165,6 +1179,7 @@ impl Plugin for RenderPlugin {
                             scene_ready::take_scene_prepare,
                             runtime::render_texture_views,
                             planar_reflection_runtime::render_planar_reflections,
+                            planar_reflection_runtime::render_water_reflections,
                             // Before acquire: an occluded or minimized window skips present (ADR-16437).
                             regia_platform::apply_present_skip,
                             surface::render_windows
@@ -1194,8 +1209,9 @@ impl Plugin for RenderPlugin {
                     scene_ready::take_scene_prepare,
                     runtime::render_texture_views,
                     planar_reflection_runtime::render_planar_reflections,
+                    planar_reflection_runtime::render_water_reflections,
                     // Off until an agent starts it (ADR-12512).
-                    headless_draw::draw_headless_views,
+                    headless_draw::draw_headless_views.in_set(WindowRenderSet),
                     scene_ready::advance_headless_scene_ready,
                     scene_ready::publish_scene_ready,
                 )
@@ -1397,6 +1413,7 @@ pub use pq_plate::{PqPatch, PqPatchResult, PqPlateReport, render_pq_plate};
 pub mod extra_dir_shadows;
 pub use extra_dir_shadows::{
     EXTRA_DIRECTIONAL_SHADOW_CASCADES, EXTRA_DIRECTIONAL_SHADOW_SPLITS_M, EXTRA_DIRECTIONAL_SHADOW_TILE,
+    MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES,
 };
 
 // GPU driver calls that do not return are reported by name (KI-PL-016, ADR-10244).
@@ -1526,6 +1543,9 @@ pub use shared_material_params::{SharedParamTable, SharedParamTableError};
 // The moonlit night air the physical sky draws (ADR-14787).
 pub use outdoor::{NIGHT_AIR_HORIZON, night_air_luminance};
 
+// Silhouette-clipped parallax occlusion (ADR-16683).
+pub mod silhouette_pom;
+
 // The approximate Mie phase function for water droplets (ADR-16293).
 pub mod cloud_mie;
 pub use cloud_mie::{CLOUD_DROPLET_DIAMETER_UM, CloudMiePhase};
@@ -1592,3 +1612,35 @@ pub use underwater_medium::{
 
 // Screen-space mesh blend (ADR-16524).
 mod mesh_blend;
+
+// Zero-readback instanced draw from GPU rigid-body pose buffers (spec 146 § 7, ADR-15690, ADR-15780).
+pub mod pose_instanced;
+pub use pose_instanced::{
+    POSE_INSTANCED_PASS_NAME, POSE_INSTANCED_WGSL, PoseDrawConfig, PoseDrawRenderer, PoseDrawTarget,
+    PoseInstancedHandle, PoseInstancedPass, PoseInstancedSource, PoseInstancedStats, PoseMeshVertex,
+};
+
+// High-speed camera orientation, motion blur clamp settings and veiling glare (ADR-15937).
+pub use camera::{CameraFullOrientation, CameraRollDriven, camera_draws_roll};
+pub use lens_effects::{DEFAULT_GLARE_FALLOFF, GLARE_FALLOFF_RANGE, GLARE_INTENSITY_RANGE, LensGlare};
+pub use motion_blur::MotionBlurSettings;
+
+// Per-tier off-screen water reflection policy and runtime (ADR-15932).
+pub use planar_reflection::{
+    PlanarReflectionDetail, WaterReflectionMode, WaterReflectionPolicy, plan_water_reflections,
+};
+pub use planar_reflection_runtime::{
+    WATER_PLANAR_REFLECTION_SLOT_BASE, WaterReflectionOverrides, WaterReflectionQueue,
+    WaterReflectionRequest, WaterReflectionRow, WaterReflectionStats, render_water_reflections,
+    water_reflection_stats,
+};
+
+// Material-capture (matcap) viewport shading (specs/13 § 11, ADR-15975).
+pub mod matcap;
+pub use matcap::{
+    DEFAULT_MATCAP_SIZE, MATCAP_CLEAR_LINEAR, MATCAP_CLEAR_SRGB, MAX_MATCAP_SIZE, MatcapError, MatcapImage,
+    MatcapPreset, MatcapSettings, MatcapSource,
+};
+
+/// Gaussian splat assets, projection and HDR compositing.
+pub mod gaussian_splats;

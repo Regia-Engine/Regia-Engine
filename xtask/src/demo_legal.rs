@@ -512,6 +512,7 @@ mod tests {
             url: "https://example.org/p".into(),
             licence: "MIT".into(),
             copyright: "c".into(),
+            licence_text: None,
             commit: "abc".into(),
             files_from: vec!["a".into()],
             files_to: vec![

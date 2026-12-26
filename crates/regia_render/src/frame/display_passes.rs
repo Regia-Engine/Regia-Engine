@@ -195,8 +195,9 @@ impl FrameRenderer {
                 layer.draw(&mut pass, target.format);
             }
         } else {
-            // Split water into its own GPU-timed render pass while preserving layer order (ADR-11579).
-            let mut water_stamped = false;
+            // Split each water run into its own GPU-timed render pass while preserving layer order
+            // (ADR-11579, ADR-16620).
+            let mut water_runs = 0usize;
             let mut i = 0usize;
             while i < self.translucent.len() {
                 if hdr_particles && self.translucent[i].participates_in_hdr() {
@@ -215,11 +216,10 @@ impl FrameRenderer {
                 if is_water {
                     let _span = tracing::info_span!("water_pass").entered();
                     let _crumb = crate::breadcrumbs::frame_pass("water");
-                    let stamp_now = !water_stamped;
-                    water_stamped = true;
-                    if stamp_now && let Some((set, _)) = timer.as_ref() {
-                        set.write(encoder, super::timing::WATER_LDR_QUERY_BASE);
-                    }
+                    let stamp_token = timer.as_ref().and_then(|(set, _)| {
+                        set.begin_water_run(encoder, super::timing::WaterPassKind::Ldr, water_runs)
+                    });
+                    water_runs += 1;
                     {
                         let mut pass = encoder.segmented_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("water"),
@@ -251,8 +251,11 @@ impl FrameRenderer {
                             layer.draw(&mut pass, target.format);
                         }
                     }
-                    if stamp_now && let Some((set, _)) = timer.as_ref() {
-                        set.write(encoder, super::timing::WATER_LDR_QUERY_BASE + 1);
+                    for layer in slice {
+                        layer.draw_scene_depth(encoder, layer_depth);
+                    }
+                    if let (Some((set, _)), Some(token)) = (timer.as_ref(), stamp_token) {
+                        set.end_water_run(encoder, token);
                     }
                 } else {
                     let _crumb = crate::breadcrumbs::frame_pass("translucent_layers");
@@ -379,7 +382,11 @@ impl FrameRenderer {
             layer.bind_decal_targets(receiver_view.as_ref(), scene_view.as_ref());
         }
         // ADR-14835: the planar reflection mirrored from this view's camera, if one was drawn.
-        let planar = self.planar_reflection_for(scene.eye, scene.target);
+        let planar = self.planar_reflection_for(
+            scene.eye,
+            scene.target,
+            super::camera_up_vector(self.view_up).to_array(),
+        );
         let planar_binding = planar
             .as_ref()
             .map(|(view, drawn)| crate::translucent::LayerPlanarReflection {
@@ -460,6 +467,7 @@ impl FrameRenderer {
         let layer_camera = crate::translucent::LayerCamera {
             eye: scene.eye,
             target: scene.target,
+            up: super::camera_up_vector(self.view_up).to_array(),
             fov_y,
             near: scene.near,
             far: scene.far,
@@ -645,8 +653,9 @@ impl FrameRenderer {
                 }
             }
         } else {
-            // Split water into its own GPU-timed render pass while preserving layer order (ADR-11579).
-            let mut water_stamped = false;
+            // Split each water run into its own GPU-timed render pass while preserving layer order
+            // (ADR-11579, ADR-16620).
+            let mut water_runs = 0usize;
             let mut i = 0usize;
             while i < self.translucent.len() {
                 if !self.translucent[i].participates_in_hdr() {
@@ -665,19 +674,21 @@ impl FrameRenderer {
                 if is_water {
                     let _span = tracing::info_span!("water_pass").entered();
                     let _crumb = crate::breadcrumbs::frame_pass("water");
-                    let stamp_now = !water_stamped;
-                    water_stamped = true;
-                    if stamp_now && let Some((set, _)) = timer.as_ref() {
-                        set.write(encoder, super::timing::WATER_HDR_QUERY_BASE);
-                    }
+                    let stamp_token = timer.as_ref().and_then(|(set, _)| {
+                        set.begin_water_run(encoder, super::timing::WaterPassKind::Hdr, water_runs)
+                    });
+                    water_runs += 1;
                     {
                         let mut pass = begin_load_pass(encoder, "water", &draw_target, layer_depth);
                         for layer in slice {
                             layer.draw_hdr(&mut pass, color_format);
                         }
                     }
-                    if stamp_now && let Some((set, _)) = timer.as_ref() {
-                        set.write(encoder, super::timing::WATER_HDR_QUERY_BASE + 1);
+                    for layer in slice {
+                        layer.draw_scene_depth(encoder, layer_depth);
+                    }
+                    if let (Some((set, _)), Some(token)) = (timer.as_ref(), stamp_token) {
+                        set.end_water_run(encoder, token);
                     }
                 } else {
                     let mut pass = begin_load_pass(encoder, "translucent hdr", &draw_target, layer_depth);

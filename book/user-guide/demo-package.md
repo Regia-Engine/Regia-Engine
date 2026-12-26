@@ -22,10 +22,9 @@ cargo xtask demo-package --scene samples/showcase/example_scene --app-id 1234560
 
 ## What fails the build
 
-The checks run before anything compiles, and every finding is printed:
+Cleared first-party and sibling-project scene content is allowed in a demo package; paths are not refused by project name (ADR-15938). All safety checks still run before anything compiles, and every finding is printed:
 
-- `partner_content_path`: a scene path, file name, manifest row or the scene directory's own path names partner content.
-- `asset_no_licence`: a scene file has no row in `asset_manifest.json`, or the row's licence is empty, `unknown`, `TBD` or `TODO`.
+- `asset_no_licence`: a scene file has no row in `asset_manifest.json`, or the row's licence is empty, `unknown`, `none`, `TBD`, `TODO`, `?`, `N/A` or `NA`.
 - `asset_manifest_missing`, `asset_manifest_invalid`, `asset_row_duplicate`, `asset_row_orphan`, `scene_special_file`.
 - `shipping_not_abort`: `[profile.shipping]` in the workspace does not set `panic = "abort"`.
 - `demo_package_git_unknown`: `--from-windows` / `--from-linux` without `--git-windows` / `--git-linux`, or no git id at all (not a git checkout and no `REGIA_GIT_HASH`). `dist_git_invalid`: a given id is blank or has spaces.

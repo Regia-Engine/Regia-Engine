@@ -37,7 +37,7 @@ use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::*;
 use regia_render::RenderDevice;
 
-use super::curve_view::{CurveAction, action_of, apply_action_report};
+use super::curve_view::{CurveAction, action_of, apply_authored, snap_action};
 use super::pose_library::panel as pose_panel;
 use super::preview_mesh::{self, MeshSource, View};
 use super::view2d::{STANDARD_GRID_SIZE, View2d};
@@ -167,7 +167,7 @@ fn draw(
                 // Search and sort (P-216), then a screenful at a time (ADR-7306): a project can
                 // hold thousands of clips.
                 let search = ui.add(
-                    egui::TextEdit::singleline(&mut editor.ui.clip_list.filter)
+                    crate::controls::floor_singleline(ui, &mut editor.ui.clip_list.filter)
                         .hint_text(tr!("ed-anim-search-clips", "Search clips"))
                         .desired_width(160.0),
                 );
@@ -281,7 +281,7 @@ fn draw(
         let path_id = egui::Id::new("anim-edits-path");
         let mut path: String = ui.data(|d| d.get_temp(path_id)).unwrap_or_default();
         ui.add(
-            egui::TextEdit::singleline(&mut path)
+            crate::controls::floor_singleline(ui, &mut path)
                 .hint_text(tr!("ed-anim-x-animedit-ron", "x.animedit.ron"))
                 .desired_width(120.0),
         );
@@ -1079,7 +1079,7 @@ fn notify_inspector(
     ui.horizontal(|ui| {
         ui.label(tr!("ed-anim-name", "Name"));
         changed |= ui
-            .add(egui::TextEdit::singleline(&mut name).desired_width(120.0))
+            .add(crate::controls::floor_singleline(ui, &mut name).desired_width(120.0))
             .changed();
         ui.label(tr!("ed-anim-time", "Time"));
         changed |= ui
@@ -1107,7 +1107,7 @@ fn notify_inspector(
         changed |= r.changed();
         ui.label(tr!("ed-anim-payload-ron", "Payload (RON)"));
         changed |= ui
-            .add(egui::TextEdit::singleline(&mut payload).desired_width(140.0))
+            .add(crate::controls::floor_singleline(ui, &mut payload).desired_width(140.0))
             .changed();
         if ui.button(tr!("ed-anim-delete", "Delete")).clicked() {
             let imported = (**imported).clone();
@@ -1154,16 +1154,29 @@ fn curves_ui(
     let empty = ClipEdits::default();
     let edits = editor.docs.edits.clip(&clip.name).unwrap_or(&empty);
     // Every curve and property track of the clip, in palette order (the multi-curve view, P-208).
-    let all: Vec<(bool, &str, &Curve)> = edits
+    let all: Vec<_> = edits
         .curves
         .iter()
-        .map(|c| (false, c.name.as_str(), &c.curve))
-        .chain(
-            edits
-                .property_tracks
-                .iter()
-                .map(|t| (true, t.path.as_str(), &t.curve)),
-        )
+        .map(|c| {
+            (
+                false,
+                c.name.as_str(),
+                curve_widget::Authored {
+                    curve: &c.curve,
+                    handles: &c.handles,
+                },
+            )
+        })
+        .chain(edits.property_tracks.iter().map(|t| {
+            (
+                true,
+                t.path.as_str(),
+                curve_widget::Authored {
+                    curve: &t.curve,
+                    handles: &t.handles,
+                },
+            )
+        }))
         .collect();
     let tokens = crate::theme::ui_tokens(ui.ctx());
     ui.horizontal_wrapped(|ui| {
@@ -1211,6 +1224,18 @@ fn curves_ui(
             {
                 editor.ui.curves.set_locked(&key, locked);
             }
+            let mut solo = editor.ui.curves.is_solo(&key);
+            let r = ui.checkbox(&mut solo, tr!("ed-anim-solo", "solo"));
+            let r = crate::a11y_audit::name(
+                r,
+                egui::WidgetType::Checkbox,
+                &tr!("ed-anim-solo-2", "Solo { $name }", name = name),
+            );
+            if r.changed()
+                && crate::canvas_keys::first_in_this_frame(ui, egui::Id::new(("anim-curve-solo", &key)))
+            {
+                editor.ui.curves.set_solo(&key, solo);
+            }
         }
         if ui
             .add_enabled(
@@ -1222,15 +1247,57 @@ fn curves_ui(
             let points: Vec<Vec<(f32, f32)>> = all
                 .iter()
                 .filter(|(p, n, _)| editor.ui.curves.visible(&multi_curve_key(*p, n)))
-                .map(|(_, _, c)| super::curve_view::key_points(c))
+                .map(|(_, _, c)| super::curve_view::key_points(c.curve))
                 .collect();
             let b = super::curve_view::frame_all(points.iter().map(Vec::as_slice));
             editor.ui.curve_view.zoom_to_fit(b, 0.1);
         }
+        if ui
+            .add_enabled(
+                !all.is_empty(),
+                egui::Button::new(tr!("ed-anim-frame-selected", "Frame selected")),
+            )
+            .clicked()
+        {
+            let selected = editor.ui.curve.as_ref().and_then(|(property, name)| {
+                let index = editor.ui.selected_key?;
+                let curve = all.iter().find(|(p, n, _)| p == property && *n == name)?.2.curve;
+                let key = curve.keys.get(index)?;
+                Some(vec![(key.location, key.value)])
+            });
+            let b = if let Some(points) = selected.as_ref() {
+                super::curve_view::frame_all(std::iter::once(points.as_slice()))
+            } else {
+                let points: Vec<Vec<(f32, f32)>> = all
+                    .iter()
+                    .filter(|(p, n, _)| editor.ui.curves.visible(&multi_curve_key(*p, n)))
+                    .map(|(_, _, c)| super::curve_view::key_points(c.curve))
+                    .collect();
+                super::curve_view::frame_all(points.iter().map(Vec::as_slice))
+            };
+            editor.ui.curve_view.zoom_to_fit(b, 0.1);
+        }
+        let mut snap_time = editor.ui.curves.snap_time;
+        let mut snap_value = editor.ui.curves.snap_value;
+        ui.label(tr!("ed-anim-snap", "Snap"));
+        if ui.add(egui::DragValue::new(&mut snap_time)).changed() {
+            editor.ui.curves.snap_time = if snap_time.is_finite() && snap_time > 0.0 {
+                snap_time
+            } else {
+                0.0
+            };
+        }
+        if ui.add(egui::DragValue::new(&mut snap_value)).changed() {
+            editor.ui.curves.snap_value = if snap_value.is_finite() && snap_value > 0.0 {
+                snap_value
+            } else {
+                0.0
+            };
+        }
         let new_id = egui::Id::new("anim-new-curve");
         let mut name: String = ui.data(|d| d.get_temp(new_id)).unwrap_or_default();
         ui.add(
-            egui::TextEdit::singleline(&mut name)
+            crate::controls::floor_singleline(ui, &mut name)
                 .hint_text(tr!("ed-anim-name-or-comp-path", "name or Comp.path"))
                 .desired_width(130.0),
         );
@@ -1251,10 +1318,18 @@ fn curves_ui(
                     let edits = clip_edits_mut(d, &imported);
                     if property {
                         edits.property_tracks.retain(|t| t.path != n);
-                        edits.property_tracks.push(EditPropertyTrack { path: n, curve });
+                        edits.property_tracks.push(EditPropertyTrack {
+                            path: n,
+                            curve,
+                            handles: Vec::new(),
+                        });
                     } else {
                         edits.curves.retain(|c| c.name != n);
-                        edits.curves.push(EditCurve { name: n, curve });
+                        edits.curves.push(EditCurve {
+                            name: n,
+                            curve,
+                            handles: Vec::new(),
+                        });
                     }
                     Ok(())
                 }));
@@ -1269,21 +1344,13 @@ fn curves_ui(
         ));
         return;
     };
-    let curve = if property {
-        edits
-            .property_tracks
-            .iter()
-            .find(|t| t.path == name)
-            .map(|t| &t.curve)
-    } else {
-        edits.curves.iter().find(|c| c.name == name).map(|c| &c.curve)
-    };
-    let Some(curve) = curve else {
+    let Some((_, _, authored)) = all.iter().find(|(p, n, _)| *p == property && *n == name) else {
         return;
     };
+    let curve = authored.curve;
     ui.horizontal(|ui| {
-        ui.weak(tr!("ed-anim-keys-value-at-playhead-double", "{ $name }: { $len } keys · value at playhead { $n } · double-click adds · right-click a key for its menu", name = name, len = curve.keys.len(), n = format!("{:.3}", curve.value_at(editor.ui.scrub))));
-        if ui.small_button(tr!("ed-anim-delete-curve", "Delete curve")).clicked() {
+        ui.weak(tr!("ed-anim-keys-value-at-playhead-double", "{ $name }: { $len } keys · value at playhead { $n } · double-click adds · right-click a key for its menu", name = name, len = curve.keys.len(), n = format!("{:.3}", regia_animation::curve_tangents::value_at_authored(curve, authored.handles, editor.ui.scrub))));
+        if ui.add(crate::controls::floor_button(ui, tr!("ed-anim-delete-curve", "Delete curve"))).clicked() {
             let imported = (**imported).clone();
             let n = name.clone();
             editor.ui.curve = None;
@@ -1334,7 +1401,7 @@ fn curves_ui(
                 return None;
             }
             Some(curve_widget::Background {
-                source: *c,
+                source: c,
                 color: curve_widget::curve_color(&tokens, i),
                 locked: editor.ui.curves.is_locked(&other),
             })
@@ -1343,7 +1410,7 @@ fn curves_ui(
     let output = curve_widget::show(
         ui,
         id,
-        curve,
+        authored,
         &mut editor.ui.curve_view,
         &mut editor.ui.selected_key,
         curve_widget::Options {
@@ -1359,8 +1426,14 @@ fn curves_ui(
     match action {
         Some(CurveAction::Scrub(t)) => editor.ui.scrub = t.clamp(0.0, clip.duration),
         Some(action) => {
+            let snapped = snap_action(
+                action.clone(),
+                editor.ui.curves.snap_time,
+                editor.ui.curves.snap_value,
+            );
             let mut after = curve.clone();
-            let (selected, report) = match apply_action_report(&mut after, &action) {
+            let mut handles_after = authored.handles.to_vec();
+            let (selected, report) = match apply_authored(&mut after, &mut handles_after, &snapped) {
                 Ok(out) => out,
                 Err(err) => {
                     editor.toast = err;
@@ -1370,7 +1443,7 @@ fn curves_ui(
             if let (CurveAction::Cleanup { tool, span }, Some(report)) = (&action, report) {
                 curve_widget::record_cleanup(ui.ctx(), id, *tool, *span, report);
             }
-            if after == *curve {
+            if after == *curve && handles_after.as_slice() == authored.handles {
                 return;
             }
             editor.ui.selected_key = selected;
@@ -1378,28 +1451,31 @@ fn curves_ui(
             let merge = output
                 .gesture
                 .map(|gesture| format!("curve:{}:{key}:{gesture}", clip.name));
-            let label = match action {
+            let label = match &action {
                 CurveAction::Cleanup { .. } => "clean up curve",
                 CurveAction::Retime(_) => "retime keys",
+                CurveAction::EulerFilter(_) => "euler filter",
                 _ => "edit curve",
             };
             pending.push(PendingEdit::new(label, merge, move |d| {
                 let edits = clip_edits_mut(d, &imported);
-                let curve = if property {
-                    edits
+                if property {
+                    let track = edits
                         .property_tracks
                         .iter_mut()
                         .find(|t| t.path == name)
-                        .map(|t| &mut t.curve)
+                        .ok_or_else(|| format!("no curve {name}"))?;
+                    track.curve = after;
+                    track.handles = handles_after;
                 } else {
-                    edits
+                    let edit = edits
                         .curves
                         .iter_mut()
                         .find(|c| c.name == name)
-                        .map(|c| &mut c.curve)
+                        .ok_or_else(|| format!("no curve {name}"))?;
+                    edit.curve = after;
+                    edit.handles = handles_after;
                 }
-                .ok_or_else(|| format!("no curve {name}"))?;
-                *curve = after;
                 Ok(())
             }));
         }
@@ -1681,6 +1757,7 @@ mod tests {
                     CurveKey::new(0.0, 0.0, CurveKeyKind::Linear),
                     CurveKey::new(1.0, v, CurveKeyKind::Linear),
                 ]),
+                handles: Vec::new(),
             });
         }
         editor.ui.curve = Some((false, "Lean".into()));
@@ -2101,10 +2178,12 @@ mod tests {
                 edits.curves.push(EditCurve {
                     name: "a".into(),
                     curve: a,
+                    handles: Vec::new(),
                 });
                 edits.curves.push(EditCurve {
                     name: "b".into(),
                     curve: b,
+                    handles: Vec::new(),
                 });
                 Ok(())
             })],

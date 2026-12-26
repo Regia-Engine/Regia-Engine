@@ -2,7 +2,8 @@
 //! `manual`: build the Regia Engine Manual from `book/`.
 //!
 //! 1. **Generated reference pages** — `book/reference/agent-methods.md` (from
-//!    [`regia_agent::schema::METHODS`] and the `book/COVERAGE.md` page map),
+//!    [`regia_agent::schema::METHODS`], [`regia_agent::schema::RELEASE_HOST_METHODS`] and the
+//!    `book/COVERAGE.md` page map),
 //!    `book/reference/formats.md` (from the frozen-format registry `check-formats` uses),
 //!    `book/reference/render-profiles.md` (from [`regia_render::RenderProfile::from_preset`] and
 //!    the post/fog defaults), `book/manual/catalog.md` (from `docs/manual/feature-inventory.csv`)
@@ -346,6 +347,35 @@ fn cell(text: &str) -> String {
     text.replace('|', "\\|").replace('\n', " ")
 }
 
+/// Guide page for an editor release method. Those rows sit outside the coverage table the
+/// generator reads, so the link is kept beside the method.
+fn release_host_guide(name: &str) -> Option<&'static str> {
+    match name {
+        "release.verify" | "release.diff" => Some("agents/release-verify-diff.md"),
+        "release.sign_status" | "release.upload_dry_run" => Some("agents/release-sign.md"),
+        _ => None,
+    }
+}
+
+fn method_guide(name: &str, pages: &BTreeMap<&str, &str>) -> String {
+    let Some(page) = pages.get(name).copied().or_else(|| release_host_guide(name)) else {
+        return "—".to_string();
+    };
+    let label = Path::new(page)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(page);
+    format!("[{label}](../{page})")
+}
+
+fn lifecycle_word(name: &str) -> &'static str {
+    match regia_agent::schema::method_lifecycle(name) {
+        Some(regia_agent::schema::MethodLifecycle::Experimental) => "experimental",
+        Some(regia_agent::schema::MethodLifecycle::Deprecated) => "deprecated",
+        None => "stable",
+    }
+}
+
 /// `book/reference/agent-methods.md`: every protocol method, grouped by area.
 fn agent_methods_page(coverage: &str) -> String {
     let (rows, _) = crate::book::coverage_table(coverage);
@@ -354,18 +384,25 @@ fn agent_methods_page(coverage: &str) -> String {
         .map(|r| (r.method.as_str(), r.page.as_str()))
         .collect();
     let methods = regia_agent::schema::METHODS;
+    let release = regia_agent::schema::RELEASE_HOST_METHODS;
+    let total = methods.len() + release.len();
 
-    let mut out = generated_banner("`regia_agent::schema::METHODS` and `book/COVERAGE.md`");
+    let mut out = generated_banner(
+        "`regia_agent::schema::METHODS`, `regia_agent::schema::RELEASE_HOST_METHODS` and `book/COVERAGE.md`",
+    );
     out.push_str("# Agent methods\n\n");
     let _ = writeln!(
         out,
-        "Every method of the agent protocol ({} methods), grouped by area, in the order the schema \
-         lists them. `agent.schema` returns the same table at runtime, and `regia mcp` exposes \
-         each method that has an MCP tool name as that tool. *Mutates* methods are rate-limited \
-         and need the permission shown in `.regia/agent.toml` (see [Safety](../agents/safety.md)). \
-         Parameters marked `*` are required. The *Guide* column links the agent-guide page that \
-         documents the method with examples.\n",
-        methods.len()
+        "Every runtime method of the agent protocol, plus the editor release methods ({} methods), \
+         grouped by area, in the order the schema lists them. `release.verify`, `release.diff`, \
+         `release.sign_status` and `release.upload_dry_run` come from `RELEASE_HOST_METHODS` and \
+         are not in `schema::METHODS`. `agent.schema` returns the runtime table, and `regia mcp` \
+         exposes each method that has an MCP tool name as that tool. *Mutates* methods are \
+         rate-limited and need the permission shown in `.regia/agent.toml` (see \
+         [Safety](../agents/safety.md)). Parameters marked `*` are required. The *Guide* column \
+         links the agent-guide page that documents the method with examples. *Lifecycle* is \
+         `stable`, `experimental` or `deprecated`.\n",
+        total
     );
     let _ = writeln!(
         out,
@@ -384,7 +421,7 @@ fn agent_methods_page(coverage: &str) -> String {
     );
 
     let mut areas: Vec<&str> = Vec::new();
-    for m in methods {
+    for m in methods.iter().chain(release.iter()) {
         let area = m.name.split('.').next().unwrap_or(m.name);
         if !areas.contains(&area) {
             areas.push(area);
@@ -392,9 +429,15 @@ fn agent_methods_page(coverage: &str) -> String {
     }
     for area in areas {
         let _ = writeln!(out, "## `{area}.*`\n");
-        out.push_str("| Method | MCP tool | Permission | Mutates | Parameters | Description | Guide |\n");
-        out.push_str("|---|---|---|---|---|---|---|\n");
-        for m in methods.iter().filter(|m| m.name.split('.').next() == Some(area)) {
+        out.push_str(
+            "| Method | MCP tool | Permission | Mutates | Parameters | Description | Guide | Lifecycle |\n",
+        );
+        out.push_str("|---|---|---|---|---|---|---|---|\n");
+        for m in methods
+            .iter()
+            .chain(release.iter())
+            .filter(|m| m.name.split('.').next() == Some(area))
+        {
             let tool = if m.tool.is_empty() {
                 "—".to_string()
             } else {
@@ -409,32 +452,27 @@ fn agent_methods_page(coverage: &str) -> String {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            let guide = pages.get(m.name).map_or_else(
-                || "—".to_string(),
-                |page| {
-                    let label = Path::new(page)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(page);
-                    format!("[{label}](../{page})")
-                },
-            );
             let _ = writeln!(
                 out,
-                "| `{}` | {} | `{}` | {} | {} | {} | {} |",
+                "| `{}` | {} | `{}` | {} | {} | {} | {} | {} |",
                 m.name,
                 tool,
                 m.permission.name(),
                 if m.mutating { "yes" } else { "no" },
                 cell(&params),
                 cell(m.description),
-                guide
+                method_guide(m.name, &pages),
+                lifecycle_word(m.name)
             );
         }
         out.push('\n');
         out.push_str("| Method | Example params | Error codes | Limits | Cost |\n");
         out.push_str("|---|---|---|---|---|\n");
-        for m in methods.iter().filter(|m| m.name.split('.').next() == Some(area)) {
+        for m in methods
+            .iter()
+            .chain(release.iter())
+            .filter(|m| m.name.split('.').next() == Some(area))
+        {
             let Some(contract) = regia_agent::contract::contract(m.name) else {
                 let _ = writeln!(out, "| `{}` | — | — | — | — |", m.name);
                 continue;
@@ -543,6 +581,31 @@ fn format_facts(name: &str) -> (&'static str, &'static str, &'static str) {
             "`.render_queue.ron`",
             "regia_agent",
             "`docs/formats/render-queue-ron.md`, [Render queue](../agents/render-queue.md)",
+        ),
+        "crowd-brain" => (
+            "`.crowdbrain.ron`",
+            "regia_ai",
+            "`docs/formats/crowds.md`, [Crowd files from a tool](../agents/crowd-files.md)",
+        ),
+        "crowd-motion-tree" => (
+            "`.motiontree.ron`",
+            "regia_animation",
+            "`docs/formats/crowds.md`, [Crowd files from a tool](../agents/crowd-files.md)",
+        ),
+        "crowd-place" => (
+            "`.crowdplace.ron`",
+            "regia_framework",
+            "`docs/formats/crowds.md`, [Crowd files from a tool](../agents/crowd-files.md)",
+        ),
+        "crowd-archetype" => (
+            "`.crowdarchetype.ron`",
+            "regia_animation",
+            "`docs/formats/crowds.md`, [Crowd files from a tool](../agents/crowd-files.md)",
+        ),
+        "crowd-bake" => (
+            "`.crowdbake.bin`",
+            "regia_asset",
+            "`docs/formats/crowds.md`, [Crowd files from a tool](../agents/crowd-files.md)",
         ),
         "shot" => (
             "`.shot.ron`",
@@ -752,6 +815,11 @@ fn format_facts(name: &str) -> (&'static str, &'static str, &'static str) {
             "`docs/formats/viewer-package.md`, [Product viewer packages](../agents/viewer-pack.md)",
         ),
         // The editor's own files (ADR-7902).
+        "collab-session-log" => (
+            "`.regia/collab/sessions/<epoch>.jsonl`",
+            "regia_editor",
+            "`docs/formats/collab-session-log.md`",
+        ),
         "editor-keymap" => (
             "`editor_keymap.ron` (user config)",
             "regia_editor",
@@ -1036,6 +1104,11 @@ fn profile_rows() -> Vec<(&'static str, &'static str, Vec<String>)> {
             "parallax_occlusion",
             "Parallax occlusion mapping (material scale must be set too).",
             col(&|p| format!("{}", p.parallax_occlusion)),
+        ),
+        (
+            "silhouette_pom",
+            "Silhouette-clipped parallax with a depth offset (Desktop Medium and up; mobile and web opt in per material).",
+            col(&|p| format!("{}", p.silhouette_pom)),
         ),
         (
             "terrain_budget",
@@ -3219,5 +3292,362 @@ Plain,net,built,NONE,crates/x,feature,plain
         assert!(letters < digits && digits < other, "A–Z, then digits, then other");
         assert!(md.contains("**2D sprites**"));
         assert!(md.contains("**.fpak**") || md.contains("**\\.fpak**") || md.contains(".fpak"));
+    }
+
+    /// KIF-0088: the generated agent reference keeps the four editor release methods once,
+    /// with their schemas, examples and guide links. They are not runtime `schema::METHODS`.
+    #[test]
+    fn kib_agent_discovery_contracts_release_methods() {
+        let coverage =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../book/COVERAGE.md"))
+                .expect("coverage");
+        let page = agent_methods_page(&coverage);
+        let expect = [
+            (
+                "release.verify",
+                "`dir`* (string)",
+                "Shallow checks sizes and SHA-256",
+                "release_dir",
+                r#"{"dir":"release"}"#,
+                "agents/release-verify-diff.md",
+            ),
+            (
+                "release.diff",
+                "`old`* (string)",
+                "bytes to download",
+                "release_input",
+                // example_json() prints a serde_json map, which sorts object keys.
+                r#"{"new":"new","old":"old"}"#,
+                "agents/release-verify-diff.md",
+            ),
+            (
+                "release.sign_status",
+                "`dir`* (string)",
+                "detached Ed25519",
+                "release_dir",
+                r#"{"dir":"release"}"#,
+                "agents/release-sign.md",
+            ),
+            (
+                "release.upload_dry_run",
+                "`config`* (string)",
+                "values are never returned",
+                "release_dir",
+                // example_json() prints a serde_json map, which sorts object keys.
+                r#"{"config":"host.toml","dir":"release"}"#,
+                "agents/release-sign.md",
+            ),
+        ];
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask has a parent");
+        let schema: BTreeSet<&str> = regia_agent::schema::METHODS
+            .iter()
+            .map(|method| method.name)
+            .collect();
+        let registered = crate::book_coverage::extension_methods(root, &schema).expect("extension scan");
+        for (name, param, description, error, example, guide) in expect {
+            assert!(
+                !regia_agent::schema::METHODS.iter().any(|m| m.name == name),
+                "{name} stays off the runtime schema"
+            );
+            assert_eq!(
+                registered.get(name).map(String::as_str),
+                Some("regia_editor"),
+                "{name} stays registered by the editor"
+            );
+            let rows: Vec<&str> = page
+                .lines()
+                .filter(|line| line.contains(&format!("| `{name}` |")))
+                .collect();
+            assert_eq!(
+                rows.len(),
+                2,
+                "{name} appears once in each of the two tables: {rows:?}"
+            );
+            let method_row = rows[0];
+            assert!(method_row.contains("`read`"), "{method_row}");
+            assert!(method_row.contains("| no |"), "{method_row}");
+            assert!(method_row.contains(param), "{method_row}");
+            assert!(method_row.contains(description), "{method_row}");
+            assert!(method_row.contains(&format!("](../{guide})")), "{method_row}");
+            let contract_row = rows[1];
+            assert!(contract_row.contains(example), "{contract_row}");
+            assert!(contract_row.contains(&format!("`{error}`")), "{contract_row}");
+            assert!(contract_row.contains("light"), "{contract_row}");
+        }
+        assert!(page.contains("`new`* (string)"), "diff schema keeps the new path");
+        assert!(
+            page.contains("`vars` (object)"),
+            "upload_dry_run schema keeps the optional vars object"
+        );
+    }
+
+    /// KIF-1947: method metadata carries the same experimental and deprecated flags as
+    /// reflected items. A stable method reports both false. A flagged name reports one true.
+    #[test]
+    fn kib_agent_discovery_contracts_lifecycle() {
+        let hello = regia_agent::schema::method("agent.hello")
+            .expect("hello")
+            .to_json();
+        assert_eq!(hello.get("deprecated").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(hello.get("experimental").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            regia_agent::schema::method_lifecycle("agent.lifecycle_probe"),
+            Some(regia_agent::schema::MethodLifecycle::Experimental)
+        );
+        assert_eq!(
+            regia_agent::schema::method_lifecycle("agent.lifecycle_retired"),
+            Some(regia_agent::schema::MethodLifecycle::Deprecated)
+        );
+        assert_eq!(regia_agent::schema::method_lifecycle("agent.hello"), None);
+        let probe = regia_agent::schema::MethodSchema {
+            name: "agent.lifecycle_probe",
+            tool: "",
+            description: "lifecycle fixture",
+            params: &[],
+            result: "{}",
+            mutating: false,
+            permission: regia_agent::schema::Permission::Read,
+        };
+        let probe_json = probe.to_json();
+        assert_eq!(probe_json["experimental"], true);
+        assert_eq!(probe_json["deprecated"], false);
+        let retired = regia_agent::schema::MethodSchema {
+            name: "agent.lifecycle_retired",
+            tool: "",
+            description: "lifecycle fixture",
+            params: &[],
+            result: "{}",
+            mutating: false,
+            permission: regia_agent::schema::Permission::Read,
+        };
+        let retired_json = retired.to_json();
+        assert_eq!(retired_json["deprecated"], true);
+        assert_eq!(retired_json["experimental"], false);
+        let coverage =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../book/COVERAGE.md"))
+                .expect("coverage");
+        let page = agent_methods_page(&coverage);
+        assert!(page.contains("| Lifecycle |"), "{page}");
+        let hello_row = page
+            .lines()
+            .find(|line| line.contains("| `agent.hello` |"))
+            .expect("hello row");
+        assert!(hello_row.contains("stable"), "{hello_row}");
+    }
+
+    /// KIF-2162: a sequence or shot-list parse error names the readable `sequence_player`
+    /// guide topic. The call does not leave a player behind.
+    #[test]
+    fn kib_agent_discovery_contracts_guide_hints() {
+        let topic = regia_agent::GUIDE_TOPICS
+            .iter()
+            .find(|topic| topic.name == "sequence_player")
+            .expect("guide topic");
+        assert!(
+            topic.text.contains(".seq.ron"),
+            "the topic carries the readable text"
+        );
+        for (label, params) in [
+            (
+                "sequence",
+                serde_json::json!({"action": "load", "seq_ron": "not ron"}),
+            ),
+            (
+                "shots",
+                serde_json::json!({"action": "load", "shots_ron": "not ron"}),
+            ),
+        ] {
+            let mut world = regia_app::prelude::World::new();
+            let reply = regia_agent::call_local(&mut world, "sequence.player", params, None);
+            let regia_agent::LocalReply::Done(Err(error)) = reply else {
+                panic!("{label} parse was not refused");
+            };
+            // Resources are entities too, and the dispatcher stores its own; count players only.
+            let players = world
+                .query::<&regia_framework::sequencer::SequencePlayer>()
+                .iter(&world)
+                .count();
+            assert_eq!(players, 0, "{label} spawned a player");
+            let hint = error
+                .data
+                .as_ref()
+                .and_then(|data| data.get("hint"))
+                .and_then(|hint| hint.as_str())
+                .unwrap_or("");
+            assert!(
+                hint.contains("sequence_player"),
+                "{label} hint does not name the guide topic: {hint}"
+            );
+            assert!(
+                !hint.contains("book/agents/sequence-player.md"),
+                "{label} hint still points at the book file: {hint}"
+            );
+            assert!(
+                regia_agent::GUIDE_TOPICS
+                    .iter()
+                    .any(|topic| hint.contains(topic.name) && topic.name == "sequence_player"),
+                "{label} hint is not a bundled guide topic"
+            );
+            let code = error
+                .data
+                .as_ref()
+                .and_then(|data| data.get("code"))
+                .and_then(|code| code.as_str())
+                .unwrap_or("");
+            assert!(
+                code == "bad_sequence" || code == "bad_shots",
+                "{label} code {code}"
+            );
+        }
+    }
+
+    /// KIF-2491: `call_tool` of an image tool is an MCP image content block whose data is a
+    /// PNG. An unknown or retired target is refused and is not an image block.
+    #[test]
+    fn kib_agent_discovery_contracts_image_blocks() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let result = serde_json::json!({"png_base64": png, "width": 1, "height": 1});
+        let blocks = regia_agent::mcp_content::image_content_blocks(
+            "call_tool",
+            Some(&serde_json::json!({"name": "screenshot"})),
+            &result,
+        );
+        let regia_agent::mcp_content::ImageContent::Blocks(blocks) = blocks else {
+            panic!("call_tool screenshot was not an image content block: {blocks:?}");
+        };
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[0]["mimeType"], "image/png");
+        let data = blocks[0]["data"].as_str().expect("data");
+        let bytes = decode_b64(data);
+        assert!(
+            bytes.starts_with(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']),
+            "image data is not a PNG: {bytes:?}"
+        );
+        assert_ne!(data.trim_start().as_bytes().first(), Some(&b'{'), "data is JSON");
+        assert_eq!(blocks[1]["type"], "text");
+        assert!(
+            blocks[1]["text"].as_str().unwrap_or("").contains("Screenshot"),
+            "{blocks:?}"
+        );
+
+        let direct = regia_agent::mcp_content::image_content_blocks("screenshot", None, &result);
+        assert!(
+            matches!(direct, regia_agent::mcp_content::ImageContent::Blocks(_)),
+            "the direct screenshot tool stays an image block"
+        );
+
+        let unknown = regia_agent::mcp_content::image_content_blocks(
+            "call_tool",
+            Some(&serde_json::json!({"name": "no_such_tool"})),
+            &result,
+        );
+        match unknown {
+            regia_agent::mcp_content::ImageContent::Refused { code, .. } => {
+                assert_eq!(code, "unknown_method");
+            }
+            other => panic!("unknown target was not refused: {other:?}"),
+        }
+
+        let retired = regia_agent::mcp_content::image_content_blocks(
+            "call_tool",
+            Some(&serde_json::json!({"name": "agent.lifecycle_retired"})),
+            &result,
+        );
+        match retired {
+            regia_agent::mcp_content::ImageContent::Refused { code, .. } => {
+                assert_eq!(code, "retired_method");
+            }
+            other => panic!("retired target was not refused: {other:?}"),
+        }
+
+        let hello = regia_agent::mcp_content::image_content_blocks(
+            "call_tool",
+            Some(&serde_json::json!({"name": "hello"})),
+            &serde_json::json!({"ok": true}),
+        );
+        assert!(
+            matches!(hello, regia_agent::mcp_content::ImageContent::NotImage),
+            "a known non-image tool stays text"
+        );
+    }
+
+    /// KIM-008: the Authorization scheme is case-insensitive and ignores surrounding
+    /// whitespace. The token stays exact. Another scheme or a wrong token is still 401.
+    #[test]
+    fn kib_agent_discovery_contracts_bearer_scheme() {
+        let policy = regia_agent::mcp_http::HttpPolicy {
+            token: "s3cret".into(),
+            path: "/mcp".into(),
+            loopback_bind: true,
+            allowed_origins: Vec::new(),
+            max_body: 1024,
+        };
+        let admit = |authorization: &str| {
+            let text = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:9000\r\nAuthorization: {authorization}\r\n\
+                 Content-Type: application/json\r\nContent-Length: 1\r\n\r\n"
+            );
+            let head = regia_agent::mcp_http::parse_head(text.as_bytes()).expect("parses");
+            regia_agent::mcp_http::admit(&policy, &head)
+        };
+        for scheme in [
+            "BEARER s3cret",
+            "BeArEr s3cret",
+            "bearer  s3cret",
+            "bearer\ts3cret",
+            "Bearer s3cret",
+        ] {
+            assert!(admit(scheme).is_ok(), "{scheme} with the exact token was refused");
+        }
+        for refused in [
+            "BEARER s3creT",
+            "Basic s3cret",
+            "Token s3cret",
+            "Digest s3cret",
+            "Bearer",
+            "s3cret",
+        ] {
+            let error = admit(refused).expect_err(refused);
+            assert_eq!(error.status, 401, "{refused}");
+            assert_eq!(error.reason, "unauthorized", "{refused}");
+        }
+    }
+
+    fn decode_b64(text: &str) -> Vec<u8> {
+        fn val(byte: u8) -> Option<u8> {
+            match byte {
+                b'A'..=b'Z' => Some(byte - b'A'),
+                b'a'..=b'z' => Some(byte - b'a' + 26),
+                b'0'..=b'9' => Some(byte - b'0' + 52),
+                b'+' => Some(62),
+                b'/' => Some(63),
+                _ => None,
+            }
+        }
+        let bytes: Vec<u8> = text.bytes().filter(|byte| !byte.is_ascii_whitespace()).collect();
+        let mut out = Vec::new();
+        let mut index = 0;
+        while index + 4 <= bytes.len() {
+            let (Some(a), Some(b)) = (val(bytes[index]), val(bytes[index + 1])) else {
+                break;
+            };
+            out.push((a << 2) | (b >> 4));
+            if bytes[index + 2] != b'=' {
+                let Some(c) = val(bytes[index + 2]) else {
+                    break;
+                };
+                out.push((b << 4) | (c >> 2));
+                if bytes[index + 3] != b'=' {
+                    let Some(d) = val(bytes[index + 3]) else {
+                        break;
+                    };
+                    out.push((c << 6) | d);
+                }
+            }
+            index += 4;
+        }
+        out
     }
 }

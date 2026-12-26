@@ -33,13 +33,15 @@
 //! marching-squares contour helper ([`contours`], ADR-8044). Same determinism rules.
 //!
 //! Booleans of two overlapping closed solids ([`union`], [`difference`], [`intersection`], KI-WD-042)
-//! use an exact-predicate mesh arrangement (ADR-16564); bevels merge and split outlines via a
+//! use an exact-predicate mesh arrangement (ADR-16564); [`boolean_with_provenance`] takes larger solids and
+//! keeps source triangles, without a promise of equal bytes across platforms (ADR-15413); bevels merge and split outlines via a
 //! straight-skeleton wavefront; and triangulation scales to [`MAX_RING_POINTS`] points via
 //! O(n log n) sweep-line monotone decomposition.
 
 mod build;
 mod clip;
 mod csg;
+mod csg_scale;
 mod exact;
 mod extrude;
 mod lathe;
@@ -68,10 +70,13 @@ use std::collections::HashMap;
 pub use build::{flat_normals, merge, scale, translate};
 pub use clip::{Plane, clip, intersect_convex};
 pub use csg::{MAX_CSG_TRIANGLES, difference, intersection, union};
+pub use csg_scale::{CsgResult, MAX_BOOLEAN_TRIANGLES, boolean_with_provenance};
 pub use extrude::{Bevel, ExtrudeOptions, Profile, extrude, rounded_rect};
 pub use lathe::{LatheOptions, lathe};
 pub use recipe::{Op, Recipe, RecipeLimits, Shape, build_recipe};
 pub use regia_asset::CpuMesh;
+/// Solid boolean operation and original face provenance types.
+pub use regia_mesh_bool::{BoolOp, FaceSource};
 pub use triangulate::triangulate;
 pub use uv::{Axis, uv_box, uv_planar};
 // Texture and heightfield half (ADR-7280).
@@ -327,6 +332,10 @@ pub(crate) fn check_vertices(n: usize) -> Result<(), GenError> {
         Ok(())
     }
 }
+/// Typed procedural geometry graphs and cached runtime evaluation.
+pub mod geometry_graph;
+/// Catmull-Clark with edge and vertex creases and limit frames.
+pub mod subdivision;
 
 #[cfg(test)]
 mod kib_procgen_robust_csg_tests {

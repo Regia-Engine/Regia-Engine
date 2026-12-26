@@ -71,8 +71,9 @@
 //!
 //! - [`platformer2d`]: kinematic pixel platformer (actors, solids that push and carry, one-way
 //!   tiles), always built; [`platformer2d::PlatformerPlugin`].
-//! - `physics2d` (cargo feature `physics2d`): rapier2d bodies, colliders, queries and contact
-//!   messages mirroring the 3D wrapper; `physics2d::Physics2dPlugin`.
+//! - `physics2d` (cargo feature `physics2d`): planar `regia_phys_core` 2D rigid bodies,
+//!   colliders, chunked tilemap colliders, joints, sensors/events, spatial queries, and the 2D
+//!   character controller; `physics2d::Physics2dPlugin`.
 //!
 //! See `book/user-guide/physics.md` (bodies, colliders, queries, characters) and
 //! `book/user-guide/2d.md`.
@@ -246,3 +247,5 @@ pub use contact_manifold::{ContactBatch, ContactBatchQuery};
 pub mod dials;
 // Beach-lab pebble step cost: spaced dynamic spheres timed on rapier's pipeline (ADR-16534).
 pub mod beach_pebbles;
+// Multirotor drone flight body: quad/hex rotors, motor lag, boost, SO(3) control, flip-and-burn, tumble recovery (ADR-15927).
+pub mod multirotor;

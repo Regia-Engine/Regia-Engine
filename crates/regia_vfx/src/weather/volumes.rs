@@ -2,7 +2,8 @@
 //! Weather volumes: local weather the camera blends toward inside a shape (ADR-14625).
 //!
 //! A [`WeatherVolume`] on an entity with a [`GlobalTransform`] holds a [`WeatherState`]. Each
-//! `Update`, [`blend_weather_volumes`] measures every volume at the eye of the active camera
+//! `PostUpdate`, after transform propagation, [`blend_weather_volumes`] measures every volume at
+//! the eye of the active camera
 //! (the window camera with the lowest `order`, or [`WeatherVolumeProbe::eye`] when a game pins
 //! one) and hands the shares to the [`Weather`] resource ([`Weather::set_volume_shares`]). From
 //! then on [`Weather::current`], [`Weather::rates`] and [`Weather::apply`] give the weather at the
@@ -41,7 +42,8 @@ use regia_scene::{GlobalTransform, Transform};
 use super::{PrecipitationRates, Weather, WeatherConfig, WeatherState};
 
 /// Shape of a [`WeatherVolume`], in the entity's local space (the entity scale stretches it).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Reflect)]
+#[reflect(Default, Clone)]
 pub enum WeatherVolumeShape {
     /// A box centred on the entity.
     Box {
@@ -111,7 +113,8 @@ impl WeatherVolumeShape {
 /// };
 /// assert_eq!(front.shape.name(), "box");
 /// ```
-#[derive(Component, Clone, Copy, Debug, PartialEq)]
+#[derive(Component, Reflect, Clone, Copy, Debug, PartialEq)]
+#[reflect(Component, Default, Clone)]
 #[require(Transform)]
 pub struct WeatherVolume {
     /// A disabled volume contributes nothing.
@@ -387,11 +390,12 @@ fn active_eye(cameras: &Query<(Entity, &Camera, &GlobalTransform)>) -> Option<[f
         .map(|(_, _, world)| world.0.translation.to_array())
 }
 
-/// `Update`, before [`super::drive_cloud_weather`]: measures every [`WeatherVolume`] at the
-/// probe's eye and hands the shares to the [`Weather`] resource. Reads the transforms propagated
-/// last frame. Without a [`Weather`] resource it does nothing; without volumes or an eye the
-/// weather is the global one. Steady frames do not allocate: the scratch list keeps its capacity
-/// and the [`Weather`] is only written (and marked changed) when the shares differ.
+/// `PostUpdate`, after transform propagation and before [`super::drive_cloud_weather`]: measures
+/// every [`WeatherVolume`] at the probe's eye and hands the shares to the [`Weather`] resource.
+/// The transforms are the ones propagated this frame, so a camera or volume moved this frame is
+/// sampled this frame. Without a [`Weather`] resource it does nothing; without volumes or an eye
+/// the weather is the global one. Steady frames do not allocate: the scratch list keeps its
+/// capacity and the [`Weather`] is only written (and marked changed) when the shares differ.
 pub fn blend_weather_volumes(
     volumes: Query<(Entity, &WeatherVolume, &GlobalTransform)>,
     cameras: Query<(Entity, &Camera, &GlobalTransform)>,
@@ -451,6 +455,269 @@ mod tests {
             weight,
             priority,
         }
+    }
+
+    #[test]
+    fn kib_terrain_live_revisions_weather_volume_is_reflected_for_level_save() {
+        let mut app = App::new();
+        app.add_plugins((regia_app::MinimalPlugins, crate::weather::WeatherPlugin));
+        let registry = app.world().resource::<regia_ecs::reflect::AppTypeRegistry>();
+        let registered = registry
+            .read()
+            .get(std::any::TypeId::of::<WeatherVolume>())
+            .is_some_and(|registration| {
+                registration
+                    .data::<regia_ecs::reflect::ReflectComponent>()
+                    .is_some()
+            });
+        assert!(registered, "WeatherVolume is reflected and saved as a component");
+    }
+
+    #[test]
+    fn kib_terrain_live_revisions_weather_volume_level_roundtrip() {
+        use regia_ecs::reflect::FromReflect;
+        use regia_render::CloudGenus;
+
+        let mut app = App::new();
+        app.add_plugins((regia_app::MinimalPlugins, crate::weather::WeatherPlugin));
+        let volume = WeatherVolume {
+            enabled: false,
+            shape: WeatherVolumeShape::Box {
+                half_extents: [2.0, 3.0, 4.0],
+            },
+            blend_m: 1.5,
+            state: WeatherState {
+                genus: Some(CloudGenus::Cirrus),
+                precipitation_kind: PrecipitationKind::Snow,
+                temperature_c: 40.0,
+                ..WeatherState::FAIR
+            },
+            priority: 7,
+        };
+        let registry = app
+            .world()
+            .resource::<regia_ecs::reflect::AppTypeRegistry>()
+            .read();
+        let registration = registry
+            .get(std::any::TypeId::of::<WeatherVolume>())
+            .expect("WeatherVolume registration");
+        let mut codec = regia_ecs::serialize::ReflectCodec::new(&registry);
+        let text = codec.to_ron_typed(&volume).expect("encode");
+        let value = codec.from_ron_typed(&text, registration).expect("decode");
+        let loaded = WeatherVolume::from_reflect(value.as_partial_reflect()).expect("concrete");
+        assert!(!loaded.enabled);
+        assert_eq!(loaded.blend_m, 1.5);
+        assert_eq!(loaded.priority, 7);
+        assert_eq!(
+            loaded.shape,
+            WeatherVolumeShape::Box {
+                half_extents: [2.0, 3.0, 4.0],
+            }
+        );
+        assert_eq!(loaded.state.genus, Some(CloudGenus::Cirrus));
+        assert_eq!(loaded.state.precipitation_kind, PrecipitationKind::Snow);
+        assert!((loaded.state.temperature_c - 40.0).abs() < 1.0e-4);
+        assert_eq!(loaded, volume, "{text}");
+
+        // Full level scene-file roundtrip through snapshot_scene -> RON -> spawn_scene.
+        use regia_render::{Camera, RenderTarget};
+        use regia_scene::ScenePlugin;
+        use regia_scene::format::SceneFile;
+        use regia_scene::spawn::{SnapshotFilter, SpawnOptions, snapshot_scene, spawn_scene};
+
+        let active_volume = WeatherVolume {
+            enabled: true,
+            ..volume
+        };
+        let mut source = App::new();
+        source.add_plugins((
+            regia_app::MinimalPlugins,
+            ScenePlugin,
+            crate::weather::WeatherPlugin,
+        ));
+        source.world_mut().spawn((
+            regia_scene::prelude::EntityGuid::new_random(),
+            regia_scene::prelude::Name::new("StormZone"),
+            Transform::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+            active_volume,
+        ));
+        let file = snapshot_scene(source.world_mut(), &SnapshotFilter::default()).expect("snapshot");
+        let ron = file.to_ron_string().expect("scene RON");
+        let reparsed = SceneFile::from_ron_str(&ron).expect("parse scene RON");
+
+        let mut dest = App::new();
+        dest.add_plugins((
+            regia_app::MinimalPlugins,
+            ScenePlugin,
+            crate::weather::WeatherPlugin,
+        ));
+        dest.insert_resource(crate::Weather::new(WeatherState::FAIR));
+        let spawned = spawn_scene(dest.world_mut(), &reparsed, &SpawnOptions::default()).expect("spawn");
+        assert!(
+            spawned.warnings.is_empty(),
+            "level reload had warnings: {:?}",
+            spawned.warnings
+        );
+        let restored: Vec<WeatherVolume> = dest
+            .world_mut()
+            .query::<&WeatherVolume>()
+            .iter(dest.world())
+            .copied()
+            .collect();
+        assert_eq!(
+            restored,
+            vec![active_volume],
+            "level roundtrip preserves WeatherVolume"
+        );
+        dest.world_mut().spawn((
+            Camera {
+                target: RenderTarget::Window,
+                ..Camera::default()
+            },
+            Transform::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+        ));
+        dest.update();
+        let sampled = dest.world().resource::<crate::Weather>().current();
+        assert!(
+            (sampled.temperature_c - 40.0).abs() < 1.0e-3,
+            "reloaded volume drives weather at its saved transform: {sampled:?}"
+        );
+    }
+
+    #[test]
+    fn kib_terrain_live_revisions_same_frame_moved_camera_uses_current_transform() {
+        use regia_render::{Camera, RenderTarget};
+        use regia_scene::ScenePlugin;
+
+        let mut app = App::new();
+        app.add_plugins((
+            regia_app::MinimalPlugins,
+            ScenePlugin,
+            crate::weather::WeatherPlugin,
+        ));
+        app.insert_resource(crate::Weather::new(WeatherState::FAIR));
+        app.world_mut().spawn((
+            WeatherVolume {
+                shape: WeatherVolumeShape::Box {
+                    half_extents: [10.0, 10.0, 10.0],
+                },
+                blend_m: 0.0,
+                state: WeatherState {
+                    temperature_c: 40.0,
+                    ..WeatherState::FAIR
+                },
+                ..WeatherVolume::default()
+            },
+            Transform::IDENTITY,
+        ));
+        let camera = app
+            .world_mut()
+            .spawn((
+                Camera {
+                    target: RenderTarget::Window,
+                    ..Camera::default()
+                },
+                Transform::from_translation(Vec3::new(100.0, 0.0, 0.0)),
+            ))
+            .id();
+        app.update();
+        let temperature = app.world().resource::<crate::Weather>().current().temperature_c;
+        assert!(
+            (temperature - WeatherState::FAIR.temperature_c).abs() < 1.0e-3,
+            "a camera moved this frame is outside the volume, weather {temperature}"
+        );
+
+        // Move camera into volume on frame 2: takes effect on frame 2.
+        app.world_mut()
+            .get_mut::<Transform>(camera)
+            .expect("camera")
+            .translation = Vec3::ZERO;
+        app.update();
+        let inside = app.world().resource::<crate::Weather>().current().temperature_c;
+        assert!(
+            (inside - 40.0).abs() < 1.0e-3,
+            "moving camera inside uses current frame transform, weather {inside}"
+        );
+
+        // Move camera back outside on frame 3: takes effect on frame 3.
+        app.world_mut()
+            .get_mut::<Transform>(camera)
+            .expect("camera")
+            .translation = Vec3::new(100.0, 0.0, 0.0);
+        app.update();
+        let outside = app.world().resource::<crate::Weather>().current().temperature_c;
+        assert!(
+            (outside - WeatherState::FAIR.temperature_c).abs() < 1.0e-3,
+            "moving camera outside uses current frame transform, weather {outside}"
+        );
+    }
+
+    #[test]
+    fn kib_terrain_live_revisions_same_frame_moved_volume_uses_current_transform() {
+        use regia_render::{Camera, RenderTarget};
+        use regia_scene::ScenePlugin;
+
+        let mut app = App::new();
+        app.add_plugins((
+            regia_app::MinimalPlugins,
+            ScenePlugin,
+            crate::weather::WeatherPlugin,
+        ));
+        app.insert_resource(crate::Weather::new(WeatherState::FAIR));
+        let volume = app
+            .world_mut()
+            .spawn((
+                WeatherVolume {
+                    shape: WeatherVolumeShape::Box {
+                        half_extents: [10.0, 10.0, 10.0],
+                    },
+                    blend_m: 0.0,
+                    state: WeatherState {
+                        temperature_c: 40.0,
+                        ..WeatherState::FAIR
+                    },
+                    ..WeatherVolume::default()
+                },
+                Transform::from_translation(Vec3::new(100.0, 0.0, 0.0)),
+            ))
+            .id();
+        app.world_mut().spawn((
+            Camera {
+                target: RenderTarget::Window,
+                ..Camera::default()
+            },
+            Transform::IDENTITY,
+        ));
+        app.update();
+        let temperature = app.world().resource::<crate::Weather>().current().temperature_c;
+        assert!(
+            (temperature - WeatherState::FAIR.temperature_c).abs() < 1.0e-3,
+            "a volume moved this frame no longer covers the camera, weather {temperature}"
+        );
+
+        // Move volume onto camera on frame 2: takes effect on frame 2.
+        app.world_mut()
+            .get_mut::<Transform>(volume)
+            .expect("volume")
+            .translation = Vec3::ZERO;
+        app.update();
+        let covered = app.world().resource::<crate::Weather>().current().temperature_c;
+        assert!(
+            (covered - 40.0).abs() < 1.0e-3,
+            "moving volume onto camera uses current frame transform, weather {covered}"
+        );
+
+        // Move volume away on frame 3: takes effect on frame 3.
+        app.world_mut()
+            .get_mut::<Transform>(volume)
+            .expect("volume")
+            .translation = Vec3::new(100.0, 0.0, 0.0);
+        app.update();
+        let cleared = app.world().resource::<crate::Weather>().current().temperature_c;
+        assert!(
+            (cleared - WeatherState::FAIR.temperature_c).abs() < 1.0e-3,
+            "moving volume off camera uses current frame transform, weather {cleared}"
+        );
     }
 
     #[test]

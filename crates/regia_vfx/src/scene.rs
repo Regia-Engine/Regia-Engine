@@ -19,7 +19,7 @@ use crate::format::{BlendMode, RenderMode, VfxFormatError, VfxSystemDef};
 use crate::gpu::{EmitterGpu, TrailVertex, VfxGpu};
 use crate::mesh_shape::{VfxMesh, VfxMeshError};
 use crate::ribbon::{RibbonStats, RibbonWorld};
-use crate::sim::{DrawClass, InstanceBuffers, LodInput, VfxInstance};
+use crate::sim::{DrawClass, InstanceBuffers, LodInput, SpawnJob, VfxInstance};
 
 /// Static, pre-baked per-emitter data (curve ids and render descriptors).
 #[derive(Debug, Clone, Copy)]
@@ -566,7 +566,9 @@ impl VfxLibrary {
                 instance.origin().x,
                 instance.origin().y,
                 instance.origin().z,
-                bake.heat_haze,
+                instance
+                    .emitter_heat_haze(emitter_index)
+                    .unwrap_or(bake.heat_haze),
             ],
             quality: [bake.emissive, bake.lit, bake.self_shadow, bake.screen_floor_px],
             wind: if bake.wind_coupling > 0.0 {
@@ -799,6 +801,8 @@ pub struct VfxSceneSizes {
     pub death_records: usize,
     /// Most death records on one emitter.
     pub max_death_records: usize,
+    /// Total treap node capacity across every emitter's death schedule.
+    pub death_nodes_capacity: usize,
     /// Spawn jobs scheduled and not yet uploaded.
     pub pending_jobs: usize,
 }
@@ -1440,6 +1444,23 @@ impl VfxScene {
         self.free.push(slot);
     }
 
+    /// Enqueues externally computed spawn jobs onto `emitter_index` of live instance `id`,
+    /// bounded by the instance's system budget. Returns the number of accepted jobs.
+    pub fn push_direct_jobs(&mut self, id: u64, emitter_index: usize, jobs: &[SpawnJob]) -> u32 {
+        let Some(slot) = self
+            .instances
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|i| i.id() == id))
+        else {
+            return 0;
+        };
+        let Some(instance) = self.instances[slot].as_mut() else {
+            return 0;
+        };
+        let def = self.library.def(instance.def_index());
+        instance.push_direct_jobs(emitter_index, def, jobs)
+    }
+
     /// Advances a single externally driven instance `id` by fixed step `dt`. Returns `None` when
     /// `id` is not live; otherwise returns the number of spawn jobs scheduled on this step.
     pub fn step_instance(&mut self, id: u64, dt: f32, lod: &LodInput, headroom: u32) -> Option<u32> {
@@ -1471,12 +1492,19 @@ impl VfxScene {
             .flatten()
             .map(VfxInstance::death_records)
             .fold((0, 0), |(total, most), (t, m)| (total + t, most.max(m)));
+        let death_nodes_capacity = self
+            .instances
+            .iter()
+            .flatten()
+            .map(VfxInstance::death_nodes_capacity)
+            .sum();
         VfxSceneSizes {
             instance_slots: self.instances.len(),
             free_slots: self.free.len(),
             gpu_slots: self.gpu_slots.len(),
             death_records,
             max_death_records,
+            death_nodes_capacity,
             pending_jobs: self
                 .instances
                 .iter()
@@ -1590,6 +1618,7 @@ impl VfxScene {
         let mut headroom = capacity.saturating_sub(live);
         let mut smoke_headroom = smoke_budget.saturating_sub(smoke_live);
         let mut retired = std::mem::take(&mut self.retiring);
+        let wind = self.wind();
         for (slot, instance) in self.instances.iter_mut().enumerate() {
             let Some(instance) = instance.as_mut() else {
                 continue;
@@ -1597,6 +1626,7 @@ impl VfxScene {
             if instance.is_externally_driven() {
                 continue;
             }
+            instance.set_step_wind(wind);
             let def = self.library.def(instance.def_index());
             let (spawned, smoke) = if advanced {
                 instance.spawn_counted(def, dt, lod, headroom, smoke_headroom)
@@ -1685,6 +1715,7 @@ impl VfxScene {
         let mut scheduled = 0u32;
         let mut retired = std::mem::take(&mut self.retiring);
         let ranked = self.significance.order().len();
+        let wind = self.wind();
         for k in 0..ranked + self.instances.len() {
             let slot = match k.checked_sub(ranked) {
                 None => self.significance.order()[k] as usize,
@@ -1697,6 +1728,7 @@ impl VfxScene {
             if instance.is_externally_driven() {
                 continue;
             }
+            instance.set_step_wind(wind);
             let def = self.library.def(instance.def_index());
             let (spawned, smoke) = if advanced {
                 let allowed = headroom.min(frame_left);
@@ -1992,6 +2024,9 @@ fn write_records(
             record.events[1] = resolve_render_mesh(library, gpu, name, &mut issues.meshes);
         }
         record.art = resolve_art(library, gpu, &emitter.render, &mut issues.art);
+        if instance.distortion_mode(index) == crate::sim::DistortionMode::ShockRing {
+            record.art[0] |= crate::art::flags::SHOCK_FRONT;
+        }
         record.events[3] = resolve_graph(library, gpu, &emitter.render, &mut issues.graphs);
         gpu.write_emitter(slot, record);
         if bake.event_triggers != 0 || bake.event_child {

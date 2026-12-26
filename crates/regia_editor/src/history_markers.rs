@@ -883,7 +883,7 @@ mod tests {
 
     impl MarkerHarness {
         fn new(label: &str) -> Self {
-            let root = regia_test_utils::unique_temp_dir(label);
+            let root = regia_test_utils::unique_drive_project(label);
             std::fs::create_dir_all(root.join("assets/levels")).expect("levels dir");
             std::fs::create_dir_all(root.join("assets/materials")).expect("materials dir");
             let mut app = App::new();

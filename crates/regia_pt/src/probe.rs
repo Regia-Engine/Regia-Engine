@@ -32,8 +32,9 @@
 use std::time::Instant;
 
 use regia_asset::baked_gi::{
-    BakeInfo, BakeLights, BakedEmitter, BakedGiVolume, DetailBrick, GI_COMPONENTS, ProbeData, ProbeFlags,
-    ProbeMeta, SH_Y00, ShRgb, TerrainLayer, VolumeLayout, chebyshev, sample_moments,
+    BakeInfo, BakeLights, BakeSun, BakedEmitter, BakedGiVolume, DetailBrick, GI_COMPONENTS,
+    MAX_BAKE_EXTRA_SUNS, ProbeData, ProbeFlags, ProbeMeta, SH_Y00, ShRgb, TerrainLayer, VolumeLayout,
+    chebyshev, sample_moments,
 };
 use regia_core::glam::Vec3;
 
@@ -54,7 +55,7 @@ use crate::tracer::{PathTracer, ProbeNeed, QUEUE_ARGS_OFFSET};
 
 /// vec4s per probe before the moment texels (`PROBE_MOMENTS` in `pt.wgsl`): the SH sums, then
 /// stats, the closest back face, the closest front face and the clamp sums.
-const PROBE_HEADER_VEC4S: usize = 16;
+const PROBE_HEADER_VEC4S: usize = SH_ROWS + 4;
 /// Ray stats: finite rays, back-face hits, hits, rejected rays (`PROBE_STATS`).
 const PROBE_STATS: usize = SH_ROWS;
 /// Closest back-face hit: direction, distance (`PROBE_BACK`).
@@ -626,7 +627,7 @@ fn sh_from_sums(sums: &ShSums, rays: f32) -> [ShRgb; GI_COMPONENTS] {
         0.0
     };
     let mut sh = [[[0.0f32; 4]; 3]; GI_COMPONENTS];
-    // The traced components only (`TRACED_COMPONENTS`); the extra suns' stays zero.
+    // All traced components (`TRACED_COMPONENTS` == `GI_COMPONENTS`, ADR-15791).
     for (c, comp) in sh
         .iter_mut()
         .enumerate()
@@ -980,6 +981,13 @@ pub fn bake_lights(scene: &PtScene) -> BakeLights {
         lights.sun_illuminance = sun.illuminance;
         lights.sun_color = sun.color;
         lights.sun_direction = Vec3::from_array(sun.toward).normalize_or(Vec3::Y).to_array();
+    }
+    for extra in scene.extra_suns.iter().take(MAX_BAKE_EXTRA_SUNS) {
+        let _ = lights.extra_suns.push(BakeSun {
+            illuminance: extra.illuminance,
+            color: extra.color,
+            direction: Vec3::from_array(extra.toward).normalize_or(Vec3::Y).to_array(),
+        });
     }
     lights.sky_scale = match &scene.sky {
         PtSky::None => 0.0,

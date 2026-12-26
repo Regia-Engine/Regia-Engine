@@ -46,6 +46,7 @@ fn public_layer_outputs_composes_the_playback_law() {
                 max: 1.0,
                 smoothing_secs: 0.1,
                 binding: None,
+                derivative: None,
             },
             value: 0.5,
             target: 1.0,

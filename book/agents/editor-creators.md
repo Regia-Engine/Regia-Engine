@@ -27,8 +27,8 @@ panel. `editor.create_asset` makes the same files at a path you choose:
 | `data_asset` | `.data.ron` | The default value of `type` (required; a registered data asset type — see `editor.data_asset_types`). |
 | `material_graph` | `.matgraph.ron` | An empty material graph named after the file. |
 | `material_function` | `.matfunc.ron` | A material function passing one `Vec3` input `x` through. |
-| `sequence` | `.seq.ron` | A sequence named after the file with no tracks, an end marker at 5 s and 30 fps, at the current version (v5): what `editor.seq_new` writes. Open it with `editor.seq_curve_open`. |
-| `shot_list` | `.shots.ron` | A shot list named after the file: one still shot (`shot1`) at the origin looking down −Z, 60° field of view, 5 s at 30 fps, at the current version (v2). Open it in the Shots panel with `editor.shot_panel_open`. |
+| `sequence` | `.seq.ron` | A sequence named after the file with no tracks, an end marker at 5 s and 30 fps, at the current version (v7): what `editor.seq_new` writes. Open it with `editor.seq_curve_open`. |
+| `shot_list` | `.shots.ron` | A shot list named after the file: one still shot (`shot1`) at the origin looking down −Z, 60° field of view, 5 s at 30 fps, at the current version (v4). Open it in the Shots panel with `editor.shot_panel_open`. |
 | `attribute_set` | `.attrs.ron` | One `health` attribute (base 100, 0..=100), current version (ADR-7472). |
 | `effect` | `.effect.ron` | An Instant effect named after the file with no modifiers yet, current version (ADR-7472). |
 | `ability` | `.ability.ron` | An ability named after the file with the format's defaults, current version (ADR-7472). |
@@ -134,9 +134,11 @@ registers it at the `// REGIA:SCRIPTS` marker of `game/src/lib.rs`, the same cod
 
 ## Project browser templates
 
-Launching the editor without a project shows the template picker: Blank, First Person, Third Person and Top Down
-(the `regia new` ids `blank`, `first_person`, `third_person`, `top_down`). Create project scaffolds the chosen template
-and opens it. `editor.new_project { name, path?, template? }` takes the same ids.
+**New project** in the project browser opens a three-page dialog whose first page is the template picker: Blank, First
+Person and Third Person, with Top Down and Net Game behind **More** (the `regia new` ids `blank`, `first_person`,
+`third_person`, `top_down`, `net_game`). Create project scaffolds the chosen template and opens it.
+`editor.new_project { name, path?, template? }` takes the same ids; [Project creation](project-creation.md) lists its
+other params.
 
 <!-- example-calls (ADR-12468) -->
 ## Example calls

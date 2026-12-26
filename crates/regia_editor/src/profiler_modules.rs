@@ -1217,7 +1217,10 @@ fn point_controls(
             ));
         }
         if ui
-            .small_button(tr!("ed-profiler-modules-prev-sample", "Prev sample"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-profiler-modules-prev-sample", "Prev sample"),
+            ))
             .clicked()
             && view.act_once(frame)
         {
@@ -1227,7 +1230,10 @@ fn point_controls(
             });
         }
         if ui
-            .small_button(tr!("ed-profiler-modules-next-sample", "Next sample"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-profiler-modules-next-sample", "Next sample"),
+            ))
             .clicked()
             && view.act_once(frame)
         {
@@ -1238,7 +1244,10 @@ fn point_controls(
         }
         if selected.is_some()
             && ui
-                .small_button(tr!("ed-profiler-modules-clear-sample", "Clear point"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-profiler-modules-clear-sample", "Clear point"),
+                ))
                 .clicked()
             && view.act_once(frame)
         {
@@ -1416,7 +1425,7 @@ pub fn monitors_tab(ui: &mut egui::Ui, world: &mut World) {
         let label = ui.label(tr!("ed-profiler-modules-filter-counters", "Filter counters"));
         let _ = ui
             .add(
-                egui::TextEdit::singleline(&mut view.monitor_filter)
+                crate::controls::floor_singleline(ui, &mut view.monitor_filter)
                     .desired_width(160.0)
                     .id(ui.make_persistent_id("profiler_monitor_filter")),
             )

@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use regia_app::{App, FixedTime, TimeUpdateStrategy};
+use regia_app::{App, FixedTime, ScheduleExecutor, ScheduleExecutorSetting, TimeUpdateStrategy};
 use regia_core::math::Vec3;
 use regia_physics::execution::LOCKSTEP_REFUSES_FAST_MODE;
 use regia_physics::{
@@ -39,6 +39,9 @@ fn boxed(x: f32, y: f32, z: f32) -> ColliderShape {
 
 fn scene(execution: PhysicsExecution) -> App {
     let mut app = App::new();
+    // Under the deterministic parallel executor a default (strict) setting runs the step in fast
+    // mode. These tests compare the settings themselves, so the schedule stays single-threaded.
+    app.set_schedule_executor(ScheduleExecutor::SingleThreaded);
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
         1.0 / 60.0,
     )));
@@ -100,7 +103,10 @@ fn scene(execution: PhysicsExecution) -> App {
 
 /// Steps the scene and returns its core state hash and facade digest.
 fn run(execution: PhysicsExecution) -> (u64, u64) {
-    let mut app = scene(execution);
+    run_scene(scene(execution), execution)
+}
+
+fn run_scene(mut app: App, execution: PhysicsExecution) -> (u64, u64) {
     for _ in 0..STEPS {
         app.update();
     }
@@ -110,9 +116,38 @@ fn run(execution: PhysicsExecution) -> (u64, u64) {
     (core, physics.state_digest())
 }
 
+fn strict_reference() -> (u64, u64) {
+    // An automatic worker count lets a deterministic parallel schedule promote the default to Fast.
+    run(PhysicsExecution {
+        mode: PhysicsMode::Strict,
+        workers: 1,
+        ..PhysicsExecution::default()
+    })
+}
+
+#[test]
+fn parallel_schedule_defaults_match_the_strict_reference() {
+    let mut app = scene(PhysicsExecution::default());
+    app.set_schedule_executor(ScheduleExecutor::DeterministicParallel);
+    app.world_mut()
+        .resource_mut::<ScheduleExecutorSetting>()
+        .deterministic_threads = 4;
+    let expected = if LOCKSTEP_REFUSES_FAST_MODE {
+        PhysicsExecution::default()
+    } else {
+        PhysicsExecution {
+            mode: PhysicsMode::Fast,
+            workers: 4,
+            min_parallel_collisions: 64,
+            min_parallel_contacts: 256,
+        }
+    };
+    assert_eq!(run_scene(app, expected), strict_reference());
+}
+
 #[test]
 fn every_worker_count_matches_strict() {
-    let strict = run(PhysicsExecution::default());
+    let strict = strict_reference();
     for workers in [1, 2, 4, 8] {
         let fast = PhysicsExecution {
             mode: PhysicsMode::Fast,
@@ -138,7 +173,7 @@ fn the_plugin_registers_the_compute_pool_as_the_core_executor() {
 
 #[test]
 fn changing_execution_mid_run_keeps_the_result() {
-    let strict = run(PhysicsExecution::default());
+    let strict = strict_reference();
     let mut app = scene(PhysicsExecution::default());
     for step in 0..STEPS {
         app.world_mut().resource_mut::<PhysicsSettings>().execution = PhysicsExecution {

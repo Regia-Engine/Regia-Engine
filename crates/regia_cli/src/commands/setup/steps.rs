@@ -2353,7 +2353,7 @@ fn run_project(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, Setu
 }
 
 /// The launcher `regia run` builds and starts in `dir`: its package and binary names. `None` when
-/// the project has no `launcher/` (the net game template has a client and a server instead).
+/// the project has neither a `launcher/` nor a net game's client (a quick app).
 fn launcher(dir: &Path) -> Option<(String, String)> {
     let package = crate::commands::run::launcher_package(dir).ok()?;
     let bin = crate::commands::run::launcher_bin_name(dir).ok()?;

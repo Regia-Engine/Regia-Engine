@@ -68,6 +68,7 @@ pub mod crane;
 pub mod debug;
 pub mod director;
 pub mod driver;
+pub mod gimbal;
 pub mod handheld;
 pub mod load;
 pub mod nodes;
@@ -78,9 +79,12 @@ pub mod rail;
 pub mod rail_keys;
 #[cfg(test)]
 mod rail_tests;
+pub(crate) mod roll;
 pub mod runtime;
 pub mod sensor;
+pub mod shock_wave;
 pub mod walk_bob;
+pub mod zoom;
 
 // ---------------------------------------------------------------------------
 // System sets
@@ -752,6 +756,10 @@ impl Plugin for CameraPlugin {
         handheld::install(app);
         photographic::install(app);
         rail_keys::install(app);
+        zoom::install(app);
+        shock_wave::install(app);
+        gimbal::install(app);
+        roll::install(app);
         if !app.has_plugin(std::any::type_name::<load::CameraAssetsPlugin>()) {
             app.add_plugins(load::CameraAssetsPlugin);
         }

@@ -580,6 +580,9 @@ pub fn start_play_with(
     if options.muted {
         crate::pie_controls::set_mute(app.world_mut(), true);
     }
+    // The 2D scene view keeps its edit center, zoom and selection for Stop (ADR-15329); this runs
+    // before the clear below so the saved selection is the edit one.
+    crate::mode2d::scene_view::save_for_play(world);
     // The edit selection references edit entities; the play world is a separate id space.
     if let Some(mut selection) = world.get_resource_mut::<Selection>() {
         selection.clear();
@@ -1170,6 +1173,7 @@ pub fn stop_after_panic(world: &mut World, mut session: PieSession) {
 
 /// Mirrors `session` into the world's [`PieStatus`] so panels and agents see it.
 pub fn sync_status(world: &mut World, session: Option<&PieSession>) {
+    crate::mode2d::scene_view::sync_play(world, session.map(|s| s.app.world()));
     let status = match session {
         Some(session) => PieStatus {
             mode: Some(session.mode),

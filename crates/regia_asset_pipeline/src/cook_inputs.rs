@@ -13,8 +13,9 @@
 //! modification time, so a rebuilt or updated engine re-imports as before). When that key matches
 //! the last cook's and every cooked output is still on disk, the source is skipped with no import.
 //! Only importers whose inputs are exactly that set take this path: glTF/GLB, the image
-//! formats (PNG, JPEG, TGA, BMP, DDS, EXR, HDR, SVG, PSD), the audio formats (WAV, OGG, FLAC, MP3)
-//! and channel-pack recipes (`.texpack.ron`, whose source images the key covers); see `skippable`.
+//! formats (PNG, JPEG, TGA, BMP, DDS, EXR, HDR, SVG, PSD), SPZ splat captures, the audio formats
+//! (WAV, OGG, FLAC, MP3) and channel-pack recipes (`.texpack.ron`, whose source images the key
+//! covers); see `skippable`.
 //! Every other importer runs as before.
 //!
 //! **Stamps.** Hashing a source still means reading it. A file whose size and modification time
@@ -63,6 +64,7 @@ pub(crate) fn skippable(ext: &str) -> bool {
             | "hdr"
             | "svg"
             | "psd"
+            | "spz"
             | "wav"
             | "ogg"
             | "flac"
@@ -408,6 +410,9 @@ impl CookInputs {
         field(kind.revision.to_le_bytes().as_slice());
         field(kind.build.as_bytes());
         field(src.platform.as_bytes());
+        if src.ext == "png" && crate::cook::is_material_height_map_for_source(src.source, src.rel_path) {
+            field(b"material_height16");
+        }
         field(src.ext.as_bytes());
         field(src.importer_version.to_le_bytes().as_slice());
         field(src.revision.as_bytes());
@@ -646,6 +651,7 @@ mod tests {
             "hdr",
             "svg",
             "psd",
+            "spz",
             "wav",
             "ogg",
             "flac",

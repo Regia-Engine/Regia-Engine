@@ -64,6 +64,7 @@ pub mod material;
 pub mod param_set;
 pub mod particle;
 pub mod pins;
+pub mod quality;
 pub mod runtime;
 pub mod shared_values;
 
@@ -80,7 +81,7 @@ pub use compile::{
 };
 pub use cooked::{
     COOKED_MATGRAPH_TYPE_PATH, COOKED_MATGRAPH_VERSION, CookedGraphError, CookedGraphTexture,
-    CookedMaterialGraph,
+    CookedMaterialGraph, CookedTierPermutation,
 };
 pub use format::{
     Channel, CodeInput, ColorSpace, FormatError, FunctionInput, FunctionSource, GraphAlphaMode, GraphDomain,
@@ -112,6 +113,11 @@ pub use param_set::{
 pub use particle::{
     COOKED_PARTICLE_GRAPH_TYPE_PATH, COOKED_PARTICLE_GRAPH_VERSION, CookedParticleError, CookedParticleGraph,
     PARTICLE_CONTRACT_WGSL, PARTICLE_INPUTS, particle_input, particle_param_wgsl, validate_particle_code,
+};
+pub use quality::{
+    HIGH_BRANCH_TIER, LOW_BRANCH_TIER, MATERIAL_QUALITY_SCHEME_TYPE_PATH, MaterialQualityScheme,
+    QUALITY_LEVEL_NAMES, QualityLevelPreview, QualitySchemeError, SCHEME_FORMAT_VERSION, SchemeEdit,
+    apply_saved_scheme, is_quality_level, quality_level_branch_node, register_material_quality_scheme,
 };
 pub use runtime::{
     GraphLoadError, GraphMaterials, MaterialGraphRef, apply_material_graphs, drive_material_clock,

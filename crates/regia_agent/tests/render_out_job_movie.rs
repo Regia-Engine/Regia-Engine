@@ -88,7 +88,7 @@ fn scenario(client: &mut Client, project: &Path) {
 
 #[test]
 fn each_movie_take_gets_its_own_movie_and_no_ffmpeg_is_refused_up_front() {
-    let project = regia_test_utils::unique_temp_dir("render-out-job-movie");
+    let project = regia_test_utils::unique_drive_project("render-out-job-movie");
     let mut app = App::new();
     app.add_plugins((
         MinimalPlugins,

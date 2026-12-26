@@ -20,6 +20,7 @@ pub mod agent;
 pub mod ops;
 pub mod panel;
 pub mod preview;
+pub mod projection_gizmo;
 #[cfg(test)]
 mod tests;
 pub mod tools;
@@ -27,8 +28,15 @@ pub mod tools;
 pub use preview::{
     ASYNC_UNWRAP_TRIANGLE_THRESHOLD, EntityUvPreviewMode, EntityUvPreviewOverride, LevelUvPreviews,
     UvAsyncJob, apply_level_uv_previews, build_numbered_checker_texture, clear_all_level_previews,
-    default_preview_density, numbered_checker_material, poll_async_unwrap, set_entity_uv_preview,
-    start_async_auto_unwrap,
+    default_preview_density, numbered_checker_material, poll_async_unwrap, sample_entity_uv_preview,
+    set_entity_multi_tile_preview, set_entity_uv_preview, start_async_auto_unwrap,
+};
+pub use projection_gizmo::{
+    MIN_PROJECTION_SCALE, PROJECTION_GIZMO_PICK_RADIUS_PX, ProjectionFrame, ProjectionGizmoDrawReport,
+    ProjectionGizmoHandle, UvProjectionGizmo, cancel_projection_gizmo_drag, close_projection_gizmo,
+    drag_projection_gizmo_handle, handle_projection_gizmo_pointer, is_projection_gizmo_live,
+    open_projection_gizmo, paint_projection_gizmo_overlay, pick_projection_gizmo_handle, project_with_frame,
+    run_project_with_frame, viewport_projection_gizmo_input,
 };
 pub use tools::{
     PackExtendedOptions, PackExtendedReport, PackMode, SewReport, UnwrapIslandsReport, UvAlignAnchor,
@@ -489,6 +497,8 @@ pub struct UvEditorState {
     pub read_only_source_asset: Option<String>,
     /// True while the 2D UV canvas holds keyboard focus (suppresses 3D level-viewport hotkeys).
     pub canvas_focused: bool,
+    /// Interactive 3D UV projection gizmo state (ADR-16593).
+    pub projection_gizmo: UvProjectionGizmo,
     /// Most recent non-fatal warning (e.g. border edge on sew or tangent flip on mirror).
     pub last_warning: Option<String>,
     /// Most recent refusal, for panel status display.
@@ -507,6 +517,7 @@ impl Default for UvEditorState {
             read_only: false,
             read_only_source_asset: None,
             canvas_focused: false,
+            projection_gizmo: UvProjectionGizmo::default(),
             last_warning: None,
             last_error: None,
         }

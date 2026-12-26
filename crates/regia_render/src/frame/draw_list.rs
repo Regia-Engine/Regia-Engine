@@ -14,32 +14,14 @@ const PENDING_GRAPH_TWIN_TAG: u64 = 0x7A1E_6D2B_0C94_53F1;
 pub(super) struct DrawListInputs<'a> {
     /// The frame's scene (meshes, eye, quality).
     pub(super) scene: &'a FrameScene<'a>,
+    /// The frame's modes and matrices.
+    pub(super) modes: &'a steps::modes::FrameModes,
     /// The frame renders into a texture view (`view_pass`), not the main view.
     pub(super) view_pass: bool,
-    /// The frame renders linear HDR (post or TAAU on).
-    pub(super) linear_hdr: bool,
-    /// The target is not sRGB: the forward pass encodes.
-    pub(super) encode_target: bool,
     /// The color format the passes render into.
     pub(super) color_format: wgpu::TextureFormat,
-    /// Instanced (storage-object) draws are on.
-    pub(super) gpu_objects: bool,
-    /// MSAA sample count before the per-frame fallbacks.
-    pub(super) samples_early: u32,
-    /// A shadow diagnostic frame.
-    pub(super) shadow_debug: bool,
-    /// Temporal AA/upscale is on.
-    pub(super) taau_on: bool,
     /// Output height in pixels.
     pub(super) height: u32,
-    /// Vertical field of view (radians).
-    pub(super) fov_y: f32,
-    /// The unjittered view frustum.
-    pub(super) frustum: &'a Frustum,
-    /// The view matrix.
-    pub(super) view: regia_core::glam::Mat4,
-    /// The unjittered view-projection (the masked occlusion cull's matrix, ADR-10072).
-    pub(super) unjittered_vp: regia_core::glam::Mat4,
     /// Per non-empty mesh: joint base, model, a folded one-joint rigid skin. Returned to the
     /// scratch lists here.
     pub(super) spans: Vec<scratch::SkinSpan>,
@@ -91,24 +73,28 @@ impl FrameRenderer {
         let prepare = tracing::debug_span!("prepare_draws").entered();
         let DrawListInputs {
             scene,
+            modes,
             view_pass,
-            linear_hdr,
-            encode_target,
             color_format,
-            gpu_objects,
-            samples_early,
-            shadow_debug,
-            taau_on,
             height,
-            fov_y,
-            frustum,
-            view,
-            unjittered_vp,
             spans,
             rigid_skin_folded,
             now,
             sun_rt,
         } = inputs;
+        let &steps::modes::FrameModes {
+            linear_hdr,
+            encode_target,
+            gpu_objects,
+            samples_early,
+            taau_on,
+            fov_y,
+            view,
+            unjittered_vp,
+            ..
+        } = modes;
+        let shadow_debug = modes.direct_ldr();
+        let frustum = &modes.frustum;
         // ---- Material-graph pipeline sets for this target (`graph_pipelines`) ----
         self.graph_cache.poll();
         // The load budget's upload plan (ADR-7884): which missing meshes this frame uploads.
@@ -439,6 +425,7 @@ impl FrameRenderer {
             };
             if plain_eligible
                 && mat_flags & super::settled::MAT_PLAIN_OPAQUE != 0
+                && !super::settled::may_draw_silhouette(mat_flags, scene.quality.silhouette_pom)
                 && let Some(bounds) = cached_mesh_bounds
                 && let Some(prev_shadow) = draws.get(out_idx).map(|draw| draw.shadow)
                 && self
@@ -763,6 +750,16 @@ impl FrameRenderer {
                     }
                     reason.is_none()
                 };
+            // Silhouette POM (ADR-16683) wins over the `DETAIL_UV1` variant: both use vertex slot 1,
+            // and the prepass writes the displaced depth of every POM material, so the color draw
+            // has to displace too. The detail maps of such a draw read UV0.
+            let silhouette_pom = super::gpu_types::silhouette_pipelines_link()
+                && graph.is_none()
+                && !mesh.material.hair.enabled
+                && material_alpha_mode < crate::ALPHA_BLEND
+                && mesh.material.transmission <= 0.0
+                && mesh.material.hard_surface.pom_scale > 1.0e-5
+                && (scene.quality.silhouette_pom || mesh.material.hard_surface.pom_opt_in);
             // Detail maps on the mesh's second UV set (`DetailUv::MeshUv1`): an opaque or masked
             // rigid standard surface whole, that binds nothing else in its own variant and is not
             // x-rayed, outside the Mobile lite tiers. Its UV1 stream rides in vertex slot 1; a mesh
@@ -779,6 +776,7 @@ impl FrameRenderer {
                 && !mask
                 && lightmap.is_none()
                 && !film
+                && !silhouette_pom
                 && !subsurface
                 && !lite_frame
                 && mesh.joints.is_empty()
@@ -930,6 +928,7 @@ impl FrameRenderer {
                 && !mask
                 && !film
                 && !subsurface
+                && !silhouette_pom
                 && !detail_uv1
                 && (lightmap.is_none() || crate::visbuffer::VisBufferPass::lightmap_supported(d))
                 && morph_key.is_none()
@@ -1034,6 +1033,7 @@ impl FrameRenderer {
                     && !mask
                     && !film
                     && !subsurface
+                    && !silhouette_pom
                     && !detail_uv1
             });
             // Transmissive surfaces keep a uniform: the refraction pass and the translucent shadow
@@ -1047,8 +1047,22 @@ impl FrameRenderer {
             // A masked instance or a thin film binds its own group 3, and a scattering draw has its
             // own pass, so they draw from the CPU colour loop; so does a lightmap receiver on a Mobile
             // lite tier (ADR-2107: elsewhere it joins the batches, or the visibility buffer).
+            // Silhouette-POM draws also stay on the per-object loop so they bind the cached flat
+            // or curved `SILHOUETTE_POM` pipelines and optional slot-1 curvature buffer.
             let lite_receiver = lightmap.is_some() && lightmap_lite != crate::forward_lite::ForwardLite::Off;
-            let cpu_uniform = cpu_uniform || mask || lite_receiver || film || subsurface || detail_uv1;
+            // UnlitFog is redrawn after the outdoor composite, which binds this object's group.
+            let unlit_fog_draw = over[1] & crate::render_override::OVERRIDE_UNLIT_FOG != 0;
+            let cpu_uniform = cpu_uniform
+                || mask
+                || lite_receiver
+                || film
+                || subsurface
+                || silhouette_pom
+                || detail_uv1
+                || unlit_fog_draw;
+            if silhouette_pom {
+                self.ensure_curvature_buffer(d, q, draw_mesh, mesh.vertices);
+            }
             if cpu_uniform {
                 self.ensure_object(
                     d,
@@ -1115,6 +1129,7 @@ impl FrameRenderer {
                 lightmap,
                 film,
                 subsurface,
+                silhouette_pom,
                 detail_uv1,
                 canopy_outside,
                 src: index,
@@ -1130,7 +1145,7 @@ impl FrameRenderer {
                     mesh,
                     content_rev,
                     mat_flags,
-                    plain_eligible && has_bounds,
+                    plain_eligible && has_bounds && !silhouette_pom,
                 );
             }
             lists_unchanged = false;

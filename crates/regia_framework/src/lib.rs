@@ -328,8 +328,9 @@ pub mod prelude {
         SaveRequest, SaveStorage, SaveStore,
     };
     pub use crate::save_game::{
-        MigrationCtx, RegisterSaveableExt, SaveDirectory, SaveError, SaveGame, SaveHeader, SaveMigrations,
-        SavePlugin, SaveResult, SaveSlot, SaveSpec, Saveable, SaveableResource, SaveableResources,
+        MigrationCtx, RegisterSaveableExt, RuntimeSaveId, RuntimeSaveIds, SaveDirectory, SaveError, SaveGame,
+        SaveHeader, SaveMigrations, SavePlugin, SaveResult, SaveSlot, SaveSpec, Saveable, SaveableResource,
+        SaveableResources,
     };
     pub use crate::script::{
         RegisterScriptExt, Script, ScriptCtx, ScriptEvent, ScriptPlugin, ScriptRegistry, ScriptUiEvent,
@@ -454,6 +455,8 @@ pub mod visual_log_file;
 pub mod net_replay_scrub;
 // Crowd promotion: crowd agents become full characters near players and go back (ADR-10992).
 pub mod crowd_promotion;
+// Crowd placement files (`.crowdplace.ron` v1, spec 146 § 6): types, checks and writer.
+pub mod crowd_placement;
 // Water bodies as extended (line) sound sources: creeks, rivers, lake shores (ADR-11235).
 #[cfg(feature = "client")]
 pub mod water_audio;
@@ -488,3 +491,14 @@ pub mod dials;
 pub mod terrain_collider;
 // Vehicle rumble and the blast-shock law (ADR-16506).
 pub mod impact_dials;
+// First-person weapon feel kit: sway, deterministic recoil, ADS, hand IK and montage glue (ADR-16614).
+pub mod fps_kit;
+
+#[cfg(feature = "client")]
+pub mod hover_drive_audio;
+// Playable multirotor drone: flight plugin, gimbal/chase camera toggle, model visibility and input bindings (ADR-15927).
+pub mod drone;
+// Simulation-driven sound emitters (fire, cooling metal) and event sound hooks (air wake, startle,
+// shock shake, limb-bend creaks; ADR-15931).
+#[cfg(feature = "client")]
+pub mod sim_event_audio;

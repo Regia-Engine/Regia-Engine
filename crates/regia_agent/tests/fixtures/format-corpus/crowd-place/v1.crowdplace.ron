@@ -1,0 +1,101 @@
+// Every generator kind, sampling, formation shape and archetype pick.
+(
+    format_version: 1,
+    name: "plaza-crowd",
+    seed: 42071,
+    snap_to: NavMesh,
+    min_spacing_m: 0.8,
+    max_slope_deg: 30.0,
+    min_height_y: Some(-2.0),
+    max_height_y: Some(40.0),
+    scale_range: (0.9, 1.1),
+    default_brain: Some("ai/pedestrian.crowdbrain.ron"),
+    default_motion_tree: Some("anim/humanoid.motiontree.ron"),
+    generators: [
+        (
+            name: "platoon",
+            tier: Some(Gameplay),
+            archetype: Single("trooper"),
+            brain: Some("ai/troop.crowdbrain.ron"),
+            kind: Formation(
+                anchor: (0.0, 0.0, 20.0),
+                yaw_deg: 180.0,
+                source: Asset("ai/platoon.formation.ron"),
+                member_count: 32,
+                role_archetypes: {"medic": "troop_medic", "officer": "troop_officer"},
+            ),
+        ),
+        (
+            name: "honor_guard",
+            archetype: Single("trooper"),
+            initial_action: Some("salute"),
+            kind: Formation(anchor: (12.0, 0.0, 0.0), source: Ring(radius: 4.0, spacing: 1.5), member_count: 12),
+        ),
+        (
+            name: "queue",
+            archetype: ByTag("civilian"),
+            kind: Formation(anchor: (-6.0, 0.0, 4.0), source: Line(spacing: 1.2, row_length: 2), member_count: 18),
+        ),
+        (
+            name: "escort",
+            archetype: Single("trooper"),
+            kind: Formation(anchor: (0.0, 0.0, -30.0), source: Wedge(spacing: 2.0), member_count: 7),
+        ),
+        (
+            name: "spectators_west",
+            archetype: Weighted([("civilian_a", 3.0), ("civilian_b", 2.0)]),
+            tags: ["spectator"],
+            kind: Area(
+                polygon: [(-40.0, -20.0), (-10.0, -20.0), (-10.0, 20.0), (-40.0, 20.0)],
+                count: Some(1200),
+                density_per_m2: 0.5,
+                facing: FacePoint((0.0, 0.0, 0.0)),
+            ),
+        ),
+        (
+            name: "market",
+            archetype: ByTag("civilian"),
+            kind: Area(
+                polygon: [(10.0, -20.0), (40.0, -20.0), (25.0, 20.0)],
+                sampling: JitteredGrid(cell_m: 2.0, jitter: 0.3),
+                density_map: Some((texture: "maps/market_density.png", invert: true)),
+            ),
+        ),
+        (
+            name: "parade",
+            archetype: Single("civilian_a"),
+            kind: Spline(
+                source: Inline([
+                    (position: (0.0, 0.0, 0.0)),
+                    (position: (30.0, 0.0, 5.0), tangent_in: Some((-4.0, 0.0, 0.0)), tangent_out: Some((4.0, 0.0, 0.0))),
+                ]),
+                count: Some(40),
+                band_width_m: 3.0,
+                jitter_m: 0.2,
+            ),
+        ),
+        (
+            name: "road",
+            enabled: false,
+            archetype: Single("civilian_b"),
+            kind: Spline(source: SceneEntity("market_road"), facing: LeftNormal),
+        ),
+        (
+            name: "stand",
+            archetype: Single("civilian_b"),
+            kind: Grid(origin: (50.0, 0.0, 0.0), yaw_deg: 90.0, rows: 10, cols: 40, occupancy: 0.8),
+        ),
+    ],
+    locators: [
+        (
+            name: "console_operator_01",
+            position: (4.5, 0.0, -2.0),
+            yaw_deg: 90.0,
+            archetype: "crew_tech",
+            tier: Some(Gameplay),
+            initial_action: Some("sit"),
+            smart_object_role: Some("operate"),
+            ignore_spacing: true,
+        ),
+    ],
+)

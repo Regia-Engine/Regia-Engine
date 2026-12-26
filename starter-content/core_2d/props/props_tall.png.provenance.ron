@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "props/props_tall.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 701,
+        params_hash: "b3:395063f30423c2b6e373e4bbd232ca5a1c8c5b8deb8d64ba8b44e95ec0641359",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:a1a50667708ab50507fc2280cff04025b228ca69f74d4651d669fa1b743204c0",
+)

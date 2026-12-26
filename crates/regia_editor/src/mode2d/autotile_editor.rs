@@ -545,6 +545,7 @@ pub fn scratch_map(set: &AutoTileSet, tileset: Option<&TilesetDef>, size: [u32; 
                 spacing: 0,
                 margin: 0,
                 tiles: Vec::new(),
+                properties: std::collections::BTreeMap::new(),
             }
         },
         |mut t| {
@@ -1615,7 +1616,13 @@ fn rules_list(
     }
     let r = editor.rule.min(rules.len().saturating_sub(1));
     ui.horizontal(|ui| {
-        if ui.small_button(tr!("ed-mode2d-add-rule", "Add rule")).clicked() {
+        if ui
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-mode2d-add-rule", "Add rule"),
+            ))
+            .clicked()
+        {
             actions.push(RuleAction::Op(AutotileOp::AddRule {
                 terrain,
                 at: Some(r + 1),
@@ -1761,7 +1768,10 @@ fn preview_grid(ui: &mut egui::Ui, world: &World, editor: &AutotileEditor, actio
             "Preview: click cells to paint the terrain"
         ));
         if ui
-            .small_button(tr!("ed-mode2d-clear-preview", "Clear preview"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-mode2d-clear-preview", "Clear preview"),
+            ))
             .clicked()
         {
             actions.push(RuleAction::ClearPreview);
@@ -1837,13 +1847,19 @@ pub fn section_ui(ui: &mut egui::Ui, world: &mut World) {
             let editor = world.resource::<AutotileEditor>();
             ui.horizontal(|ui| {
                 if ui
-                    .small_button(tr!("ed-mode2d-new-rules", "New rules…"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-mode2d-new-rules", "New rules…"),
+                    ))
                     .clicked()
                 {
                     actions.push(RuleAction::New);
                 }
                 if ui
-                    .small_button(tr!("ed-mode2d-open-rules-file", "Open rules file…"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-mode2d-open-rules-file", "Open rules file…"),
+                    ))
                     .clicked()
                 {
                     actions.push(RuleAction::Open);
@@ -1891,7 +1907,10 @@ pub fn section_ui(ui: &mut egui::Ui, world: &mut World) {
                     }
                 }
                 if ui
-                    .small_button(tr!("ed-mode2d-add-terrain", "Add terrain"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-mode2d-add-terrain", "Add terrain"),
+                    ))
                     .clicked()
                 {
                     let mut n = doc.set.terrains.len() + 1;

@@ -996,6 +996,19 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
                     .map_err(e)
             },
         ),
+        // Multi-layer garment sources (`docs/formats/garment.md`, ADR-16642).
+        text(
+            "garment-ron",
+            Some("garment"),
+            regia_physics::cloth::garment::GARMENT_FORMAT_VERSION,
+            true,
+            || include_str!("fixtures/garment.ron").into(),
+            |s| {
+                regia_physics::cloth::garment::GarmentSource::from_ron_str(s)
+                    .and_then(|source| source.to_ron_string())
+                    .map_err(e)
+            },
+        ),
         // Entity kind declarations (`.kind.ron`, `docs/formats/kind-ron.md`, spec 101 § 2.3): parse
         // and validate, write back.
         text(

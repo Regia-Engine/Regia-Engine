@@ -107,6 +107,9 @@ pub(crate) struct ResidentAssetMesh {
     /// Object-space box of every uploaded vertex (`[min, max]`): what the probes' size test reads
     /// without CPU vertices (ADR-7721).
     pub(crate) extent: [[f32; 3]; 2],
+    /// Authored second UV set (`TEXCOORD_1`) retained for counted draws after CPU streams are
+    /// released (`None` when the cooked mesh had none, ADR-16579).
+    pub(crate) uv1: Option<Arc<Vec<[f32; 2]>>>,
 }
 
 /// The shape of an uploaded counted mesh, kept after its CPU streams go (ADR-7330): what a
@@ -222,6 +225,14 @@ impl AssetMeshUploads {
     #[must_use]
     pub fn morph_targets(&self, id: AssetId) -> Option<Arc<crate::MorphTargets>> {
         self.table().resident.get(&id).and_then(|r| r.morph.clone())
+    }
+
+    /// The authored second UV set (`TEXCOORD_1`) retained for resident mesh `id` (ADR-16579),
+    /// available even after CPU vertex streams are released. `None` when the mesh is not resident
+    /// or was cooked without `TEXCOORD_1`.
+    #[must_use]
+    pub fn uv1(&self, id: AssetId) -> Option<Arc<Vec<[f32; 2]>>> {
+        self.table().resident.get(&id).and_then(|r| r.uv1.clone())
     }
 
     /// GPU readbacks of uploaded vertices made so far for the probes' signed-distance bricks
@@ -370,6 +381,7 @@ impl PrepareAsset for AssetMeshUploads {
         {
             tracing::warn!(target: "regia_render", %id, %other, "two counted meshes share a frame key; the newer one draws");
         }
+        let uv1 = (mesh.uv1.len() == vertices.len()).then(|| Arc::new(mesh.uv1.clone()));
         // A reload replaces the old copy. Its buffers are dropped, not destroyed: a frame that
         // adopted them may still be recording; they are freed when its entry goes too.
         table.resident.insert(
@@ -383,6 +395,7 @@ impl PrepareAsset for AssetMeshUploads {
                 skin,
                 morph,
                 extent,
+                uv1,
             },
         );
         Ok(bytes)

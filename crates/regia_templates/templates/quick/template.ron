@@ -1,0 +1,18 @@
+TemplateDescriptor(
+    format_version: 1,
+    id: "quick",
+    aliases: [],
+    title: "Quick",
+    summary: "One crate with one main.rs: the smallest app, for experiments and tools.",
+    kind: Minimal,
+    dimension: "3d",
+    gameplay: [Rust],
+    gallery: false,
+    thumbnail: "assets/thumbnail.png",
+    platforms: ["linux", "windows", "macos", "deck"],
+    features: ["3d", "code_only"],
+    starter_default: None,
+    constraints: [],
+    smoke: None,
+    min_engine: "0.9.4",
+)

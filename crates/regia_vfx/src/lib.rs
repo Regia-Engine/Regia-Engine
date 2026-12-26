@@ -217,3 +217,15 @@ pub mod art;
 pub use art::{ArtImage, VfxArtError, VfxTexture};
 /// CPU and GPU particle state for the same seeded effect (ADR-16460).
 pub mod parity;
+// High-speed velocity-inheriting trails, far flashes, shock-front rings and persistent fire (ADR-15935).
+pub mod impact_fx;
+pub use fire_light::FIRE_LIGHT_PERSISTENT;
+pub use impact_fx::{
+    AttachedEmitter, AttachedEmitterLinks, AttachedEmitterStatus, AttachedHeatHaze, FarFlashExposure,
+    FarFlashSnapshot, FarFlashSpec, FarFlashes, HighSpeedTrailSpec, ImpactDebrisSpec, ImpactEffectHandle,
+    ImpactEffectSetSpec, ImpactEjectaSpec, ImpactFxPlugin, MAX_FAR_FLASH_RADIANCE, MAX_PERSISTENT_FIRE_SEATS,
+    PersistentFireBand, PersistentFireLod, PersistentFireSite, PersistentFireSiteReport,
+    PersistentFireSiteSpec, PersistentFireSites, ShockFrontRingSpec, ShockFrontRingState, ShockFrontRings,
+    attached_heat_haze_def, high_speed_trail_def, spawn_impact_effect_set,
+};
+pub use sim::DistortionMode;

@@ -136,6 +136,16 @@ owner_lane = "S9b"
 notes = "uses cloth"
 
 [[row]]
+path = "crates/regia_physics/tests/garment_format.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test garment_format"
+tag = "later"
+needs = ["bodies"]
+owner_lane = "S9b"
+notes = "uses cloth"
+
+[[row]]
 path = "crates/regia_physics/tests/cloth_stability.rs"
 kind = "physics"
 package = "regia_physics"
@@ -675,7 +685,7 @@ run = "--test suite physics2d_removal::"
 features = ["physics2d"]
 tag = "2d"
 needs = ["bodies"]
-owner_lane = "none (2d stays on rapier2d)"
+owner_lane = "v092-phys-2d-core (regia_phys_core planar, ADR-15739)"
 
 [[row]]
 path = "crates/regia_physics/tests/suite/post05_api.rs"
@@ -715,7 +725,7 @@ run = "--test suite spawn_order_2d::"
 features = ["physics2d"]
 tag = "2d"
 needs = ["bodies"]
-owner_lane = "none (2d stays on rapier2d)"
+owner_lane = "v092-phys-2d-core (regia_phys_core planar, ADR-15739)"
 
 [[row]]
 path = "crates/regia_physics/tests/suite/spec15_conformance.rs"
@@ -745,7 +755,7 @@ run = "--test suite stack2d::"
 features = ["physics2d"]
 tag = "2d"
 needs = ["bodies", "queries", "sleeping"]
-owner_lane = "none (2d stays on rapier2d)"
+owner_lane = "v092-phys-2d-core (regia_phys_core planar, ADR-15739)"
 
 [[row]]
 path = "crates/regia_physics/tests/suite/swept_ccd.rs"
@@ -2051,3 +2061,55 @@ tag = "alpha"
 needs = ["bodies"]
 owner_lane = "BEACHLAB"
 notes = "spaced dynamic pebble sphere step-cost proof on rapier pipeline (ADR-16534)"
+
+[[row]]
+path = "crates/regia_physics/tests/physics2d_core.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test physics2d_core"
+features = ["physics2d"]
+tag = "2d"
+needs = ["bodies", "shapes-convex", "mesh", "compound", "queries", "events", "sensors", "joints-core", "character"]
+owner_lane = "v092-phys-2d-core (regia_phys_core planar, ADR-15739)"
+notes = "end-to-end 2D shapes, chunked tilemap colliders, joints, triggers/events, spatial queries, and 2D character controller on regia_phys_core"
+
+[[row]]
+path = "crates/regia_physics/tests/physics2d_determinism.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test physics2d_determinism"
+features = ["physics2d"]
+tag = "2d"
+needs = ["bodies", "shapes-convex", "mesh", "compound", "queries", "events", "sensors", "joints-core", "character", "snapshot"]
+owner_lane = "v092-phys-2d-core (regia_phys_core planar, ADR-15739)"
+notes = "300-step Strict 2D mixed scene with snapshot rollback parity and pinned cross-architecture digests"
+
+[[row]]
+path = "crates/regia_physics/tests/multirotor.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test multirotor"
+tag = "alpha"
+needs = ["bodies"]
+owner_lane = "FILMDRONE (multirotor flight, ADR-15927)"
+notes = "hover, flip-and-burn, chase speed, tumble recovery and bit-identical runs through the public facade; uses aero"
+
+[[row]]
+path = "crates/regia_physics/tests/own_queries_bvh.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test own_queries_bvh"
+tag = "rapier-only"
+needs = ["bodies", "shapes-convex", "queries", "character"]
+owner_lane = "OWNQUERIES (indexed phys_v2 queries)"
+notes = "sets poses and shapes on PhysicsWorld's rapier sets directly; dynamic steps, teleports, despawns, half-spaces, inside-start rays and character sweeps"
+
+[[row]]
+path = "crates/regia_physics/tests/coacd.rs"
+kind = "physics"
+package = "regia_physics"
+run = "--test coacd"
+tag = "alpha"
+needs = ["shapes-convex", "mesh"]
+owner_lane = "COACDFIN"
+notes = "collision-aware convex decomposition acceptance and exterior-union A/B metric (ADR-15487, ADR-17335)"

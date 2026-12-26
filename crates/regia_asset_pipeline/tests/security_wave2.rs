@@ -409,6 +409,7 @@ fn tilemap_images_take_the_shared_rule() {
                 spacing: 0,
                 margin: 0,
                 tiles: Vec::new(),
+                properties: std::collections::BTreeMap::new(),
             }],
             layers: Vec::new(),
             properties: Default::default(),

@@ -40,7 +40,10 @@ Errors name the node (`"rgb"`), a declaration
 
 ## Compile
 
-`material.compile { name, include_wgsl }` returns the layout the renderer binds:
+`material.compile { name, include_wgsl, tier }` returns the layout the renderer binds.
+`tier` is optional (`MobileLow`, `MobileHigh`, `DesktopLow`, `DesktopHigh`, `DesktopUltra`, `Deck`,
+`Cinematic`). Switches without an override take that tier's value; the answer's `tier` is `null` when the
+call omits it. An unknown tier is `invalid_params` and does not compile. Without `tier` the call is:
 `params: [{ name, slot, type }]` (uniform `vec4` slots 1–15; slot 0 is time),
 `textures: [{ name, slot, binding, color_space }]` (seven slots), `node_types`, the pipeline `key`,
 `graph_hash`, `cache_hit` and, with `include_wgsl: true`, the generated WGSL. Graphs with the same
@@ -188,8 +191,9 @@ v6 graph with a version message.
   (a message naming the switch and the tier) and at compile (code `switch`). A compile
   for a tier (`regia_matgraph::compile::compile_with_tier`, the editor's
   `editor.matgraph_compile { tier }`) takes an instance override first, then the tier's value, then
-  `default`. Tiers whose values agree share one permutation and one pipeline `key`. The cook still
-  compiles `default` (tiers are not cooked yet).
+  `default`. Tiers whose values agree share one permutation and one pipeline `key`. The cook
+  (`COOKED_MATGRAPH_VERSION` 2) stores one permutation per distinct tier set. A version 1 cooked payload
+  migrates by repeating its single permutation on every tier. `material.compile` takes optional `tier`.
 - **`outputs`** on a Code node gives it several typed outputs:
 
 ```ron

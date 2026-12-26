@@ -257,9 +257,9 @@ fn flush_doc<D: SharedDoc>(world: &mut World) {
         && next_is_own::<D>(world, redo)
     {
         if redo {
-            crate::command::redo_world(world);
+            crate::command::redo_world_feedback(world);
         } else {
-            crate::command::undo_world(world);
+            crate::command::undo_world_feedback(world);
         }
     }
     refresh::<D>(world);

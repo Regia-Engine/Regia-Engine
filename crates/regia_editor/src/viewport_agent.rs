@@ -133,7 +133,7 @@ fn call_view_mode(params: &Value) -> Result<Option<crate::views::ViewMode>, RpcE
                  image_light, image_light_occlusion, lightmap_density, lightmap_only, lightmap_invalid, \
                  unlit, normals, base_color, roughness, metallic, ambient_occlusion, overdraw, \
                  light_complexity, shadow_cascades, lod_color, motion_vectors, mip_level, cloud_shadow_map, \
-                 lit_wireframe, wireframe_only, lighting_only, scatter_lod)"
+                 matcap, lit_wireframe, wireframe_only, lighting_only, scatter_lod)"
             ))
         })
 }
@@ -321,6 +321,151 @@ fn clear_reference(world: &mut World, params: &Value) -> Result<Value, RpcError>
     Ok(json!({ "cleared": cleared }))
 }
 
+/// Decodes an encoded image (PNG, JPEG, WebP, BMP, TGA) into a validated straight-RGBA8 sRGB
+/// [`regia_render::MatcapImage`].
+pub(crate) fn decode_matcap_bytes(bytes: &[u8]) -> Result<regia_render::MatcapImage, String> {
+    let decoded =
+        image::load_from_memory(bytes).map_err(|err| format!("cannot decode matcap image: {err}"))?;
+    let rgba = decoded.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    regia_render::MatcapImage::new(width, height, rgba.into_raw()).map_err(|err| err.to_string())
+}
+
+fn matcap_state_json(
+    pane: usize,
+    view_mode: crate::views::ViewMode,
+    source: &regia_render::MatcapSource,
+) -> Value {
+    let img = source.image();
+    json!({
+        "pane": pane,
+        "view_mode": view_mode.name(),
+        "matcap": {
+            "kind": source.kind_name(),
+            "preset": source.preset().map(regia_render::MatcapPreset::name),
+            "label": source.label(),
+            "width": img.width,
+            "height": img.height,
+        },
+        "presets": regia_render::MatcapPreset::NAMES,
+    })
+}
+
+/// `editor.set_matcap` (ADR-15975): selects matcap viewport mode and/or active matcap image.
+fn set_matcap(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let pane = pane_of(world, params)?;
+    let preset_name = str_param(params, "preset");
+    let path_str = str_param(params, "path");
+    let b64_str = str_param(params, "png_base64");
+    let source_count =
+        usize::from(preset_name.is_some()) + usize::from(path_str.is_some()) + usize::from(b64_str.is_some());
+    if source_count > 1 {
+        return Err(RpcError::invalid_params(
+            "pass at most one of `preset`, `path` or `png_base64`",
+        ));
+    }
+    let explicit_enabled = match params.get("enabled") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(on)) => Some(*on),
+        Some(_) => return Err(RpcError::invalid_params("`enabled` must be a bool")),
+    };
+    let explicit_view_mode = match params.get("view_mode") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let name = value
+                .as_str()
+                .ok_or_else(|| RpcError::invalid_params("`view_mode` must be a string"))?;
+            Some(
+                crate::views::ViewMode::from_name(name)
+                    .ok_or_else(|| RpcError::invalid_params(format!("unknown view_mode `{name}`")))?,
+            )
+        }
+    };
+
+    // Parse and validate the new matcap source before mutating any world resource.
+    let new_source = if let Some(name) = preset_name {
+        let preset = regia_render::MatcapPreset::from_name(name).ok_or_else(|| {
+            RpcError::invalid_params(format!(
+                "unknown matcap preset `{name}` ({})",
+                regia_render::MatcapPreset::NAMES.join(", ")
+            ))
+        })?;
+        Some(regia_render::MatcapSource::Builtin(preset))
+    } else if let Some(text) = b64_str {
+        let bytes = crate::reference::base64_decode(text).map_err(RpcError::invalid_params)?;
+        let image = decode_matcap_bytes(&bytes).map_err(RpcError::invalid_params)?;
+        let label = str_param(params, "label").unwrap_or("custom").to_owned();
+        Some(regia_render::MatcapSource::custom(
+            label,
+            std::sync::Arc::new(image),
+        ))
+    } else if let Some(path) = path_str {
+        let resolved = crate::agent_ext::document_request_path(world, "path", path)?;
+        let bytes = std::fs::read(&resolved)
+            .map_err(|err| RpcError::invalid_params(format!("cannot read `{path}`: {err}")))?;
+        let image = decode_matcap_bytes(&bytes).map_err(RpcError::invalid_params)?;
+        let label = str_param(params, "label")
+            .map(str::to_owned)
+            .or_else(|| resolved.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+            .unwrap_or_else(|| "custom".to_owned());
+        Some(regia_render::MatcapSource::custom(
+            label,
+            std::sync::Arc::new(image),
+        ))
+    } else {
+        None
+    };
+
+    if let Some(source) = new_source {
+        if let Some(preset) = source.preset()
+            && let Some(mut prefs) = world.get_resource_mut::<crate::editor_prefs::EditorPreferences>()
+        {
+            let _ = prefs.set(
+                "viewport.matcap",
+                &crate::editor_prefs::PrefValue::Text(preset.name().to_owned()),
+            );
+        }
+        world
+            .get_resource_or_insert_with(regia_render::MatcapSettings::default)
+            .source = source;
+    }
+
+    let mut layout = world.get_resource_or_insert_with(ViewportLayout::default).clone();
+    if let Some(mode) = explicit_view_mode {
+        layout.display_mut(pane).view_mode = mode;
+    } else if let Some(enabled) = explicit_enabled {
+        layout.display_mut(pane).view_mode = if enabled {
+            crate::views::ViewMode::Matcap
+        } else {
+            crate::views::ViewMode::Lit
+        };
+    } else if source_count > 0 {
+        layout.display_mut(pane).view_mode = crate::views::ViewMode::Matcap;
+    }
+    let view_mode = layout.display(pane).view_mode;
+    world.insert_resource(layout);
+    let source = world
+        .get_resource::<regia_render::MatcapSettings>()
+        .map(|m| m.source.clone())
+        .unwrap_or_default();
+    Ok(matcap_state_json(pane, view_mode, &source))
+}
+
+/// `editor.get_matcap` (ADR-15975): returns the pane's view mode and active session matcap.
+fn get_matcap(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let pane = pane_of(world, params)?;
+    let view_mode = world
+        .get_resource::<ViewportLayout>()
+        .map_or(crate::views::ViewMode::Lit, |layout| {
+            layout.display(pane).view_mode
+        });
+    let source = world
+        .get_resource::<regia_render::MatcapSettings>()
+        .map(|m| m.source.clone())
+        .unwrap_or_default();
+    Ok(matcap_state_json(pane, view_mode, &source))
+}
+
 /// `editor.get_reference`.
 fn get_reference(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let pane = pane_of(world, params)?;
@@ -430,6 +575,13 @@ pub(crate) fn sync_debug_flags(edit: &mut World, mut play: Option<&mut World>) {
 
 /// `editor.set_viewport`.
 pub(crate) fn set_viewport(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    // `layout: "2d" | "3d"` switches between the 2D scene view and the 3D pane layout
+    // (spec 86 § 17.1); the other layout names arrange the 3D panes.
+    let view_switch = match str_param(params, "layout") {
+        Some("2d") => Some(true),
+        Some("3d") => Some(false),
+        _ => None,
+    };
     let mut settings = world
         .get_resource_or_insert_with(ViewportSettings::default)
         .clone();
@@ -459,10 +611,11 @@ pub(crate) fn set_viewport(world: &mut World, params: &Value) -> Result<Value, R
         layout.possessed = value;
     }
     if let Some(name) = str_param(params, "layout")
+        && view_switch.is_none()
         && !layout.set_layout_name(name)
     {
         return Err(RpcError::invalid_params(format!(
-            "unknown layout `{name}` (single, quad, side_by_side, stacked, one_large_two)"
+            "unknown layout `{name}` (single, quad, side_by_side, stacked, one_large_two, 2d, 3d)"
         )));
     }
     // Target pane for per-pane display, quality, show flags and (when explicit) camera parameters
@@ -584,6 +737,17 @@ pub(crate) fn set_viewport(world: &mut World, params: &Value) -> Result<Value, R
         enabled: layout.display(pane).view_mode == crate::views::ViewMode::ScatterLod,
     });
     world.insert_resource(layout);
+    if let Some(two_d) = view_switch {
+        crate::mode2d::scene_view::set_layout(world, two_d);
+        if let Some(layout) = world.get_resource::<ViewportLayout>() {
+            out["layout"] = json!(layout.layout_name());
+        }
+    }
+    out["view"] = json!(if crate::mode2d::scene_view::is_active(world) {
+        "2d"
+    } else {
+        "3d"
+    });
     if ai_touched {
         // `None` forces the layer write. A failed call returned before this insert.
         crate::viewport::sync_ai_debug_from_show(world, &show, None);
@@ -643,6 +807,9 @@ pub(crate) fn id_frame(world: &mut World, params: &Value) -> Result<crate::rende
 
 /// `editor.pick`.
 fn pick(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    if crate::mode2d::scene_view::is_active(world) {
+        return crate::mode2d::scene_view::pick_click(world, params);
+    }
     let x = params
         .get("x")
         .and_then(Value::as_f64)
@@ -1649,6 +1816,84 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
         ),
         (
             MethodSchema {
+                name: "editor.set_matcap",
+                tool: "set_matcap",
+                description: "Select matcap viewport mode and/or the active matcap texture for the session \
+                    (built-in preset or custom image; ADR-15975). Lights, exposure and post effects are \
+                    bypassed in matcap mode.",
+                params: &[
+                    ParamSchema {
+                        name: "pane",
+                        kind: "integer",
+                        required: false,
+                        description: "Pane index 0..=3 (defaults to perspective or active pane).",
+                    },
+                    P_VIEW,
+                    ParamSchema {
+                        name: "enabled",
+                        kind: "boolean",
+                        required: false,
+                        description: "true switches the pane to matcap view; false switches back to lit.",
+                    },
+                    ParamSchema {
+                        name: "view_mode",
+                        kind: "string",
+                        required: false,
+                        description: "Explicit viewport view mode (e.g. matcap or lit); overrides enabled.",
+                    },
+                    ParamSchema {
+                        name: "preset",
+                        kind: "string",
+                        required: false,
+                        description: "Built-in matcap preset: clay, grey_clay, ceramic, chrome or normal.",
+                    },
+                    ParamSchema {
+                        name: "path",
+                        kind: "string",
+                        required: false,
+                        description: "Path to a user-chosen matcap image (PNG/JPEG/WebP/BMP/TGA) for the session.",
+                    },
+                    ParamSchema {
+                        name: "png_base64",
+                        kind: "string",
+                        required: false,
+                        description: "Standard base64-encoded matcap image (PNG/JPEG/WebP/BMP/TGA) for the session.",
+                    },
+                    ParamSchema {
+                        name: "label",
+                        kind: "string",
+                        required: false,
+                        description: "Optional display label for a custom session matcap.",
+                    },
+                ],
+                result: "{ pane, view_mode, matcap: { kind, preset, label, width, height }, presets }",
+                mutating: true,
+                permission: Permission::EditScene,
+            },
+            set_matcap as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "editor.get_matcap",
+                tool: "get_matcap",
+                description: "The active matcap viewport mode, current matcap source (built-in preset or session-custom image) and available built-in presets (ADR-15975).",
+                params: &[
+                    ParamSchema {
+                        name: "pane",
+                        kind: "integer",
+                        required: false,
+                        description: "Pane index 0..=3.",
+                    },
+                    P_VIEW,
+                ],
+                result: "{ pane, view_mode, matcap: { kind, preset, label, width, height }, presets }",
+                mutating: false,
+                permission: Permission::Read,
+            },
+            get_matcap as Handler,
+        ),
+        (
+            MethodSchema {
                 name: "editor.set_viewport",
                 tool: "set_viewport",
                 description: "Set viewport display: show flags, quality preset, layout (1-4 panes), \
@@ -1805,7 +2050,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "layout",
                         kind: "string",
                         required: false,
-                        description: "single, quad, side_by_side, stacked or one_large_two (ADR-7755).",
+                        description: "single, quad, side_by_side, stacked or one_large_two (ADR-7755); 2d shows the 2D scene \
+                            view (one front orthographic pane, remembered per project), 3d goes back to the 3D panes.",
                     },
                     // Camera navigation (ADR-7755, `crate::camera_nav_agent`).
                     ParamSchema {
@@ -2046,7 +2292,10 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "pick",
                 description: "The entity under a pixel of a pane, from the GPU entity-id buffer \
                     (pixel-exact on the rendered meshes) and the terrain heightfield; without a GPU (or \
-                    with `cpu`) a ray against each mesh's BVH and the terrain. Locked entities are not picked.",
+                    with `cpu`) a ray against each mesh's BVH and the terrain. Locked entities are not picked. \
+                    In the 2D scene view: the front-most sprite whose texel under the pixel is at least half \
+                    opaque, a repeated click on the same pixel cycles through the overlapping sprites, and `box` \
+                    selects every sprite meeting the rectangle.",
                 params: &[
                     ParamSchema {
                         name: "x",
@@ -2075,8 +2324,15 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         required: false,
                         description: "Use the CPU ray pick (mesh BVH) even with a GPU.",
                     },
+                    ParamSchema {
+                        name: "box",
+                        kind: "array",
+                        required: false,
+                        description: "2D scene view: the opposite corner [x2, y2] of a box select from (x, y).",
+                    },
                 ],
-                result: "{ entity, name, position, terrain, method } or { entity: null, method }",
+                result: "{ entity, name, position, terrain, method } or { entity: null, method }; in the 2D view \
+                    { entity, name, point, candidates, view, method } or with box { entity, entities, box, method }",
                 mutating: false,
                 permission: Permission::Read,
             },

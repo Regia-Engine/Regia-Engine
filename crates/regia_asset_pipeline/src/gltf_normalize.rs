@@ -478,7 +478,9 @@ fn component_to_f32(kind: ComponentType, normalized: bool, bytes: &[u8]) -> f32 
 }
 
 /// `component` and `kind` of an accessor the validation accepted.
-fn accessor_layout(accessor: &gltf::json::Accessor) -> Option<(ComponentType, gltf::json::accessor::Type)> {
+pub(crate) fn accessor_layout(
+    accessor: &gltf::json::Accessor,
+) -> Option<(ComponentType, gltf::json::accessor::Type)> {
     match (&accessor.component_type, &accessor.type_) {
         (Checked::Valid(GenericComponentType(component)), Checked::Valid(kind)) => Some((*component, *kind)),
         _ => None,
@@ -517,7 +519,7 @@ fn elements<'a>(
 }
 
 /// Every component of accessor `index` as floats, sparse edits applied, in element order.
-fn read_floats(json: &Root, buffers: &[Vec<u8>], index: usize) -> Result<Vec<f32>, String> {
+pub(crate) fn read_floats(json: &Root, buffers: &[Vec<u8>], index: usize) -> Result<Vec<f32>, String> {
     let accessor = json
         .accessors
         .get(index)

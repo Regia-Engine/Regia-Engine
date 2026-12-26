@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "shared/assets/audio/footstep.wav",
+    origin: Generated(
+        generator: "regia_templates:audiogen",
+        seed: 1100,
+        params_hash: "b3:d072305915bcacb5f652ba317efe1c2b92fb2dc61dbf584902322232ba7c4ec9",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:d961731347455b61ea8a613a14f96c2dc9476114628a8f48d4eec01d0f275421",
+)

@@ -24,12 +24,12 @@
 //! frame's (the sun and fill follow the frame's lights, sky and emissive take
 //! [`BakedGiSettings`]), so a look change after the bake still applies.
 //!
-//! **Extra suns** (`.fgiv` v6, ADR-10494): a volume's fifth component,
+//! **Extra suns** (`.fgiv` v6, ADR-10494, ADR-15791): a volume's fifth component,
 //! [`GiComponent::ExtraSuns`], holds the bounce of the directional lights besides the scene's sun
 //! ([`baked_probe_components`] reads it; zero for a volume from an older file). The lookup's buffer
-//! keeps four SH records per probe: the renderer folds the extra suns into the sun bounce
-//! ([`BakedGiVolume::runtime_sh_bytes`]), so they follow the frame's sun as before version 6 until the
-//! lookup reads a fifth record.
+//! keeps all five SH records per probe unchanged ([`BakedGiVolume::runtime_sh_bytes`]) and scales
+//! `ExtraSuns` independently via [`BakedGiSettings::extra_sun_scale`], so `follow_sun` and
+//! `sun_relight` act only on the primary sun bounce.
 //!
 //! **Baked emitters** (ADR-1386): a `.fgiv` v3 volume names the emitters its emissive component
 //! holds ([`regia_asset::baked_gi::BakedEmitter`]). The renderer flags the fitted emissive area
@@ -105,8 +105,8 @@ const LOOKUP: &str = include_str!("../shaders/baked_gi.wgsl");
 const SET: &str = include_str!("../shaders/baked_gi_set.wgsl");
 const SCREEN: &str = include_str!("../shaders/baked_gi_screen.wgsl");
 
-/// Words per probe of the SH section in the lookup's buffer (`baked_gi.wgsl` `BGI_SH_WORDS`): four
-/// records ([`RUNTIME_SH_COMPONENTS`]), the extra suns folded into the sun bounce (ADR-10494).
+/// Words per probe of the SH section in the lookup's buffer (`baked_gi.wgsl` `BGI_SH_WORDS`): five
+/// records ([`RUNTIME_SH_COMPONENTS`]), keeping extra suns separate from the sun bounce (ADR-15791).
 const SH_WORDS: usize = RUNTIME_SH_COMPONENTS * SH_RECORD_BYTES / 4;
 /// Words per brick of the brick table.
 const BRICK_WORDS: usize = 12;
@@ -233,6 +233,9 @@ pub struct BakedGiSettings {
     pub sky_scale: f32,
     /// The emissive component's light relative to the bake.
     pub emissive_scale: f32,
+    /// The extra-suns component's light relative to the bake (1 = as baked; unaffected by
+    /// [`Self::follow_sun`], ADR-15791).
+    pub extra_sun_scale: f32,
     /// The sun-bounce component follows the frame's sun (illuminance × color over the baked
     /// one; 0 while the sun is off). `false`: as baked.
     pub follow_sun: bool,
@@ -306,6 +309,7 @@ impl Default for BakedGiSettings {
             intensity: 1.0,
             sky_scale: 1.0,
             emissive_scale: 1.0,
+            extra_sun_scale: 1.0,
             follow_sun: true,
             follow_fill: true,
             replace_live_fill: true,
@@ -682,11 +686,10 @@ fn lum(c: [f32; 3]) -> f32 {
 }
 
 /// The factor on each component's baked light for the frame's lights: sun bounce = the frame's
-/// sun over the baked sun per channel (when [`BakedGiSettings::follow_sun`]), sky and emissive
-/// from the settings, fill = the frame's fill over the baked fill (when
+/// sun over the baked sun per channel (when [`BakedGiSettings::follow_sun`]), sky, emissive and
+/// extra suns from the settings, fill = the frame's fill over the baked fill (when
 /// [`BakedGiSettings::follow_fill`]; 0 when [`BakedGiSettings::replace_live_fill`] is off,
-/// because the live fill then stays), extra suns = the sun bounce's factor (the lookup folds them
-/// into the sun bounce, ADR-10494: they follow the frame's sun, as in a volume before format 6).
+/// because the live fill then stays). Extra suns stay independent of `follow_sun` (ADR-15791).
 #[must_use]
 pub fn component_scales(
     volume: &BakedGiVolume,
@@ -722,27 +725,22 @@ pub fn component_scales(
         [settings.sky_scale; 3],
         fill,
         [settings.emissive_scale; 3],
-        sun,
+        [settings.extra_sun_scale; 3],
     ]
 }
 
 /// The decoded SH of every component of probe `i` as `volume` stores it, in [`GiComponent`] order
-/// (zero when `i` is out of range): the reader of the extra suns' component (`.fgiv` v6, ADR-10494),
-/// zero for a volume read from a format version 1 to 5 file. The lookup itself reads the folded
-/// records ([`BakedGiVolume::runtime_probe_sh`]).
+/// (zero when `i` is out of range): the reader of all five components (`.fgiv` v6, ADR-10494,
+/// ADR-15791), with zero [`GiComponent::ExtraSuns`] for a volume read from a format version 1 to 5
+/// file.
 #[must_use]
 pub fn baked_probe_components(volume: &BakedGiVolume, i: usize) -> [ShRgb; GI_COMPONENTS] {
     GiComponent::ALL.map(|c| volume.probe_sh(i, c))
 }
 
-/// The components the lookup reads, in its buffer's record order: every [`GiComponent`] but
-/// [`GiComponent::ExtraSuns`], which is folded into [`GiComponent::SunBounce`] ([`RUNTIME_SH_COMPONENTS`]).
-const LOOKUP_COMPONENTS: [GiComponent; RUNTIME_SH_COMPONENTS] = [
-    GiComponent::SunBounce,
-    GiComponent::Sky,
-    GiComponent::Fill,
-    GiComponent::Emissive,
-];
+/// The components the lookup reads, in its buffer's record order: all five [`GiComponent`] entries
+/// ([`RUNTIME_SH_COMPONENTS`], ADR-15791).
+const LOOKUP_COMPONENTS: [GiComponent; RUNTIME_SH_COMPONENTS] = GiComponent::ALL;
 
 /// The frame quality while a baked volume lights the frame: no probe update (DDGI) and no
 /// SSGI (the bake carries the bounce, and SSGI would count it twice), full-resolution GTAO at
@@ -984,7 +982,8 @@ impl Part {
 
     /// Adds probe `i` at weight `w`: each component scaled by its factor, the sun bounce also by
     /// the probe's [`relight_factor`]. The records are the lookup buffer's
-    /// ([`BakedGiVolume::runtime_probe_sh`]: the extra suns in the sun bounce), as the shader reads them.
+    /// ([`BakedGiVolume::runtime_probe_sh`]: all five components, keeping extra suns separate), as
+    /// the shader reads them.
     fn add_probe(&mut self, volume: &BakedGiVolume, i: usize, w: f32, light: &Light) {
         for (c, comp) in LOOKUP_COMPONENTS.into_iter().enumerate() {
             let k = light.scales[c];
@@ -1790,7 +1789,7 @@ struct BakedGiUniformGpu {
     words: [u32; 4],
     extra: [u32; 4],
     params: [f32; 4],
-    /// Per lookup record ([`RUNTIME_SH_COMPONENTS`]); the extra suns ride in the sun bounce's.
+    /// Per lookup record ([`RUNTIME_SH_COMPONENTS`]: sun bounce, sky, fill, emissive, extra suns).
     scales: [[f32; 4]; RUNTIME_SH_COMPONENTS],
     /// x = the sun-bounce ground factor, y = the light-bleeding reduction (ADR-1105).
     relight: [f32; 4],
@@ -2065,9 +2064,9 @@ fn set_uniform(
 }
 
 /// Writes the volume buffer's contents through `put(byte offset, bytes)` (`words.end × 4`
-/// bytes in all): the meta and moment sections unchanged, the SH section with four records per
-/// probe ([`BakedGiVolume::runtime_sh_bytes`]: a format 1 to 5 volume's bytes unchanged), then the
-/// ground heights, the brick table and its lookup grid.
+/// bytes in all): the meta and moment sections unchanged, the SH section with five records per
+/// probe ([`BakedGiVolume::runtime_sh_bytes`]), then the ground heights, the brick table and its
+/// lookup grid.
 fn write_volume(volume: &BakedGiVolume, words: &VolumeWords, put_bytes: impl FnMut(usize, &[u8])) {
     note_brick_grid_build();
     let grid = volume.brick_grid_words();
@@ -3156,6 +3155,10 @@ pub(crate) fn contract_rows() -> Vec<crate::ContractRow> {
                     "scale_emissive",
                     std::mem::offset_of!(BakedGiUniformGpu, scales) + 48,
                 ),
+                (
+                    "scale_extra_suns",
+                    std::mem::offset_of!(BakedGiUniformGpu, scales) + 64,
+                ),
                 ("relight", std::mem::offset_of!(BakedGiUniformGpu, relight)),
             ],
         ),
@@ -3601,24 +3604,24 @@ mod tests {
             assert!((k[0][c] - 0.5).abs() < 1e-5, "{k:?}");
         }
         assert!((k[2][0] - 0.5).abs() < 1e-5);
-        // ADR-10494: the extra suns follow the frame's sun (folded into the sun bounce).
-        assert_eq!(
-            k[GiComponent::ExtraSuns as usize],
-            k[GiComponent::SunBounce as usize]
-        );
+        // ADR-15791: extra suns stay independent of `follow_sun` (`extra_sun_scale`, default 1.0).
+        assert_eq!(k[GiComponent::ExtraSuns as usize], [1.0; 3]);
         assert!((sun_mismatch_deg(&vol, &lights) - 90.0).abs() < 1e-3);
         let off = component_scales(
             &vol,
             &BakedGiSettings {
                 replace_live_fill: false,
+                extra_sun_scale: 0.25,
                 ..s
             },
             &lights,
         );
         assert_eq!(off[2], [0.0; 3]);
+        assert_eq!(off[GiComponent::ExtraSuns as usize], [0.25; 3]);
         let dark = component_scales(&vol, &s, &BakedGiFrameLights::default());
         assert_eq!(dark[0], [0.0; 3]);
         assert_eq!(dark[2], [0.0; 3]);
+        assert_eq!(dark[GiComponent::ExtraSuns as usize], [1.0; 3]);
     }
 
     #[test]
@@ -3633,13 +3636,10 @@ mod tests {
             &bytes[words.sh * 4..words.sh * 4 + runtime.len()],
             runtime.as_slice()
         );
-        // Without extra-sun light the SH section is the file's four records per probe, byte for
-        // byte, and the fifth (zero) record is not uploaded (ADR-10494).
-        let (four, _) = runtime.as_chunks::<{ 4 * SH_RECORD_BYTES }>();
+        // All five SH records per probe are uploaded unchanged (ADR-15791).
+        assert_eq!(runtime.as_slice(), vol.sh_bytes());
         let (five, _) = vol.sh_bytes().as_chunks::<{ 5 * SH_RECORD_BYTES }>();
-        assert_eq!(four.len(), five.len());
-        for (gpu, file) in four.iter().zip(five) {
-            assert_eq!(gpu[..], file[..4 * SH_RECORD_BYTES]);
+        for file in five {
             assert!(file[4 * SH_RECORD_BYTES..].iter().all(|b| *b == 0));
         }
         assert_eq!(words.sh - words.meta, vol.probe_count() * 2);
@@ -5114,12 +5114,13 @@ mod tests {
         }
 
         #[test]
-        fn the_lookup_folds_the_extra_suns_into_the_sun_bounce() {
-            // The split volume and one baked with the sum in the sun bounce light a point alike,
-            // at the frame's sun factor and under a lowered sun's relight: the extra suns follow
-            // the frame's sun, as in a volume before format 6.
+        fn the_lookup_keeps_the_extra_suns_separate_from_the_sun_bounce() {
+            // Extra suns remain separate from primary sun bounce: `follow_sun` and `sun_relight`
+            // act only on `SunBounce`, while `ExtraSuns` uses `extra_sun_scale` (default 1.0) and
+            // reports its own component (ADR-15791).
             let split = lit([1.0, 0.8, 0.6], [0.5, 0.25, 2.0]);
-            let summed = lit([1.5, 1.05, 2.6], [0.0; 3]);
+            let primary_only = lit([1.0, 0.8, 0.6], [0.0; 3]);
+            let extra_only = lit([0.0; 3], [0.5, 0.25, 2.0]);
             let s = BakedGiSettings::default();
             let frame = BakedGiFrameLights {
                 sun: Some([50_000.0; 3]),
@@ -5127,8 +5128,8 @@ mod tests {
                 fill: None,
             };
             let k = component_scales(&split, &s, &frame);
-            assert_eq!(k, component_scales(&summed, &s, &frame));
-            assert!((k[GiComponent::ExtraSuns as usize][0] - 0.5).abs() < 1e-6);
+            assert!((k[GiComponent::SunBounce as usize][0] - 0.5).abs() < 1e-6);
+            assert_eq!(k[GiComponent::ExtraSuns as usize], [1.0; 3]);
             let up = [0.0, 1.0, 0.0];
             let side = [1.0, 0.0, 0.0];
             let relight = SunRelight {
@@ -5138,35 +5139,149 @@ mod tests {
             for (n, r) in [(up, SunRelight::NONE), (side, SunRelight::NONE), (up, relight)] {
                 let p = [6.0, 11.5, 6.0];
                 let a = sample_static_gi_relit(&split, &s, &k, &r, p, n, up);
-                let b = sample_static_gi_relit(&summed, &s, &k, &r, p, n, up);
+                let bp = sample_static_gi_relit(&primary_only, &s, &k, &r, p, n, up);
+                let bx = sample_static_gi_relit(&extra_only, &s, &k, &SunRelight::NONE, p, n, up);
                 assert!((a.coverage - 1.0).abs() < 1e-5, "{a:?}");
                 for ch in 0..3 {
-                    let want = b.irradiance_over_pi[ch];
+                    let want = bp.components[GiComponent::SunBounce as usize][ch]
+                        + bx.components[GiComponent::ExtraSuns as usize][ch];
                     assert!(want > 0.0);
+                    let got = a.components[GiComponent::SunBounce as usize][ch]
+                        + a.components[GiComponent::ExtraSuns as usize][ch];
+                    assert!((got - want).abs() <= 0.01 * want, "{n:?} {a:?} {bp:?} {bx:?}");
+                    let ex = a.components[GiComponent::ExtraSuns as usize][ch];
+                    let ex_want = bx.components[GiComponent::ExtraSuns as usize][ch];
                     assert!(
-                        (a.irradiance_over_pi[ch] - want).abs() <= 0.01 * want,
-                        "{n:?} {a:?} {b:?}"
+                        ex_want > 0.0 && (ex - ex_want).abs() <= 0.01 * ex_want,
+                        "{a:?} {bx:?}"
                     );
-                }
-                // The lookup reports the extra suns inside the sun bounce, not on their own.
-                assert_eq!(a.components[GiComponent::ExtraSuns as usize], [0.0; 3]);
-                for ch in 0..3 {
-                    let (x, y) = (
-                        a.components[GiComponent::SunBounce as usize][ch],
-                        b.components[GiComponent::SunBounce as usize][ch],
-                    );
-                    assert!((x - y).abs() <= 0.01 * y, "{a:?} {b:?}");
                 }
             }
-            // The GPU buffer holds the same folded records the CPU mirror read.
+            // The GPU buffer holds all five SH records unchanged.
             let words = VolumeWords::of(&split);
             let mut bytes = vec![0u8; words.end * 4];
             write_volume(&split, &words, |at, b| bytes[at..at + b.len()].copy_from_slice(b));
-            assert_eq!(
-                &bytes[words.sh * 4..words.moments * 4],
-                split.runtime_sh_bytes().as_slice()
-            );
+            assert_eq!(&bytes[words.sh * 4..words.moments * 4], split.sh_bytes());
             assert_eq!(words.moments - words.sh, split.probe_count() * SH_WORDS);
+        }
+
+        /// KI-GI-004: extra-sun bounce stays separate from primary sun bounce through `.fgiv`
+        /// roundtrip and runtime lookup; `follow_sun` and `sun_relight` scale only primary sun
+        /// light, preserving colored directions on each component.
+        #[test]
+        fn kib_render_gi_probe_updates_extra_suns_separate_from_follow_sun() {
+            let layout = flat_terrain(|_| [0.0; 3]).layout();
+            // Primary sun bounce: warm red, directional from below and -x.
+            let primary_lobe = |l: [f32; 3]| -> ShRgb {
+                let mut sh = uniform(l);
+                for row in &mut sh {
+                    row[1] = -0.35 * row[0];
+                    row[2] = -0.3 * row[0];
+                }
+                sh
+            };
+            // Extra sun bounce: cool blue, directional from below and +x.
+            let extra_lobe = |l: [f32; 3]| -> ShRgb {
+                let mut sh = uniform(l);
+                for row in &mut sh {
+                    row[1] = 0.35 * row[0];
+                    row[2] = -0.3 * row[0];
+                }
+                sh
+            };
+            let build = |sun: [f32; 3], extra: [f32; 3]| {
+                let probes: Vec<_> = (0..layout.probe_count())
+                    .map(|_| {
+                        let mut p = probe([0.0; 3], 4, 16.0, ProbeFlags::VALID);
+                        p.sh[GiComponent::SunBounce as usize] = primary_lobe(sun);
+                        p.sh[GiComponent::ExtraSuns as usize] = extra_lobe(extra);
+                        p
+                    })
+                    .collect();
+                let mut lights = BakeLights {
+                    sun_illuminance: 100_000.0,
+                    sun_color: [1.0, 1.0, 1.0],
+                    sun_direction: [0.0, 1.0, 0.0],
+                    sky_scale: 0.0,
+                    ..BakeLights::default()
+                };
+                if extra != [0.0; 3] {
+                    assert!(lights.extra_suns.push(BakeSun {
+                        illuminance: 40_000.0,
+                        color: [0.2, 0.4, 1.0],
+                        direction: [0.6, 0.8, 0.0],
+                    }));
+                }
+                let v = BakedGiVolume::from_probes(&layout, lights, BakeInfo::default(), &probes)
+                    .expect("volume");
+                let bytes = v.to_bytes().expect("encode fgiv v6");
+                BakedGiVolume::from_bytes(&bytes).expect("decode fgiv v6")
+            };
+            let primary_rgb = [2.0, 0.3, 0.1];
+            let extra_rgb = [0.1, 0.4, 2.0];
+            let both = build(primary_rgb, extra_rgb);
+            let only_primary = build(primary_rgb, [0.0; 3]);
+            let only_extra = build([0.0; 3], extra_rgb);
+
+            // Runtime SH upload keeps all 5 components unfolded.
+            assert_eq!(both.runtime_sh_bytes(), both.sh_bytes());
+            assert_eq!(SH_WORDS, GI_COMPONENTS * SH_RECORD_BYTES / 4);
+
+            let settings = BakedGiSettings::default();
+            let frame_half = BakedGiFrameLights {
+                sun: Some([50_000.0; 3]),
+                to_sun: Some([0.0, 1.0, 0.0]),
+                fill: None,
+            };
+            let k_half = component_scales(&both, &settings, &frame_half);
+            assert!(
+                (k_half[GiComponent::SunBounce as usize][0] - 0.5).abs() < 1e-6,
+                "primary sun follows frame sun: {k_half:?}"
+            );
+            assert_eq!(
+                k_half[GiComponent::ExtraSuns as usize],
+                [1.0; 3],
+                "follow_sun must not rescale extra suns: {k_half:?}"
+            );
+
+            // When primary sun turns off (night), extra-sun bounce remains intact.
+            let frame_off = BakedGiFrameLights {
+                sun: None,
+                to_sun: None,
+                fill: None,
+            };
+            let k_off = component_scales(&both, &settings, &frame_off);
+            assert_eq!(k_off[GiComponent::SunBounce as usize], [0.0; 3]);
+            assert_eq!(k_off[GiComponent::ExtraSuns as usize], [1.0; 3]);
+
+            // With both `follow_sun` (0.5x) and `sun_relight` (lowered primary sun),
+            // only primary sun bounce scales and relights; extra sun keeps its colored direction.
+            let relight = SunRelight {
+                baked_up: 1.0,
+                frame_up: 0.4,
+            };
+            let p = [6.0, 11.5, 6.0];
+            let up = [0.0, 1.0, 0.0];
+            for n in [up, [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]] {
+                let got = sample_static_gi_relit(&both, &settings, &k_half, &relight, p, n, up);
+                let p_only = sample_static_gi_relit(&only_primary, &settings, &k_half, &relight, p, n, up);
+                let x_only =
+                    sample_static_gi_relit(&only_extra, &settings, &k_off, &SunRelight::NONE, p, n, up);
+                assert!(
+                    got.components[GiComponent::ExtraSuns as usize][2] > 0.1,
+                    "extra suns reported separately: {got:?}"
+                );
+                for ch in 0..3 {
+                    let want = p_only.irradiance_over_pi[ch] + x_only.irradiance_over_pi[ch];
+                    assert!(
+                        (got.irradiance_over_pi[ch] - want).abs() <= 0.02 * want + 1e-4,
+                        "normal {n:?} ch {ch}: got {} vs want {want} (primary {}, extra {})",
+                        got.irradiance_over_pi[ch],
+                        p_only.irradiance_over_pi[ch],
+                        x_only.irradiance_over_pi[ch]
+                    );
+                }
+            }
         }
     }
 }

@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/pickup_coin.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 400,
+        params_hash: "b3:b0ac66b1f7a6c2791827e2a90c353967b454133543540e286512413547139a2f",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:9bbf4eea74fdb84849112438028c720b1b82f1d04d4d757484512dc87e696fa5",
+)

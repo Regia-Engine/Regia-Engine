@@ -111,9 +111,9 @@ impl ViewGpu {
             &gpu.sky_irradiance_dummy,
             (&occluder_buffer, occluder_far_buffer.as_ref()),
         );
-        let mut cascade_bufs = Vec::with_capacity(4);
-        let mut cascade_binds = Vec::with_capacity(4);
-        for _ in 0..4 {
+        let mut cascade_bufs = Vec::with_capacity(super::TOTAL_CASCADE_SLOTS);
+        let mut cascade_binds = Vec::with_capacity(super::TOTAL_CASCADE_SLOTS);
+        for _ in 0..super::TOTAL_CASCADE_SLOTS {
             let buf = uniform("terrain view cascade", size_of::<CascadeUniform>());
             cascade_binds.push(d.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("terrain view cascade bind"),

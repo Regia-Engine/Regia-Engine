@@ -576,6 +576,7 @@ pub fn render_shot_with(
         let shaken_camera = VfxCamera {
             eye: calm.eye + shake_offset,
             target: calm.target,
+            up: Vec3::Y,
             fov_y: calm.fov_y,
             near: calm.near,
             far: calm.far,
@@ -657,6 +658,7 @@ fn camera_of(shot: &EffectShot) -> VfxCamera {
     VfxCamera {
         eye: shot.eye,
         target: shot.target,
+        up: Vec3::Y,
         fov_y: shot.fov_y,
         near: 0.05,
         far: 200.0,

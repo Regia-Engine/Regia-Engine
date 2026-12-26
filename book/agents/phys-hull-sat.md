@@ -23,9 +23,12 @@ vehicles and structures using per-part convex hulls (`CollisionModel`), oriented
   `aloft`, or their vertical offset exceeds their horizontal separation, and otherwise separates
   horizontally; optional `HeadOnCone` deflects foot bodies cleanly off a moving craft's nose.
 - **Impact damage:** parameterized `ImpactDamageParams` (`ImpactDamageCurve::None`, `Linear`, or
-  `Quadratic`) scores ram contacts (moving-vs-moving and static obstacles via `speed_change`), foot
-  contacts (via closing speed), terrain wall hits, and vertical hard landings (respecting
-  `hover_landing_damage`, `friendly_fire_moving`, and `min_unhurt_speed`).
+  `Quadratic`, with configurable reference mass via `ImpactDamageParams::hover_quadratic_with_mass`,
+  `ImpactDamageCurve::eval_with_mass`, and `ImpactDamageMass::{Nominal, Striker, SelfMass, Fixed}`,
+  ADR-15911) scores ram contacts (moving-vs-moving and static obstacles via
+  `speed_change`), foot contacts (via closing speed), terrain wall hits, and vertical hard landings
+  (respecting `hover_landing_damage`, `friendly_fire_moving`, and `min_unhurt_speed`;
+  `record_ground_impact_with_mass` supplies explicit body mass).
 - **Per-part hull import:** `CollisionModel::decode_with_magic`, `CollisionModel::encode_with_magic`,
   `CollisionModel::from_part_points`, and `HullRegistry::{import_canonical, import_with_magic,
   import_part_points}` import binary per-part hull models under canonical `RGCOLM01` or any
@@ -87,12 +90,12 @@ bounds/floor, and optional ground impacts.
 | `bodies` | array | yes | 1..=128 bodies with `id`, `position`, optional `start`, `velocity`, `rotation` (`{ right, up, front }`), `shape` (`{ kind: "none"\|"sphere"\|"box"\|"hull", ... }`), `mass`, `moving`, `hull_key`, `team`, `aloft`, `slippery`, `foot`, `graced`. |
 | `hulls` | object | no | Optional map from `hull_key` to `{ bytes_hex, magic_hex? }` or `{ parts, hull_params? }` (up to 32 models). |
 | `preset` | string | no | `"default"`, `"hover_legacy"`, `"hover_capture"`, or `"hover_observed"`. |
-| `params` | object | no | Optional `HullSatParams` overrides (`cell`, `edge_axes`, `solver_passes`, `restitution`, `friction`, `keep`, `moving`, `fixed`, `rest_speed`, `slop`, `max_push`, `vertical_normal`, `min_horizontal`, `fixed_body_mass`, `collided_speed2`, `sphere_face_slack`, `sweep_enabled`, `rule`, `hover_landing_damage`, `friendly_fire_moving`, `score_floor_clamp`). |
+| `params` | object | no | Optional `HullSatParams` overrides (`cell`, `edge_axes`, `solver_passes`, `restitution`, `friction`, `keep`, `moving`, `fixed`, `rest_speed`, `slop`, `max_push`, `vertical_normal`, `min_horizontal`, `fixed_body_mass`, `collided_speed2`, `sphere_face_slack`, `sweep_enabled`, `rule`, `hover_landing_damage`, `friendly_fire_moving`, `score_floor_clamp`, `damage_mass`, `damage_mass_source`: `"nominal"`\|`"striker"`\|`"self_mass"`\|`{"fixed": mass}`). |
 | `statics` | object | no | Optional `{ bounds: [x0, x1, z0, z1], floor_y }` static clamp. |
 | `steps` | integer | no | Number of ticks to step (`1..=600`, default `1`). |
 | `dt` | number | no | Fixed tick duration in seconds in `(0, 1]` (default `1/60`). |
 | `integrate` | boolean | no | Integrate `start = position; position += velocity * dt` before each step (default `true` when `steps > 1`, `false` when `steps == 1`). |
-| `ground_impacts` | array | no | Up to 128 `{ body_id, kind: "terrain_hit"\|"hard_landing", speed, min_unhurt_speed? }` events scored via `HullSatSolver::record_ground_impact`. |
+| `ground_impacts` | array | no | Up to 128 `{ body_id, kind: "terrain_hit"\|"hard_landing", speed, min_unhurt_speed?, mass? }` events scored via `HullSatSolver::record_ground_impact` (or `record_ground_impact_with_mass` when `mass` is supplied). |
 
 ### Example
 
@@ -140,7 +143,8 @@ optional `data.field`:
 
 ## Determinism and snapshots
 
-`HullSatParams` (`RGHSTPRM` v1), `HullSatSolver` (`RGHSTSLV` v1, persisting `contact_memory`
+`HullSatParams` (`RGHSTPRM` v2, with `migrate_v1_to_v2`), `ImpactDamageParams` (`RGHSDMG1` v2, with
+`migrate_v1_to_v2`), `HullSatSolver` (`RGHSTSLV` v1, persisting `contact_memory`
 only), and `CollideBody<HullSatMeta>` implement `StateHash` and `DetState`. Internal broad-phase,
 geometry-pool, separator, and vertex-support buffers are derived scratch and never enter snapshots
 or hashes. `Mode::Strict` and `Mode::Fast` produce bit-identical results across x86-64 and aarch64.

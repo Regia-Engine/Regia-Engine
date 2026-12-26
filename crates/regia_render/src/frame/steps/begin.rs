@@ -101,6 +101,7 @@ impl FrameRenderer {
                 tracing::warn!(target: "regia_render", "non-blocking device poll failed");
             }
             self.collect_timings(device, crate::readback::READBACK_LATENCY);
+            self.ensure_water_query_capacity(&device.device);
             readback_ms += pump.elapsed().as_secs_f32() * 1000.0;
         }
         FrameOpen {

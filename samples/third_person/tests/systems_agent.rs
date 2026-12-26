@@ -138,6 +138,7 @@ fn run_phase(tag: &str, script: impl FnOnce(&mut Client, &Path) + Send + 'static
     let root: PathBuf = regia_test_utils::unique_temp_dir(tag);
     let project = root.join("project");
     let data = root.join("data");
+    regia_test_utils::drive_seat(&project);
     std::fs::create_dir_all(project.join(".regia")).expect("project dir");
     std::fs::create_dir_all(&data).expect("data dir");
     std::fs::write(

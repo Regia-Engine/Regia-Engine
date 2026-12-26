@@ -171,7 +171,8 @@ pub fn music_stinger(world: &mut World, params: &Value) -> Result<Value, RpcErro
         })
 }
 
-/// `audio.listener_info`: where the ears are and why.
+/// `audio.listener_info`: where the ears are and why. `mode` is `"camera2d"` when the ears follow
+/// the active camera under the 2D rules of a `[game2d]` project (spec 86 § 15.4), else `"3d"`.
 pub fn listener_info(world: &mut World) -> Result<Value, RpcError> {
     require_audio(world)?;
     let mut query = world.query_filtered::<(), With<AudioListener>>();
@@ -183,13 +184,22 @@ pub fn listener_info(world: &mut World) -> Result<Value, RpcError> {
     let camera = world
         .get_resource::<AudioActiveCamera>()
         .and_then(|camera| camera.0);
+    let range2d = world
+        .get_resource::<regia_audio::AudioListener2d>()
+        .and_then(|mode| mode.0);
     let audio = world.resource::<Audio>();
-    let source = if has_component {
+    let source = if audio.exterior_listener() {
+        "camera"
+    } else if has_component {
         "component"
     } else if follow == AudioListenerFollow::ActiveCamera && camera.is_some() {
         "camera"
     } else {
         "origin"
+    };
+    let mode = match (source, range2d) {
+        ("camera", Some(_)) => "camera2d",
+        _ => "3d",
     };
     let listeners: Vec<Value> = audio
         .listeners()
@@ -208,9 +218,13 @@ pub fn listener_info(world: &mut World) -> Result<Value, RpcError> {
         .collect();
     Ok(json!({
         "source": source,
+        "mode": mode,
+        "view_half_width": range2d.filter(|_| mode == "camera2d").map(|range| range.view_half_width),
+        "audio_range": range2d.filter(|_| mode == "camera2d").map(|range| range.audio_range),
         "follow": match follow {
             AudioListenerFollow::ActiveCamera => "active_camera",
             AudioListenerFollow::Off => "off",
+            AudioListenerFollow::ExteriorCamera => "exterior_camera",
         },
         "camera": camera.map(|pose| json!({ "entity": pose.entity.to_bits(), "position": v3(pose.position) })),
         "listeners": listeners,
@@ -431,5 +445,38 @@ mod tests {
         let info = listener_info(app.world_mut()).expect("info");
         assert_eq!(info["source"], "component");
         assert_eq!(info["listeners"][0]["entity"], ears.to_bits());
+        assert_eq!(info["mode"], "3d");
+    }
+
+    #[test]
+    fn audio_listener_camera2d_reports_its_mode() {
+        let mut app = app();
+        let camera = app.world_mut().spawn_empty().id();
+        app.insert_resource(AudioActiveCamera(Some(AudioCameraPose {
+            entity: camera,
+            position: Vec3::new(40.0, 20.0, 9.0),
+            rotation: Quat::IDENTITY,
+        })));
+        app.update();
+        let info = listener_info(app.world_mut()).expect("info");
+        assert_eq!(info["mode"], "3d", "a 3D project is unchanged");
+        assert_eq!(info["listeners"][0]["position"], json!([40.0, 20.0, 9.0]));
+
+        app.insert_resource(regia_audio::AudioListener2d(Some(regia_audio::Listener2dRange {
+            view_half_width: 160.0,
+            audio_range: 200.0,
+        })));
+        app.update();
+        let info = listener_info(app.world_mut()).expect("info");
+        assert_eq!(info["mode"], "camera2d");
+        assert_eq!(info["source"], "camera");
+        assert_eq!(info["view_half_width"], 160.0);
+        assert_eq!(info["audio_range"], 200.0);
+        assert_eq!(
+            info["listeners"][0]["position"],
+            json!([40.0, 20.0, 0.0]),
+            "on the z = 0 plane"
+        );
+        assert_eq!(info["listeners"][0]["right"], json!([1.0, 0.0, 0.0]));
     }
 }

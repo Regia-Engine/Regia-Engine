@@ -478,7 +478,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut ContentChunksPanel, root: Option<&Path>) 
     ui.horizontal(|ui| {
         ui.label(tr!("ed-chunks-panel-platform", "Platform"));
         ui.add(
-            egui::TextEdit::singleline(&mut panel.platform)
+            crate::controls::floor_singleline(ui, &mut panel.platform)
                 .hint_text(regia_asset_pipeline::host_platform().to_string())
                 .desired_width(80.0),
         );
@@ -606,7 +606,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut ContentChunksPanel, root: Option<&Path>) 
             "Why is this asset here?"
         ));
         let edit = ui.add(
-            egui::TextEdit::singleline(&mut panel.why_query)
+            crate::controls::floor_singleline(ui, &mut panel.why_query)
                 .hint_text(tr!("ed-chunks-panel-assets-or-an-id", "assets/... or an id")),
         );
         let go = ui.button(tr!("ed-chunks-panel-explain", "Explain")).clicked()
@@ -700,7 +700,7 @@ fn unshipped_section(ui: &mut egui::Ui, panel: &mut ContentChunksPanel, view: &C
             ui.label(tr!("ed-chunks-panel-filter", "Filter"));
             if ui
                 .add(
-                    egui::TextEdit::singleline(&mut panel.unshipped_filter)
+                    crate::controls::floor_singleline(ui, &mut panel.unshipped_filter)
                         .hint_text(tr!(
                             "ed-chunks-panel-substring-or-glob-e-g",
                             "substring or glob, e.g. dlc/**"

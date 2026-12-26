@@ -254,8 +254,10 @@ lava or stir a wake on it. Lava is a separate query, and those queries do not ad
 
 `LavaLook::cast_on(heat, offset)` is the irradiance a 1 m² horizontal melt patch sends to a
 receiver `offset` meters away (`n` is +Y). A zero, non-finite or downward offset returns zero.
-`LavaLook::heat_haze(heat)` is the 0..=1 weight a distortion pass reads, and `LavaLook::hooks_at`
-packs heat, crust cover, radiance and that weight. This crate does not bend the image.
+`LavaLook::heat_haze(heat)` is the 0..=1 weight the heat-haze pass reads, and `LavaLook::hooks_at`
+packs heat, crust cover, radiance and that weight. The pass itself is
+[`render.lava_heat_haze`](lava-haze.md) (ADR-16606): screen-space shimmer above the surface,
+off on Low, mobile and Deck, on at strength 1 on desktop High and Ultra.
 
 ### Debug views
 
@@ -534,9 +536,10 @@ wind). Errors: `invalid_params` for a fetch or wave count out of range or a ribb
 frames, ADR-11579) and reports its GPU duration in `GpuTimings::water_ms`, `profiler.frame` /
 `profiler.capture` (`gpu` row `"water"`), `render.graph`, `play.hitch_report` (`gpu_passes.water_ms`),
 telemetry (`gpu_pass_ms.water`), `regia bench` (`gpu_passes_p50_ms.water`), and `water.state`
-(`last_frame.frame_gpu_ms`). Only the first contiguous run of water layers in a frame is timed:
-water layers with another layer between them draw in a second `"water"` pass whose time is not in
-`water_ms`. For an isolated diagnostic draw without frame GPU timing enabled,
+(`last_frame.frame_gpu_ms`). Every contiguous run of water layers in a frame is timed — including
+interleaved water layers separated by non-water translucent layers (ADR-16620) — and their GPU
+intervals are summed into `water_ms` while excluding intervening non-water passes. For an isolated
+diagnostic draw without frame GPU timing enabled,
 `water.set { gpu_timing: N }` still times the water draw on the GPU every N frames (0 stops);
 `last_frame.gpu_ms` is that extra draw's timing, `gpu_ms_pixels` the target it covered (the
 viewport, each side at most 2048), `gpu_ms_samples` how many ran and `gpu_ms_supported` whether
@@ -669,8 +672,10 @@ is the crest spacing the obstacle will raise, and `froude` above 1 marks fast, s
 
 ## Known limits
 
-- Lava is not drawn where the camera is below the surface (looking up a steep ribbon), and it
-  writes no depth. `LavaLook::heat_haze` is a weight; this crate does not run the distortion pass.
+- Lava is drawn from both sides and writes scene depth after the colour pass (single-sample
+  `Depth32Float`). The colour pass stays read-only. Screen-space reflections run before that
+  depth write, so they miss lava in the same frame. `LavaLook::heat_haze` is the melt weight;
+  the shimmer strength is [`render.lava_heat_haze`](lava-haze.md).
 
 - Underwater: caustics and shafts are off unless `water.set_caustics` turns them on. The fog ends at
   a plane's or an outline lake's rectangle; a ribbon is fogged through the surface height at the

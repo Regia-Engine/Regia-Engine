@@ -405,6 +405,7 @@ fn app() -> (App, Entity) {
             camera: ExtractedCamera {
                 eye: view.eye,
                 target: [0.0, 10.0, 0.0],
+                up: [0.0, 1.0, 0.0],
                 fov_y: FOV,
                 near: 0.1,
                 far: 2000.0,
@@ -438,7 +439,14 @@ fn paint_in(world: &mut World, entity: Entity, b: &ScatterBrush, at: [f32; 2]) -
 #[test]
 fn the_ecs_frame_draws_a_stroke_on_the_next_frame() {
     let (mut app, entity) = app();
-    let before = frame_meshes(&mut app);
+    let mut before = frame_meshes(&mut app);
+    // The runtime places a fixed number of tiles per frame: count the seeded ones once all are in.
+    let mut frames = 1;
+    while app.world().resource::<RuntimeScatter>().last_stream.pending_tiles > 0 {
+        assert!(frames < 100, "the field did not finish streaming");
+        before = frame_meshes(&mut app);
+        frames += 1;
+    }
     assert!(before > 0);
     let undo = paint_in(app.world_mut(), entity, &brush(30.0, 0.5), [0.0, 0.0]);
     let after = frame_meshes(&mut app);

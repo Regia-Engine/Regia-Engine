@@ -160,6 +160,7 @@ fn block_format(format: ktx2::Format) -> Option<wgpu::TextureFormat> {
         K::ASTC_12x12_SRGB_BLOCK => astc(B::B12x12, true),
         K::R8G8B8A8_UNORM => W::Rgba8Unorm,
         K::R8G8B8A8_SRGB => W::Rgba8UnormSrgb,
+        K::R16_UNORM => W::R16Unorm,
         _ => return None,
     })
 }
@@ -189,6 +190,8 @@ enum CpuDecoder {
     Astc((u32, u32), bool),
     /// `regia_asset::etc2_decode`.
     Etc2(regia_asset::etc2_decode::Etc2Format),
+    /// Uncompressed 16-bit single-channel normalized height (`R16Unorm`, ADR-15974).
+    R16Unorm,
 }
 
 /// The CPU decoder for `format`, when there is one.
@@ -212,6 +215,7 @@ fn cpu_decoder(format: wgpu::TextureFormat) -> Option<CpuDecoder> {
         W::Etc2Rgba8Unorm | W::Etc2Rgba8UnormSrgb => CpuDecoder::Etc2(E::Rgba8),
         W::EacR11Unorm => CpuDecoder::Etc2(E::R11),
         W::EacRg11Unorm => CpuDecoder::Etc2(E::Rg11),
+        W::R16Unorm => CpuDecoder::R16Unorm,
         _ => return None,
     })
 }
@@ -323,6 +327,22 @@ pub fn decode_blocks_rgba8(
         }
         CpuDecoder::Etc2(kind) => {
             regia_asset::etc2_decode::decode_etc2(kind, width, height, data).map_err(|e| e.to_string())
+        }
+        CpuDecoder::R16Unorm => {
+            let need = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| "R16Unorm image dimensions overflow".to_string())?;
+            let slice = data
+                .get(..need)
+                .ok_or_else(|| format!("R16Unorm level truncated: need {need} bytes, got {}", data.len()))?;
+            let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            for chunk in slice.as_chunks::<2>().0 {
+                let v = u16::from_le_bytes(*chunk);
+                let r = ((u32::from(v) * 255 + 32_768) >> 16) as u8;
+                out.extend_from_slice(&[r, 0, 0, 255]);
+            }
+            Ok(out)
         }
     }
 }
@@ -517,6 +537,39 @@ impl CompressedTexture {
     #[must_use]
     pub fn decode_rgba8(&self) -> Option<crate::LabTexture> {
         self.decode_level_rgba8(0)
+    }
+
+    /// Level 0 decoded losslessly as a 16-bit single-channel height map when this texture is
+    /// [`wgpu::TextureFormat::R16Unorm`] (ADR-15974). Returns `None` for other formats or
+    /// truncated levels.
+    #[must_use]
+    pub fn decode_r16(&self) -> Option<crate::LabHeight16> {
+        self.decode_r16_level(0)
+    }
+
+    /// Level `level` decoded losslessly as a 16-bit single-channel height map when this texture is
+    /// [`wgpu::TextureFormat::R16Unorm`] (ADR-15974).
+    #[must_use]
+    pub fn decode_r16_level(&self, level: u32) -> Option<crate::LabHeight16> {
+        if self.format != wgpu::TextureFormat::R16Unorm {
+            return None;
+        }
+        let data = self.levels.get(level as usize)?;
+        let (width, height) = (mip_dim(self.width, level), mip_dim(self.height, level));
+        let count = (width as usize).checked_mul(height as usize)?;
+        let need = count.checked_mul(2)?;
+        let slice = data.get(..need)?;
+        let samples = slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        Some(crate::LabHeight16 {
+            width,
+            height,
+            samples,
+        })
     }
 
     /// Every level decoded to RGBA8, level 0 first: the chain the GPU would sample, for devices

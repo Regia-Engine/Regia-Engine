@@ -73,7 +73,7 @@ fn wait(
 
 #[test]
 fn an_agent_reads_every_widget_of_a_running_match() {
-    let project = regia_test_utils::temp::unique_temp_dir("net-game-hud");
+    let project = regia_test_utils::temp::unique_drive_project("net-game-hud");
     let net = LoopbackNet::new();
     let server_addr = SocketAddr::from(([127, 0, 0, 1], 7777));
     let mut server = headless_app(Side::Server);

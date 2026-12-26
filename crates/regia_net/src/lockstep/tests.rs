@@ -3660,5 +3660,6 @@ fn per_seat_delay_follows_the_median_not_one_reporting_seat() {
     assert!(host.delay_ticks() > initial, "a majority of needs is the median");
 }
 
+mod frame_budget;
 mod rollback;
 mod sessions;

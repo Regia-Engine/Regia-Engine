@@ -190,6 +190,14 @@ pub fn write(dest: &Path, project_dir: &Path, legal: &Legal) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// KIF-0147: the build script's missing-patch-table message pins the same public repository.
+    #[test]
+    fn kib_project_generated_build_the_patch_message_names_this_repository() {
+        let script = include_str!("../../../regia_render/build_vendored.rs");
+        let line = format!("pub const ENGINE_REPOSITORY: &str = \"{ENGINE_SOURCE_URL}\";");
+        assert!(script.contains(&line), "build_vendored.rs has no `{line}`");
+    }
+
     #[test]
     fn the_licence_text_is_the_mpl() {
         assert!(ENGINE_LICENSE_TEXT.starts_with("Mozilla Public License Version 2.0\n"));

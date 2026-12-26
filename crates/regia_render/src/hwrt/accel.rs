@@ -798,9 +798,19 @@ impl GpuAccel {
         &self.planner
     }
 
-    /// Acceleration-structure flags for this device: fast tracing plus hit-vertex return when the
-    /// device enabled it. `GpuAccel` already requires ray queries, so this changes no default device.
-    pub(crate) fn acceleration_structure_flags(device: &wgpu::Device) -> wgpu::AccelerationStructureFlags {
+    /// Acceleration-structure flags for production ray queries (ADR-16043, ADR-16679): fast
+    /// tracing without `ALLOW_RAY_HIT_VERTEX_RETURN`, because hit attributes come from global
+    /// vertex and index buffers.
+    pub(crate) fn acceleration_structure_flags(_device: &wgpu::Device) -> wgpu::AccelerationStructureFlags {
+        wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+    }
+
+    /// Acceleration-structure flags for debug/comparison `vertex_return` passes when the device
+    /// exposes `EXPERIMENTAL_RAY_HIT_VERTEX_RETURN`.
+    #[must_use]
+    pub fn acceleration_structure_flags_with_vertex_return(
+        device: &wgpu::Device,
+    ) -> wgpu::AccelerationStructureFlags {
         let mut flags = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE;
         if device
             .features()

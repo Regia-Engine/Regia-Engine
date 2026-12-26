@@ -166,6 +166,7 @@ struct LabMaterial {
     hair_c: vec4<f32>,
     hair_d: vec4<f32>,
     hair_e: vec4<f32>,
+    uv_tile: vec4<f32>,
 #ifdef TEXTURE_TABLE
     texture_indices: vec4<u32>,
 #endif
@@ -344,11 +345,26 @@ fn env_brdf_approx(perceptual: f32, no_v: f32) -> vec2<f32> {
     return vec2<f32>(-1.04, 1.04) * a004 + r.zw;
 }
 
+// Share of diffuse the analytic split-sum leaves at one cosine: 1 − clamp(F0·scale + bias, 0, 1).
+fn lite_directional_leave(f0: vec3<f32>, perceptual: f32, mu: f32) -> vec3<f32> {
+    let ab = env_brdf_approx(perceptual, clamp(mu, 0.0, 1.0));
+    return vec3<f32>(1.0) - clamp(f0 * ab.x + vec3<f32>(ab.y), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Direct compensated diffuse weight (ADR-15816): the minimum of the view leave and the light leave.
+// Equal to the view leave when the cosines match, so a head-on fragment keeps one partition.
+fn lite_reciprocal_diffuse_weight(f0: vec3<f32>, perceptual: f32, mu_o: f32, mu_i: f32) -> vec3<f32> {
+    let w = min(lite_directional_leave(f0, perceptual, mu_o), lite_directional_leave(f0, perceptual, mu_i));
+    // F0 of 1 is a perfect mirror. The analytic fit does not reach 1, so that channel keeps no diffuse.
+    return select(w, vec3<f32>(0.0), f0 >= vec3<f32>(1.0));
+}
+
 // One light's diffuse plus specular, before colour and the cosine. GGX with Walter et al. 2007's D,
 // correlated Smith visibility (Heitz 2014), Schlick Fresnel and the material's optional energy
 // compensation, as the full shader (ADR-4930). DFG is fetched once per fragment, not per light.
-// Under `BRDF_ENERGY_COMPENSATED` the caller's `diffuse_color` already carries the fragment's one
-// energy partition (1 − E_s at n·v, ADR-2632), so the diffuse takes no second weight here (ADR-5622).
+// Under `BRDF_ENERGY_COMPENSATED` the caller's `diffuse_color` already carries the view leave.
+// This function rescales that colour by min(leave(n·l), leave(n·v)) / leave(n·v), which is 1 when
+// the cosines match (ADR-5622) and reciprocal in the two directions (ADR-15816).
 fn lite_brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, diffuse_color: vec3<f32>, f0: vec3<f32>, perceptual: f32, dfg: vec4<f32>) -> vec3<f32> {
     return lite_brdf_colored(n, v, l, diffuse_color, f0, perceptual, dfg, vec3<f32>(1.0), vec3<f32>(1.0));
 }
@@ -362,7 +378,8 @@ fn lite_brdf_colored(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, diffuse_color: ve
         * regia::pbr::lighting::v_smith_ggx_correlated(nv, nl, rough);
     let multi = material.response.y > 0.5;
 #ifdef BRDF_ENERGY_COMPENSATED
-    let diffuse_weight = vec3<f32>(1.0);
+    let leave_o = lite_directional_leave(f0, perceptual, nv);
+    let diffuse_weight = lite_reciprocal_diffuse_weight(f0, perceptual, nv, nl) / max(leave_o, vec3<f32>(1e-4));
 #else
     let es = clamp(f0 * dfg.x + vec3<f32>(dfg.y), vec3<f32>(0.0), vec3<f32>(1.0));
     let diffuse_weight = select(vec3<f32>(1.0) - f, vec3<f32>(1.0) - es, multi);
@@ -804,6 +821,30 @@ fn lite_weather_inscatter(view_dir: vec3<f32>) -> vec3<f32> {
 #endif
 
 // A blue → cyan → green → yellow → red ramp over t in [0, 1]: `lab_forward.wgsl`'s
+// Exact IEC 61966-2-1 linear-to-sRGB transfer for direct-LDR matcap output (ADR-15975).
+fn lite_matcap_linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = clamped * 12.92;
+    let hi = 1.055 * pow(max(clamped, vec3<f32>(1e-10)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return clamp(select(hi, lo, clamped <= vec3<f32>(0.0031308)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Material-capture shading on the lite forward path (Sloan et al. 2001, ADR-15975).
+fn lite_matcap_display_color(world_n: vec3<f32>) -> vec3<f32> {
+    let view_n = normalize((frame.view * vec4<f32>(world_n, 0.0)).xyz);
+    let uv = clamp(
+        vec2<f32>(view_n.x * 0.5 + 0.5, -view_n.y * 0.5 + 0.5),
+        vec2<f32>(0.0),
+        vec2<f32>(1.0),
+    );
+    let sample_lin = textureSampleLevel(irradiance_tex, ibl_samp, uv, 0.0).rgb;
+#ifdef skip_srgb_encode
+    return sample_lin;
+#else
+    return lite_matcap_linear_to_srgb(sample_lin);
+#endif
+}
+
 // `debug_view_heat` (ADR-7211).
 fn lite_view_heat(t_in: f32) -> vec3<f32> {
     let t = clamp(t_in, 0.0, 1.0);
@@ -945,6 +986,31 @@ fn lite_media(scene_color_in: vec3<f32>, world_position: vec3<f32>) -> vec3<f32>
 #ifdef LITE_SURFACE_WEATHER
     // The falling rain or snow's own constant extinction (spec 99 § 3.2), with the fog's color.
     if (frame.weather2.w > 0.0) {
+        scene_color = regia::forward::surface_weather::weather_extinction(
+            scene_color,
+            length(world_position - frame.camera_pos.xyz),
+            frame.weather2.w,
+            select(lite_weather_inscatter(normalize(world_position - frame.camera_pos.xyz)), vec3<f32>(0.0), extinction_only),
+        );
+    }
+#endif
+    return scene_color;
+}
+
+// Lit callers. fog_color.a < 0 is authored fog the outdoor composite applies, so this
+// skips aerial and flat fog. Weather extinction still runs. UnlitFog calls lite_media.
+fn lite_lit_color(scene_color_in: vec3<f32>, world_position: vec3<f32>) -> vec3<f32> {
+    if (frame.fog_color.a >= 0.0) {
+        return lite_media(scene_color_in, world_position);
+    }
+    var scene_color = scene_color_in;
+    let media_on = (u32(material.alpha.z + 0.5) & MATERIAL_NO_FOG) == 0u;
+    if (!media_on) {
+        return scene_color;
+    }
+#ifdef LITE_SURFACE_WEATHER
+    if (frame.weather2.w > 0.0) {
+        let extinction_only = u32(material.alpha.x + 0.5) == 4u;
         scene_color = regia::forward::surface_weather::weather_extinction(
             scene_color,
             length(world_position - frame.camera_pos.xyz),
@@ -1187,22 +1253,74 @@ fn lite_shadow_view_color(code: u32, world: vec3<f32>, pix: vec2<f32>, view_z: f
 }
 #endif
 
+fn mobile_multi_tile_fallback(slot: u32) -> vec4<f32> {
+    if (slot == 1u) {
+        return vec4<f32>(0.5, 0.5, 1.0, 1.0);
+    }
+    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+}
+
+fn mobile_is_multi_tile(slot: u32) -> bool {
+    let cols = material.uv_tile.x;
+    let rows = material.uv_tile.y;
+    let mask = u32(material.uv_tile.z + 0.5);
+    return cols > 0.0 && rows > 0.0 && ((mask >> slot) & 1u) != 0u;
+}
+
+// Maps `uv` into a packed multi-tile atlas of `tex_size` texels (ADR-16593): the atlas UV in `xy`,
+// and `z` 1 inside the grid, 0 outside. The caller samples, because an element of `texture_table`
+// passed to a function stays a SPIR-V image parameter, which drivers fail to compile.
+fn mobile_multi_tile_uv(tex_size: vec2<f32>, uv: vec2<f32>) -> vec3<f32> {
+    let grid = max(material.uv_tile.xy, vec2<f32>(1.0));
+    let tile = floor(uv);
+    let in_bounds = tile.x >= 0.0 && tile.x < grid.x && tile.y >= 0.0 && tile.y < grid.y;
+    let cell_px = max(tex_size / grid, vec2<f32>(1.0));
+    let inset = vec2<f32>(0.5) / cell_px;
+    let clamped_local = clamp(uv - tile, inset, vec2<f32>(1.0) - inset);
+    let safe_tile = clamp(tile, vec2<f32>(0.0), grid - vec2<f32>(1.0));
+    return vec3<f32>((safe_tile + clamped_local) / grid, select(0.0, 1.0, in_bounds));
+}
+
+#ifdef TEXTURE_TABLE
+fn mobile_sample_slot(slot: u32, uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> vec4<f32> {
+    if (mobile_is_multi_tile(slot)) {
+        let grid = max(material.uv_tile.xy, vec2<f32>(1.0));
+        let at = mobile_multi_tile_uv(vec2<f32>(textureDimensions(texture_table[table_index(slot)], 0)), uv);
+        let sampled = textureSampleGrad(texture_table[table_index(slot)], tex_samp, at.xy, uv_dx / grid, uv_dy / grid);
+        return select(mobile_multi_tile_fallback(slot), sampled, at.z > 0.5);
+    }
+    return table_sample(slot, uv);
+}
+#else
+fn mobile_sample_slot_tex(t: texture_2d<f32>, slot: u32, uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>) -> vec4<f32> {
+    if (mobile_is_multi_tile(slot)) {
+        let grid = max(material.uv_tile.xy, vec2<f32>(1.0));
+        let at = mobile_multi_tile_uv(vec2<f32>(textureDimensions(t, 0)), uv);
+        let sampled = textureSampleGrad(t, tex_samp, at.xy, uv_dx / grid, uv_dy / grid);
+        return select(mobile_multi_tile_fallback(slot), sampled, at.z > 0.5);
+    }
+    return textureSample(t, tex_samp, uv);
+}
+#endif
+
 @fragment
 fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     // Every implicit derivative (the material samples) comes before the `discard` (ADR-265).
+    let uv_dx = dpdx(in.uv);
+    let uv_dy = dpdy(in.uv);
 #ifdef TEXTURE_TABLE
-    let alb = table_sample(0u, in.uv);
-    let orm = table_sample(2u, in.uv);
+    let alb = mobile_sample_slot(0u, in.uv, uv_dx, uv_dy);
+    let orm = mobile_sample_slot(2u, in.uv, uv_dx, uv_dy);
 #else
-    let alb = textureSample(albedo_tex, tex_samp, in.uv);
-    let orm = textureSample(occlusion_tex, tex_samp, in.uv);
+    let alb = mobile_sample_slot_tex(albedo_tex, 0u, in.uv, uv_dx, uv_dy);
+    let orm = mobile_sample_slot_tex(occlusion_tex, 2u, in.uv, uv_dx, uv_dy);
 #endif
     var emissive = vec3<f32>(0.0);
     if (material.emissive.w > 0.0) {
 #ifdef TEXTURE_TABLE
-        let e = table_sample(3u, in.uv).rgb;
+        let e = mobile_sample_slot(3u, in.uv, uv_dx, uv_dy).rgb;
 #else
-        let e = textureSample(emissive_tex, tex_samp, in.uv).rgb;
+        let e = mobile_sample_slot_tex(emissive_tex, 3u, in.uv, uv_dx, uv_dy).rgb;
 #endif
         emissive = material.emissive.rgb * material.emissive.w * e;
     }
@@ -1216,9 +1334,9 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let normal_scale = material.factors.z;
     if (normal_scale > 0.0) {
 #ifdef TEXTURE_TABLE
-        let ts = decode_normal_sample(table_sample(1u, in.uv));
+        let ts = decode_normal_sample(mobile_sample_slot(1u, in.uv, uv_dx, uv_dy));
 #else
-        let ts = decode_normal_sample(textureSample(normal_tex, tex_samp, in.uv));
+        let ts = decode_normal_sample(mobile_sample_slot_tex(normal_tex, 1u, in.uv, uv_dx, uv_dy));
 #endif
         let t_front = normalize(in.world_tangent.xyz);
         let b = cross(n, t_front) * in.world_tangent.w;
@@ -1249,6 +1367,11 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         discard;
     }
 #endif
+    // Material-capture viewport mode (code 16, ADR-15975): shade directly from view-space normal
+    // (including normal maps) and bypass unlit, emission, weather, lighting, fog and tonemap.
+    if (u32(frame.view_mode.x + 0.5) == 16u) {
+        return vec4<f32>(lite_matcap_display_color(n), 1.0);
+    }
     // Unlit (`alpha.z` bit 0, or a render override): display-referred, as the lab shader.
     if (((u32(material.alpha.z + 0.5) & 1u) != 0u) || (in.overrides.y & 3u) == 3u) {
         // `UnlitFog` fogs the unlit color (`lite_media` leaves a fog-off material as it is).
@@ -1267,7 +1390,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     // exposed like a lit surface's colour. Debug views continue to their shared override below.
     // The branch is uniform per draw.
     if ((u32(material.shading.x + 0.5) == MODEL_EMISSIVE) & (u32(frame.view_mode.x + 0.5) == 0u)) {
-        return lite_output(lite_media(emissive + lite_override_glow(in.overrides), in.world_position), 1.0);
+        return lite_output(lite_lit_color(emissive + lite_override_glow(in.overrides), in.world_position), 1.0);
     }
     // A packed ORM (`alpha.w` bit 0): G and B scale the glTF roughness and metallic factors.
     let mr_scale = select(vec2<f32>(1.0), orm.gb, (alpha_flags & 1u) != 0u);
@@ -1313,9 +1436,10 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let no_v = clamp(dot(n, v), 1e-5, 1.0);
     let dfg = textureSampleLevel(brdf_lut, ibl_samp, vec2<f32>(no_v, perceptual), 0.0);
 #ifdef BRDF_ENERGY_COMPENSATED
-    // `BrdfEnergy::Compensated` (ADR-2632), the lite form: every diffuse term takes the share the
-    // specular layer leaves toward the eye, 1 − (F0·scale + bias) from the analytic split-sum fit
-    // (no table fetch, no per-light cost). Not reciprocal, unlike the lab shader's coupling.
+    // `BrdfEnergy::Compensated` (ADR-2632), the lite form. Image lights stay weighted by the view
+    // leave, 1 − (F0·scale + bias) from the analytic split-sum fit. A direct light evaluates that
+    // fit at both cosines and keeps the minimum, which equals the view leave when the cosines
+    // match (ADR-15816). The floor, the flat ambient and an interior lightmap keep the whole diffuse.
     let f0 = mix(vec3<f32>(select(0.04, material.pom.w, material.pom.w > 0.0)), base, vec3<f32>(metallic));
     let lite_es = env_brdf_approx(perceptual, no_v);
     let diffuse_color = base * (1.0 - metallic)
@@ -1474,7 +1598,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     }
 #endif
 
-    var scene_color = lite_media(lit + emissive + lite_override_glow(in.overrides), in.world_position);
+    var scene_color = lite_lit_color(lit + emissive + lite_override_glow(in.overrides), in.world_position);
     // Debug view modes (ADR-7254): the lab shader's display-referred colour over the exposure the
     // frame applies, so it reads the same in any scene. Lit frames (code 0) skip it.
     let view_code = u32(frame.view_mode.x + 0.5);

@@ -210,9 +210,9 @@ pub struct LevelTerrain {
     /// first and last samples on the edges; [`TerrainSampleLayout::CellCentered`] puts them at
     /// the centers of `n` equal cells across `world_width_m`.
     pub sample_layout: TerrainSampleLayout,
-    /// Grid origin in metres, X and Z (scene format v15, ADR-10404, KI-WD-003). Both components
-    /// must be finite and equal. `None` (not written) is `[0, 0]`, the origin every earlier
-    /// level used.
+    /// Grid origin in metres, X and Z (scene format v15, ADR-10404, KI-WD-003; independent X/Z
+    /// origins accepted since ADR-16594). Both components must be finite. `None` (not written) is
+    /// `[0, 0]`, the origin every earlier level used.
     pub grid_origin_m: Option<[f32; 2]>,
     /// World depth of the heightfield, metres (scene format v15, ADR-10404, KI-WD-004). `None`
     /// (not written) uses [`Self::world_width_m`], so a square map stays square.
@@ -383,10 +383,10 @@ impl LevelTerrain {
             return Err(format!("terrain.world_width_m {w} must be finite and above 0"));
         }
         if let Some(origin) = self.grid_origin_m
-            && !(origin[0].is_finite() && origin[1].is_finite() && origin[0] == origin[1])
+            && !(origin[0].is_finite() && origin[1].is_finite())
         {
             return Err(format!(
-                "terrain.grid_origin_m ({}, {}) must be finite and equal on both axes",
+                "terrain.grid_origin_m ({}, {}) must be finite",
                 origin[0], origin[1]
             ));
         }

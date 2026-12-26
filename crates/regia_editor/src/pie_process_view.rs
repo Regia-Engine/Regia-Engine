@@ -1680,7 +1680,7 @@ mod tests {
                 "type": "gamepad_axis",
                 "pad": 0,
                 "axis": "raw:0x23",
-                "value": -0.4,
+                "value": -0.4_f32,
             }))
         );
     }

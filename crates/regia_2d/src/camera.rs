@@ -298,6 +298,86 @@ impl PixelPerfect {
         let size = Vec2::new(self.virtual_size.x as f32, self.virtual_size.y as f32);
         (v.x >= 0.0 && v.y >= 0.0 && v.x < size.x && v.y < size.y).then_some(v)
     }
+
+    /// Scale that fills the limiting axis of `window` (spec 86 § 19.1). At least a tiny positive
+    /// value so a 0-size window does not divide the blit.
+    #[must_use]
+    pub fn fractional_scale_for(&self, window: UVec2) -> f32 {
+        let sx = window.x as f32 / self.virtual_size.x.max(1) as f32;
+        let sy = window.y as f32 / self.virtual_size.y.max(1) as f32;
+        let scale = sx.min(sy);
+        if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        }
+    }
+
+    /// Letterbox for [`Self::fractional_scale_for`]. The image fills the limiting axis; the other
+    /// axis is centred. Edges are fractional window pixels.
+    #[must_use]
+    pub fn fractional_letterbox(&self, window: UVec2) -> FractionalLetterbox {
+        let scale = self.fractional_scale_for(window);
+        let width = self.virtual_size.x as f32 * scale;
+        let height = self.virtual_size.y as f32 * scale;
+        let x = ((window.x as f32) - width) * 0.5;
+        let y = ((window.y as f32) - height) * 0.5;
+        FractionalLetterbox {
+            scale,
+            x: x.max(0.0),
+            y: y.max(0.0),
+            width: width.min(window.x as f32),
+            height: height.min(window.y as f32),
+        }
+    }
+}
+
+/// Where a fractionally scaled virtual screen lands in the window (spec 86 § 19.1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FractionalLetterbox {
+    /// Window pixels per virtual pixel along the limiting axis.
+    pub scale: f32,
+    /// Left edge of the scaled image in window pixels.
+    pub x: f32,
+    /// Top edge of the scaled image in window pixels.
+    pub y: f32,
+    /// Width of the scaled image in window pixels.
+    pub width: f32,
+    /// Height of the scaled image in window pixels.
+    pub height: f32,
+}
+
+/// Fractional part in `[0, 1)` using `floor`, so a negative camera still yields a non-negative
+/// remainder (`fract(-3.5)` is `-0.5`; this returns `0.5`).
+#[must_use]
+pub fn positive_fract(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    x - x.floor()
+}
+
+/// World-space blit shift for `smooth_scroll`: the positive fractional part of `center * ppu`,
+/// times `scale` (spec 86 § 19.2). `center` is the camera centre before it is floored onto the
+/// virtual pixel grid.
+#[must_use]
+pub fn smooth_scroll_blit_offset(center: Vec2, pixels_per_unit: f32, scale: f32) -> Vec2 {
+    let ppu = if pixels_per_unit.is_finite() && pixels_per_unit > 0.0 {
+        pixels_per_unit
+    } else {
+        1.0
+    };
+    let scale = if scale.is_finite() { scale } else { 1.0 };
+    let px = center * ppu;
+    Vec2::new(positive_fract(px.x) * scale, positive_fract(px.y) * scale)
+}
+
+/// The same shift in window pixels. Window +Y is down and world +Y is up, so the Y component
+/// is negated.
+#[must_use]
+pub fn smooth_scroll_viewport_shift(center: Vec2, pixels_per_unit: f32, scale: f32) -> Vec2 {
+    let offset = smooth_scroll_blit_offset(center, pixels_per_unit, scale);
+    Vec2::new(offset.x, -offset.y)
 }
 
 #[cfg(test)]

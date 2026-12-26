@@ -1315,10 +1315,10 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World) {
                 .num_columns(2)
                 .show(ui, |ui| {
                     ui.label(tr!("ed-terrain-create-name", "Name"));
-                    ui.text_edit_singleline(&mut dialog.name);
+                    ui.add(crate::controls::floor_text_line(ui, &mut dialog.name));
                     ui.end_row();
                     ui.label(tr!("ed-terrain-create-folder", "Folder"));
-                    ui.text_edit_singleline(&mut dialog.folder);
+                    ui.add(crate::controls::floor_text_line(ui, &mut dialog.folder));
                     ui.end_row();
                     ui.label(tr!("ed-terrain-create-size", "Size"));
                     ui.add_enabled_ui(!dialog.from_heightmap, |ui| {
@@ -1365,7 +1365,7 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World) {
                     });
                     ui.end_row();
                     ui.label(tr!("ed-terrain-create-layers", "Layers"));
-                    ui.text_edit_singleline(&mut dialog.layers);
+                    ui.add(crate::controls::floor_text_line(ui, &mut dialog.layers));
                     ui.end_row();
                 });
             ui.checkbox(&mut dialog.cell_centered, tr!("ed-terrain-create-samples-at-cell-centers", "Samples at cell centers"))
@@ -1376,7 +1376,7 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World) {
             if dialog.from_heightmap {
                 ui.horizontal(|ui| {
                     ui.label(tr!("ed-terrain-create-heightmap", "Heightmap"));
-                    ui.text_edit_singleline(&mut dialog.heightmap);
+                    ui.add(crate::controls::floor_text_line(ui, &mut dialog.heightmap));
                 });
                 ui.checkbox(
                     &mut dialog.big_endian,

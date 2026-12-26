@@ -58,8 +58,9 @@ pub(super) struct LightmapPipes {
     /// The layout and a process-unique id: a bind group built against another layout rebuilds.
     bgl: Option<(wgpu::BindGroupLayout, u64)>,
     layout: Option<wgpu::PipelineLayout>,
-    /// `(encode, sun_rt)` → the module, composed by the first variant built.
-    modules: HashMap<(bool, bool, crate::ForwardExtras), Arc<OnceLock<wgpu::ShaderModule>>>,
+    /// `(encode, sun_rt, per-frame blocks, BRDF model tag)` → the module, composed by the first
+    /// variant built.
+    modules: HashMap<(bool, bool, crate::ForwardExtras, u8), Arc<OnceLock<wgpu::ShaderModule>>>,
     sets: HashMap<PipelineKey, LightmapSet>,
     /// The GPU-driven, visibility-buffer and lite variants ([`super::lightmap_paths`]).
     pub(super) paths: PathPipes,
@@ -172,7 +173,12 @@ impl LightmapPipes {
         };
         let vertex = self
             .modules
-            .entry((key.encode, key.sun_rt, vertex_extras))
+            .entry((
+                key.encode,
+                key.sun_rt,
+                vertex_extras,
+                crate::brdf_energy::module_cache_tag(key.brdf),
+            ))
             .or_default()
             .clone();
         self.paths.lite_set(d, &layout, &vertex, key, tier)
@@ -195,13 +201,19 @@ impl LightmapPipes {
         let layout = self.layout(d, groups);
         let module = self
             .modules
-            .entry((key.encode, key.sun_rt, key.extras))
+            .entry((
+                key.encode,
+                key.sun_rt,
+                key.extras,
+                crate::brdf_energy::module_cache_tag(key.brdf),
+            ))
             .or_default()
             .clone();
         let device = wgpu::Device::clone(d);
         let set = LightmapSet {
             opaque: DeferredPipeline::new("lab lightmap", move || {
-                let module = module.get_or_init(|| compile(&device, key.encode, key.sun_rt, key.extras));
+                let module =
+                    module.get_or_init(|| compile(&device, key.encode, key.sun_rt, key.extras, key.brdf));
                 color_pipeline(&device, &layout, module, module, key)
             }),
         };
@@ -218,26 +230,29 @@ pub(super) fn compile(
     encode: bool,
     sun_rt: bool,
     extras: crate::ForwardExtras,
+    brdf: crate::BrdfEnergy,
 ) -> wgpu::ShaderModule {
-    let mut defs = HashMap::new();
-    defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
-    defs.insert("LIGHTMAP".to_string(), ShaderDefValue::Bool(true));
-    if !encode {
-        defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
-    }
-    super::add_sun_rt_def(&mut defs, sun_rt);
-    crate::forward_variants::add_extras_defs(&mut defs, extras);
-    // The engine's own shader with a fixed define set: `shader_check` validates this combination,
-    // so a failure here is a build defect, as for the other forward variants. The composer splices
-    // the lookup functions in (`LIGHTMAP` is on).
-    shader_module(
-        d,
-        "lab_forward_lightmap",
-        include_str!("../../shaders/lab_forward.wgsl"),
-        "lab_forward.wgsl",
-        defs,
-    )
-    .expect("LIGHTMAP forward variant")
+    crate::brdf_energy::compose_with_model(brdf, || {
+        let mut defs = HashMap::new();
+        defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
+        defs.insert("LIGHTMAP".to_string(), ShaderDefValue::Bool(true));
+        if !encode {
+            defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
+        }
+        super::add_sun_rt_def(&mut defs, sun_rt);
+        crate::forward_variants::add_extras_defs(&mut defs, extras);
+        // The engine's own shader with a fixed define set: `shader_check` validates this combination,
+        // so a failure here is a build defect, as for the other forward variants. The composer splices
+        // the lookup functions in (`LIGHTMAP` is on).
+        shader_module(
+            d,
+            "lab_forward_lightmap",
+            include_str!("../../shaders/lab_forward.wgsl"),
+            "lab_forward.wgsl",
+            defs,
+        )
+        .expect("LIGHTMAP forward variant")
+    })
 }
 
 /// A colour pipeline of a `LIGHTMAP` variant: the standard colour state with the UV2 stream
@@ -869,14 +884,7 @@ pub(super) fn resolve_lightmap_sets(resolve: LightmapResolve<'_>, draws: &mut [D
     let vis_pipe = if uses[ReceiverPath::Vis as usize].contains(&true) {
         match visbuffer.resolve_layout_group(d) {
             Ok(resolve) => {
-                let pipe = pipes.paths.vis_pipeline(
-                    d,
-                    [groups[0], &resolve, groups[2]],
-                    key.format,
-                    key.encode,
-                    key.sun_rt,
-                    key.extras,
-                );
+                let pipe = pipes.paths.vis_pipeline(d, [groups[0], &resolve, groups[2]], key);
                 wait_for(&pipe);
                 Some(pipe)
             }

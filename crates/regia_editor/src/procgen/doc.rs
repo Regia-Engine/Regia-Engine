@@ -1249,6 +1249,20 @@ impl kit::Editor for ProcGraphDoc {
             .collect()
     }
 
+    fn box_hits(&self, rect: [f32; 4]) -> BTreeSet<u32> {
+        let mut hits = kit::inside(self.positions(), rect);
+        let layout = super::legacy_layout::legacy_layout(&self.graph);
+        let frames = layout.notes.iter().map(|(id, frame)| (*id, frame.min, frame.max));
+        let points = layout.folded.iter().filter_map(|id| {
+            let node = self.graph.nodes.get(id)?;
+            Some((*id, [node.at.0 as f32, node.at.1 as f32]))
+        });
+        hits.extend(crate::graph_kit::interaction::layout_box_hits(
+            rect, frames, points,
+        ));
+        hits
+    }
+
     fn connections(&self) -> Vec<(u32, u32)> {
         self.graph
             .edges

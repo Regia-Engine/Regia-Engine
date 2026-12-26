@@ -350,7 +350,7 @@ fn value_ui(ui: &mut egui::Ui, p: &ParamDecl, shown: &SettingValue) -> Option<Se
         }
         AttrType::Name | AttrType::Asset => {
             let mut text = shown.as_text().unwrap_or("").to_string();
-            let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(120.0));
+            let r = ui.add(crate::controls::floor_singleline(ui, &mut text).desired_width(120.0));
             r.changed().then_some(SettingValue::Str(text))
         }
         AttrType::Transform => {
@@ -401,7 +401,7 @@ pub(crate) fn params_ui(
                         };
                         let r = ui.add_enabled(
                             !read_only,
-                            egui::TextEdit::singleline(draft)
+                            crate::controls::floor_singleline(ui, draft)
                                 .desired_width(110.0)
                                 .text_color(color),
                         );
@@ -452,13 +452,27 @@ pub(crate) fn params_ui(
                                 value: Some(v),
                             });
                         }
-                        if over.is_some() && ui.small_button(tr!("ed-procgen-reset", "reset")).clicked() {
+                        if over.is_some()
+                            && ui
+                                .add(crate::controls::floor_button(
+                                    ui,
+                                    tr!("ed-procgen-reset", "reset"),
+                                ))
+                                .clicked()
+                        {
                             out.push(ParamAction::SetDefault {
                                 name: p.name.clone(),
                                 value: None,
                             });
                         }
-                        if !read_only && ui.small_button(tr!("ed-procgen-remove", "remove")).clicked() {
+                        if !read_only
+                            && ui
+                                .add(crate::controls::floor_button(
+                                    ui,
+                                    tr!("ed-procgen-remove", "remove"),
+                                ))
+                                .clicked()
+                        {
                             out.push(ParamAction::Remove { name: p.name.clone() });
                         }
                     });
@@ -493,7 +507,7 @@ pub(crate) fn params_ui(
                         }
                         let doc_draft = tab.docs.entry(p.name.clone()).or_insert_with(|| p.doc.clone());
                         let r = ui.add(
-                            egui::TextEdit::singleline(doc_draft)
+                            crate::controls::floor_singleline(ui, doc_draft)
                                 .hint_text(tr!("ed-procgen-doc", "doc"))
                                 .desired_width(160.0),
                         );
@@ -517,7 +531,7 @@ pub(crate) fn params_ui(
             regia_procgen::graph::valid_param_name(&tab.new_name) && d.graph.param(&tab.new_name).is_none();
         crate::a11y_audit::name(
             ui.add(
-                egui::TextEdit::singleline(&mut tab.new_name)
+                crate::controls::floor_singleline(ui, &mut tab.new_name)
                     .hint_text(tr!("ed-procgen-new-parameter", "new parameter"))
                     .desired_width(110.0),
             ),

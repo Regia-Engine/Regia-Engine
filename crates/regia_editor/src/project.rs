@@ -3,13 +3,17 @@
 //!
 //! Launching the editor without a project shows the Projects screen: a toolbar (New project,
 //! Import, Scan folder, search, Sort, Settings), the project list with the selected project's
-//! actions beside it (`recent_meta`), and the **New project** dialog with template cards (Blank,
-//! First Person, Third Person, Top Down; ADR-7234). Creating a project calls `scaffold::create`,
-//! the editor's copy of `regia new` (the two Tools crates cannot depend on each other).
+//! actions beside it (`recent_meta`), and the **New project** dialog. The dialog is the wizard of
+//! `docs/specs/143` § 3.5, in three pages: the template gallery (2D/3D filter, **More** for the
+//! templates outside the curated set), the options (gameplay, starter content, target platforms,
+//! agent seat) and the name and folder. Creating a project calls the shared
+//! `regia_templates::create_project` through the editor's engine-discovery adapter; `regia new`
+//! uses the same request, validation and renderer.
 
 use std::path::{Path, PathBuf};
 
 use regia_ecs::prelude::World;
+use regia_templates::{AgentSeat, CreationOptions, Dimension, Gameplay, GameplayChoice, StarterChoice};
 
 thread_local! {
     /// Per-thread override so tests do not write the user's recent-projects file.
@@ -37,7 +41,19 @@ use crate::autosave;
 use crate::command::UndoStack;
 use crate::level_io;
 
-/// Form state for the project browser.
+/// The New project wizard page (`docs/specs/143` § 3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WizardPage {
+    /// The template gallery.
+    #[default]
+    Gallery,
+    /// Gameplay, starter content, target platforms and the agent seat.
+    Options,
+    /// Name and folder, then Create.
+    Place,
+}
+
+/// Form state for the project browser and its New project wizard.
 #[derive(Debug, Clone)]
 pub struct ProjectBrowserState {
     /// Display name of the project to create.
@@ -47,33 +63,158 @@ pub struct ProjectBrowserState {
     /// The last error or warning: a banner in the New project dialog when it is open, else above
     /// the project list.
     pub status: String,
-    /// The template id New project creates from (one of [`BROWSER_TEMPLATES`]).
+    /// The template id New project creates from (one of [`browser_templates`]).
     pub template: String,
     /// Set up revision control in the new project (git, ignore and LFS attribute files, the first
     /// commit; ADR-13415).
     pub revision_control: bool,
+    /// The wizard page on screen.
+    pub page: WizardPage,
+    /// The gallery's 2D/3D filter.
+    pub dimension: Dimension,
+    /// Whether the gallery also shows the templates outside the curated set (**More**).
+    pub show_more: bool,
+    /// The gameplay variant.
+    pub gameplay: Gameplay,
+    /// Whether the project starts with the template's starter content.
+    pub starter: bool,
+    /// The enabled target platforms.
+    pub platforms: Vec<String>,
+    /// The agent seat written to `Regia.toml [agent] seat`.
+    pub seat: AgentSeat,
+    /// The template the option fields were last filled from; [`Self::sync_options`] refills them
+    /// when it differs from `template` (an empty string forces a refill).
+    pub options_for: String,
 }
 
-/// The templates the project browser offers: `(id, label)`, the `regia new` ids minus `quick` and
-/// `net_game` (those need the command line's options).
-pub const BROWSER_TEMPLATES: &[(&str, &str)] = &[
-    ("blank", "Blank"),
-    ("first_person", "First Person"),
-    ("third_person", "Third Person"),
-    ("top_down", "Top Down"),
-];
+/// The templates the project browser offers: `(id, label)` from the compiled-in template
+/// descriptors (`docs/specs/143` § 3.4), in their order, all but the minimal `quick` app (one
+/// crate, no editor: `regia new --template quick` creates it). The label is the descriptor's title.
+#[must_use]
+pub fn browser_templates() -> Vec<(&'static str, &'static str)> {
+    browser_descriptors()
+        .map(|d| (d.id.as_str(), d.title.as_str()))
+        .collect()
+}
+
+fn browser_descriptors() -> impl Iterator<Item = &'static regia_templates::TemplateDescriptor> + Clone {
+    regia_templates::descriptors()
+        .iter()
+        .filter(|d| d.kind != regia_templates::TemplateKind::Minimal)
+}
+
+/// The gallery's default template for `dimension` (spec 143 § 3.2).
+///
+/// 3D is `first_person` while that template is in the gallery, else the first 3D gallery template.
+/// 2D is `platformer_2d` once that template exists, else the first 2D gallery template. `None` when
+/// the dimension has no gallery template yet.
+#[must_use]
+pub fn gallery_default_id(dimension: Dimension) -> Option<&'static str> {
+    gallery_default_in(browser_descriptors(), dimension)
+}
+
+fn gallery_default_in<'a>(
+    descriptors: impl Iterator<Item = &'a regia_templates::TemplateDescriptor> + Clone,
+    dimension: Dimension,
+) -> Option<&'a str> {
+    let preferred = match dimension {
+        Dimension::TwoD => "platformer_2d",
+        Dimension::ThreeD => "first_person",
+    };
+    let mut eligible = descriptors.filter(|d| {
+        d.dimension == dimension && d.gallery && d.kind != regia_templates::TemplateKind::Minimal
+    });
+    eligible
+        .clone()
+        .find(|d| d.id == preferred)
+        .or_else(|| eligible.next())
+        .map(|d| d.id.as_str())
+}
 
 impl Default for ProjectBrowserState {
     fn default() -> Self {
         let parent = std::env::current_dir()
             .map(|path| path.display().to_string())
             .unwrap_or_default();
-        Self {
+        let mut state = Self {
             name: "My Game".into(),
             parent,
             status: String::new(),
-            template: "blank".into(),
+            template: "first_person".into(),
             revision_control: false,
+            page: WizardPage::Gallery,
+            dimension: Dimension::ThreeD,
+            show_more: false,
+            gameplay: Gameplay::Rust,
+            starter: true,
+            platforms: Vec::new(),
+            seat: AgentSeat::default(),
+            options_for: String::new(),
+        };
+        state.sync_options();
+        state
+    }
+}
+
+impl ProjectBrowserState {
+    fn selected_template_visible(&self) -> bool {
+        browser_descriptors()
+            .any(|d| d.id == self.template && d.dimension == self.dimension && (d.gallery || self.show_more))
+    }
+
+    /// Fills gameplay, starter content and platforms with the template's defaults
+    /// (`docs/specs/143` § 3.2) when the template changed since they were last filled.
+    pub fn sync_options(&mut self) {
+        if self.options_for == self.template {
+            return;
+        }
+        self.options_for.clone_from(&self.template);
+        let Some(descriptor) = regia_templates::descriptor(&self.template) else {
+            return;
+        };
+        if let Ok(resolved) =
+            regia_templates::creation::resolve_options(descriptor, &CreationOptions::default())
+        {
+            self.gameplay = resolved.gameplay;
+            self.starter = resolved.starter.is_some();
+            self.platforms = resolved.platforms;
+        }
+    }
+
+    /// When the gallery filter hides the selected template, select that dimension's default
+    /// (spec 143 § 3.2: `first_person` for 3D, `platformer_2d` for 2D once it exists, otherwise
+    /// the first gallery template of the dimension). A dimension with no template keeps the
+    /// current id so the empty gallery can say so.
+    pub fn adopt_dimension_default(&mut self) {
+        if self.selected_template_visible() {
+            return;
+        }
+        if let Some(id) = gallery_default_id(self.dimension) {
+            self.template = id.to_string();
+            self.options_for.clear();
+        }
+    }
+
+    /// The choices Create passes to [`create_and_open_with`].
+    #[must_use]
+    pub fn choices(&self) -> NewProjectChoices {
+        NewProjectChoices {
+            name: self.name.clone(),
+            parent: PathBuf::from(self.parent.trim()),
+            template: self.template.clone(),
+            options: CreationOptions {
+                gameplay: match self.gameplay {
+                    Gameplay::Visual => GameplayChoice::Visual,
+                    Gameplay::Rust => GameplayChoice::Rust,
+                },
+                starter: if self.starter {
+                    StarterChoice::On
+                } else {
+                    StarterChoice::None
+                },
+                platforms: self.platforms.clone(),
+                seat: self.seat,
+            },
         }
     }
 }
@@ -83,7 +224,7 @@ impl Default for ProjectBrowserState {
 pub enum BrowserAction {
     /// Open this directory (it must contain `Regia.toml`).
     Open(PathBuf),
-    /// Create a project from [`ProjectBrowserState`]'s name, parent and template.
+    /// Create a project from [`ProjectBrowserState::choices`].
     Create,
     /// Open this project and run it as a desktop build (the selected project's Run).
     Run(PathBuf),
@@ -105,8 +246,8 @@ pub fn browser_panel(ui: &mut egui::Ui, state: &mut ProjectBrowserState) -> Opti
 
 /// Draws the browser with the editor world, as the shell does: adds the toolbar's Settings dialog
 /// (language, theme, UI scale, default layout; [`crate::quick_settings`]), which writes the user
-/// preferences in `world` and opens by itself on a first run. Returns the button the user pressed
-/// this frame.
+/// preferences in `world` and opens by itself on a first run, and the platform checks the Platforms
+/// window already ran. Returns the button the user pressed this frame.
 pub fn browser_panel_with_world(
     ui: &mut egui::Ui,
     state: &mut ProjectBrowserState,
@@ -243,6 +384,7 @@ fn draw_browser(
     world: Option<&mut World>,
 ) -> Option<BrowserAction> {
     let _span = tracing::debug_span!("project_browser").entered();
+    state.sync_options();
     let ctx = ui.ctx().clone();
     let tokens = crate::theme::ui_tokens(&ctx);
     let mut screen = ctx
@@ -289,6 +431,7 @@ fn draw_browser(
                         if crate::icons::icon_button(ui, kind, crate::icons::Icon::Plus, &new_label).clicked()
                         {
                             screen.new_open = true;
+                            state.page = WizardPage::Gallery;
                             state.status.clear();
                         }
                         let kind = crate::controls::ButtonKind::Secondary;
@@ -334,6 +477,7 @@ fn draw_browser(
                     }
                     Some(crate::recent_meta::RecentAction::NewProject) => {
                         screen.new_open = true;
+                        state.page = WizardPage::Gallery;
                         state.status.clear();
                     }
                     Some(crate::recent_meta::RecentAction::Import) => {
@@ -346,6 +490,9 @@ fn draw_browser(
             });
         });
     if screen.new_open {
+        let doctor = world
+            .as_deref()
+            .and_then(|w| w.get_resource::<crate::platforms_panel::PlatformsPanel>());
         let modal = egui::Modal::new(egui::Id::new("project-browser-new-dialog"))
             .frame(
                 egui::Frame::new()
@@ -354,7 +501,7 @@ fn draw_browser(
                     .corner_radius(egui::CornerRadius::same(tokens.metrics.control_radius))
                     .inner_margin(egui::Margin::same(20)),
             )
-            .show(&ctx, |ui| new_project_dialog(ui, state));
+            .show(&ctx, |ui| new_project_dialog(ui, state, doctor));
         match modal.inner {
             Some(NewDialog::Create) => {
                 screen.new_open = false;
@@ -403,10 +550,11 @@ enum NewDialog {
     Cancel,
 }
 
-/// One template card: its icon and the line under its name.
-fn template_card_text(id: &str) -> (crate::icons::Icon, String) {
+/// One template card: its icon and the line under its name. A template this list does not name
+/// shows its descriptor's summary.
+fn template_card_text(descriptor: &regia_templates::TemplateDescriptor) -> (crate::icons::Icon, String) {
     use crate::icons::Icon;
-    match id {
+    match descriptor.id.as_str() {
         "first_person" => (
             Icon::Camera,
             tr!(
@@ -428,20 +576,33 @@ fn template_card_text(id: &str) -> (crate::icons::Icon, String) {
                 "A view from above for tactics and arenas."
             ),
         ),
-        _ => (
+        "blank" => (
             Icon::File,
             tr!(
                 "ed-project-template-blank",
                 "An empty level and the game crate, nothing else."
             ),
         ),
+        _ => (Icon::File, descriptor.summary.clone()),
     }
 }
 
-/// A template card: a selectable tile with the template's icon, name and one-line description.
-fn template_card(ui: &mut egui::Ui, id: &str, label: &str, selected: bool, width: f32) -> egui::Response {
+/// The height of a gallery card, and the side of the thumbnail at its right edge.
+const CARD_HEIGHT: f32 = 96.0;
+const CARD_THUMB: f32 = 72.0;
+
+/// A template card: a selectable tile with the template's icon, name and description, and its
+/// thumbnail at the right when the engine checkout holds one.
+fn template_card(
+    ui: &mut egui::Ui,
+    descriptor: &regia_templates::TemplateDescriptor,
+    selected: bool,
+    width: f32,
+    thumbnail: Option<&egui::TextureHandle>,
+) -> egui::Response {
+    let label = descriptor.title.as_str();
     let tokens = crate::theme::ui_tokens(ui.ctx());
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 72.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, CARD_HEIGHT), egui::Sense::click());
     response
         .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label));
     if ui.is_rect_visible(rect) {
@@ -462,7 +623,7 @@ fn template_card(ui: &mut egui::Ui, id: &str, label: &str, selected: bool, width
             egui::Stroke::new(1.0, edge),
             egui::StrokeKind::Inside,
         );
-        let (icon, line) = template_card_text(id);
+        let (icon, line) = template_card_text(descriptor);
         let icon_rect = egui::Rect::from_min_size(rect.min + egui::vec2(12.0, 12.0), egui::vec2(20.0, 20.0));
         let tint = if selected { tokens.signal } else { tokens.muted };
         if let Some(texture) = crate::icons::texture(ui.ctx(), icon, 20.0, tint) {
@@ -473,6 +634,23 @@ fn template_card(ui: &mut egui::Ui, id: &str, label: &str, selected: bool, width
                 egui::Color32::WHITE,
             );
         }
+        let mut text_width = rect.width() - 24.0;
+        if let Some(texture) = thumbnail {
+            let at = egui::Rect::from_min_size(
+                egui::pos2(
+                    rect.right() - 12.0 - CARD_THUMB,
+                    rect.center().y - CARD_THUMB / 2.0,
+                ),
+                egui::Vec2::splat(CARD_THUMB),
+            );
+            painter.image(
+                texture.id(),
+                at,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+            text_width -= CARD_THUMB + 8.0;
+        }
         let body = egui::TextStyle::Body.resolve(ui.style());
         painter.text(
             egui::pos2(icon_rect.right() + 10.0, icon_rect.center().y),
@@ -482,7 +660,7 @@ fn template_card(ui: &mut egui::Ui, id: &str, label: &str, selected: bool, width
             tokens.strong,
         );
         let small = egui::TextStyle::Small.resolve(ui.style());
-        let galley = painter.layout(line, small, tokens.muted, rect.width() - 24.0);
+        let galley = painter.layout(line, small, tokens.muted, text_width);
         painter.galley(
             egui::pos2(rect.left() + 12.0, icon_rect.bottom() + 8.0),
             galley,
@@ -492,9 +670,13 @@ fn template_card(ui: &mut egui::Ui, id: &str, label: &str, selected: bool, width
     response
 }
 
-/// The New project dialog: name, folder with Browse, template cards, revision control, and the
-/// form's checks in an error banner. Returns the button pressed this frame.
-fn new_project_dialog(ui: &mut egui::Ui, state: &mut ProjectBrowserState) -> Option<NewDialog> {
+/// The New project dialog: the wizard's step line and current page, then its Back, Next, Create
+/// project and Cancel buttons. Returns the button pressed this frame that ends the dialog.
+fn new_project_dialog(
+    ui: &mut egui::Ui,
+    state: &mut ProjectBrowserState,
+    doctor: Option<&crate::platforms_panel::PlatformsPanel>,
+) -> Option<NewDialog> {
     use crate::controls::ButtonKind;
     let tokens = crate::theme::ui_tokens(ui.ctx());
     let mut pressed = None;
@@ -504,7 +686,279 @@ fn new_project_dialog(ui: &mut egui::Ui, state: &mut ProjectBrowserState) -> Opt
             .text_style(egui::TextStyle::Heading)
             .color(tokens.strong),
     );
+    ui.label(
+        egui::RichText::new(match state.page {
+            WizardPage::Gallery => tr!("ed-project-step-template", "1 of 3: template"),
+            WizardPage::Options => tr!("ed-project-step-options", "2 of 3: options"),
+            WizardPage::Place => tr!("ed-project-step-place", "3 of 3: name and folder"),
+        })
+        .color(tokens.muted),
+    );
     ui.add_space(12.0);
+    let mut can_create = false;
+    match state.page {
+        WizardPage::Gallery => gallery_page(ui, state),
+        WizardPage::Options => options_page(ui, state, doctor),
+        WizardPage::Place => can_create = place_page(ui, state),
+    }
+    ui.add_space(16.0);
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if state.page == WizardPage::Place {
+            let create = ui.add_enabled(
+                can_create,
+                crate::controls::styled_button(
+                    ButtonKind::Primary,
+                    egui::RichText::new(tr!("ed-project-create-project", "Create project"))
+                        .color(crate::controls::button_colors(ButtonKind::Primary, &tokens).text),
+                    &tokens,
+                ),
+            );
+            if create.clicked() {
+                state.status.clear();
+                pressed = Some(NewDialog::Create);
+            }
+        } else {
+            let can_advance = state.page != WizardPage::Gallery || state.selected_template_visible();
+            let next = ui.add_enabled(
+                can_advance,
+                crate::controls::styled_button(
+                    ButtonKind::Primary,
+                    egui::RichText::new(tr!("ed-project-next", "Next"))
+                        .color(crate::controls::button_colors(ButtonKind::Primary, &tokens).text),
+                    &tokens,
+                ),
+            );
+            if next.clicked() {
+                state.page = match state.page {
+                    WizardPage::Gallery => WizardPage::Options,
+                    _ => WizardPage::Place,
+                };
+            }
+        }
+        if state.page != WizardPage::Gallery
+            && crate::controls::button(ui, ButtonKind::Secondary, &tr!("ed-project-back", "Back")).clicked()
+        {
+            state.page = match state.page {
+                WizardPage::Place => WizardPage::Options,
+                _ => WizardPage::Gallery,
+            };
+        }
+        if crate::controls::button(ui, ButtonKind::Ghost, &tr!("ed-project-cancel", "Cancel")).clicked() {
+            pressed = Some(NewDialog::Cancel);
+        }
+    });
+    pressed
+}
+
+/// The gallery: one card per template of the chosen dimension, curated ones first and the rest
+/// behind **More**. Left and Right move the highlighted card; Enter picks it and goes to the
+/// options page.
+fn gallery_page(ui: &mut egui::Ui, state: &mut ProjectBrowserState) {
+    let _span = tracing::debug_span!("project_gallery").entered();
+    ui.horizontal(|ui| {
+        ui.label(tr!("ed-project-dimension", "Show"));
+        if ui
+            .selectable_label(state.dimension == Dimension::ThreeD, "3D") // l10n: verbatim
+            .clicked()
+        {
+            state.dimension = Dimension::ThreeD;
+            state.adopt_dimension_default();
+        }
+        if ui
+            .selectable_label(state.dimension == Dimension::TwoD, "2D") // l10n: verbatim
+            .clicked()
+        {
+            state.dimension = Dimension::TwoD;
+            state.adopt_dimension_default();
+        }
+        if ui
+            .checkbox(&mut state.show_more, tr!("ed-project-more", "More"))
+            .changed()
+        {
+            state.adopt_dimension_default();
+        }
+    });
+    let dimension = state.dimension;
+    let show_more = state.show_more;
+    let shown = browser_descriptors().filter(move |d| d.dimension == dimension && (d.gallery || show_more));
+    if shown.clone().next().is_none() {
+        ui.weak(tr!(
+            "ed-project-no-templates",
+            "No templates of this kind yet. Turn on More, or switch between 2D and 3D."
+        ));
+        return;
+    }
+    let keys_free = ui.ctx().memory(|m| m.focused().is_none());
+    if keys_free {
+        let position = shown.clone().position(|d| d.id == state.template);
+        let step = ui.input(|i| {
+            i32::from(i.key_pressed(egui::Key::ArrowRight)) - i32::from(i.key_pressed(egui::Key::ArrowLeft))
+        });
+        if step != 0 {
+            let last = shown.clone().count().saturating_sub(1);
+            let next = match (position, step > 0) {
+                (None, _) => 0,
+                (Some(at), true) => (at + 1).min(last),
+                (Some(at), false) => at.saturating_sub(1),
+            };
+            if let Some(d) = shown.clone().nth(next) {
+                state.template.clone_from(&d.id);
+            }
+        }
+        if position.is_some() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            state.page = WizardPage::Options;
+        }
+    }
+    let engine = crate::scaffold::engine_checkout();
+    let gap = ui.spacing().item_spacing.x;
+    let card_width = ((ui.available_width() - gap) / 2.0).floor();
+    let shown: Vec<_> = shown.collect();
+    for pair in shown.chunks(2) {
+        ui.horizontal(|ui| {
+            for descriptor in pair {
+                let thumbnail = engine.as_ref().and_then(|root| {
+                    crate::recent_meta::thumbnail_texture(ui.ctx(), &template_thumbnail(root, descriptor))
+                });
+                let selected = state.template == descriptor.id;
+                if template_card(ui, descriptor, selected, card_width, thumbnail.as_ref()).clicked() {
+                    state.template.clone_from(&descriptor.id);
+                }
+            }
+        });
+    }
+}
+
+/// The options page: gameplay, starter content, platforms (with their doctor result when the
+/// Platforms window checked them) and the agent seat, each with one line of explanation and a link
+/// to the book.
+fn options_page(
+    ui: &mut egui::Ui,
+    state: &mut ProjectBrowserState,
+    doctor: Option<&crate::platforms_panel::PlatformsPanel>,
+) {
+    let Some(descriptor) = regia_templates::descriptor(&state.template) else {
+        ui.colored_label(
+            ui.visuals().error_fg_color,
+            tr!(
+                "ed-project-unknown-template",
+                "unknown template `{ $id }`",
+                id = state.template.as_str()
+            ),
+        );
+        return;
+    };
+    ui.label(tr!("ed-project-gameplay", "Gameplay"));
+    ui.horizontal(|ui| {
+        for gameplay in [Gameplay::Visual, Gameplay::Rust] {
+            let label = match gameplay {
+                Gameplay::Visual => tr!("ed-project-gameplay-visual", "Visual (logic graphs)"),
+                Gameplay::Rust => tr!("ed-project-gameplay-rust", "Rust"),
+            };
+            let offered = descriptor.gameplay.contains(&gameplay);
+            ui.add_enabled_ui(offered, |ui| {
+                ui.radio_value(&mut state.gameplay, gameplay, label);
+            });
+        }
+    });
+    explain(
+        ui,
+        &tr!(
+            "ed-project-gameplay-help",
+            "How the game's rules are written. Templates that offer only Rust gray out Visual."
+        ),
+        "gameplay",
+    );
+    ui.checkbox(&mut state.starter, tr!("ed-project-starter", "Starter content"));
+    explain(
+        ui,
+        &tr!(
+            "ed-project-starter-help",
+            "Records the template's starter pack (materials, meshes, sounds) for the project to use."
+        ),
+        "starter-content",
+    );
+    ui.label(tr!("ed-project-platforms", "Target platforms"));
+    ui.horizontal_wrapped(|ui| {
+        for platform in &descriptor.platforms {
+            let mut on = state.platforms.contains(platform);
+            if ui.checkbox(&mut on, platform.as_str()).changed() {
+                if on {
+                    state.platforms.push(platform.clone());
+                } else {
+                    state.platforms.retain(|p| p != platform);
+                }
+            }
+            match doctor
+                .and_then(|panel| panel.reports.get(platform))
+                .map(|report| report.ok)
+            {
+                Some(true) => ui.weak(tr!("ed-project-doctor-ok", "ready")),
+                Some(false) => ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    tr!("ed-project-doctor-missing", "setup needed"),
+                ),
+                None => ui.weak(tr!("ed-project-doctor-unchecked", "not checked")),
+            };
+        }
+    });
+    explain(
+        ui,
+        &tr!(
+            "ed-project-platforms-help",
+            "The platforms the project builds for. `regia doctor --platform <name>` checks a platform's tools."
+        ),
+        "platforms",
+    );
+    ui.label(tr!("ed-project-seat", "Agent seat"));
+    ui.horizontal(|ui| {
+        for seat in AgentSeat::ALL {
+            let label = match seat {
+                AgentSeat::Drive => tr!("ed-project-seat-drive", "Drive"),
+                AgentSeat::Assist => tr!("ed-project-seat-assist", "Assist"),
+                AgentSeat::Off => tr!("ed-project-seat-off", "Off"),
+            };
+            ui.radio_value(&mut state.seat, seat, label);
+        }
+    });
+    explain(
+        ui,
+        &tr!(
+            "ed-project-seat-help",
+            "How far an assistant may act: Drive edits directly, Assist proposes changes for you to review, Off has no assistant."
+        ),
+        "agent-seat",
+    );
+}
+
+/// One line of explanation under a wizard control and a **Learn more** link to its section of the
+/// project-creation book page.
+fn explain(ui: &mut egui::Ui, text: &str, anchor: &str) {
+    ui.horizontal(|ui| {
+        ui.weak(text);
+        if ui.link(tr!("ed-project-learn-more", "Learn more")).clicked() {
+            let roots = crate::about::search_roots();
+            match crate::about::help_target(&roots, PROJECT_CREATION_PAGE, Some(anchor)) {
+                Some((path, _)) => {
+                    if let Err(err) = crate::package_job::open_path(&path) {
+                        tracing::warn!(target: "regia_editor", "{err}");
+                    }
+                }
+                None => {
+                    tracing::warn!(target: "regia_editor", "no local copy of book/{PROJECT_CREATION_PAGE}")
+                }
+            }
+        }
+    });
+}
+
+/// The book page the wizard's **Learn more** links open.
+pub const PROJECT_CREATION_PAGE: &str = "agents/project-creation.md";
+
+/// The name and folder page: the two fields, revision control, and the form's checks in an error
+/// banner. Returns whether the choices can be created.
+fn place_page(ui: &mut egui::Ui, state: &mut ProjectBrowserState) -> bool {
+    use crate::controls::ButtonKind;
+    let tokens = crate::theme::ui_tokens(ui.ctx());
     ui.label(egui::RichText::new(tr!("ed-project-name", "Name")).color(tokens.muted));
     let field = crate::controls::text_field(
         ui,
@@ -524,7 +978,7 @@ fn new_project_dialog(ui: &mut egui::Ui, state: &mut ProjectBrowserState) -> Opt
         let field_width = (ui.available_width() - browse_width - ui.spacing().item_spacing.x).max(120.0);
         let field = ui.add_sized(
             egui::vec2(field_width, ui.spacing().interact_size.y),
-            egui::TextEdit::singleline(&mut state.parent).font(egui::TextStyle::Monospace),
+            crate::controls::floor_singleline(ui, &mut state.parent).font(egui::TextStyle::Monospace),
         );
         crate::a11y_audit::name(
             field,
@@ -537,19 +991,6 @@ fn new_project_dialog(ui: &mut egui::Ui, state: &mut ProjectBrowserState) -> Opt
             state.parent = dir.display().to_string();
         }
     });
-    ui.add_space(12.0);
-    ui.label(egui::RichText::new(tr!("ed-project-template", "Template")).color(tokens.muted));
-    let gap = ui.spacing().item_spacing.x;
-    let card_width = ((ui.available_width() - gap) / 2.0).floor();
-    for pair in BROWSER_TEMPLATES.chunks(2) {
-        ui.horizontal(|ui| {
-            for (id, label) in pair {
-                if template_card(ui, id, label, state.template == *id, card_width).clicked() {
-                    state.template = (*id).to_owned();
-                }
-            }
-        });
-    }
     ui.add_space(8.0);
     ui.checkbox(
         &mut state.revision_control,
@@ -571,26 +1012,145 @@ fn new_project_dialog(ui: &mut egui::Ui, state: &mut ProjectBrowserState) -> Opt
         ui.add_space(8.0);
         crate::controls::banner(ui, crate::controls::BannerKind::Error, &problem);
     }
-    ui.add_space(16.0);
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let create = ui.add_enabled(
-            check.is_ok(),
-            crate::controls::styled_button(
-                ButtonKind::Primary,
-                egui::RichText::new(tr!("ed-project-create-project", "Create project"))
-                    .color(crate::controls::button_colors(ButtonKind::Primary, &tokens).text),
-                &tokens,
-            ),
-        );
-        if create.clicked() {
-            state.status.clear();
-            pressed = Some(NewDialog::Create);
-        }
-        if crate::controls::button(ui, ButtonKind::Ghost, &tr!("ed-project-cancel", "Cancel")).clicked() {
-            pressed = Some(NewDialog::Cancel);
-        }
+    check.is_ok()
+}
+
+/// The absolute path of `descriptor`'s gallery thumbnail inside the engine checkout `engine`.
+#[must_use]
+pub fn template_thumbnail(engine: &Path, descriptor: &regia_templates::TemplateDescriptor) -> PathBuf {
+    engine
+        .join("crates/regia_templates/templates")
+        .join(&descriptor.id)
+        .join(&descriptor.thumbnail)
+}
+
+/// The six choices of a new project (`docs/specs/143` § 3.2).
+#[derive(Debug, Clone, Default)]
+pub struct NewProjectChoices {
+    /// Display name.
+    pub name: String,
+    /// Directory the project folder is created in; empty means the current directory.
+    pub parent: PathBuf,
+    /// Template id or alias.
+    pub template: String,
+    /// Gameplay, starter content, platforms and seat.
+    pub options: CreationOptions,
+}
+
+/// A project [`create_project`] wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedProjectInfo {
+    /// The project directory.
+    pub root: PathBuf,
+    /// The game crate's name.
+    pub crate_name: String,
+    /// The reverse-domain id.
+    pub id: String,
+    /// The agent seat written to `Regia.toml`.
+    pub seat: AgentSeat,
+    /// What was created but needs attention (a starter pack still to install, for example).
+    pub warnings: Vec<String>,
+}
+
+/// Why a project was not created: the agent error code (`docs/specs/143` § 3.7) and the message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateFailure {
+    /// `template_not_found`, `template_unavailable`, `name_invalid`, `target_exists`,
+    /// `starter_pack_missing`, `gameplay_unavailable`, `platform_unknown`, `seat_invalid` or
+    /// `location_not_writable`.
+    pub code: &'static str,
+    /// What went wrong, for a person.
+    pub message: String,
+}
+
+impl std::fmt::Display for CreateFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Creates a project from `choices` without opening it. Same scaffolding as `regia new`.
+///
+/// Reports nothing. [`create_project_with_progress`] is the same write with a callback per file.
+///
+/// # Errors
+///
+/// A refused choice, or the write failed; [`CreateFailure::code`] says which.
+pub fn create_project(choices: &NewProjectChoices) -> Result<CreatedProjectInfo, CreateFailure> {
+    create_project_with_progress(choices, &mut |_| {})
+}
+
+/// [`create_project`] that reports each file after it is on disk (spec 143 § 3.5).
+///
+/// # Errors
+///
+/// As [`create_project`].
+pub fn create_project_with_progress(
+    choices: &NewProjectChoices,
+    progress: &mut dyn FnMut(regia_templates::ProjectWriteProgress<'_>),
+) -> Result<CreatedProjectInfo, CreateFailure> {
+    let parent = if choices.parent.as_os_str().is_empty() {
+        std::env::current_dir().map_err(|err| CreateFailure {
+            code: "location_not_writable",
+            message: format!("cannot read the current directory: {err}"),
+        })?
+    } else {
+        choices.parent.clone()
+    };
+    let created = crate::scaffold::create_with_progress(
+        &crate::scaffold::NewProjectRequest {
+            name: choices.name.clone(),
+            template: choices.template.clone(),
+            parent,
+            gameplay: Some(choices.options.gameplay),
+            starter: Some(choices.options.starter.clone()),
+            platforms: choices.options.platforms.clone(),
+            seat: choices.options.seat,
+        },
+        progress,
+    )
+    .map_err(|err| CreateFailure {
+        code: err.code(),
+        message: err.to_string(),
+    })?;
+    Ok(CreatedProjectInfo {
+        root: created.root,
+        crate_name: created.crate_name,
+        id: created.id,
+        seat: created.options.seat,
+        warnings: created.warnings,
+    })
+}
+
+/// Creates a project from `choices` and opens it with its startup level.
+///
+/// # Errors
+///
+/// [`create_project`]'s failures. A successfully created project that cannot open is returned
+/// with its root and an open warning.
+pub fn create_and_open_with(
+    world: &mut World,
+    choices: &NewProjectChoices,
+) -> Result<(CreatedProjectInfo, OpenedProject), CreateFailure> {
+    create_and_open_with_progress(world, choices, &mut |_| {})
+}
+
+/// [`create_and_open_with`] that reports each written file (spec 143 § 3.5 `create_with_progress`).
+///
+/// # Errors
+///
+/// As [`create_and_open_with`].
+pub fn create_and_open_with_progress(
+    world: &mut World,
+    choices: &NewProjectChoices,
+    progress: &mut dyn FnMut(regia_templates::ProjectWriteProgress<'_>),
+) -> Result<(CreatedProjectInfo, OpenedProject), CreateFailure> {
+    let created = create_project_with_progress(choices, progress)?;
+    let opened = open_project(world, &created.root).unwrap_or_else(|message| OpenedProject {
+        root: created.root.clone(),
+        warning: Some(message),
     });
-    pressed
+    Ok((created, opened))
 }
 
 /// Opens `root` as the editor project and, when `Regia.toml` names one, its startup level.
@@ -614,6 +1174,9 @@ pub fn open_project(world: &mut World, root: &Path) -> Result<OpenedProject, Str
     world.insert_resource(EditorProject {
         root: Some(root.clone()),
     });
+    crate::mode2d::scene_view::on_project_open(world);
+    let _ = regia_agent::seat::current(world);
+    world.insert_resource(regia_agent::AgentPermissions::load(&root));
     world.remove_resource::<crate::window_state::ReopenQueue>();
     if !crate::safe_mode::enabled(world) {
         crate::extension::host::project_opened(world, &root);
@@ -674,7 +1237,8 @@ pub fn open_project(world: &mut World, root: &Path) -> Result<OpenedProject, Str
     Ok(OpenedProject { root, warning })
 }
 
-/// Creates a project from `template` under `parent` and opens it. Same scaffolding as `regia new`.
+/// Creates a project from `template` under `parent` with the template's default options and opens
+/// it. Same scaffolding as `regia new`.
 ///
 /// # Errors
 ///
@@ -685,18 +1249,15 @@ pub fn create_and_open(
     parent: &Path,
     template: &str,
 ) -> Result<OpenedProject, String> {
-    let parent = if parent.as_os_str().is_empty() {
-        std::env::current_dir().map_err(|err| format!("cannot read the current directory: {err}"))?
-    } else {
-        parent.to_path_buf()
-    };
-    let created = crate::scaffold::create(&crate::scaffold::NewProjectRequest {
+    let choices = NewProjectChoices {
         name: name.to_string(),
+        parent: parent.to_path_buf(),
         template: template.to_string(),
-        parent,
-    })
-    .map_err(|err| err.to_string())?;
-    open_project(world, &created.root)
+        options: CreationOptions::default(),
+    };
+    create_and_open_with(world, &choices)
+        .map(|(_, opened)| opened)
+        .map_err(|failure| failure.message)
 }
 
 /// Sets up revision control in the project [`create_and_open`] just opened (New project's
@@ -1511,5 +2072,34 @@ mod tests {
         let err = validate_new_project("My Game", &parent_text).expect_err("taken");
         assert!(err.contains("my_game"), "{err}");
         let _ = std::fs::remove_dir_all(&parent);
+    }
+}
+
+#[cfg(test)]
+mod gallery_default_tests {
+    use super::*;
+
+    #[test]
+    fn two_dimensional_defaults_prefer_the_platformer_then_a_gallery_fallback() {
+        let mut fallback = regia_templates::descriptor("blank").expect("descriptor").clone();
+        fallback.id = "blank_2d".into();
+        fallback.dimension = Dimension::TwoD;
+        let mut preferred = fallback.clone();
+        preferred.id = "platformer_2d".into();
+        let mut hidden = preferred.clone();
+        hidden.gallery = false;
+        let mut minimal = preferred.clone();
+        minimal.kind = regia_templates::TemplateKind::Minimal;
+        let descriptors = [hidden, minimal, fallback, preferred];
+        assert_eq!(
+            gallery_default_in(descriptors.iter(), Dimension::TwoD),
+            Some("platformer_2d")
+        );
+        assert_eq!(
+            gallery_default_in(descriptors[..3].iter(), Dimension::TwoD),
+            Some("blank_2d")
+        );
+        assert_eq!(gallery_default_in(descriptors[..2].iter(), Dimension::TwoD), None);
+        assert_eq!(gallery_default_in(descriptors.iter(), Dimension::ThreeD), None);
     }
 }

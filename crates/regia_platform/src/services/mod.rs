@@ -122,8 +122,9 @@ pub fn system_locale() -> Option<String> {
 }
 
 /// The host's local UTC offset in seconds (east positive) at `unix_secs`, for showing wall-clock
-/// times: the C library's zone rules on Linux, macOS and Android, the registry's current bias on
-/// Windows; `None` when the OS cannot tell (show UTC then). ADR-8586.
+/// times: the C library's zone rules on Linux, macOS and Android, and on Windows the Dynamic DST
+/// rule for that instant's local year (the current year's rule when that table cannot be read).
+/// `None` when the OS cannot tell (show UTC then). ADR-8586, KI-ED-070.
 #[must_use]
 pub fn local_utc_offset_seconds(unix_secs: i64) -> Option<i32> {
     crate::platform::local_utc_offset_seconds(unix_secs)
@@ -203,7 +204,7 @@ pub fn display_luminance() -> DisplayLuminance {
 /// Facts about the device, filled when [`crate::PlatformPlugin`] is built.
 #[derive(Resource, Debug, Clone, PartialEq, Eq)]
 pub struct OsInfo {
-    /// `"linux"`, `"windows"`, `"macos"` or `"android"` (Rust's `std::env::consts::OS`).
+    /// `"linux"`, `"freebsd"`, `"windows"`, `"macos"` or `"android"` (Rust's `std::env::consts::OS`).
     pub os: String,
     /// Human-readable OS version: the distribution on Linux (`Arch Linux`), `Windows 11 Pro 24H2
     /// (build 26100)`, or `Android 14 (API 34)`. Empty when unknown.

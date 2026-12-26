@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# This game is its own workspace, so it also builds inside a folder that belongs to another one.
+[workspace]
+# Extensions (`regia plugin new`) are workspaces of their own.
+exclude = ["extensions"]
+
 [dependencies]
 regia = { path = "{{engine}}/crates/regia" }
 

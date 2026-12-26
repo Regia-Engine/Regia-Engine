@@ -32,21 +32,8 @@ ignore = [
     # ADR "Accept quick-xml 0.31 advisories under the Tiled importer". Drop when tiled moves to >= 0.41.
     { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.31 via tiled (pipeline only); input limits in regia_asset_pipeline::tiled_import bound the quadratic check (ADR)" },
     { id = "RUSTSEC-2026-0195", reason = "quick-xml 0.31 via tiled (pipeline only); tiled never uses NsReader (ADR)" },
-    # zip 8.6 via openusd 0.8 (desktop USD importer only; openusd pins zip ^8.2, no openusd release on zip 9 yet). All
-    # four are in `ZipArchive::extract` / `ZipStreamReader::extract` (unpacking an archive to disk: setuid bits,
-    # symlink targets, symlink-size allocation). openusd never extracts: it reads stored `.usdz` entries by index
-    # into memory, and the importer reads every package itself first (ADR-3235). Drop when openusd moves to zip >= 9.
-    { id = "RUSTSEC-2026-0367", reason = "zip 8 via openusd (pipeline only); ZipArchive::extract is never called (ADR-3235)" },
-    { id = "RUSTSEC-2026-0368", reason = "zip 8 via openusd (pipeline only); ZipArchive::extract is never called (ADR-3235)" },
-    { id = "RUSTSEC-2026-0369", reason = "zip 8 via openusd (pipeline only); the extract APIs are never called (ADR-3235)" },
-    { id = "RUSTSEC-2026-0429", reason = "zip 8 via openusd (pipeline only); ZipArchive::extract is never called (ADR-3235)" },
-    # Four more zip 8.6 advisories (2026-11, the v0.7.2 public cargo-deny job). openusd 0.8 builds zip with
-    # `default-features = false, features = ["deflate"]` and only calls `ZipArchive::new` + `by_index`
-    # (usd_utils/package.rs): no `aes-crypto`, no `legacy-zip`, no extract, no `ZipStreamReader` (ADR-11157).
-    { id = "RUSTSEC-2026-0545", reason = "zip 8 via openusd (pipeline only); the aes-crypto feature is not enabled (ADR-11157)" },
-    { id = "RUSTSEC-2026-0546", reason = "zip 8 via openusd (pipeline only); ZipArchive::extract is never called (ADR-11157)" },
-    { id = "RUSTSEC-2026-0547", reason = "zip 8 via openusd (pipeline only); the legacy-zip feature is not enabled (ADR-11157)" },
-    { id = "RUSTSEC-2026-0548", reason = "zip 8 via openusd (pipeline only); ZipStreamReader is never used (ADR-11157)" },
+    # zip 8 advisory ignores removed in ADR-15569: openusd 0.9.0 depends on zip 9, and nothing else
+    # in the graph pulled zip 8. Restore an ignore only if a later lock still contains zip 8.
 ]
 
 [licenses]
@@ -88,6 +75,7 @@ wildcards = "deny"
 allow-wildcard-paths = true
 # Reviewed duplicate versions (multiple-versions is "allow"; each new duplicate gets a line here).
 skip = [
+    { crate = "glam@0.32.1", reason = "Unmodified boolmesh uses isolated glam 0.32 behind array boundaries (ADR-15402)" },
     # tiled 0.16 (desktop pipeline only, the Tiled importer) pins quick-xml 0.31; the workspace uses 0.41.
     { crate = "quick-xml@0.31.0", reason = "tiled 0.16 (pipeline-only Tiled importer) pins quick-xml 0.31" },
     # minidump-writer 0.13 (runtime, Linux, native crash monitor) is on the older rust-minidump line; xtask's reader is on 0.27.
@@ -111,9 +99,10 @@ skip = [
     { crate = "jni@0.21.1", reason = "accesskit_android 0.7.5 uses jni 0.21; android-activity uses jni 0.22 (ADR-3454)" },
     { crate = "windows-sys@0.45.0", reason = "jni 0.21 (via accesskit_android) uses windows-sys 0.45; the workspace is on 0.61 (ADR-3454)" },
     { crate = "windows-targets@0.42.2", reason = "windows-sys 0.45 (jni 0.21, accesskit_android) uses windows-targets 0.42 (ADR-3454)" },
-    # openusd 0.8 (desktop pipeline only, the USD importer) uses strum 0.28; the rest of the tree is on 0.27.
-    { crate = "strum@0.28.0", reason = "openusd 0.8 (pipeline-only USD importer) uses strum 0.28; the tree is on 0.27 (ADR-3235)" },
-    { crate = "strum_macros@0.28.0", reason = "openusd 0.8 (pipeline-only USD importer) uses strum_macros 0.28 (ADR-3235)" },
+    { crate = "constant_time_eq@0.6.2", reason = "zip 9.9 via openusd 0.9 uses 0.6 in the desktop pipeline, while blake3 uses 0.4 (ADR-15569)" },
+    # openusd 0.9 (desktop pipeline only, USD import and USDC export) uses strum 0.28; the rest of the tree is on 0.27.
+    { crate = "strum@0.28.0", reason = "openusd 0.9 (pipeline-only USD import and USDC export) uses strum 0.28; the tree is on 0.27 (ADR-3235, ADR-15569)" },
+    { crate = "strum_macros@0.28.0", reason = "openusd 0.9 (pipeline-only USD import and USDC export) uses strum_macros 0.28 (ADR-3235, ADR-15569)" },
     # wtransport 0.7 (regia_net `web-transport`, off by default, native gateway hosts only) pins pem 3 and, through
     # rustls-native-certs 0.8 on macOS, security-framework 3 with core-foundation 0.10; the tree is on pem 4 and 0.9.
     { crate = "pem@3.0.6", reason = "wtransport 0.7 (regia_net web-transport feature) uses pem 3; the tree is on 4.0 (ADR-11350)" },
@@ -124,5 +113,5 @@ skip = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# rav1d pinned to an upstream revision until 1.1.1 reaches crates.io (ADR-1869 § 1); nothing else may use git.
-allow-git = ["https://github.com/memorysafety/rav1d"]
+# Git dependencies remain pinned by revision (ADR-1869, ADR-15402).
+allow-git = ["https://github.com/memorysafety/rav1d", "https://github.com/komietty/boolmesh"]

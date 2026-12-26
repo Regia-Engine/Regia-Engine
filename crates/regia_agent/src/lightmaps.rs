@@ -164,6 +164,8 @@ struct LevelReceiver {
     entry: String,
     applied: bool,
     by_level: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layer_chunk: Option<Value>,
 }
 
 /// The `LightmapReceiver` entities grouped by the level they belong to (their own `LevelMember`,
@@ -194,6 +196,9 @@ fn receivers_per_level(world: &World) -> Value {
                 .iter()
                 .any(|(e, name)| *e == entity && *name == receiver.entry)
         });
+        let layer_chunk = world
+            .get::<regia_render::lightmap::LayerChunkLightmapKey>(entity)
+            .map(|k| json!({ "layer": k.layer, "x": k.x, "z": k.z, "lod": k.lod }));
         groups.entry(level).or_default().push(LevelReceiver {
             entity: entity.to_bits(),
             guid: world.get::<EntityGuid>(owner).map(|g| g.0.to_string()),
@@ -201,6 +206,7 @@ fn receivers_per_level(world: &World) -> Value {
             entry: receiver.entry.clone(),
             applied,
             by_level,
+            layer_chunk,
         });
     }
     let out: Vec<Value> = groups
@@ -434,7 +440,10 @@ pub(crate) fn set_lightmaps(world: &mut World, params: &Value) -> Result<Value, 
         unmatched_keys = map
             .entries
             .iter()
-            .filter(|e| e.key.is_some() && !found.iter().any(|(_, name)| *name == e.name))
+            .filter(|e| {
+                (e.key.is_some() || e.layer_chunk_key().is_some())
+                    && !found.iter().any(|(_, name)| *name == e.name)
+            })
             .map(|e| e.name.clone())
             .take(MAX_UNMATCHED_LISTED)
             .collect();
@@ -1333,5 +1342,81 @@ mod tests {
         let gi = gi_summary(&world);
         assert_eq!(gi["pages"], 2);
         assert_eq!(gi["gpu_bytes"].as_u64(), Some(2 * bytes));
+    }
+
+    /// KIF-0496 / ADR-16579: `render.set_lightmaps { auto_receivers: true }` binds terrain
+    /// mesh-layer chunk entities (`LayerChunkLightmapKey`, LOD 0 only) by stable
+    /// `meshlayer:<layer>/<x>_<z>` key, reports `layer_chunk` on `render.get_lightmaps`, and
+    /// surfaces missing/renamed chunk entries under `unmatched_keys`.
+    #[test]
+    fn kib_asset_cooked_lightmap_agent_auto_receivers_layer_chunks() {
+        let (mesh, base_map) = quad_and_map(false);
+        let mut map = base_map.clone();
+        map.entries[0].name = "meshlayer:tunnels/0_0".into();
+        let mut missing_entry = map.entries[0].clone();
+        missing_entry.name = "meshlayer:caverns/1_0".into();
+        missing_entry.page = 1;
+        map.entries.push(missing_entry);
+        map.unwraps.push(map.unwraps[0].clone());
+        map.texels.extend(base_map.texels.clone());
+        map.coverage.extend(base_map.coverage.clone());
+        map.directions.extend(base_map.directions);
+        if !map.source_hashes.is_empty() {
+            map.source_hashes.push(0);
+        }
+        map.validate().expect("valid layer-chunk lightmap");
+
+        let mut world = World::new();
+        let mut installed = InstalledLightmap::default();
+        installed.install("maps/tunnels.flmap", map);
+        world.insert_resource(installed);
+
+        let mat = std::sync::Arc::new(regia_render::LabMaterial::default());
+        let lod0 = world
+            .spawn((
+                regia_render::MeshRenderer::new(std::sync::Arc::clone(&mesh), std::sync::Arc::clone(&mat)),
+                regia_render::lightmap::LayerChunkLightmapKey {
+                    layer: "tunnels".into(),
+                    x: 0,
+                    z: 0,
+                    lod: 0,
+                },
+            ))
+            .id();
+        let lod1 = world
+            .spawn((
+                regia_render::MeshRenderer::new(std::sync::Arc::clone(&mesh), mat),
+                regia_render::lightmap::LayerChunkLightmapKey {
+                    layer: "tunnels".into(),
+                    x: 0,
+                    z: 0,
+                    lod: 1,
+                },
+            ))
+            .id();
+
+        let res = set_lightmaps(&mut world, &json!({ "auto_receivers": true }))
+            .expect("auto_receivers binds layer chunks");
+        assert_eq!(res["receivers_by_key"], 1, "{res}");
+        assert_eq!(res["unmatched_keys"], json!(["meshlayer:caverns/1_0"]), "{res}");
+        assert_eq!(
+            world.get::<LightmapReceiver>(lod0).map(|r| r.entry.as_str()),
+            Some("meshlayer:tunnels/0_0")
+        );
+        assert!(
+            world.get::<LightmapReceiver>(lod1).is_none(),
+            "coarser LOD must not receive LOD 0 lightmap"
+        );
+
+        let status = get_lightmaps(&mut world).expect("get_lightmaps");
+        let entities = status["levels"][0]["entities"]
+            .as_array()
+            .expect("levels[0].entities array");
+        assert_eq!(entities.len(), 1, "{status}");
+        assert_eq!(entities[0]["entry"], "meshlayer:tunnels/0_0");
+        assert_eq!(
+            entities[0]["layer_chunk"],
+            json!({ "layer": "tunnels", "x": 0, "z": 0, "lod": 0 })
+        );
     }
 }

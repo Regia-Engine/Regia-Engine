@@ -336,7 +336,7 @@ pub fn tab_kind(panel: Panel) -> TabKind {
         | Panel::Shots
         | Panel::SeqCurves
         | Panel::RenderQueue => TabKind::Data,
-        Panel::Terrain | Panel::Biome | Panel::ProcGraph | Panel::Kit => TabKind::Terrain,
+        Panel::Terrain | Panel::Biome | Panel::ProcGraph | Panel::Kit | Panel::MeshMaps => TabKind::Terrain,
         _ => TabKind::Tool,
     }
 }

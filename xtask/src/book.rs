@@ -915,9 +915,12 @@ fn snippet_manifest(root: &Path) -> String {
         "regia_world_geom",
         // det-navmesh.md's host example names the deterministic navigation crate (ADR-8877).
         "regia_nav_det",
+        // agents/alembic.md writes and reads archives with the Alembic crate (ADR-17180).
+        "regia_alembic",
         // agents/feel.md records and compares runs with the feel-regression crate (ADR-14443).
         "regia_feel",
         "serde",
+        "regia_mesh_bool",
     ] {
         if name == "serde" {
             manifest.push_str("serde = { version = \"1\", features = [\"derive\"] }\n");
@@ -1278,6 +1281,23 @@ pub fn run(root: &Path) -> Result<std::process::ExitCode> {
                         .map(|error| format!("editor-agent-coverage: {error}")),
                 ),
                 Err(err) => errors.push(format!("editor-agent-coverage: {err:#}")),
+            }
+        }
+        // Spec 143 § 4.3: every logic::, kit:: and rules:: task has a TaskDoc and a guide mention.
+        match crate::task_docs::errors(root) {
+            Ok(found) => errors.extend(found.into_iter().map(|e| format!("task-docs: {e}"))),
+            Err(err) => errors.push(format!("task-docs: {err:#}")),
+        }
+        // Spec 143 § 5.5: agent → UI and UI → agent parity with the gap ratchet.
+        if crate::seat_parity::present(root) {
+            match crate::seat_parity::check(root) {
+                Ok(report) => errors.extend(report.findings.into_iter().map(|finding| {
+                    format!(
+                        "seat-parity: [{} {}] {}",
+                        finding.direction, finding.code, finding.message
+                    )
+                })),
+                Err(err) => errors.push(format!("seat-parity: {err:#}")),
             }
         }
         // Spec 96: host extension methods, Cargo features and CLI subcommands.

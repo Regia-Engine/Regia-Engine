@@ -393,7 +393,7 @@ pub fn view_dir(yaw: f32, pitch: f32) -> [f32; 3] {
     [cp * sy, sp, cp * cy]
 }
 
-/// Rotation whose local −Z axis equals `dir`, then rolled about that axis.
+/// Level rotation whose local −Z axis equals `dir`, then rolled about that axis.
 ///
 /// The leash math keeps the source yaw (0 faces +Z). Regia cameras look down −Z,
 /// so the transform converts at the write.
@@ -406,7 +406,7 @@ pub fn look_rotation(dir: [f32; 3], roll_rad: f32) -> Quat {
         look = look.normalize();
     }
     let roll = if roll_rad.is_finite() { roll_rad } else { 0.0 };
-    Quat::from_rotation_arc(Vec3::NEG_Z, look) * Quat::from_rotation_z(roll)
+    crate::shots::look_rotation_along(look, Vec3::Y, 0.0).0 * Quat::from_rotation_z(roll)
 }
 
 /// Pull `offset` inside `radius` metres. A non-finite offset or radius recentres.
@@ -1168,6 +1168,7 @@ impl Plugin for PhotoModePlugin {
         app.add_systems(Update, drive_photo_mode);
         #[cfg(feature = "client")]
         {
+            crate::camera::roll::install(app);
             app.add_systems(
                 PostUpdate,
                 (apply_photo_hud, apply_photo_camera, consume_photo_edges)

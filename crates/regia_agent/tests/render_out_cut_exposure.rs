@@ -154,7 +154,7 @@ fn manifest(out: &Path, name: &str) -> Value {
 /// A fresh headless app showing a sunlit wall with auto exposure on; runs `script` against its
 /// agent with the output root and returns the project dir (removed by the caller).
 fn run(tag: &str, script: impl FnOnce(&mut Client, &Path) + Send + 'static) -> PathBuf {
-    let project = regia_test_utils::unique_temp_dir(&format!("render-out-cut-exposure-{tag}"));
+    let project = regia_test_utils::unique_drive_project(&format!("render-out-cut-exposure-{tag}"));
     let out = project.join("out");
 
     let mut app = App::new();

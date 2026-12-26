@@ -664,7 +664,8 @@ fn the_binary_watches_the_file_and_sends_the_change() {
 fn the_binary_records_and_replays_through_the_agent() {
     let dir = regia_test_utils::unique_temp_dir("dccx_agent");
     let file = fixture(&dir, "scene.gltf", 1.0, 3.0);
-    let toml = "[dcc_feed]\nenabled = true\nauto_accept = [\"regia-dcc-feed\"]\n";
+    // Recording writes a file, which the default assist seat does not allow a project-token client.
+    let toml = "[agent]\nseat = \"drive\"\n[dcc_feed]\nenabled = true\nauto_accept = [\"regia-dcc-feed\"]\n";
     std::fs::write(dir.join("Regia.toml"), toml).expect("write Regia.toml");
     let mut app = App::new();
     app.add_plugins(regia_scene::ScenePlugin);

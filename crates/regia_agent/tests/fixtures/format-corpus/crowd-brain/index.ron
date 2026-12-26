@@ -1,0 +1,11 @@
+(
+    format: "crowd-brain",
+    entries: [
+        (
+            version: 1,
+            file: "v1.crowdbrain.ron",
+            origin: "handwritten for format version 1 (format batch 4, ADR-16641)",
+            exercises: "every membership shape, expression node, output target, defuzzification method and consequent, declared variables, and the action.<name> and goal_mode.<Mode> channels",
+        ),
+    ],
+)

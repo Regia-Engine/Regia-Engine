@@ -16,6 +16,7 @@ pub mod assets_validate;
 pub mod atlas;
 pub mod bake_gi;
 pub mod bake_lightmaps;
+pub mod bake_mesh_maps;
 pub mod bench;
 pub mod build_profile;
 pub mod clean;
@@ -113,6 +114,8 @@ pub mod release_chunk;
 pub mod contact_sheet;
 // `regia rules check`: `.rules.ron` rule sets, checked and resolved (ADR-8694).
 pub mod rules;
+// `regia crowd check`: crowd files, checked by the engine's loaders (ADR-16641).
+pub mod crowd;
 // `regia assets provenance-import`: pack provenance records into `.meta` provenance (ADR-8834).
 pub mod assets_provenance_import;
 // `GLIBC_` version needs read from ELF bytes, the binutils-free glibc floor check (ADR-8835).
@@ -154,3 +157,7 @@ pub mod update_sign;
 pub mod feel;
 // Headless sequence and render-queue execution for `regia render --sequence | --queue` (ADR-14896).
 pub mod render_queue;
+
+pub mod project;
+// `regia update --from DIR [--verify-only] | --rollback`: the engine updates itself from a signed release (ADR-15344).
+pub mod engine_update;

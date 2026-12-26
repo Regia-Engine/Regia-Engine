@@ -90,14 +90,14 @@ pub(crate) struct LocalStream {
     timeout: Option<Duration>,
 }
 
-// SAFETY: a pipe handle and its event are owned, unique kernel objects: handing the stream to the
-// connection thread (or the client's caller) transfers ownership, and every use goes through
-// `&mut self`, so one thread at a time.
+// SAFETY: the stream owns its pipe handle and event; moving it transfers that ownership.
+// IO and event operations require exclusive access. A duplicated shutdown handle only uses
+// the thread-safe cancellation and disconnection APIs.
 unsafe impl Send for LocalStream {}
 
-// SAFETY: `LocalStream` has no method taking `&self` (reads, writes, timeouts and drop all take
-// `&mut self`), so a shared reference gives no access to the handles; sharing one between
-// threads cannot race. `Sync` lets a `Client` live in an ECS resource, as on Unix (ADR-5923).
+// SAFETY: shared access only duplicates the immutable pipe handle. IO and event resets require
+// exclusive access. A shutdown handle may cancel IO, but `overlapped` waits for completion
+// before releasing the operation's buffers and OVERLAPPED structure.
 unsafe impl Sync for LocalStream {}
 
 fn wide(text: &str) -> Vec<u16> {
@@ -105,6 +105,21 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 impl LocalStream {
+    /// Keeps the pipe alive while another thread cancels IO and disconnects its client.
+    pub(crate) fn disconnect_handle(&self) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+        // SAFETY: this stream owns the live handle for the duration of the duplicate operation.
+        let handle = unsafe { BorrowedHandle::borrow_raw(self.handle) }.try_clone_to_owned()?;
+        Ok(Arc::new(move || {
+            // SAFETY: the owned duplicate keeps the pipe object live. Cancelling all IO and
+            // disconnecting the server end wakes pending reads and refuses subsequent ones.
+            unsafe {
+                CancelIoEx(handle.as_raw_handle(), std::ptr::null());
+                DisconnectNamedPipe(handle.as_raw_handle());
+            }
+        }))
+    }
+
     /// Takes ownership of an open overlapped pipe `handle` and gives it its event.
     fn adopt(handle: HANDLE) -> io::Result<Self> {
         // SAFETY: no attributes, manual reset, initially unsignaled, unnamed; checked below.
@@ -336,7 +351,7 @@ pub(crate) fn start_with_policy(
     token: String,
     _dir: &Path,
     board: Option<RenderOutBoard>,
-    allow_fast_quit: bool,
+    allow_fast_quit: crate::local::ConnectionPolicy,
 ) -> io::Result<Option<LocalServer>> {
     let address = pipe_address();
     // The first instance must create the name: if another process already holds it, fail
@@ -370,7 +385,7 @@ fn accept_loop(
     tx: crossbeam_channel::Sender<Inbound>,
     live: Arc<AtomicUsize>,
     board: Option<RenderOutBoard>,
-    allow_fast_quit: bool,
+    allow_fast_quit: crate::local::ConnectionPolicy,
 ) {
     let mut pending = Some(first);
     let mut failures = 0u32;

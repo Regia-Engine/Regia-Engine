@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "shared/assets/audio/lose.wav",
+    origin: Generated(
+        generator: "regia_templates:audiogen",
+        seed: 1106,
+        params_hash: "b3:07be4ac9a64f562dd3a391197437bf467904c17e602f367e460d6e4818b5b14f",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:2e9fda50c1e8b2084889453b7c772a36f3e260ee28879e6ade025f6574951e08",
+)

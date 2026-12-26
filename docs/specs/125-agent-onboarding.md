@@ -347,7 +347,7 @@ Doctor JSON stays `schema: 1` (additive keys; spec 23's rule for agent-facing do
 
 | Check name | Detail | Codes |
 |---|---|---|
-| `os` | name, version, kernel or build, architecture | `ok`, `os_unsupported` (fail: not Linux or Windows on x86_64 or aarch64, nor macOS on Apple Silicon), `os_arch_unsupported` (fail: macOS on x86_64; macOS ships for Apple Silicon only, ADR-8821), `os_too_old` (fail: macOS older than 13 Ventura, ADR-8821 item 2) |
+| `os` | name, version, kernel or build, architecture | `ok`, `os_unsupported` (fail: not Linux or Windows on x86_64 or aarch64, FreeBSD on x86_64, nor macOS on Apple Silicon), `os_arch_unsupported` (fail: macOS on x86_64; macOS ships for Apple Silicon only, ADR-8821; FreeBSD on aarch64, ADR-15360), `os_too_old` (fail: macOS older than 13 Ventura, ADR-8821 item 2; FreeBSD older than 14, ADR-15360) |
 | `cpu` | model, physical cores, logical threads | `ok`, `cpu_few_threads` (warn: under 4 threads; cold builds take hours) |
 | `memory` | total and available RAM | `ok`, `ram_low` (warn: under 16 GiB; parallel builds are limited), `ram_too_low` (fail: under 8 GiB; the editor build does not fit) |
 | `gpu` (one per adapter) | name, vendor id, device id, VRAM, driver name and version, backend, device class (discrete, integrated, software) | `ok`, `gpu_software_only` (warn: only a software rasterizer: everything works, slowly), `gpu_none` (fail: no adapter at all). The driver version is reported only; a known-bad-driver list is a later, additive check (no such table exists today) |

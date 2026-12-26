@@ -285,6 +285,12 @@ const GLTF_MESH_FIELDS: &[FieldSpec] = &[
         "decomposition defaults",
     ),
     field("voxel_far", "Voxel far proxy", FieldKind::Raw, "None"),
+    field(
+        "compute_curvature",
+        "Compute mesh curvature",
+        FieldKind::Bool,
+        "false",
+    ),
 ];
 
 const GLTF_FIELDS: &[FieldSpec] = &[
@@ -322,6 +328,12 @@ const GLTF_FIELDS: &[FieldSpec] = &[
         "decomposition defaults",
     ),
     field("voxel_far", "Voxel far proxy", FieldKind::Raw, "None"),
+    field(
+        "compute_curvature",
+        "Compute mesh curvature",
+        FieldKind::Bool,
+        "false",
+    ),
     field(
         "forward",
         "Axis",
@@ -581,7 +593,10 @@ pub fn validate_settings(rel: &str, text: &str) -> Result<(), String> {
         let settings = ron::from_str::<regia_asset_pipeline::GltfImporterSettings>(text).map_err(typed)?;
         regia_asset_pipeline::collision_cook::params_of(&settings.collision_hulls)
             .validate()
-            .map_err(|e| format!("`collision_hulls`: {e}"))
+            .map_err(|e| format!("`collision_hulls`: {e}"))?;
+        settings
+            .validate_attach_points()
+            .map_err(|e| format!("`attach_points`: {e}"))
     };
     match kind {
         ImporterKind::Texture => {
@@ -2020,7 +2035,7 @@ fn field_widget(ui: &mut egui::Ui, panel: &mut ImportSettingsPanel, spec: &Field
             };
             let buffer = panel.buffers.entry(spec.key.to_string()).or_insert(shown);
             let response = ui
-                .add(egui::TextEdit::singleline(buffer).hint_text(if mixed {
+                .add(crate::controls::floor_singleline(ui, buffer).hint_text(if mixed {
                     "mixed".to_owned()
                 } else {
                     format!("default: {}", spec.default)

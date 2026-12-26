@@ -1684,3 +1684,72 @@ fn an_unreadable_breakpoint_file_is_never_overwritten() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Splicing a condition into an event→action wire is one undo step. Undo restores the old wire.
+#[test]
+fn kib_editor_graph_interaction_logic_splice_is_one_undo() {
+    let mut world = edit_world();
+    let tasks = palette_tasks(&world);
+    let palette = panel::palette(&tasks);
+    let pick = |label: &str| {
+        palette
+            .iter()
+            .find(|(_, l, _)| l == label)
+            .map(|(_, _, op)| op.clone())
+            .expect("palette entry")
+    };
+    gesture(&mut world, "add node", vec![pick("Start")]);
+    gesture(&mut world, "add node", vec![pick("logic::SetBlackboard")]);
+    let d = doc(&world);
+    let ids: Vec<u32> = d.nodes.keys().copied().collect();
+    let (event, action) = (ids[0], ids[1]);
+    let connect = panel::connect_ops(&doc(&world), event, action);
+    gesture(&mut world, "connect", connect);
+    let depth = world.resource::<UndoStack>().undo_depth();
+    let ops = panel::splice_ops(&doc(&world), &pick("Always"), [120.0, 40.0], event, action);
+    gesture(&mut world, "splice node", ops);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+    let d = doc(&world);
+    let spliced = d
+        .nodes
+        .keys()
+        .copied()
+        .find(|id| *id != event && *id != action)
+        .expect("node");
+    assert_eq!(d.wires.get(&event), Some(&spliced));
+    assert_eq!(d.wires.get(&spliced), Some(&action));
+    assert!(undo_world(&mut world));
+    let d = doc(&world);
+    assert_eq!(d.wires.get(&event), Some(&action));
+    assert!(!d.wires.contains_key(&spliced));
+}
+
+/// Relinking an event's wire onto a second action is one undo step. Undo restores the old wire.
+#[test]
+fn kib_editor_graph_interaction_logic_relink_is_one_undo() {
+    let mut world = edit_world();
+    let tasks = palette_tasks(&world);
+    let palette = panel::palette(&tasks);
+    let pick = |label: &str| {
+        palette
+            .iter()
+            .find(|(_, l, _)| l == label)
+            .map(|(_, _, op)| op.clone())
+            .expect("palette entry")
+    };
+    gesture(&mut world, "add node", vec![pick("Start")]);
+    gesture(&mut world, "add node", vec![pick("logic::SetBlackboard")]);
+    gesture(&mut world, "add node", vec![pick("logic::EmitEvent")]);
+    let d = doc(&world);
+    let ids: Vec<u32> = d.nodes.keys().copied().collect();
+    let (event, first, second) = (ids[0], ids[1], ids[2]);
+    let connect = panel::connect_ops(&doc(&world), event, first);
+    gesture(&mut world, "connect", connect);
+    let depth = world.resource::<UndoStack>().undo_depth();
+    let relink = panel::connect_ops(&doc(&world), event, second);
+    gesture(&mut world, "relink wire", relink);
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+    assert_eq!(doc(&world).wires.get(&event), Some(&second));
+    assert!(undo_world(&mut world));
+    assert_eq!(doc(&world).wires.get(&event), Some(&first));
+}

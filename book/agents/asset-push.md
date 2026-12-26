@@ -67,6 +67,10 @@ Identical bytes answer `changed: false` (nothing is written; a cooked asset is s
   pushes the device-format bytes from the `android` cooked cache; UI documents and engine shaders push
   as for standalone. A failed device cook counts each cooked push of the batch as failed with the
   cook's reason. The fast-iterate launch that reads assets from the editor host (P-300) is not built.
+- An **iOS** launch (Simulator or device) works the same way with the `ios` cook and the `ios` cooked
+  cache. The connection is the Mac's loopback for the Simulator and the device's LAN address for a
+  device (`book/agents/editor-launch.md`, the iOS section). The app writes pushed files to its
+  sandbox's cache folder.
 - An asset over 16 MiB is not pushed (the launch bar counts it as failed with the reason); relaunch
   to see it.
 - Levels are not pushed: a level change in the editor is a play-copy matter (relaunch).

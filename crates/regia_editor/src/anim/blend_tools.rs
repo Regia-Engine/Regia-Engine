@@ -733,7 +733,10 @@ pub(crate) fn sample_aids_ui(
     let tokens = crate::theme::ui_tokens(ui.ctx());
     let mut out = None;
     let pressed = ui
-        .small_button(tr!("ed-anim-bs-auto-place", "Auto-place"))
+        .add(crate::controls::floor_button(
+            ui,
+            tr!("ed-anim-bs-auto-place", "Auto-place"),
+        ))
         .on_hover_text(tr!(
             "ed-anim-bs-auto-place-hint",
             "Place sample { $n } where its clip's measured root motion puts it",

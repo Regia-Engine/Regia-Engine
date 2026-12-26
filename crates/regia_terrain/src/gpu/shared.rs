@@ -60,6 +60,10 @@ pub struct TerrainDrawStats {
     underside_draws: AtomicU64,
     /// Nodes in the last frame's underside draw list.
     underside_nodes: AtomicU32,
+    /// Extra directional shadow cascade draws recorded by this terrain draw (ADR-16567).
+    extra_shadow_draws: AtomicU64,
+    /// Local-light shadow draws recorded by the terrain underside (ADR-16567).
+    underside_shadow_draws: AtomicU64,
 }
 
 /// Band draw counter slots: colour, depth, velocity, receiver, the four full cascade draws,
@@ -159,6 +163,19 @@ impl TerrainDrawStats {
     #[must_use]
     pub fn underside_nodes(&self) -> u32 {
         self.underside_nodes.load(Ordering::Relaxed)
+    }
+
+    /// Extra directional shadow cascade draws recorded by this terrain draw since creation.
+    #[must_use]
+    pub fn extra_shadow_draws(&self) -> u64 {
+        self.extra_shadow_draws.load(Ordering::Relaxed)
+    }
+
+    /// Local-light shadow draws recorded by the terrain underside since creation (0 while no
+    /// underside is set).
+    #[must_use]
+    pub fn underside_shadow_draws(&self) -> u64 {
+        self.underside_shadow_draws.load(Ordering::Relaxed)
     }
 
     /// Nodes the last frame's camera passes (depth, colour, velocity) draw after culling.
@@ -367,6 +384,12 @@ pub struct TerrainSharedDraw {
     pyramid: MinMaxPyramid,
     config: CdlodConfig,
     root_level: u32,
+    /// The root the caller passed, before [`full_detail_root_level`] raised it.
+    /// [`Self::rebuild_for_lod_height`] starts from this floor again.
+    root_floor: u32,
+    /// Revision of the current grid, root and height publication; starts at 1 and advances on
+    /// [`Self::rebuild_for_lod_height`] and [`Self::update_heights`].
+    mesh_revision: u64,
     selection: LodSelection,
     /// Samples reconstructed from the cooked tiled heightfield, when this draw
     /// was built by [`Self::from_cooked`].
@@ -420,6 +443,19 @@ pub struct TerrainSharedDraw {
     camera_list: Vec<u32>,
     /// Each sun cascade's anchored selection and culled list ([`super::shadow_lists`]).
     shadows: [CascadeShadow; 4],
+    /// Extra directional shadow cascades supplied for the current frame (ADR-16567).
+    extra_cascades: Vec<regia_render::SharedExtraCascade>,
+    /// Each extra directional cascade's anchored selection and culled list.
+    extra_shadows: [CascadeShadow; regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
+    /// First node uniform slot of each extra directional cascade in `draw_list`.
+    extra_bases: [u32; regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
+    /// Full culled node lists for each extra directional cascade.
+    extra_lists: [Vec<u32>; regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
+    /// Dirty-region node lists for each extra directional cascade.
+    extra_region_lists: [Vec<u32>; regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
+    /// All camera-selection node slots (including nodes behind the camera) for underside
+    /// local-light shadow casting; empty when no underside is set.
+    underside_all_list: Vec<u32>,
     /// Draw lists of this frame, as node uniform slots: 0..=3 cascades, 4 camera,
     /// 5..=8 the cascade parts under redrawn mesh pages. Uploaded in this order, so a
     /// camera list change does not move the (stable) cascade lists.
@@ -508,6 +544,11 @@ struct TerrainView {
     node_bounds: Vec<([f32; 3], [f32; 3])>,
     camera_list: Vec<u32>,
     shadows: [CascadeShadow; 4],
+    extra_shadows: [CascadeShadow; regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
+    extra_bases: [u32; regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
+    extra_lists: [Vec<u32>; regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
+    extra_region_lists: [Vec<u32>; regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
+    underside_all_list: Vec<u32>,
     lists: [Vec<u32>; 10],
     draw_list: LodSelection,
     bases: [u32; 5],
@@ -526,6 +567,11 @@ impl TerrainView {
             node_bounds: Vec::new(),
             camera_list: Vec::new(),
             shadows: Default::default(),
+            extra_shadows: Default::default(),
+            extra_bases: [0; regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
+            extra_lists: Default::default(),
+            extra_region_lists: Default::default(),
+            underside_all_list: Vec::new(),
             lists: Default::default(),
             draw_list: LodSelection::default(),
             bases: [0; 5],
@@ -641,9 +687,9 @@ impl TerrainSharedDraw {
     /// (Very Low at 1280x720) gets 8 cells: a cell projects to 6 to 13 px there, where the
     /// 32-cell grid's cells were 1.6 to 3.2 px and most of its triangles covered no pixel
     /// centre. The quadtree is still deepened to one heightfield texel per leaf cell, so the
-    /// ground at the camera is unchanged and every LOD range is that much nearer. The grid is
-    /// fixed for the life of the draw: a host that changes its render scale or output size
-    /// builds the draw again to follow it.
+    /// ground at the camera is unchanged and every LOD range is that much nearer. A later change
+    /// of render scale or output size is [`Self::rebuild_for_lod_height`]: the mesh, the pyramid
+    /// and the GPU index buffers follow the new height without building another draw.
     ///
     /// # Errors
     ///
@@ -693,6 +739,7 @@ impl TerrainSharedDraw {
         min_grid: u32,
     ) -> Result<Self, TerrainError> {
         config.grid_size = config.grid_size.max(min_grid);
+        let root_floor = root_level;
         let root_level = root_level.max(full_detail_root_level(&map, &config));
         // Bounds on the drawn nodes (ADR-13211).
         let pyramid = MinMaxPyramid::build_with_grid(&map, root_level, config.grid_size)?;
@@ -714,6 +761,8 @@ impl TerrainSharedDraw {
             pyramid,
             config,
             root_level,
+            root_floor,
+            mesh_revision: 1,
             selection: LodSelection::default(),
             cooked_samples: None,
             selected_eye: None,
@@ -739,6 +788,12 @@ impl TerrainSharedDraw {
             node_bounds: Vec::new(),
             camera_list: Vec::new(),
             shadows: Default::default(),
+            extra_cascades: Vec::new(),
+            extra_shadows: Default::default(),
+            extra_bases: [0; regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
+            extra_lists: Default::default(),
+            extra_region_lists: Default::default(),
+            underside_all_list: Vec::new(),
             lists: Default::default(),
             draw_list: LodSelection::default(),
             bases: [0; 5],
@@ -813,6 +868,11 @@ impl TerrainSharedDraw {
         swap(&mut self.node_bounds, &mut view.node_bounds);
         swap(&mut self.camera_list, &mut view.camera_list);
         swap(&mut self.shadows, &mut view.shadows);
+        swap(&mut self.extra_shadows, &mut view.extra_shadows);
+        swap(&mut self.extra_bases, &mut view.extra_bases);
+        swap(&mut self.extra_lists, &mut view.extra_lists);
+        swap(&mut self.extra_region_lists, &mut view.extra_region_lists);
+        swap(&mut self.underside_all_list, &mut view.underside_all_list);
         swap(&mut self.lists, &mut view.lists);
         swap(&mut self.draw_list, &mut view.draw_list);
         swap(&mut self.bases, &mut view.bases);
@@ -883,6 +943,100 @@ impl TerrainSharedDraw {
         Ok((draw, index))
     }
 
+    /// [`Self::from_cooked`] for a frame whose level of detail is measured at `lod_height`
+    /// pixels ([`shared_grid_for_render_height`], the same grid [`Self::new_for_lod_height`]
+    /// uses). [`Self::from_cooked`] keeps the design grid ([`SHARED_MIN_GRID_SIZE`] at
+    /// [`SHARED_GRID_DESIGN_HEIGHT`]). A running tier change is [`Self::rebuild_for_lod_height`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_cooked`].
+    #[allow(clippy::too_many_arguments)] // each argument is an independent cook input
+    pub fn from_cooked_for_lod_height(
+        device: &RenderDevice,
+        source: &PakTileSource,
+        layers: &TerrainLayers,
+        world_width: f32,
+        height_scale: f32,
+        height_offset: f32,
+        config: CdlodConfig,
+        root_level: u32,
+        lod_height: u32,
+    ) -> Result<(Self, TerrainIndex), TerrainError> {
+        let _span = tracing::info_span!("terrain_from_cooked").entered();
+        let index = source.load_terrain_index().map_err(cooked_error)?;
+        let heightfield = source.load_heightfield().map_err(cooked_error)?;
+        let world = index.world_size_m.filter(|w| *w > 0.0).unwrap_or(world_width);
+        let exact = source
+            .load_final_heights(&index, Some(&heightfield))
+            .map_err(cooked_error)?;
+        let map = match (exact, index.heights.as_ref()) {
+            (Some(heights), Some(entry)) => TerrainMap::from_heights(
+                heightfield.width,
+                heightfield.height,
+                heights,
+                world,
+                entry.height_scale,
+                entry.height_offset,
+            )?,
+            _ => TerrainMap::new(&heightfield, world, height_scale, height_offset)?,
+        };
+        let holes = source.load_holes(&index).map_err(cooked_error)?;
+        let mut draw = Self::new_for_lod_height(device, map, layers, config, root_level, lod_height)?;
+        draw.cooked_samples = Some(heightfield.samples);
+        if let Some(mask) = holes {
+            draw.set_holes(Some(&mask));
+        }
+        Ok((draw, index))
+    }
+
+    /// Rebuilds this cooked or live mesh for a frame `lod_height` pixels tall.
+    ///
+    /// The node grid, the quadtree root and the min/max pyramid come from
+    /// [`crate::TerrainTierMesh::plan`] (the same planner a CPU query publishes) with the next
+    /// mesh revision. The GPU index buffers and the terrain uniform follow that grid. Returning
+    /// to the previous height restores the cell count and world positions while still advancing
+    /// the revision, so a query from an earlier publication refuses. The height texture stays,
+    /// shadow cascades invalidate, and the next prepare selects nodes again. A height edit
+    /// ([`Self::update_heights`]) also advances the revision; the caller republishes
+    /// [`crate::TerrainCpuQuery`] from a mesh planned after the edit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TerrainError`] when the new grid or root is not a valid CDLOD configuration.
+    /// The draw is left unchanged.
+    pub fn rebuild_for_lod_height(
+        &mut self,
+        lod_height: u32,
+    ) -> Result<crate::TerrainTierMesh, TerrainError> {
+        let next_revision = self.mesh_revision.wrapping_add(1);
+        let mesh = crate::TerrainTierMesh::plan(
+            &self.map,
+            self.root_floor,
+            lod_height,
+            next_revision,
+            self.heights_generation,
+        )?;
+        self.mesh_revision = next_revision;
+        self.config.grid_size = mesh.grid_size();
+        self.root_level = mesh.root_level();
+        self.pyramid = mesh.pyramid().clone();
+        self.gpu.replace_grid(mesh.grid_size(), mesh.root_level());
+        self.shadow_generation += 1;
+        self.surface.heights_changed();
+        self.selected_eye = None;
+        for view in self.views.values_mut() {
+            view.selected_eye = None;
+        }
+        Ok(mesh)
+    }
+
+    /// Revision of the current grid, root and height publication.
+    #[must_use]
+    pub fn mesh_revision(&self) -> u64 {
+        self.mesh_revision
+    }
+
     /// Nodes selected on the last [`SharedPassDraw::prepare`].
     #[must_use]
     pub fn selection(&self) -> &LodSelection {
@@ -924,6 +1078,7 @@ impl TerrainSharedDraw {
             self.trace_proxy_handle.set_stats(Some(proxy.stats()));
         }
         self.heights_generation += 1;
+        self.mesh_revision = self.mesh_revision.wrapping_add(1);
         self.shadow_generation += 1;
         self.grass_generation += 1;
         // A host's heights are a whole-map change for the probes' pyramid (ADR-7659).
@@ -2093,6 +2248,23 @@ impl TerrainSharedDraw {
                 shadow.clear()
             };
         }
+        // Extra directional shadow cascades (ADR-16567): world-space view-projections, anchored
+        // per cascade like the sun cascades so held/small camera moves keep the same shadow key.
+        let extra_count = self
+            .extra_cascades
+            .len()
+            .min(regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES);
+        let mut extra_world = [regia_render::SharedExtraCascade::default();
+            regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES];
+        for (k, shadow) in self.extra_shadows.iter_mut().enumerate() {
+            rebuild |= if k < extra_count {
+                let c = self.extra_cascades[k].in_world_space(info.origin_offset);
+                extra_world[k] = c;
+                shadow.update(&inputs, eye, c.texel_m, &c.view_proj)
+            } else {
+                shadow.clear()
+            };
+        }
         if rebuild {
             self.draw_list.nodes.clear();
             for (cascade, shadow) in self.shadows.iter().enumerate() {
@@ -2101,6 +2273,10 @@ impl TerrainSharedDraw {
             }
             self.bases[4] = self.draw_list.nodes.len() as u32;
             self.draw_list.nodes.extend_from_slice(&self.selection.nodes);
+            for (k, shadow) in self.extra_shadows.iter().enumerate() {
+                self.extra_bases[k] = self.draw_list.nodes.len() as u32;
+                self.draw_list.nodes.extend_from_slice(&shadow.selection.nodes);
+            }
         }
         let [c0, c1, c2, c3, camera, r0, r1, r2, r3, tile] = &mut self.lists;
         camera.clear();
@@ -2125,6 +2301,29 @@ impl TerrainSharedDraw {
             for slot in region.iter_mut() {
                 *slot += base;
             }
+        }
+        for (k, ((list, region), (shadow, &base))) in self
+            .extra_lists
+            .iter_mut()
+            .zip(&mut self.extra_region_lists)
+            .zip(self.extra_shadows.iter().zip(&self.extra_bases))
+            .enumerate()
+        {
+            list.clear();
+            region.clear();
+            if let Some(extra) = extra_world.get(k) {
+                list.extend(shadow.list.iter().map(|i| i + base));
+                shadow.region(extra.region, region);
+                for slot in region.iter_mut() {
+                    *slot += base;
+                }
+            }
+        }
+        self.underside_all_list.clear();
+        if self.gpu.underside().is_some() {
+            let base = self.bases[4];
+            let n = self.selection.nodes.len() as u32;
+            self.underside_all_list.extend(base..base + n);
         }
         // The host camera's passes, for `terrain.seam_report` (ADR-8470).
         if self.active_view.is_none() {
@@ -2332,12 +2531,15 @@ impl SharedPassDraw for TerrainSharedDraw {
         // A second draw, not a share of this one's GPU buffers: the live viewport prepares
         // those buffers while the worker records (ADR-8378). Grass and impostor GPU objects
         // are not rebuilt here.
-        let mut draw = TerrainSharedDraw::new(
+        // Keep the tier grid. `new` floors a lowered grid back to [`SHARED_MIN_GRID_SIZE`].
+        let mut draw = TerrainSharedDraw::new_inner(
             &self.capture_device,
             self.map.clone(),
             &self.reference_layers,
             self.config.clone(),
-            self.root_level,
+            self.root_floor,
+            (true, true),
+            self.config.grid_size,
         )
         .ok()?;
         draw.set_holes(TerrainSharedDraw::holes(self).cloned().as_ref());
@@ -2613,23 +2815,54 @@ impl SharedPassDraw for TerrainSharedDraw {
             self.outdoor_counts.impostors_culled = culled;
         }
         // Grass grows around the main camera only, like the impostors.
+        let has_extra_shadows = !self.extra_cascades.is_empty();
         if self.active_view.is_none()
             && let Some(grass) = self.grass.as_mut()
         {
-            grass.prepare(&self.gpu, &self.map, info, upload, self.grass_generation, portals);
+            grass.prepare(
+                &self.gpu,
+                &self.map,
+                info,
+                upload,
+                self.grass_generation,
+                portals,
+                has_extra_shadows,
+            );
             let (drawn, culled) = grass.portal_counts();
             self.outdoor_counts.grass_patches_drawn = drawn;
             self.outdoor_counts.grass_patches_culled = culled;
         }
-        let lists: [&[u32]; 10] = std::array::from_fn(|i| self.lists[i].as_slice());
+        let mut all_lists: [&[u32]; 10 + 2 * regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES + 1] =
+            [&[]; 10 + 2 * regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES + 1];
+        for (i, list) in self.lists.iter().enumerate() {
+            all_lists[i] = list.as_slice();
+        }
+        for (k, list) in self.extra_lists.iter().enumerate() {
+            all_lists[10 + k] = list.as_slice();
+        }
+        for (k, list) in self.extra_region_lists.iter().enumerate() {
+            all_lists[10 + regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES + k] = list.as_slice();
+        }
+        all_lists[super::UNDERSIDE_SHADOW_SOURCE_LIST] = self.underside_all_list.as_slice();
         let eyes: [Option<[f32; 2]>; 4] = std::array::from_fn(|i| self.shadows[i].eye());
+        let extra_eyes: [Option<[f32; 2]>; regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES] =
+            std::array::from_fn(|i| self.extra_shadows[i].eye());
+        let world_extra: Vec<regia_render::SharedExtraCascade> = self
+            .extra_cascades
+            .iter()
+            .take(regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES)
+            .map(|c| c.in_world_space(info.origin_offset))
+            .collect();
         self.gpu.set_detail_eye(Some([info.eye[0], info.eye[2]]));
         self.gpu
             .set_mesh_occluder_far_band(&self.far_occluders, info.origin_offset);
         {
             let _upload = tracing::info_span!("terrain_upload").entered();
             self.gpu
-                .upload_shared(&frame, info, &self.draw_list, &lists, &eyes, upload);
+                .upload_shared(&frame, info, &self.draw_list, &all_lists, &eyes, upload);
+            if !world_extra.is_empty() {
+                self.gpu.upload_extra_cascades(&world_extra, &extra_eyes, upload);
+            }
         }
         // A texture view samples the pages baked for the main camera and requests none. Its
         // colour pass still writes the feedback buffer, in its own submission: before the main
@@ -2777,6 +3010,116 @@ impl SharedPassDraw for TerrainSharedDraw {
         self.shadows
             .get(index as usize)
             .map(|shadow| shadow.key ^ grass ^ bands ^ display)
+    }
+
+    fn set_extra_shadow_cascades(&mut self, cascades: &[regia_render::SharedExtraCascade]) {
+        self.extra_cascades.clear();
+        self.extra_cascades.extend_from_slice(
+            &cascades[..cascades
+                .len()
+                .min(regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES)],
+        );
+    }
+
+    fn extra_cascade_shadow_key(&self, index: u32) -> Option<u64> {
+        let k = index as usize;
+        let cascade_in_light = self.extra_cascades.get(k)?.cascade_in_light;
+        let grass = self
+            .grass
+            .as_ref()
+            .filter(|_| self.active_view.is_none())
+            .map_or(0, |grass| grass.extra_cascade_shadow_key(index, cascade_in_light));
+        self.extra_shadows.get(k).map(|shadow| shadow.key ^ grass)
+    }
+
+    fn draw_extra_shadow<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, index: u32) {
+        let k = index as usize;
+        let Some(cascade) = self.extra_cascades.get(k) else {
+            return;
+        };
+        let _span = tracing::trace_span!("terrain_draw_extra_shadow", index).entered();
+        self.gpu.draw_shared(
+            pass,
+            SharedPass::Shadow {
+                index: super::EXTRA_SHADOW_SLOT_BASE + index,
+            },
+            &self.draw_list,
+            10 + k,
+        );
+        self.stats.extra_shadow_draws.fetch_add(1, Ordering::Relaxed);
+        if self.active_view.is_none()
+            && let Some(grass) = self.grass.as_ref()
+        {
+            grass.draw_extra(&self.gpu, pass, index, cascade.cascade_in_light);
+        }
+    }
+
+    fn draw_extra_shadow_region<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, index: u32) {
+        let k = index as usize;
+        let Some(cascade) = self.extra_cascades.get(k) else {
+            return;
+        };
+        let _span = tracing::trace_span!("terrain_draw_extra_shadow_region", index).entered();
+        self.gpu.draw_shared(
+            pass,
+            SharedPass::Shadow {
+                index: super::EXTRA_SHADOW_SLOT_BASE + index,
+            },
+            &self.draw_list,
+            10 + regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES + k,
+        );
+        if self.active_view.is_none()
+            && let Some(grass) = self.grass.as_ref()
+        {
+            grass.draw_extra(&self.gpu, pass, index, cascade.cascade_in_light);
+        }
+    }
+
+    fn has_local_shadow_casters(&self) -> bool {
+        self.gpu.underside().is_some()
+    }
+
+    fn local_shadow_key(&self) -> u64 {
+        if self.gpu.underside().is_none() {
+            return 0;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.gpu.underside_generation().hash(&mut h);
+        self.gpu.holes_generation().hash(&mut h);
+        self.shadow_generation.hash(&mut h);
+        h.finish() | 1
+    }
+
+    fn local_shadow_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        let mask = self.gpu.underside()?;
+        let (lo_xz, hi_xz) = mask.world_bounds()?;
+        let (min_y, max_y) = self.map.min_max_height();
+        let pad = super::CLIFF_RELIEF_MAX_M;
+        Some((
+            [lo_xz[0] - pad, min_y - pad, lo_xz[1] - pad],
+            [hi_xz[0] + pad, max_y + pad, hi_xz[1] + pad],
+        ))
+    }
+
+    fn set_local_shadow_tiles(
+        &mut self,
+        tiles: &[regia_render::SharedLocalShadowTile],
+        upload: &mut SharedUpload<'_>,
+    ) {
+        let offset = self.origin_offset;
+        let world_tiles: Vec<regia_render::SharedLocalShadowTile> =
+            tiles.iter().map(|tile| tile.in_world_space(offset)).collect();
+        self.gpu.upload_local_shadows(&world_tiles, upload);
+    }
+
+    fn draw_local_shadow<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, tile_index: u32) {
+        if self
+            .gpu
+            .draw_underside_local_shadow(pass, &self.draw_list, tile_index)
+        {
+            self.stats.underside_shadow_draws.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn set_engine_csm(&mut self, views: &[wgpu::TextureView]) {
@@ -3526,6 +3869,13 @@ impl RenderedSurface {
         self.generation.load(Ordering::Relaxed)
     }
 
+    /// The selection's and the heights' change counts: a result computed from this surface is
+    /// current while both hold. Read them before the query the result comes from, so a change
+    /// that lands in between makes the result stale instead of hiding.
+    pub(crate) fn generations(&self) -> [u64; 2] {
+        [self.generation(), self.heights.load(Ordering::Acquire)]
+    }
+
     /// Runs `f` on this frame's surface for queries on `map` (the map the draw was built
     /// from); `None` before the draw has selected anything.
     ///
@@ -3911,5 +4261,67 @@ mod tests {
                 crate::lod_error::rendered_height(&map, &mips, &config, root_level, draw, eye, p[0], p[1]);
             assert!((h - drawn).abs() < 1e-3, "{p:?}: query {h} m, drawn {drawn} m");
         }
+    }
+
+    #[test]
+    fn kib_terrain_live_revisions_shared_draw_rebuild_desktop_verylow_back() {
+        let device = RenderDevice::shared_headless().expect("headless render device");
+        let map = TerrainMap::from_heights(5, 5, vec![3.0; 25], 40.0, 1.0, 0.0).expect("map");
+        let layers = TerrainLayers::default();
+        let mut draw =
+            TerrainSharedDraw::new_for_lod_height(&device, map, &layers, CdlodConfig::default(), 0, 1080)
+                .expect("desktop draw");
+        assert_eq!(draw.config().grid_size, 32);
+        assert_eq!(draw.mesh_revision(), 1);
+
+        let desktop = draw.rebuild_for_lod_height(1080).expect("desktop mesh");
+        assert_eq!(desktop.grid_size(), 32);
+        assert_eq!(desktop.revision(), 2);
+        assert_eq!(draw.mesh_revision(), 2);
+        let desktop_positions = desktop.positions().to_vec();
+        let desktop_query = crate::TerrainCpuQuery::publish(&desktop);
+        assert!(matches!(
+            desktop_query.answer(&desktop, 0.0, 0.0),
+            crate::TerrainQueryAnswer::Hit { position } if (position[1] - 3.0).abs() < 1.0e-3
+        ));
+
+        let very_low = draw.rebuild_for_lod_height(240).expect("very low rebuild");
+        assert_eq!(draw.config().grid_size, 8);
+        assert_eq!(very_low.grid_size(), 8);
+        assert_eq!(draw.root_level(), very_low.root_level());
+        assert_eq!(very_low.revision(), 3);
+        assert_eq!(draw.mesh_revision(), 3);
+        assert_eq!(
+            desktop_query.answer(&very_low, 0.0, 0.0),
+            crate::TerrainQueryAnswer::Refused,
+            "query from desktop revision refuses after VeryLow rebuild"
+        );
+        let low_query = crate::TerrainCpuQuery::publish(&very_low);
+        assert!(matches!(
+            low_query.answer(&very_low, 0.0, 0.0),
+            crate::TerrainQueryAnswer::Hit { position } if (position[1] - 3.0).abs() < 1.0e-3
+        ));
+
+        let restored = draw.rebuild_for_lod_height(1080).expect("desktop restore");
+        assert_eq!(draw.config().grid_size, 32);
+        assert_eq!(restored.grid_size(), 32);
+        assert_eq!(restored.positions(), desktop_positions.as_slice());
+        assert_eq!(restored.revision(), 4);
+        assert_eq!(
+            desktop_query.answer(&restored, 0.0, 0.0),
+            crate::TerrainQueryAnswer::Refused,
+            "query from earlier desktop revision refuses after roundtrip"
+        );
+        assert_eq!(
+            low_query.answer(&restored, 0.0, 0.0),
+            crate::TerrainQueryAnswer::Refused,
+            "query from VeryLow revision refuses after restore"
+        );
+        let restored_query = crate::TerrainCpuQuery::publish(&restored);
+        assert_eq!(restored_query.positions(), restored.positions());
+        assert!(matches!(
+            restored_query.answer(&restored, 0.0, 0.0),
+            crate::TerrainQueryAnswer::Hit { position } if (position[1] - 3.0).abs() < 1.0e-3
+        ));
     }
 }

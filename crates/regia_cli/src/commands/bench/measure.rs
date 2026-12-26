@@ -349,7 +349,7 @@ fn orbit_transform(scene: &BenchScene, t: f32) -> Transform {
     let forward = (scene.center - eye).normalize_or_zero();
     Transform {
         translation: eye,
-        rotation: Quat::from_rotation_arc(-Vec3::Z, forward),
+        rotation: regia_render::view_math::level_look_rotation(forward),
         scale: Vec3::ONE,
     }
 }

@@ -1,15 +1,15 @@
-# `.animedit.ron` — animation authoring sidecar (format v2)
+# `.animedit.ron` — animation authoring sidecar (format v3)
 
 Loader: `regia_animation::authoring::AnimEditDocument::from_ron_str`. Written by the editor's
 Clip and Skeleton panels (and `editor.anim_clip` / `editor.anim_skeleton`) next to the rig's
 source: `Fox.glb` → `Fox.glb.animedit.ron`. Frozen like every content format
 (`docs/specs/12-assets.md` § 4a): the loader peeks `format_version`, rejects newer versions, runs
-the registered migrators (1 → 2, below), and `cargo xtask check-formats` hashes the serde shape
+the registered migrators (1 → 2 and 2 → 3, below), and `cargo xtask check-formats` hashes the serde shape
 (`animedit` in `docs/formats/format-hashes.ron`). `regia upgrade-project` knows the suffix.
 
 ```ron
 (
-    format_version: 2,
+    format_version: 3,
     // Added or replaced by name on the imported skeleton (joint must exist).
     sockets: [
         (name: "weapon", joint: "hand_r",
@@ -60,6 +60,17 @@ and a non-finite or non-positive stretch, are ignored.
 **Migration 1 → 2.** Renumbers only: both fields are optional (`None` when absent) and are omitted
 when unset, so a v1 file loads with no crop and no stretch and re-saves byte-identical apart from
 `format_version`.
+
+**Tangent handles (v3, ADR-15570).** Each curve and property track may carry `handles`, one entry
+per key, omitted when the list is empty. An entry is `(mode: Auto | AutoClamped | Linear |
+Constant | Free | Aligned | Broken, left_weight: 0.33333334, right_weight: 0.33333334)`. Weights
+are fractions of the span to the neighbor, in `0..=1`. The value `1/3` is the unweighted Hermite
+handle. An empty list means each key follows its `kind`. The runtime clip is still baked to
+linear samples. **Migration 2 → 3** fills an empty handle list from the stored slopes (equal
+slopes `Aligned`, unequal `Broken`, a slope that matches the automatic formula `Auto` or
+`AutoClamped`, linear and constant keys keep those modes) and sets both weights to `1/3`. It
+never writes `Free`. The bake of a migrated curve matches the v2 bake bit for bit. A v3 file
+that already has handles, or that omits them, is not inferred again.
 
 Curve key kinds: `Constant` (hold until the next key), `Linear`, `Cubic(left_tangent,
 right_tangent)` — Hermite with slopes in value per second (a cubic key into a constant or linear

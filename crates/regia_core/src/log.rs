@@ -61,11 +61,13 @@ where
 
 /// Default filter: engine at `info`, chatty GPU crates at `warn`, the font database at `error`
 /// (v0.5.1: its per-file "malformed font" warnings name a user's font paths; `regia_ui` counts
-/// them into one `debug` line per launch instead), and winit's UIKit event-loop state machine at
+/// them into one `debug` line per launch instead), winit's UIKit event-loop state machine at
 /// `error` (ADR-10753: winit 0.30.13 warns on every frame on iOS, because it sends `AboutToWait`
-/// after its own redraw pass, which floods the log ring and the log file).
-pub const DEFAULT_FILTER: &str =
-    "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,fontdb=error,winit::platform_impl::ios::app_state=error";
+/// after its own redraw pass, which floods the log ring and the log file), and calloop's
+/// `loop_logic` at `error` (ADR-16334: under KDE Wayland, calloop 0.13 in winit's event loop warns
+/// "Received an event for non-existence source" when a source it removed within its own callback
+/// still has an event queued, 27 to 80 harmless lines per session).
+pub const DEFAULT_FILTER: &str = "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,fontdb=error,winit::platform_impl::ios::app_state=error,calloop::loop_logic=error";
 
 /// Whether the process subscriber keeps a callsite (ADR-4933).
 ///
@@ -556,6 +558,52 @@ mod tests {
             count.0.load(Ordering::Relaxed),
             2,
             "errors and other winit warnings are kept"
+        );
+    }
+
+    /// ADR-16334: calloop's Wayland loop logs a harmless "non-existence source" warning on KDE
+    /// (a source removed within its own callback still has a stale poll event); the default
+    /// filter drops that warning and keeps calloop errors and everything else at `info`.
+    #[test]
+    fn default_filter_drops_the_calloop_non_existence_warning() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::layer::SubscriberExt;
+        #[derive(Clone, Default)]
+        struct Count(std::sync::Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> Layer<S> for Count {
+            fn on_event(&self, _: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let count = Count::default();
+        let filter = EnvFilter::builder()
+            .parse(DEFAULT_FILTER)
+            .expect("default filter");
+        let subscriber = tracing_subscriber::registry().with(count.clone().with_filter(filter));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(
+                target: "calloop::loop_logic",
+                "[calloop] Received an event for non-existence source: TokenInner {{ .. }}"
+            );
+            tracing::info!(target: "calloop::loop_logic", "dispatching");
+        });
+        assert_eq!(
+            count.0.load(Ordering::Relaxed),
+            0,
+            "the non-existence warning and info are dropped"
+        );
+        let filter = EnvFilter::builder()
+            .parse(DEFAULT_FILTER)
+            .expect("default filter");
+        let subscriber = tracing_subscriber::registry().with(count.clone().with_filter(filter));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::error!(target: "calloop::loop_logic", "kept");
+            tracing::info!(target: "regia_core", "kept");
+        });
+        assert_eq!(
+            count.0.load(Ordering::Relaxed),
+            2,
+            "calloop errors and engine info are kept"
         );
     }
 

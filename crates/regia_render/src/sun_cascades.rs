@@ -775,8 +775,8 @@ mod tests {
 
     #[test]
     fn receivers_past_the_shadow_distance_skip_the_filter() {
-        // `mix(s0, 1.0, 1.0)` is 1: past the last split the filter's result is thrown away, so
-        // the early return must come before the first cascade filter (ADR-1236).
+        // `mix(s0, far_sun, 1.0)` is `far_sun`: past the last split the filter's result is thrown
+        // away, so the early return must come before the first cascade filter (ADR-1236).
         let forward = include_str!("../shaders/lab_forward.wgsl");
         let body = wgsl_fn(forward, "sample_csm_cascades");
         let early = body
@@ -784,9 +784,17 @@ mod tests {
             .expect("far early-out");
         let filter = body.find("sample_cascade(cascade,").expect("filter call");
         assert!(early < filter, "the early-out must precede the filter");
-        assert!(body[early..filter].contains("return 1.0;"));
+        assert!(body[early..filter].contains("return far_sun;"));
         // The blend band itself keeps both samples.
-        assert!(body.contains("return mix(s0, 1.0, t);"));
+        assert!(body.contains("return mix(s0, far_sun, t);"));
+        // `far_sun` is 1 (unshadowed); only the canopy medium's block, which is closed before the
+        // early-out, replaces it with the canopy's transmittance (ADR-16450).
+        let init = body.find("var far_sun = 1.0;").expect("unshadowed far sun");
+        let canopy = init + body[init..].find("#ifdef CANOPY_MEDIUM").expect("canopy block");
+        let end = canopy + body[canopy..].find("#endif").expect("canopy block end");
+        assert!(end < early, "the canopy block closes before the early-out");
+        assert_eq!(body.matches("far_sun =").count(), 2);
+        assert!(body[canopy..end].contains("far_sun = canopy_cached.sun_t;"));
     }
 
     #[test]

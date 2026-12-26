@@ -34,6 +34,11 @@ pub const SHADER_CRATES: &[&str] = &[
     // The quick-start 2D draw list (`draw2d.wgsl`, gpu-2d-drawlist): its pipeline is built on the
     // engine's device (ADR-8598).
     "regia_quick",
+    // Tier-1 GPU physics compute shaders (`integrate.wgsl`, `sleep.wgsl`; spec 146, ADR-15690).
+    "regia_phys_gpu",
+    // The mesh map bake's compute shader (`mesh_map_bake/bake.wgsl`): it runs in the asset tools, on
+    // their own device, so it only ever over-invalidates the engine's pipeline cache.
+    "regia_asset_pipeline",
 ];
 
 /// Text that marks a Rust source as carrying WGSL (attributes, address spaces, vector types).
@@ -196,6 +201,7 @@ mod tests {
             "regia_ui/shaders/ui-overlay.wgsl",
             "regia_2d/shaders/sprite2d.wgsl",
             "regia_fluid/src/fluid_flip.wgsl",
+            "regia_asset_pipeline/src/mesh_map_bake/bake.wgsl",
             // The composer and WGSL built in Rust.
             "regia_render/src/shader_lib.rs",
             "regia_render/src/decal_receiver.rs",
@@ -220,7 +226,7 @@ mod tests {
                 if path.is_dir() {
                     if !matches!(
                         name.as_str(),
-                        "target" | "tests" | "examples" | "benches" | "regia_editor"
+                        "target" | "tests" | "examples" | "benches" | "regia_editor" | "regia_phys_gpu_spike"
                     ) {
                         stack.push(path);
                     }

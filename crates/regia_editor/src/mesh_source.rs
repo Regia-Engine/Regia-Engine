@@ -1740,6 +1740,86 @@ pub fn load_material_file(root: Option<&Path>, path: &Path) -> Result<CpuMateria
     ))
 }
 
+/// Loads a material height slot from disk, keeping 16-bit sources in [`regia_render::LabHeight16`]
+/// and 8-bit sources in [`LabTexture`] (ADR-15974).
+fn slot_height_map(
+    root: Option<&Path>,
+    slot: &Option<TextureSlot>,
+) -> (Option<LabTexture>, Option<regia_render::LabHeight16>) {
+    let Some(TextureSlot::Path(path)) = slot else {
+        return (None, None);
+    };
+    let full = resolve_asset_path(root, path);
+    let Ok(bytes) = std::fs::read(&full) else {
+        tracing::warn!(target: "regia_editor", "texture {path}: unreadable");
+        return (None, None);
+    };
+    let Ok(decoded) = image::load_from_memory(&bytes) else {
+        tracing::warn!(target: "regia_editor", "texture {path}: decode failed");
+        return (None, None);
+    };
+    match decoded {
+        image::DynamicImage::ImageLuma16(buf) => {
+            let (width, height) = buf.dimensions();
+            (
+                None,
+                Some(regia_render::LabHeight16 {
+                    width,
+                    height,
+                    samples: buf.into_raw(),
+                }),
+            )
+        }
+        image::DynamicImage::ImageLumaA16(buf) => {
+            let (width, height) = buf.dimensions();
+            let samples = buf.pixels().map(|p| p.0[0]).collect();
+            (
+                None,
+                Some(regia_render::LabHeight16 {
+                    width,
+                    height,
+                    samples,
+                }),
+            )
+        }
+        image::DynamicImage::ImageRgb16(buf) => {
+            let (width, height) = buf.dimensions();
+            let samples = buf.pixels().map(|p| p.0[0]).collect();
+            (
+                None,
+                Some(regia_render::LabHeight16 {
+                    width,
+                    height,
+                    samples,
+                }),
+            )
+        }
+        image::DynamicImage::ImageRgba16(buf) => {
+            let (width, height) = buf.dimensions();
+            let samples = buf.pixels().map(|p| p.0[0]).collect();
+            (
+                None,
+                Some(regia_render::LabHeight16 {
+                    width,
+                    height,
+                    samples,
+                }),
+            )
+        }
+        other => {
+            let rgba = other.to_rgba8();
+            (
+                Some(LabTexture {
+                    width: rgba.width(),
+                    height: rgba.height(),
+                    rgba: rgba.into_raw(),
+                }),
+                None,
+            )
+        }
+    }
+}
+
 /// A standard PBR material from `.material.ron` bytes; its texture slots resolve against the
 /// project `root`.
 fn standard_material(root: Option<&Path>, name: &str, bytes: &[u8]) -> Result<CpuMaterial, String> {
@@ -1751,7 +1831,20 @@ fn standard_material(root: Option<&Path>, name: &str, bytes: &[u8]) -> Result<Cp
         emissive: slot_texture(root, &asset.base.emissive_map),
     };
     let film = asset.thin_film.as_ref();
+    let (height_map, height_map_16) = asset
+        .hard_surface
+        .as_ref()
+        .and_then(|hs| hs.parallax.as_ref())
+        .map_or((None, None), |pom| slot_height_map(root, &pom.height_map));
+    let curvature_map = asset
+        .hard_surface
+        .as_ref()
+        .and_then(|hs| hs.edge_wear.as_ref())
+        .and_then(|wear| slot_texture(root, &wear.curvature_map));
     let maps = AuthoredSurfaceMaps {
+        height_map,
+        height_map_16,
+        curvature_map,
         thin_film_coverage: film.and_then(|f| slot_texture(root, &f.factor_map)),
         thin_film_thickness: film.and_then(|f| slot_texture(root, &f.thickness_map)),
         ..AuthoredSurfaceMaps::default()

@@ -17,11 +17,13 @@ use regia_agent::{AgentEventLog, AgentPermissions};
 use regia_ecs::prelude::*;
 use serde_json::{Value, json};
 
+use super::grants::{self, TOOL_GRANT_CALLER, TOOL_GRANT_NO_PROJECT};
 use super::host::{
-    DEFAULT_CALL_TIMEOUT, LOG_LINES, MAX_CALL_TIMEOUT, MAX_POLL_WAIT, MAX_TEXT_BYTES, MAX_VIEW_ITEMS,
-    TOOL_CALLER_REQUIRED, TOOL_ERROR, TaskState, ToolError, ToolHost, ToolTask, ViewItem, bad_params,
+    DEFAULT_CALL_TIMEOUT, LOG_LINES, LaunchAudience, MAX_CALL_TIMEOUT, MAX_POLL_WAIT, MAX_TEXT_BYTES,
+    MAX_VIEW_ITEMS, TOOL_CALLER_REQUIRED, TOOL_ERROR, TaskState, ToolError, ToolHost, ToolTask, ViewItem,
+    bad_params,
 };
-use super::manifest::{MAX_NAME_BYTES, discovery_dirs};
+use super::manifest::{MAX_NAME_BYTES, ManifestSource, discovery_dirs, editor_version, version_refusal};
 use crate::viewport_agent::Handler;
 
 /// The `events.read` kind of a tool's progress records.
@@ -85,13 +87,33 @@ fn caller(world: &World, method: &str) -> Result<Arc<ToolScope>, RpcError> {
     })
 }
 
-/// Launches `id` from the world: starts the scoped listener once (inserting its inbox, with the
-/// editor's event-loop waker so a tool request draws a frame), then the tool.
+/// Launches `id` for an agent, autostart, or any headless run. A missing grant is an error and
+/// no dialog is opened.
 ///
 /// # Errors
 ///
 /// The launch's [`ToolError`].
 pub fn launch_tool(world: &mut World, id: &str) -> Result<(), ToolError> {
+    launch_for(world, id, LaunchAudience::Unattended)
+}
+
+/// Launches `id` from the Tools panel. A headless editor is still unattended, so a missing
+/// grant is an error there too.
+///
+/// # Errors
+///
+/// The launch's [`ToolError`]. A person who is shown the grant ask gets `Ok(())` and the
+/// program stays stopped until they answer.
+pub fn launch_tool_for_person(world: &mut World, id: &str) -> Result<(), ToolError> {
+    let audience = if world.contains_resource::<crate::headless::HeadlessEditor>() {
+        LaunchAudience::Unattended
+    } else {
+        LaunchAudience::Person
+    };
+    launch_for(world, id, audience)
+}
+
+fn launch_for(world: &mut World, id: &str, audience: LaunchAudience) -> Result<(), ToolError> {
     let project = project_root(world);
     let wake = world
         .get_resource::<crate::spacemouse::SpaceMouseWaker>()
@@ -99,26 +121,54 @@ pub fn launch_tool(world: &mut World, id: &str) -> Result<(), ToolError> {
     let inbox = {
         let mut host = host(world);
         host.ensure_discovered(project.as_deref());
+        if let Some(wake) = wake.clone() {
+            host.set_wake(wake);
+        }
         host.ensure_listener(wake)?
     };
     if let Some(inbox) = inbox {
         world.insert_resource(inbox);
     }
-    host(world).launch(id, project.as_deref())
+    host(world).launch_for(id, project.as_deref(), audience)
 }
 
 /// `Last` (exclusive): re-reads the manifests when the project changes, autostarts tools that
-/// ask for it (manifests outside the project, with a project open), and ticks the host.
+/// ask for it (manifests outside the project, plus installed add-ons named in
+/// `Regia.toml [extensions] start_on_open`, skipped in safe mode), and ticks the host.
 pub fn tick_tools(world: &mut World) {
     let _span = tracing::trace_span!(target: "regia_editor", "tick_tools").entered();
     let project = project_root(world);
-    let autostart = {
+    let safe = crate::safe_mode::enabled(world);
+    {
         let Some(mut host) = world.get_resource_mut::<ToolHost>() else {
             return;
         };
         host.ensure_discovered(project.as_deref());
         host.tick(Instant::now());
-        host.take_autostart(project.as_deref())
+    }
+    let autostart = if safe {
+        Vec::new()
+    } else {
+        let extra = match (project.as_deref(), world.get_resource::<ToolHost>()) {
+            (Some(root), Some(host)) => {
+                let plan = crate::addon_manager::plan_start_on_open(world, root, host);
+                for skip in &plan.skipped {
+                    if skip.reason == "project_manifest_refused" {
+                        tracing::warn!(
+                            target: "regia_editor",
+                            "start_on_open skipped `{}`: project manifests are never auto-launched",
+                            skip.id
+                        );
+                    }
+                }
+                plan.eligible
+            }
+            _ => Vec::new(),
+        };
+        world
+            .get_resource_mut::<ToolHost>()
+            .map(|mut host| host.take_autostart_with(project.as_deref(), &extra))
+            .unwrap_or_default()
     };
     for id in autostart {
         if let Err(error) = launch_tool(world, &id) {
@@ -178,6 +228,7 @@ fn provided_row(manifest: &super::manifest::ToolManifest, method: &super::manife
 fn tool_json(host: &ToolHost, tool: &super::manifest::DiscoveredTool) -> Value {
     let id = tool.id();
     let status = host.status(&id);
+    let refusal = version_refusal(tool, &editor_version());
     let (name, version, description, provides, panel, autostart) = match &tool.manifest {
         Ok(m) => (
             m.name.clone(),
@@ -209,6 +260,8 @@ fn tool_json(host: &ToolHost, tool: &super::manifest::DiscoveredTool) -> Value {
         "provides": provides,
         "panel": panel,
         "autostart": autostart,
+        "launchable": tool.manifest.is_ok() && refusal.is_none(),
+        "reason": refusal,
     })
 }
 
@@ -227,10 +280,23 @@ fn tool_list(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         .iter()
         .map(|tool| tool_json(&host, tool))
         .collect();
-    let dirs: Vec<Value> = discovery_dirs(project.as_deref())
-        .iter()
-        .map(|(dir, source)| json!({ "dir": dir.display().to_string(), "source": source.name() }))
-        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut dirs: Vec<Value> = Vec::new();
+    for (dir, source) in discovery_dirs(project.as_deref()) {
+        let text = dir.display().to_string();
+        if seen.insert(text.clone()) {
+            dirs.push(json!({ "dir": text, "source": source.name() }));
+        }
+    }
+    for tool in host.discovered() {
+        if tool.source != ManifestSource::Addon {
+            continue;
+        }
+        let text = tool.dir().display().to_string();
+        if seen.insert(text.clone()) {
+            dirs.push(json!({ "dir": text, "source": tool.source.name() }));
+        }
+    }
     Ok(json!({ "tools": tools, "dirs": dirs }))
 }
 
@@ -256,7 +322,9 @@ fn tool_status(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         _ => Value::Null,
     };
     let failure = match &status {
-        super::host::ToolStatus::Failed(message) => json!(message),
+        super::host::ToolStatus::Failed(message) | super::host::ToolStatus::Crashed(message) => {
+            json!(message)
+        }
         _ => Value::Null,
     };
     let runtime = host.runtime(id);
@@ -279,6 +347,96 @@ fn tool_status(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     }))
 }
 
+/// Milliseconds from `now` to `at` (0 when `at` has passed).
+fn ms_until(now: Instant, at: Instant) -> u64 {
+    u64::try_from(at.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
+}
+
+/// One tool's crash-containment state for `editor.tool_health`.
+fn health_json(host: &ToolHost, id: &str, now: Instant) -> Value {
+    let status = host.status(id);
+    let reason = match &status {
+        super::host::ToolStatus::Failed(message) | super::host::ToolStatus::Crashed(message) => {
+            json!(message)
+        }
+        _ => Value::Null,
+    };
+    let manifest = host.manifest(id).ok();
+    let runtime = host.runtime(id);
+    let restart = runtime.map_or_else(
+        || manifest.map_or(Default::default(), |m| m.launch.restart),
+        super::host::ToolRuntime::restart_policy,
+    );
+    let heartbeat = runtime.map_or_else(
+        || manifest.and_then(|m| m.launch.heartbeat_secs),
+        |r| r.heartbeat().map(|d| d.as_secs()),
+    );
+    let limits = runtime.map_or_else(
+        || manifest.map(|m| m.launch.limits).unwrap_or_default(),
+        super::host::ToolRuntime::limits,
+    );
+    let last_crash = runtime
+        .and_then(super::host::ToolRuntime::last_crash)
+        .map(|crash| {
+            json!({
+                "reason": crash.reason,
+                "launch": crash.launch,
+                "log": crash.log,
+                "restarting": crash.restarting,
+                "gave_up": crash.gave_up,
+            })
+        });
+    json!({
+        "tool": id,
+        "status": status.name(),
+        "reason": reason,
+        "launches": runtime.map_or(0, super::host::ToolRuntime::launches),
+        "restart": restart.name(),
+        "restarts": runtime.map_or(0, super::host::ToolRuntime::restarts),
+        "restart_in_ms": runtime.and_then(super::host::ToolRuntime::restart_at).map(|at| ms_until(now, at)),
+        "heartbeat_secs": heartbeat,
+        "last_seen_ms": runtime
+            .filter(|_| status.is_live())
+            .and_then(super::host::ToolRuntime::last_seen)
+            .map(|seen| ms_until(seen, now)),
+        "limits": {
+            "memory_mb": limits.memory_mb,
+            "cpu_secs": limits.cpu_secs,
+            "enforced": status.is_live() && runtime.is_some_and(super::host::ToolRuntime::limits_enforced),
+        },
+        "dropped_log_lines": runtime.map_or(0, super::host::ToolRuntime::dropped_log_lines),
+        "last_crash": last_crash,
+    })
+}
+
+/// `editor.tool_health { tool }`: crash containment per tool (ADR-15345).
+fn tool_health(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let wanted = params.get("tool").and_then(Value::as_str);
+    let project = project_root(world);
+    let mut host = host(world);
+    host.ensure_discovered(project.as_deref());
+    let now = Instant::now();
+    let ids: Vec<String> = match wanted {
+        Some(id) => {
+            if host.find(id).is_none() && host.runtime(id).is_none() {
+                return Err(rpc(ToolError::new(
+                    super::host::TOOL_UNKNOWN,
+                    format!("no tool manifest has id `{id}`"),
+                )));
+            }
+            vec![id.to_string()]
+        }
+        None => host
+            .discovered()
+            .iter()
+            .filter(|tool| tool.manifest.is_ok())
+            .map(super::manifest::DiscoveredTool::id)
+            .collect(),
+    };
+    let tools: Vec<Value> = ids.iter().map(|id| health_json(&host, id, now)).collect();
+    Ok(json!({ "tools": tools }))
+}
+
 /// `editor.tool_methods { tool }`.
 fn tool_methods(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let wanted = params.get("tool").and_then(Value::as_str);
@@ -296,6 +454,66 @@ fn tool_methods(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         .flat_map(|m| m.provides.iter().map(|p| p.to_json(&m.id)))
         .collect();
     Ok(json!({ "methods": methods }))
+}
+
+/// `editor.tool_grant { tool, allow }`. Records the manifest's current ask. A launched tool
+/// cannot call it.
+fn tool_grant(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    if current_caller(world).is_some() {
+        return Err(rpc(ToolError::new(
+            TOOL_GRANT_CALLER,
+            "a launched tool cannot record a grant for itself or for another tool",
+        )));
+    }
+    let id = str_param(params, "tool")?;
+    let allow = params
+        .get("allow")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| RpcError::invalid_params("`allow` (true or false) is required"))?;
+    let Some(project) = project_root(world) else {
+        return Err(rpc(ToolError::new(
+            TOOL_GRANT_NO_PROJECT,
+            "open a project before recording a tool grant",
+        )));
+    };
+    let manifest = {
+        let mut host = host(world);
+        host.ensure_discovered(Some(project.as_path()));
+        host.manifest(id).map_err(rpc)?.clone()
+    };
+    if !grants::asks_beyond_read(&manifest) {
+        return Ok(json!({ "tool": id, "allow": allow, "stored": false, "read_only": true }));
+    }
+    grants::store(&project, &manifest, allow)
+        .map_err(ToolError::from)
+        .map_err(rpc)?;
+    Ok(json!({ "tool": id, "allow": allow, "stored": true, "read_only": false }))
+}
+
+/// `editor.tool_grants { tool? }`.
+fn tool_grants(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let Some(project) = project_root(world) else {
+        return Err(rpc(ToolError::new(
+            TOOL_GRANT_NO_PROJECT,
+            "open a project before reading tool grants",
+        )));
+    };
+    let tool = params.get("tool").and_then(Value::as_str);
+    let rows = grants::list(&project, tool)
+        .map_err(ToolError::from)
+        .map_err(rpc)?;
+    let grants: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "allow": row.allow,
+                "permissions": row.permissions,
+                "methods": row.methods,
+            })
+        })
+        .collect();
+    Ok(json!({ "grants": grants }))
 }
 
 /// `editor.tool_launch { tool }`.
@@ -323,8 +541,71 @@ fn tool_stop(world: &mut World, params: &Value) -> Result<Value, RpcError> {
 fn tool_click(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let id = str_param(params, "tool")?;
     let item = str_param(params, "item")?;
-    host(world).click(id, item).map_err(rpc)?;
-    Ok(json!({ "tool": id, "item": item, "queued": true }))
+    request_click(world, id, item).map_err(rpc)
+}
+
+/// Opens the shared confirmation dialog, or queues a click immediately for an ordinary button.
+pub(super) fn request_click(world: &mut World, tool: &str, item: &str) -> Result<Value, ToolError> {
+    let (label, confirm, launches, revision) = host(world).button_info(tool, item)?;
+    if !confirm {
+        host(world).click(tool, item)?;
+        return Ok(json!({"tool":tool,"item":item,"queued":true}));
+    }
+    let dialog = format!("tool.{tool}.{item}");
+    let tool = tool.to_owned();
+    let item = item.to_owned();
+    let answer = json!({"tool":tool,"item":item,"queued":false,"confirmation_required":true,"dialog":dialog});
+    let request = crate::extension::ui_kit::ConfirmRequest::yes_no(
+        dialog,
+        "Confirm tool action",
+        format!("{tool}: {label}?"),
+        false,
+    );
+    crate::extension::ui_kit::confirm_with_permission(
+        world,
+        request,
+        Some(Permission::Tools),
+        move |world, answer| {
+            if answer != "yes" {
+                return;
+            }
+            let mut host = host(world);
+            if host
+                .button_info(&tool, &item)
+                .is_ok_and(|(_, _, l, r)| l == launches && r == revision)
+            {
+                host.last_error = host.click_confirmed(&tool, &item).err().map(|e| e.message);
+            }
+        },
+    )
+    .map_err(|e| bad_params(e.to_string()))?;
+    Ok(answer)
+}
+
+fn tool_confirm(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let tool = str_param(params, "tool")?;
+    let item = str_param(params, "item")?;
+    let accept = params
+        .get("accept")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| RpcError::invalid_params("`accept` (a boolean) is required"))?;
+    crate::extension::ui_kit::answer_with_permission(
+        world,
+        &format!("tool.{tool}.{item}"),
+        if accept { "yes" } else { "no" },
+        Permission::Tools,
+    )?;
+    Ok(json!({"tool":tool,"item":item,"accept":accept,"answered":true}))
+}
+
+fn tool_change(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let tool = str_param(params, "tool")?;
+    let item = str_param(params, "item")?;
+    let value = params
+        .get("value")
+        .ok_or_else(|| RpcError::invalid_params("`value` is required"))?;
+    let queued = host(world).change(tool, item, value.clone()).map_err(rpc)?;
+    Ok(json!({"tool":tool,"item":item,"queued":queued}))
 }
 
 /// `editor.tool_panel { tool }`: select a tool and focus the Tools tab.
@@ -347,6 +628,44 @@ fn tool_panel(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         "selected": host.selected,
         "focused": true,
         "tools": host.discovered().len(),
+    }))
+}
+
+/// `editor.tool_view_open { tool }`: open one tool's view in its own dock tab
+/// (`Panel::ToolView(id)`, ADR-15350). Works for a missing tool too (the tab draws the
+/// "not installed" stub).
+fn tool_view_open(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let id = str_param(params, "tool")?;
+    if !super::manifest::valid_id(id) {
+        return Err(RpcError::invalid_params(format!(
+            "`tool` {id:?} must be 1-{MAX_NAME_BYTES} bytes of a-z, 0-9, `_` and `-`"
+        )));
+    }
+    let project = project_root(world);
+    let (installed, title) = {
+        let mut host = host(world);
+        host.ensure_discovered(project.as_deref());
+        match host.find(id) {
+            Some(tool) => (
+                true,
+                match &tool.manifest {
+                    Ok(manifest) => manifest.title().to_owned(),
+                    Err(_) => format!("{id} (invalid)"),
+                },
+            ),
+            None => (false, format!("{id} (not installed)")),
+        }
+    };
+    let interned = super::panel::intern_tool_id(id);
+    crate::editor_layout::LayoutRequests::push(
+        world,
+        crate::editor_layout::LayoutRequest::Open(crate::shell::Panel::ToolView(interned)),
+    );
+    Ok(json!({
+        "tool": id,
+        "tab_id": format!("{}{id}", crate::editor_layout::TOOL_VIEW_TAB_PREFIX),
+        "installed": installed,
+        "title": title,
     }))
 }
 
@@ -449,6 +768,9 @@ fn tool_set_view(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         .get("items")
         .and_then(Value::as_array)
         .ok_or_else(|| RpcError::invalid_params("`items` (an array of view items) is required"))?;
+    if items.len() > MAX_VIEW_ITEMS {
+        return Err(RpcError::invalid_params("at most 256 view items"));
+    }
     let parsed = items
         .iter()
         .enumerate()
@@ -543,7 +865,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     required: false,
                     description: "Re-read the manifest directories first.",
                 }],
-                "{ tools: [{id, name, version, description, source, path, valid, error, status, provides, panel, autostart}], dirs: [{dir, source}] }",
+                "{ tools: [{id, name, version, description, source, path, valid, error, status, provides, panel, autostart, launchable, reason}], dirs: [{dir, source}] }",
                 false,
                 Permission::Read,
             ),
@@ -568,6 +890,23 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 Permission::Read,
             ),
             tool_status as Handler,
+        ),
+        (
+            schema(
+                "editor.tool_health",
+                "tool_health",
+                "Crash containment of editor tools: status, crash reason and last log lines, restart policy and countdown, heartbeat, resource limits, dropped log lines.",
+                &[ParamSchema {
+                    name: "tool",
+                    kind: "string",
+                    required: false,
+                    description: "Only this tool (default: every valid manifest).",
+                }],
+                "{ tools: [{tool, status, reason, launches, restart, restarts, restart_in_ms, heartbeat_secs, last_seen_ms, limits: {memory_mb, cpu_secs, enforced}, dropped_log_lines, last_crash: {reason, launch, log, restarting, gave_up}}] }",
+                false,
+                Permission::Read,
+            ),
+            tool_health as Handler,
         ),
         (
             schema(
@@ -632,11 +971,63 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         description: "The button's id (editor.tool_status view).",
                     },
                 ],
-                "{ tool, item, queued }",
+                "{ tool, item, queued, confirmation_required?, dialog? }",
                 true,
                 Permission::Tools,
             ),
             tool_click as Handler,
+        ),
+        (
+            schema(
+                "editor.tool_change",
+                "tool_change",
+                "Change a current tool control. Validates its type and range; queues one change event only when the value differs.",
+                &[
+                    TOOL,
+                    ParamSchema {
+                        name: "item",
+                        kind: "string",
+                        required: true,
+                        description: "Current control id.",
+                    },
+                    ParamSchema {
+                        name: "value",
+                        kind: "any",
+                        required: true,
+                        description: "String, finite number or boolean matching the control.",
+                    },
+                ],
+                "{ tool, item, queued }",
+                true,
+                Permission::Tools,
+            ),
+            tool_change as Handler,
+        ),
+        (
+            schema(
+                "editor.tool_confirm",
+                "tool_confirm",
+                "Answer a pending tool-button confirmation. Requires tools, without requiring edit_scene. Other extension dialogs are refused.",
+                &[
+                    TOOL,
+                    ParamSchema {
+                        name: "item",
+                        kind: "string",
+                        required: true,
+                        description: "The pending button id.",
+                    },
+                    ParamSchema {
+                        name: "accept",
+                        kind: "boolean",
+                        required: true,
+                        description: "true confirms; false cancels.",
+                    },
+                ],
+                "{ tool, item, accept, answered }",
+                true,
+                Permission::Tools,
+            ),
+            tool_confirm as Handler,
         ),
         (
             schema(
@@ -654,6 +1045,55 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 Permission::Read,
             ),
             tool_panel as Handler,
+        ),
+        (
+            schema(
+                "editor.tool_view_open",
+                "tool_view_open",
+                "Open one editor tool's view in its own dock tab (Panel::ToolView(id); shows a 'not installed' stub when missing).",
+                &[TOOL],
+                "{ tool, tab_id, installed, title }",
+                false,
+                Permission::Read,
+            ),
+            tool_view_open as Handler,
+        ),
+        (
+            schema(
+                "editor.tool_grant",
+                "tool_grant",
+                "Record a yes or no for an editor tool's current manifest ask in this project. A read-only tool stores nothing. A launched tool is refused.",
+                &[
+                    TOOL,
+                    ParamSchema {
+                        name: "allow",
+                        kind: "boolean",
+                        required: true,
+                        description: "true records a yes for the manifest's permissions and method patterns; false records a no.",
+                    },
+                ],
+                "{ tool, allow, stored, read_only }",
+                true,
+                Permission::EditScene,
+            ),
+            tool_grant as Handler,
+        ),
+        (
+            schema(
+                "editor.tool_grants",
+                "tool_grants",
+                "The project-local yes/no records for editor tools (one tool, or every tool when tool is omitted).",
+                &[ParamSchema {
+                    name: "tool",
+                    kind: "string",
+                    required: false,
+                    description: "Only this tool's record.",
+                }],
+                "{ grants: [{id, allow, permissions, methods}] }",
+                false,
+                Permission::Read,
+            ),
+            tool_grants as Handler,
         ),
         (
             schema(
@@ -733,12 +1173,12 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             schema(
                 "editor.tool_set_view",
                 "tool_set_view",
-                "Tool side: replace the tool's panel view (heading, label, value, progress, button, link, separator items). An agent token answers tool_caller_required.",
+                "Tool side: replace the tool's panel view (heading, label, value, progress, button, link, separator, image, text_input, number_input, toggle, choice and row items). An agent token answers tool_caller_required.",
                 &[ParamSchema {
                     name: "items",
                     kind: "array",
                     required: true,
-                    description: "The whole view, replacing the old one: at most 256 items, each { kind, ... }.",
+                    description: "The whole view, replacing the old one: at most 256 items including row cells/buttons. Unknown kinds are skipped.",
                 }],
                 "{ items }",
                 false,
@@ -796,13 +1236,17 @@ pub fn deferred_methods() -> Vec<(MethodSchema, AgentDeferredHandler)> {
                     required: false,
                     description: "How long to wait for work (default 0, at most 60000).",
                 }],
-                "{ events: [{kind: call|click|shutdown, ...}] }",
+                "{ events: [{kind: call|click|change|shutdown, ...}] }",
                 false,
                 Permission::Read,
             ),
             tool_poll as AgentDeferredHandler,
         ),
     ]
+}
+
+fn view_id_shape() -> Value {
+    json!({"type":"string","minLength":1,"maxLength":MAX_NAME_BYTES})
 }
 
 /// The JSON Schema of one view item, one alternative per kind (the shapes [`ViewItem::parse`]
@@ -845,6 +1289,7 @@ pub fn view_item_shape() -> Value {
                         "description": "The id the click event carries (1-64 bytes).",
                     },
                     "label": text("The text on the button (default: the id)."),
+                    "confirm": {"type":"boolean", "default":false},
                 }),
                 &["id"],
             ),
@@ -862,6 +1307,12 @@ pub fn view_item_shape() -> Value {
                 &["url"],
             ),
             item("separator", json!({}), &[]),
+            item("image",json!({"path":text("Project-relative, or absolute under the project or tool folder."),"width":{"type":"number","exclusiveMinimum":0,"maximum":4096}}), &["path"]),
+            item("text_input",json!({"id":view_id_shape(),"label":text("Field label."),"value":text("Current text.")}), &["id","label","value"]),
+            item("number_input",json!({"id":view_id_shape(),"label":text("Field label."),"value":{"type":"number"},"min":{"type":"number"},"max":{"type":"number"},"step":{"type":"number","exclusiveMinimum":0}}), &["id","label","value","min","max","step"]),
+            item("toggle",json!({"id":view_id_shape(),"label":text("Checkbox label."),"value":{"type":"boolean"}}), &["id","label","value"]),
+            item("choice",json!({"id":view_id_shape(),"label":text("Dropdown label."),"value":text("Selected option."),"options":{"type":"array","minItems":1,"maxItems":MAX_VIEW_ITEMS,"uniqueItems":true,"items":text("Option.")}}), &["id","label","options","value"]),
+            item("row",json!({"cells":{"type":"array","maxItems":MAX_VIEW_ITEMS-1,"items":text("Cell text.")},"buttons":{"type":"array","maxItems":MAX_VIEW_ITEMS-1,"items":{"type":"object","properties":{"id":view_id_shape(),"label":text("Button label."),"confirm":{"type":"boolean","default":false}},"required":["id"]}}}), &["cells","buttons"]),
         ],
     })
 }
@@ -915,6 +1366,11 @@ pub fn param_shapes() -> Vec<(&'static str, &'static str, Value)> {
             "editor.tool_reply",
             "call",
             json!({ "type": "integer", "minimum": 0 }),
+        ),
+        (
+            "editor.tool_change",
+            "value",
+            json!({"type":["string","number","boolean"]}),
         ),
         // Any JSON value passes through, so the schema constrains nothing (the empty schema).
         ("editor.tool_reply", "result", json!({})),
@@ -1116,6 +1572,242 @@ mod tests {
     /// Progress lands in the host and in `events.read` as `tool_progress`; the view is replaced
     /// and an agent presses its button.
     #[test]
+    fn headless_tool_confirmations_wait_for_explicit_approval() {
+        let mut world = world();
+        world.insert_resource(crate::headless::HeadlessEditor::default());
+        let mut permissions = AgentPermissions::default();
+        permissions.config.permissions.insert("tools".into());
+        permissions.config.permissions.remove("edit_scene");
+        world.insert_resource(permissions);
+        let scope = as_tool(&mut world);
+        let tool = scope.tool.clone();
+        tool_set_view(
+            &mut world,
+            &json!({"items":[{"kind":"button","id":"remove","confirm":true}]}),
+        )
+        .expect("view");
+        world.remove_resource::<AgentCaller>();
+        let pending = tool_click(&mut world, &json!({"tool":tool,"item":"remove"})).expect("dialog");
+        crate::extension::ui_kit::sync(&mut world);
+        assert!(crate::extension::ui_kit::dialog_open(
+            &world,
+            pending["dialog"].as_str().expect("dialog id")
+        ));
+        assert_eq!(
+            world
+                .resource::<ToolHost>()
+                .runtime(&tool)
+                .expect("runtime")
+                .queued(),
+            0
+        );
+        tool_confirm(&mut world, &json!({"tool":tool,"item":"remove","accept":true}))
+            .expect("explicit approval");
+        crate::extension::ui_kit::sync(&mut world);
+        assert_eq!(
+            world
+                .resource::<ToolHost>()
+                .runtime(&tool)
+                .expect("runtime")
+                .queued(),
+            1
+        );
+    }
+
+    #[test]
+    fn generic_dialog_answer_cannot_bypass_the_tools_permission() {
+        let mut world = world();
+        let scope = as_tool(&mut world);
+        let tool = scope.tool.clone();
+        tool_set_view(
+            &mut world,
+            &json!({"items":[{"kind":"button","id":"remove","confirm":true}]}),
+        )
+        .expect("view");
+        world.remove_resource::<AgentCaller>();
+        let pending = tool_click(&mut world, &json!({"tool":tool,"item":"remove"})).expect("dialog");
+        let answer = crate::extension::ui_kit::methods()
+            .into_iter()
+            .find(|(method, _)| method.name == "editor.dialog_answer")
+            .expect("method")
+            .1;
+        let error = answer(&mut world, &json!({"id":pending["dialog"],"answer":"yes"}))
+            .expect_err("tools is required even through the generic dialog API");
+        assert_eq!(code(&error), "F0012");
+        assert_eq!(
+            world
+                .resource::<ToolHost>()
+                .runtime(&tool)
+                .expect("runtime")
+                .queued(),
+            0
+        );
+        let mut permissions = AgentPermissions::default();
+        permissions.config.permissions.insert("tools".into());
+        world.insert_resource(permissions);
+        let scope = ToolScope::new(
+            "viewer",
+            [Permission::Read, Permission::EditScene],
+            vec!["editor.dialog_answer".to_owned()],
+        );
+        world.insert_resource(AgentCaller(Arc::new(scope)));
+        let error = answer(&mut world, &json!({"id":pending["dialog"],"answer":"yes"}))
+            .expect_err("scoped caller cannot gain tools through a dialog");
+        assert_eq!(code(&error), regia_agent::scope::TOOL_SCOPE_DENIED);
+        world.remove_resource::<AgentCaller>();
+        world
+            .resource_mut::<AgentPermissions>()
+            .config
+            .permissions
+            .remove("edit_scene");
+        tool_confirm(&mut world, &json!({"tool":tool,"item":"remove","accept":true}))
+            .expect("tools-only confirmation");
+        crate::extension::ui_kit::sync(&mut world);
+        assert_eq!(
+            world
+                .resource::<ToolHost>()
+                .runtime(&tool)
+                .expect("runtime")
+                .queued(),
+            1
+        );
+    }
+
+    #[test]
+    fn tool_confirmation_does_not_answer_an_ordinary_extension_dialog() {
+        let mut world = world();
+        let mut permissions = AgentPermissions::default();
+        permissions.config.permissions.clear();
+        permissions.config.permissions.insert("read".into());
+        permissions.config.permissions.insert("tools".into());
+        world.insert_resource(permissions);
+        crate::extension::ui_kit::confirm(
+            &mut world,
+            crate::extension::ui_kit::ConfirmRequest::yes_no(
+                "tool.example.remove",
+                "Ordinary form",
+                "Proceed?",
+                false,
+            ),
+            |_, _| panic!("ordinary dialog must remain unanswered"),
+        )
+        .expect("dialog");
+        assert!(
+            tool_confirm(
+                &mut world,
+                &json!({"tool":"example","item":"remove","accept":true})
+            )
+            .is_err()
+        );
+        assert!(crate::extension::ui_kit::dialog_open(
+            &world,
+            "tool.example.remove"
+        ));
+    }
+
+    #[test]
+    fn confirmation_dialog_cancels_accepts_and_refuses_a_stale_view() {
+        let mut world = world();
+        let mut permissions = AgentPermissions::default();
+        permissions.config.permissions.insert("tools".into());
+        world.insert_resource(permissions);
+        let scope = as_tool(&mut world);
+        let tool = scope.tool.clone();
+        let view = json!({"items":[{"kind":"button","id":"remove","label":"Remove","confirm":true}]});
+        tool_set_view(&mut world, &view).expect("view");
+        world.remove_resource::<AgentCaller>();
+        let answer_dialog = |world: &mut World, dialog: &Value, answer: &str| {
+            let handler = crate::extension::ui_kit::methods()
+                .into_iter()
+                .find(|(schema, _)| schema.name == "editor.dialog_answer")
+                .expect("dialog method")
+                .1;
+            handler(world, &json!({"id":dialog,"answer":answer})).expect("answer");
+            crate::extension::ui_kit::sync(world);
+        };
+        let pending = tool_click(&mut world, &json!({"tool":tool,"item":"remove"})).expect("dialog");
+        assert_eq!(pending["queued"], false);
+        assert_eq!(
+            world
+                .resource::<ToolHost>()
+                .runtime(&tool)
+                .expect("runtime")
+                .queued(),
+            0
+        );
+        answer_dialog(&mut world, &pending["dialog"], "no");
+        assert_eq!(
+            world
+                .resource::<ToolHost>()
+                .runtime(&tool)
+                .expect("runtime")
+                .queued(),
+            0
+        );
+        let pending = tool_click(&mut world, &json!({"tool":tool,"item":"remove"})).expect("dialog");
+        answer_dialog(&mut world, &pending["dialog"], "yes");
+        assert_eq!(
+            world
+                .resource::<ToolHost>()
+                .runtime(&tool)
+                .expect("runtime")
+                .queued(),
+            1
+        );
+        let pending = tool_click(&mut world, &json!({"tool":tool,"item":"remove"})).expect("dialog");
+        world
+            .resource_mut::<ToolHost>()
+            .set_view(&scope, vec![])
+            .expect("replace");
+        answer_dialog(&mut world, &pending["dialog"], "yes");
+        assert_eq!(
+            world
+                .resource::<ToolHost>()
+                .runtime(&tool)
+                .expect("runtime")
+                .queued(),
+            1
+        );
+    }
+
+    #[test]
+    fn unknown_items_still_count_toward_the_input_limit() {
+        let mut world = world();
+        let _scope = as_tool(&mut world);
+        assert!(
+            tool_set_view(
+                &mut world,
+                &json!({"items":vec![json!({"kind":"future"});MAX_VIEW_ITEMS+1]})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn unknown_view_kind_is_skipped_with_one_log_line() {
+        let mut world = world();
+        let scope = as_tool(&mut world);
+        let tool = scope.tool.clone();
+        let answer = tool_set_view(
+            &mut world,
+            &json!({"items":[
+                {"kind":"label", "text":"Visible"},
+                {"kind":"future_widget"},
+                {"kind":"future_widget"},
+                {"kind":"separator"}
+            ]}),
+        )
+        .expect("newer tool remains usable");
+        assert_eq!(answer["items"], 2);
+        let runtime = world.resource::<ToolHost>().runtime(&tool).expect("runtime");
+        let lines = runtime.log_tail(200);
+        assert_eq!(
+            lines.iter().filter(|line| line.contains("future_widget")).count(),
+            1
+        );
+    }
+
+    #[test]
     fn progress_view_and_click() {
         let mut world = world();
         let _scope = as_tool(&mut world);
@@ -1144,7 +1836,7 @@ mod tests {
         .expect("set");
         assert_eq!(out["items"], 2);
         let error =
-            tool_set_view(&mut world, &json!({ "items": [{ "kind": "marquee" }] })).expect_err("bad item");
+            tool_set_view(&mut world, &json!({ "items": [{ "kind": "label" }] })).expect_err("bad item");
         assert!(error.message.contains("items[0]"), "{}", error.message);
 
         world.remove_resource::<AgentCaller>();
@@ -1197,9 +1889,176 @@ mod tests {
         assert_eq!(stopped["status"], "stopping");
     }
 
+    /// `editor.tool_health` reports the manifest's crash settings, then the crash: reason,
+    /// last log lines, no restart under the default policy; `tool_status` carries the reason
+    /// under `failure`.
+    #[test]
+    fn health_reports_a_missed_heartbeat() {
+        let mut world = world();
+        let manifest = ToolManifest::parse(
+            "format = 2\nid = \"beat\"\n[launch]\nprogram = \"p\"\nheartbeat_secs = 5\n\
+             limits = { memory_mb = 512 }\n",
+        )
+        .expect("valid");
+        world.resource_mut::<ToolHost>().attach_for_test(manifest);
+        let health = tool_health(&mut world, &json!({ "tool": "beat" })).expect("health");
+        let beat = &health["tools"][0];
+        assert_eq!(beat["status"], "running");
+        assert_eq!(beat["restart"], "never");
+        assert_eq!(beat["heartbeat_secs"], 5);
+        assert_eq!(beat["limits"]["memory_mb"], 512);
+        assert_eq!(
+            beat["limits"]["enforced"], false,
+            "an attached tool has no process"
+        );
+        assert!(beat["last_crash"].is_null());
+
+        let t0 = Instant::now();
+        {
+            let mut host = world.resource_mut::<ToolHost>();
+            host.tick(t0);
+            host.tick(t0 + Duration::from_secs(5));
+        }
+        let health = tool_health(&mut world, &json!({})).expect("health");
+        let tools = health["tools"].as_array().expect("tools");
+        let beat = tools.iter().find(|t| t["tool"] == "beat").expect("listed");
+        assert_eq!(beat["status"], "crashed");
+        assert_eq!(beat["reason"], "no heartbeat for 5 s");
+        assert_eq!(beat["last_crash"]["reason"], "no heartbeat for 5 s");
+        assert_eq!(beat["last_crash"]["launch"], 1);
+        assert_eq!(beat["last_crash"]["gave_up"], false);
+        assert!(beat["restart_in_ms"].is_null());
+        let log = beat["last_crash"]["log"].as_array().expect("log");
+        assert!(
+            log.iter()
+                .any(|l| l.as_str().is_some_and(|l| l.contains("restart is off"))),
+            "{log:?}"
+        );
+        let status = tool_status(&mut world, &json!({ "tool": "beat" })).expect("status");
+        assert_eq!(status["status"], "crashed");
+        assert_eq!(status["failure"], "no heartbeat for 5 s");
+        let error = tool_health(&mut world, &json!({ "tool": "ghost" })).expect_err("unknown");
+        assert_eq!(code(&error), TOOL_UNKNOWN);
+    }
+
     #[test]
     fn error_classes_follow_the_codes() {
         assert_eq!(error_class(TOOL_UNKNOWN), protocol::NOT_FOUND);
         assert_eq!(error_class(TOOL_ERROR), protocol::INTERNAL_ERROR);
+    }
+
+    fn write_tool(root: &std::path::Path, id: &str, permissions: &str) {
+        let tools = regia_core::brand::project_state_dir(root).join("tools");
+        std::fs::create_dir_all(&tools).expect("tools dir");
+        let program = std::env::current_exe().expect("test binary");
+        let text = format!(
+            "format = 1\nid = {id:?}\n[launch]\nprogram = {:?}\nargs = [\"--help\"]\n\
+             [scope]\npermissions = [{permissions}]\nmethods = [\"scene.query_*\"]\n",
+            program.display().to_string()
+        );
+        std::fs::write(tools.join(format!("{id}.tool.toml")), text).expect("manifest");
+    }
+
+    /// Headless and agent launches refuse a missing grant and never open a dialog.
+    #[test]
+    fn a_headless_launch_refuses_a_missing_grant_without_a_dialog() {
+        let root = regia_test_utils::unique_temp_dir("grant-headless");
+        write_tool(&root, "wide", "\"edit_scene\"");
+        let mut world = world();
+        world.resource_mut::<crate::agent_ext::EditorProject>().root = Some(root.clone());
+        world.insert_resource(crate::headless::HeadlessEditor::default());
+        let missing = launch_tool(&mut world, "wide").expect_err("agent launch");
+        assert_eq!(missing.code, crate::tools::grants::TOOL_GRANT_REQUIRED);
+        assert!(missing.message.contains("Change the open scene."));
+        assert!(world.resource::<ToolHost>().pending_grant.is_none());
+        assert_ne!(
+            world.resource::<ToolHost>().status("wide"),
+            crate::tools::host::ToolStatus::Running
+        );
+        let person = launch_tool_for_person(&mut world, "wide").expect_err("headless panel path");
+        assert_eq!(person.code, crate::tools::grants::TOOL_GRANT_REQUIRED);
+        assert!(
+            world.resource::<ToolHost>().pending_grant.is_none(),
+            "a headless editor does not wait on a dialog"
+        );
+        let grant = regia_core::brand::project_state_dir(&root).join("tool-grants.toml");
+        assert!(!grant.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A launched tool cannot record a grant, including one whose token has `edit_scene`.
+    #[test]
+    fn a_scoped_tool_cannot_record_a_grant() {
+        let root = regia_test_utils::unique_temp_dir("grant-caller");
+        std::fs::create_dir_all(&root).expect("project");
+        let mut world = world();
+        world.resource_mut::<crate::agent_ext::EditorProject>().root = Some(root.clone());
+        let manifest = ToolManifest::parse(
+            "format = 1\nid = \"wide\"\n[launch]\nprogram = \"p\"\n[scope]\npermissions = [\"edit_scene\"]\n",
+        )
+        .expect("manifest");
+        let scope = world.resource_mut::<ToolHost>().attach_for_test(manifest);
+        assert!(scope.allows_permission(regia_agent::schema::Permission::EditScene));
+        world.insert_resource(AgentCaller(scope));
+        let error =
+            tool_grant(&mut world, &json!({ "tool": "wide", "allow": true })).expect_err("tool caller");
+        assert_eq!(code(&error), crate::tools::grants::TOOL_GRANT_CALLER);
+        assert_eq!(
+            error_class(crate::tools::grants::TOOL_GRANT_CALLER),
+            protocol::PERMISSION_DENIED
+        );
+        let grant = regia_core::brand::project_state_dir(&root).join("tool-grants.toml");
+        assert!(!grant.exists(), "the refusal writes nothing");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `editor.tool_grant` stores the ask, `editor.tool_grants` reads it, and a read-only tool stores nothing.
+    #[test]
+    fn editor_tool_grant_stores_a_yes_and_editor_tool_grants_reads_it() {
+        let root = regia_test_utils::unique_temp_dir("grant-method");
+        write_tool(&root, "wide", "\"edit_scene\"");
+        write_tool(&root, "look", "\"read\"");
+        let mut world = world();
+        world.resource_mut::<crate::agent_ext::EditorProject>().root = Some(root.clone());
+        let readonly = tool_grant(&mut world, &json!({ "tool": "look", "allow": true })).expect("read-only");
+        assert_eq!(readonly["stored"], false);
+        assert_eq!(readonly["read_only"], true);
+        let grant_path = regia_core::brand::project_state_dir(&root).join("tool-grants.toml");
+        assert!(!grant_path.exists(), "a read-only ask writes no file");
+        let stored = tool_grant(&mut world, &json!({ "tool": "wide", "allow": true })).expect("yes");
+        assert_eq!(stored["stored"], true);
+        assert_eq!(stored["read_only"], false);
+        assert_eq!(stored["allow"], true);
+        let listed = tool_grants(&mut world, &json!({ "tool": "wide" })).expect("list");
+        assert_eq!(listed["grants"][0]["id"], "wide");
+        assert_eq!(listed["grants"][0]["allow"], true);
+        assert!(
+            listed["grants"][0]["permissions"]
+                .as_array()
+                .expect("permissions")
+                .iter()
+                .any(|name| name == "edit_scene")
+        );
+        assert!(
+            listed["grants"][0]["methods"]
+                .as_array()
+                .expect("methods")
+                .iter()
+                .any(|pattern| pattern == "scene.query_*")
+        );
+        launch_tool(&mut world, "wide").expect("the stored yes launches");
+        assert_eq!(
+            world.resource::<ToolHost>().status("wide"),
+            crate::tools::host::ToolStatus::Running
+        );
+        assert!(world.resource::<ToolHost>().pending_grant.is_none());
+        world
+            .resource_mut::<ToolHost>()
+            .stop("wide", true, Instant::now())
+            .expect("stop");
+        world.resource_mut::<ToolHost>().wait_exit_for_test("wide");
+        assert!(regia_agent::guide_mentions("editor.tool_grant"));
+        assert!(regia_agent::guide_mentions("editor.tool_grants"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

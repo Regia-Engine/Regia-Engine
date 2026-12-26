@@ -125,8 +125,10 @@ pub struct BvhRetarget {
     /// from joint names (`RetargetProfile::guess_humanoid`).
     pub bone_map: BTreeMap<String, String>,
     /// Project-relative path of a `.retarget.ron` setup file (`assets/retarget/mocap.retarget.ron`,
-    /// `.meta` v4, ADR-14068). `None` on a map written before `.meta` v4; omitted from [`std::fmt::Debug`]
-    /// and the cook fingerprint so that map keeps its key. The cook does not read this field yet.
+    /// `.meta` v4, ADR-14068). The cook retargets under it (rest offsets, skipped roles, scales and IK
+    /// goals) and its bytes are part of the cook key; a non-empty `bone_map` must pair the same joints
+    /// (ADR-16675). `None` on a map written before `.meta` v4; omitted from [`std::fmt::Debug`] and the
+    /// cook fingerprint so that map keeps its key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<String>,
 }
@@ -240,6 +242,13 @@ impl BvhImportSettings {
         {
             return Err(BvhError::Settings("retarget.target is empty".to_string()));
         }
+        if let Some(r) = &self.retarget
+            && r.setup.as_ref().is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(BvhError::Settings(
+                "retarget.setup is empty (leave it out for no setup)".to_string(),
+            ));
+        }
         if self.lossless_clip_names.iter().any(|name| name.is_empty()) {
             return Err(BvhError::Settings(
                 "lossless_clip_names must not contain an empty name".to_string(),
@@ -258,8 +267,8 @@ impl BvhImportSettings {
     /// `contact_curves: None` is omitted so a source that leaves the option off keeps the cook
     /// key it had before the field existed. A set option is part of the digest. `setup: None` on
     /// [`BvhRetarget`] is omitted by its [`std::fmt::Debug`] implementation so a bone map written
-    /// before `.meta` v4 keeps its key without string replacement. A set `setup` path is included
-    /// in the digest ahead of the cook consumer (the cook does not read `setup` yet).
+    /// before `.meta` v4 keeps its key without string replacement. A set `setup` path is included;
+    /// the cook adds the hash of the file it names.
     pub fn fingerprint(&self) -> String {
         format!("{:?}", BvhSettingsKey(self))
     }
@@ -1077,23 +1086,7 @@ pub fn retarget_import(
     target: &Skeleton,
     bone_map: &BTreeMap<String, String>,
 ) -> Result<AnimationClip, BvhError> {
-    use regia_animation::retarget::{RetargetProfile, Retargeter};
-    let (source_profile, target_profile) = if bone_map.is_empty() {
-        (
-            RetargetProfile::guess_humanoid(&import.skeleton),
-            RetargetProfile::guess_humanoid(target),
-        )
-    } else {
-        let mut sp = RetargetProfile::default();
-        let mut tp = RetargetProfile::default();
-        for (src, tgt) in bone_map {
-            sp = sp.with(tgt.clone(), src.clone());
-            tp = tp.with(tgt.clone(), tgt.clone());
-        }
-        (sp, tp)
-    };
-    let retargeter = Retargeter::new(&import.skeleton, &source_profile, target, &target_profile)
-        .map_err(|e| BvhError::Retarget(e.to_string()))?;
+    let retargeter = import_retargeter(&import.skeleton, target, bone_map, None, SolverChoice::default())?;
     let mut clip = retargeter.retarget_clip(&import.clip);
     clip.name = import.clip.name.clone();
     Ok(clip)
@@ -1101,6 +1094,19 @@ pub fn retarget_import(
 
 /// A valid BVH used by the fuzz registry and the docs: a hip with one spine joint and an end site.
 pub const FIXTURE_BVH: &str = "HIERARCHY\nROOT Hips\n{\n  OFFSET 0 0 0\n  CHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\n  JOINT Spine\n  {\n    OFFSET 0 10 0\n    CHANNELS 3 Zrotation Xrotation Yrotation\n    End Site\n    {\n      OFFSET 0 10 0\n    }\n  }\n}\nMOTION\nFrames: 2\nFrame Time: 0.0333333\n0 0 0 0 0 0 0 0 0\n0 0 100 0 0 0 0 90 0\n";
+
+mod setup;
+pub(crate) use setup::retarget_inputs;
+pub use setup::{SetupFile, retarget_import_with_setup};
+
+mod solver;
+pub use solver::{SolverBake, SolverChoice, bake_with_solver, import_retargeter, read_target};
+
+#[cfg(test)]
+mod solver_tests;
+
+#[cfg(test)]
+mod setup_tests;
 
 #[cfg(test)]
 mod tests {

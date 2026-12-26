@@ -1311,6 +1311,12 @@ pub fn drive_layer_stream(
                         node: cooked.grid.node(draw.key.x, draw.key.z),
                         lod,
                     },
+                    regia_render::lightmap::LayerChunkLightmapKey {
+                        layer: layer.id.clone(),
+                        x: draw.key.x,
+                        z: draw.key.z,
+                        lod,
+                    },
                 ));
                 if !layer.cast_shadows {
                     e.insert(regia_render::NotShadowCaster);

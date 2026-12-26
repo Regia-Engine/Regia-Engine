@@ -104,7 +104,38 @@ pub(crate) fn start_with_policy(
     board: Option<RenderOutBoard>,
     allow_fast_quit: bool,
 ) -> io::Result<Option<LocalServer>> {
-    platform::start_with_policy(token, dir, board, allow_fast_quit)
+    platform::start_with_policy(
+        token,
+        dir,
+        board,
+        ConnectionPolicy {
+            fast_quit: allow_fast_quit,
+            assistant: false,
+        },
+    )
+}
+
+/// Local connection admission policy shared with the platform listener.
+#[derive(Clone, Copy)]
+pub(crate) struct ConnectionPolicy {
+    pub(crate) fast_quit: bool,
+    pub(crate) assistant: bool,
+}
+
+pub(crate) fn start_project(
+    token: String,
+    dir: &Path,
+    board: Option<RenderOutBoard>,
+) -> io::Result<Option<LocalServer>> {
+    platform::start_with_policy(
+        token,
+        dir,
+        board,
+        ConnectionPolicy {
+            fast_quit: false,
+            assistant: true,
+        },
+    )
 }
 
 /// The listeners this process serves, by address, with the platform's proof that the address
@@ -394,6 +425,108 @@ mod scripted_tests {
             let parsed: serde_json::Value = serde_json::from_str(answer).expect("JSON");
             assert!(parsed["authenticated"].is_boolean(), "{answer}");
         }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod disconnect_tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_closes_an_idle_local_os_connection() {
+        let root = regia_test_utils::unique_temp_dir("seat-local-disconnect");
+        let server = start_project("tok".into(), &root, None)
+            .expect("local listener")
+            .expect("supported platform");
+        let mut client = LocalStream::connect(&server.address).expect("local connection");
+        write_frame(&mut client, br#"{"bearer":"tok"}"#).expect("handshake");
+        assert_eq!(
+            read_frame(&mut client, MAX_HANDSHAKE_BYTES)
+                .expect("accepted")
+                .as_deref(),
+            Some(HANDSHAKE_ACCEPTED)
+        );
+        let notice = server
+            .inbox
+            .recv_timeout(Duration::from_secs(30))
+            .expect("connection notice");
+        let lease = server::take_connection(&notice.reply).expect("authenticated lease");
+        lease.disconnect();
+        client
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("hang bound");
+        assert!(
+            matches!(read_frame(&mut client, MAX_FRAME_BYTES), Ok(None)),
+            "Disconnect must close the OS stream without another client request"
+        );
+        drop(client);
+        drop(server);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// Starts a request, disconnects while the world runs it and returns what the client reads.
+    fn disconnect_during_a_request(tag: &str, answer_now: bool) -> Vec<Option<String>> {
+        let root = regia_test_utils::unique_temp_dir(tag);
+        let server = start_project("tok".into(), &root, None)
+            .expect("local listener")
+            .expect("supported platform");
+        let mut client = LocalStream::connect(&server.address).expect("local connection");
+        client
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .expect("hang bound");
+        write_frame(&mut client, br#"{"bearer":"tok"}"#).expect("handshake");
+        read_frame(&mut client, MAX_HANDSHAKE_BYTES).expect("accepted");
+        let notice = server
+            .inbox
+            .recv_timeout(Duration::from_secs(30))
+            .expect("connection notice");
+        server::take_connection(&notice.reply).expect("authenticated lease");
+        write_frame(
+            &mut client,
+            br#"{"jsonrpc":"2.0","id":7,"method":"editor.new_project"}"#,
+        )
+        .expect("request");
+        let inbound = server
+            .inbox
+            .recv_timeout(Duration::from_secs(30))
+            .expect("request");
+        let lease = server::take_connection(&inbound.reply).expect("request lease");
+        lease.begin_answer();
+        lease.disconnect();
+        assert!(!lease.is_open(), "admission ends at once");
+        let mut frames = Vec::new();
+        if answer_now {
+            inbound
+                .reply
+                .send(crate::protocol::Response::ok(7.into(), serde_json::json!("made")))
+                .expect("answer");
+            frames.push(read_frame(&mut client, MAX_FRAME_BYTES).expect("answer frame"));
+        } else {
+            lease.defer_answer();
+        }
+        // The lease is still held here, as a host may keep one: the client sees the close anyway.
+        #[cfg(windows)]
+        drop(lease);
+        frames.push(read_frame(&mut client, MAX_FRAME_BYTES).expect("clean close"));
+        drop(client);
+        drop(server);
+        std::fs::remove_dir_all(root).expect("cleanup");
+        frames
+    }
+
+    #[test]
+    fn a_request_that_ends_its_own_connection_still_gets_its_answer() {
+        let frames = disconnect_during_a_request("seat-local-answer", true);
+        assert!(
+            frames[0].as_deref().is_some_and(|text| text.contains("made")),
+            "{frames:?}"
+        );
+        assert_eq!(frames[1], None, "the connection closes after the answer");
+    }
+
+    #[test]
+    fn a_disconnect_does_not_wait_for_an_answer_of_a_later_frame() {
+        assert_eq!(disconnect_during_a_request("seat-local-deferred", false), [None]);
     }
 }
 

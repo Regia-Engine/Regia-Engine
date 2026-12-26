@@ -11,7 +11,10 @@ use regia_core::glam::{Mat4, Vec3};
 
 use crate::TrackedDevice;
 use crate::hwrt::casters::{OPAQUE_INSTANCE_MASK, SHARED_CASTER_TAG};
-use crate::hwrt::{AccelInstance, AccelMesh, GpuAccelMesh, TraceCasterInstance, TraceCasterMesh};
+use crate::hwrt::{
+    AccelInstance, AccelMesh, GpuAccelMesh, GpuRtMeshSource, RtHitInstanceDesc, RtHitMeshDesc,
+    RtVertexFormat, TraceCasterInstance, TraceCasterMesh,
+};
 
 /// A shared index list and its buffer.
 type IndexList = (std::sync::Arc<[u32]>, wgpu::Buffer);
@@ -147,12 +150,12 @@ impl ExtraCasters {
     }
 
     /// Uploads meshes that are new or changed into buffers a bottom-level build reads, and drops
-    /// the buffers of meshes that left. Only on a device with ray queries (`BLAS_INPUT`).
+    /// the buffers of meshes that left. Only on a device with ray queries (`BLAS_INPUT | COPY_SRC`).
     pub(in crate::frame) fn upload(&mut self, d: &TrackedDevice) {
         let _span = tracing::info_span!("sun_trace_extra_upload").entered();
         let live: std::collections::HashSet<u64> = self.meshes.iter().map(|m| m.key).collect();
         self.gpu.retain(|key, _| live.contains(key));
-        let usage = wgpu::BufferUsages::BLAS_INPUT;
+        let usage = wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_SRC;
         // Valid meshes only: both lists are non-empty multiples of 4 bytes, the buffer's size.
         let create = |label: &str, bytes: &[u8]| {
             let buffer = d.create_buffer(&wgpu::BufferDescriptor {
@@ -231,18 +234,74 @@ impl ExtraCasters {
         }
     }
 
-    /// The snapshot's instances whose mesh was uploaded, in snapshot order.
-    pub(in crate::frame) fn accel_instances(&self, out: &mut Vec<AccelInstance>) {
+    /// The uploaded extra meshes as global RT hit-attribute descriptors (`Position3`) and copy
+    /// sources.
+    pub(in crate::frame) fn hit_meshes<'s>(
+        &'s self,
+        descs: &mut Vec<RtHitMeshDesc>,
+        sources: &mut Vec<GpuRtMeshSource<'s>>,
+    ) {
+        for mesh in &self.meshes {
+            let (Some(gpu), true) = (self.gpu.get(&mesh.key), mesh.is_valid()) else {
+                continue;
+            };
+            let Some((_, index_buffer)) = self.index_buffers.get(&gpu.indices) else {
+                continue;
+            };
+            descs.push(RtHitMeshDesc {
+                key: mesh.key,
+                vertex_dedup_key: None,
+                vertex_count: mesh.positions.len() as u32,
+                index_count: mesh.indices.len() as u32,
+                vertex_stride_bytes: RtVertexFormat::Position3.default_stride_bytes(),
+                format: RtVertexFormat::Position3,
+            });
+            sources.push(GpuRtMeshSource {
+                key: mesh.key,
+                vertex_buffer: &gpu.vertices,
+                first_vertex: 0,
+                index_buffer: Some(index_buffer),
+                first_index: 0,
+            });
+        }
+    }
+
+    /// The snapshot's instances whose mesh was uploaded, in snapshot order, assigning 1-based
+    /// `custom_data` values starting from `*next_custom_data` and optionally appending matching
+    /// [`RtHitInstanceDesc`] entries (material index `0` = default material).
+    pub(in crate::frame) fn accel_instances(
+        &self,
+        next_custom_data: &mut u32,
+        out: &mut Vec<AccelInstance>,
+        mut hit_instances: Option<&mut Vec<RtHitInstanceDesc>>,
+    ) {
         for instance in &self.instances {
             if self.gpu.contains_key(&instance.mesh) {
+                let custom_data = *next_custom_data;
+                *next_custom_data = next_custom_data.saturating_add(1);
                 out.push(AccelInstance {
                     mesh: instance.mesh,
                     transform: instance.transform,
-                    custom_data: 0,
+                    custom_data,
                     mask: OPAQUE_INSTANCE_MASK,
                 });
+                if let Some(hit) = hit_instances.as_deref_mut() {
+                    hit.push(RtHitInstanceDesc {
+                        mesh_key: instance.mesh,
+                        material_index: 0,
+                        traceable: true,
+                    });
+                }
             }
         }
+    }
+
+    /// Counts uploaded extra instances (each has material index `0` in the RT hit-record table).
+    pub(in crate::frame) fn uploaded_instance_count(&self) -> usize {
+        self.instances
+            .iter()
+            .filter(|instance| self.gpu.contains_key(&instance.mesh))
+            .count()
     }
 }
 

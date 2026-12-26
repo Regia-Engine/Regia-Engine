@@ -24,12 +24,14 @@
 //! overrides the resolved default for every new app (`single_threaded` is the opt-out).
 //! [`ScheduleExecutor::DeterministicParallel`] (ADR-16078) keeps the world identical to the
 //! single-threaded executor; see [`crate::det_parallel`]. A schedule with ambiguous system pairs
-//! is refused, logged with the pairs, and runs single-threaded.
+//! is refused, logged once per pair with the component or resource they share, and runs
+//! single-threaded (ADR-16559).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use regia_core::tasks::TaskPool;
+use regia_ecs::ecs::component::ComponentId;
 use regia_ecs::ecs::schedule::{
     InternedScheduleLabel, MultiThreadedExecutor, Schedule, Schedules, SingleThreadedExecutor,
 };
@@ -233,6 +235,23 @@ pub struct ScheduleExecutorSetting {
     pool: Option<Arc<TaskPool>>,
 }
 
+/// One unordered pair of systems whose access conflicts (ADR-16559).
+///
+/// System names are the short names, sorted so `a` <= `b`. `conflicts` names the components and
+/// resources they both touch, one of them writing. An empty `conflicts` list with `exclusive`
+/// means one system takes the whole world (`&mut World`), so there is no single component to name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetAmbiguousPair {
+    /// The first system's short name.
+    pub a: String,
+    /// The second system's short name.
+    pub b: String,
+    /// True when the pair conflicts on the whole world rather than one component.
+    pub exclusive: bool,
+    /// Conflicting component and resource short names, sorted. Empty when `exclusive` is true.
+    pub conflicts: Vec<String>,
+}
+
 /// A schedule [`ScheduleExecutor::DeterministicParallel`] refused; it runs single-threaded instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetRejection {
@@ -240,8 +259,8 @@ pub struct DetRejection {
     pub schedule: String,
     /// Why: `ambiguous` (see `pairs`) or `build_error: <message>`.
     pub reason: String,
-    /// Ambiguous system pairs (short system names), sorted.
-    pub pairs: Vec<(String, String)>,
+    /// Ambiguous system pairs, sorted by system name.
+    pub pairs: Vec<DetAmbiguousPair>,
 }
 
 /// One schedule running under [`ScheduleExecutor::DeterministicParallel`].
@@ -407,8 +426,18 @@ impl ScheduleExecutorSetting {
     }
 }
 
-/// Short names of the ambiguous system pairs of a built schedule, sorted.
-fn ambiguous_pairs(schedule: &Schedule) -> Vec<(String, String)> {
+/// One ambiguous pair before component ids are turned into short names.
+///
+/// Resolving names needs `World::components`, which cannot be borrowed while `Schedules` is.
+struct RawAmbiguousPair {
+    a: String,
+    b: String,
+    exclusive: bool,
+    ids: Vec<ComponentId>,
+}
+
+/// Ambiguous pairs of a built schedule, system names sorted, component ids not yet named.
+fn collect_raw_pairs(schedule: &Schedule) -> Vec<RawAmbiguousPair> {
     let systems: HashMap<_, _> = schedule.systems_with_access().into_iter().flatten().collect();
     let name_of = |key| {
         systems.get(&key).map_or_else(
@@ -416,38 +445,89 @@ fn ambiguous_pairs(schedule: &Schedule) -> Vec<(String, String)> {
             |s| s.system().name().shortname().to_string(),
         )
     };
-    let mut pairs: Vec<_> = schedule
-        .graph()
-        .conflicting_systems()
-        .iter()
-        .map(|(a, b, _)| {
-            let (a, b) = (name_of(*a), name_of(*b));
-            if a <= b { (a, b) } else { (b, a) }
-        })
-        .collect();
-    pairs.sort();
+    let mut pairs = Vec::new();
+    for (a, b, ids) in schedule.graph().conflicting_systems().iter() {
+        let (mut left, mut right) = (name_of(*a), name_of(*b));
+        if left > right {
+            std::mem::swap(&mut left, &mut right);
+        }
+        pairs.push(RawAmbiguousPair {
+            a: left,
+            b: right,
+            exclusive: ids.is_empty(),
+            ids: ids.to_vec(),
+        });
+    }
+    pairs.sort_by(|x, y| x.a.cmp(&y.a).then(x.b.cmp(&y.b)));
     pairs
 }
 
-/// Marker set configured on a schedule to force a rebuild, so a newly added [`DetPlanPass`] runs.
+fn conflict_names(world: &World, ids: &[ComponentId]) -> Vec<String> {
+    let mut conflicts: Vec<String> = ids
+        .iter()
+        .map(|id| {
+            world
+                .components()
+                .get_name(*id)
+                .map_or_else(|| format!("{id:?}"), |n| n.shortname().to_string())
+        })
+        .collect();
+    conflicts.sort();
+    conflicts.dedup();
+    conflicts
+}
+
+fn resolve_pairs(world: &World, raw: Vec<RawAmbiguousPair>) -> Vec<DetAmbiguousPair> {
+    raw.into_iter()
+        .map(|pair| DetAmbiguousPair {
+            conflicts: conflict_names(world, &pair.ids),
+            a: pair.a,
+            b: pair.b,
+            exclusive: pair.exclusive,
+        })
+        .collect()
+}
+
+/// Ambiguous pairs of a built schedule, with the component or resource each pair shares.
+fn ambiguous_pairs(world: &World, schedule: &Schedule) -> Vec<DetAmbiguousPair> {
+    resolve_pairs(world, collect_raw_pairs(schedule))
+}
+
+/// Marker set configured on an already built schedule to force a rebuild, so a newly added
+/// [`DetPlanPass`] runs. A schedule that was never built gets no marker: the set is one more graph
+/// node, and bevy flattens sets with `swap_remove`, so it could move unordered systems away from the
+/// order the single-threaded executor runs (the order `det_pin` lists record).
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 struct DetPlanRebuild;
 
-/// Logs a refused schedule with its pairs.
+/// Logs a refused schedule, then one line per ambiguous pair naming the shared data.
+///
+/// One line per pair keeps a long schedule (hundreds of pairs) from being cut to a single
+/// truncated message.
 fn log_rejection(rejection: &DetRejection) {
-    let pairs: Vec<String> = rejection
-        .pairs
-        .iter()
-        .map(|(a, b)| format!("{a} <-> {b}"))
-        .collect();
     tracing::error!(
         target: "regia_app",
-        "deterministic_parallel refused schedule {} ({}); it runs single-threaded. Ambiguous pairs: [{}]. \
+        "deterministic_parallel refused schedule {} ({}, {} ambiguous pairs); it runs single-threaded. \
          Order each pair with .before/.after/.chain or move one into another set.",
         rejection.schedule,
         rejection.reason,
-        pairs.join(", ")
+        rejection.pairs.len(),
     );
+    for pair in &rejection.pairs {
+        let shared = if pair.exclusive {
+            "whole world".to_owned()
+        } else {
+            pair.conflicts.join(", ")
+        };
+        tracing::error!(
+            target: "regia_app",
+            "deterministic_parallel ambiguous pair on schedule {}: {} <-> {} ({})",
+            rejection.schedule,
+            pair.a,
+            pair.b,
+            shared,
+        );
+    }
 }
 
 /// Installs the deterministic executor on one schedule (removed from [`Schedules`] by the caller) and
@@ -460,7 +540,9 @@ fn install_deterministic(
     let handle = PlanHandle::default();
     schedule.remove_build_pass::<DetPlanPass>();
     schedule.add_build_pass(DetPlanPass::new(Arc::clone(&handle)));
-    schedule.configure_sets(DetPlanRebuild);
+    if !schedule.is_changed() {
+        schedule.configure_sets(DetPlanRebuild);
+    }
     schedule.set_executor(DeterministicParallelExecutor::new(Arc::clone(&handle), pool));
     let schedule_name = format!("{:?}", schedule.label());
     let refuse = |schedule: &mut Schedule, reason: String, pairs| {
@@ -475,7 +557,7 @@ fn install_deterministic(
     if let Err(error) = schedule.initialize(world) {
         return Err(refuse(schedule, format!("build_error: {error:?}"), Vec::new()));
     }
-    let pairs = ambiguous_pairs(schedule);
+    let pairs = ambiguous_pairs(world, schedule);
     if !pairs.is_empty() {
         return Err(refuse(schedule, "ambiguous".to_owned(), pairs));
     }
@@ -487,36 +569,37 @@ fn install_deterministic(
 /// refuses the ones that gained ambiguous pairs. Returns how many were refused.
 fn recheck_deterministic(world: &mut World) -> usize {
     world.resource_scope(|world, mut setting: Mut<ScheduleExecutorSetting>| {
-        let Some(mut schedules) = world.get_resource_mut::<Schedules>() else {
-            return 0;
-        };
-        let mut refused = Vec::new();
-        for (label, (handle, checked)) in &mut setting.plans {
-            let generation = det_parallel::lock(handle).generation;
-            if generation == *checked {
-                continue;
-            }
-            *checked = generation;
-            let Some(schedule) = schedules.get_mut(*label) else {
-                continue;
+        // Component names need `world.components()`, which cannot be borrowed while `Schedules` is.
+        let mut pending = Vec::new();
+        {
+            let Some(mut schedules) = world.get_resource_mut::<Schedules>() else {
+                return 0;
             };
-            let pairs = ambiguous_pairs(schedule);
-            if pairs.is_empty() {
-                continue;
+            for (label, (handle, checked)) in &mut setting.plans {
+                let generation = det_parallel::lock(handle).generation;
+                if generation == *checked {
+                    continue;
+                }
+                *checked = generation;
+                let Some(schedule) = schedules.get_mut(*label) else {
+                    continue;
+                };
+                let raw = collect_raw_pairs(schedule);
+                if raw.is_empty() {
+                    continue;
+                }
+                schedule.remove_build_pass::<DetPlanPass>();
+                schedule.set_executor(SingleThreadedExecutor::new());
+                pending.push((*label, format!("{label:?}"), raw));
             }
-            schedule.remove_build_pass::<DetPlanPass>();
-            schedule.set_executor(SingleThreadedExecutor::new());
-            refused.push((
-                *label,
-                DetRejection {
-                    schedule: format!("{label:?}"),
-                    reason: "ambiguous".to_owned(),
-                    pairs,
-                },
-            ));
         }
-        let count = refused.len();
-        for (label, rejection) in refused {
+        let count = pending.len();
+        for (label, schedule_name, raw) in pending {
+            let rejection = DetRejection {
+                schedule: schedule_name,
+                reason: "ambiguous".to_owned(),
+                pairs: resolve_pairs(world, raw),
+            };
             log_rejection(&rejection);
             setting.plans.remove(&label);
             setting.rejected.insert(label, rejection);

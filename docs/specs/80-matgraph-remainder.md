@@ -200,8 +200,7 @@ Added on v036 (2026-11-04), editor only (no format change):
    `editor.matgraph_instance_open/_set`, `editor.matgraph_tabs`; codes `matgraph_collapse_invalid`,
    `matgraph_expand_invalid`, `matgraph_read_only`, `matgraph_instance_invalid`. (Since
    w8-editor-smalls-z: `editor.matgraph_find`, the non-mutating twin of the canvas node search
-   `editor.matgraph_search` — same listing, no `add` — so a read-only agent can list results;
-   rev-claude-47-k finding 3.)
+   `editor.matgraph_search` — same listing, no `add` — so a read-only agent can list results.)
 
 Tests: a collapse (inline and to a file) leaves the normalized WGSL unchanged and expand restores it; a
 signature change marks both users stale and the fix rewires one; an instance override written from the canvas

@@ -14,6 +14,13 @@ places one decal.
 {"jsonrpc":"2.0","id":1,"method":"terrain.sand_wet_step","params":{"time_s":1}}
 ```
 
+```text
+terrain.sand_wet
+terrain.sand_wet_write
+terrain.sand_shade { "kind": "sand", "x": 1.0, "z": 1.0 }
+terrain.sand_footprint { "x": 1.0, "z": 1.0, "yaw": 0.0 }
+```
+
 ## Wetness mask
 
 `WetnessMask` stores reach (how far the water covers the cell now, 0 to 1) and displayed

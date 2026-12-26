@@ -1863,6 +1863,9 @@ pub(crate) fn extra_engine_modules() -> Vec<ExtraModule> {
             "rt_reflections_ray_query.wgsl",
             crate::RT_REFLECTIONS_WGSL.to_string(),
         ),
+        // ReSTIR GI (ADR-3349, ADR-16043, ADR-16679): global-buffer hit attributes removed
+        // `wgpu_ray_query_vertex_return`, so the module enters the cross-backend checks.
+        plain("restir_gi.wgsl", crate::restir_gi::SOURCE.to_string()),
         plain("decal_receiver.rs", crate::decal_receiver::SHADER.to_string()),
         // Not in the SPIR-V gate (its device has no binding arrays; `visbuffer::tests::masked` runs
         // `spirv_validate` on it, ADR-3915). The DX12 checks read it at the default table size, composed
@@ -1898,6 +1901,22 @@ pub(crate) fn extra_engine_modules() -> Vec<ExtraModule> {
         "sparse_volumes.wgsl",
         include_str!("../shaders/sparse_volumes.wgsl").to_string(),
     ));
+    out.push(plain(
+        "gaussian-project.wgsl",
+        include_str!("../shaders/gaussian-project.wgsl").to_string(),
+    ));
+    out.push(plain(
+        "gaussian-sort.wgsl",
+        include_str!("../shaders/gaussian-sort.wgsl").to_string(),
+    ));
+    out.push(plain(
+        "gaussian-raster.wgsl",
+        include_str!("../shaders/gaussian-raster.wgsl").to_string(),
+    ));
+    out.push(plain(
+        "gaussian-composite.wgsl",
+        include_str!("../shaders/gaussian-composite.wgsl").to_string(),
+    ));
     out
 }
 
@@ -1905,11 +1924,9 @@ pub(crate) fn extra_engine_modules() -> Vec<ExtraModule> {
 /// wgpu's Vulkan backend exposes, and its pass reports unsupported before building the module
 /// on any other backend, so neither list above holds it. `xtask`'s coverage test over every
 /// engine crate reads this list too (ADR-5802).
-pub const VULKAN_ONLY_MODULES: &[(&str, &str)] = &[(
-    "restir_gi.wgsl",
-    "ray-query hit-vertex return (EXPERIMENTAL_RAY_HIT_VERTEX_RETURN): only the Vulkan backend has it \
-     and naga's HLSL writer cannot write it; `RestirGiGpu::new` returns Unsupported elsewhere (ADR-3349)",
-)];
+///
+/// Empty since ADR-16043 / ADR-16679 moved `restir_gi.wgsl` off `wgpu_ray_query_vertex_return`.
+pub const VULKAN_ONLY_MODULES: &[(&str, &str)] = &[];
 
 #[cfg(test)]
 mod tests {
@@ -2893,10 +2910,14 @@ mod tests {
     }
 
     /// A Vulkan-only entry really uses hit-vertex return, so the list cannot hide an ordinary
-    /// shader from the DX12 checks.
+    /// shader from the DX12 checks; `restir_gi.wgsl` no longer needs `vertex_return`.
     #[test]
     fn vulkan_only_modules_need_hit_vertex_return() {
-        let sources = [("restir_gi.wgsl", crate::restir_gi::SOURCE)];
+        assert!(
+            !crate::restir_gi::SOURCE.contains("enable wgpu_ray_query_vertex_return;"),
+            "restir_gi.wgsl must use global-buffer hit attributes instead of vertex_return"
+        );
+        let sources: &[(&str, &str)] = &[("restir_gi.wgsl", crate::restir_gi::SOURCE)];
         for (file, reason) in VULKAN_ONLY_MODULES {
             assert!(!reason.is_empty(), "{file}: no reason");
             let source = sources

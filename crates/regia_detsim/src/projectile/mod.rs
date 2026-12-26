@@ -77,6 +77,25 @@ pub use hull_scan::{HullContact, HullScanHits};
 pub use pool::{ArmoredOutput, PoolEntry, ProjectilePool};
 pub use scenario::ProjectileMix;
 
+/// How a projectile handles position and reflection when a tick hits a surface (ADR-15911).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum BounceContact {
+    /// Default: move to the contact point `hit.point`, reflect using `restitution` and `friction`,
+    /// stop when `|v'| <= stop_speed_m_s`, and drop the remaining fraction of the tick.
+    #[default]
+    StopAtContact,
+    /// Advance the full tick `p' = p + v * dt`; on a contact, snap `p'` onto the contact plane
+    /// (`p' - n * dot(p' - hit.point, n)` when below the plane), reflect with zero tangential
+    /// friction as `v' = v - n * ((1.0 + restitution) * dot(v, n))`, and rest/stop when
+    /// `dot(v', v') < stop_speed_m_s * stop_speed_m_s`.
+    SnapAtTickEnd,
+    /// Move to the contact point `hit.point`, reflect using `restitution` and `friction`, and
+    /// carry the remaining fraction `(1.0 - hit.t) * dt` along the reflected velocity within the
+    /// same tick (repeating up to the bounce budget, capped at 16 sub-steps per tick).
+    CarryRemainder,
+}
+
 /// A projectile kind's numbers (ADR-8509). A match setting: every peer steps the same values.
 ///
 /// [`ProjectileParams::validate`] checks values read from user content; [`step`] never validates
@@ -119,6 +138,11 @@ pub struct ProjectileParams {
     /// A bounce that leaves the projectile at this speed (m/s) or slower stops it, as if it had no
     /// bounce left. Valid: 0 to 1e5.
     pub stop_speed_m_s: f32,
+    /// How a bounce handles position, reflection, and remaining tick travel
+    /// ([`BounceContact::StopAtContact`] by default: stop at the contact and drop the rest of the
+    /// tick).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub contact: BounceContact,
 }
 
 impl ProjectileParams {
@@ -138,6 +162,7 @@ impl ProjectileParams {
         friction: 0.0,
         max_bounces: 0,
         stop_speed_m_s: 0.0,
+        contact: BounceContact::StopAtContact,
     };
 
     /// Every `f32` field with its valid range `[min, max]`, in declaration order. `fuse_s` (when
@@ -515,13 +540,17 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 /// [`Impact`] on the tick it ends (`slot` and `order` 0; a [`ProjectilePool`] fills them in).
 ///
 /// Order within the tick: (1) velocity ([`step_velocity`]); (2) a swept query from the position to
-/// `pos + vel * dt`: on a contact the projectile moves to it and drops the rest of the tick's
-/// travel, then bounces (reflects the normal speed times `restitution`, keeps `1 - friction` of the
-/// tangential speed), or, with no bounce left, rests (fused) or ends with [`ImpactReason::Hit`];
-/// (3) `age_ticks` goes up by one; (4) the fuse, then the lifetime, then the range. A hit wins over a
-/// timer on the same tick. A resting projectile skips (1) and (2). A contact never penetrates or
-/// ricochets here; [`step_armored`] adds those rules. A projectile that is not alive,
-/// or a `dt` that is not a positive finite number, leaves the state unchanged and returns `None`.
+/// `pos + vel * dt`: on a contact, [`ProjectileParams::contact`] selects whether to stop at
+/// `hit.point` ([`BounceContact::StopAtContact`], default), advance the full tick and snap onto the
+/// contact plane with zero-friction reflection `v - n * ((1 + restitution) * (v · n))` and rest
+/// test `v · v < stop_speed_m_s²` ([`BounceContact::SnapAtTickEnd`]), or carry the remaining
+/// fraction `(1 - hit.t) * dt` along the reflected velocity within the same tick
+/// ([`BounceContact::CarryRemainder`]). With no bounce left, a fused projectile rests and an
+/// unfused one ends with [`ImpactReason::Hit`]; (3) `age_ticks` goes up by one; (4) the fuse, then
+/// the lifetime, then the range. A hit wins over a timer on the same tick. A resting projectile
+/// skips (1) and (2). A contact never penetrates or ricochets here; [`step_armored`] adds those
+/// rules. A projectile that is not alive, or a `dt` that is not a positive finite number, leaves
+/// the state unchanged and returns `None`.
 pub fn step(
     params: &ProjectileParams,
     world: &WorldPhysics,
@@ -554,119 +583,177 @@ pub(super) fn step_inner(
     let mut event = None;
     if !state.resting {
         state.vel = step_velocity(params, world.gravity_m_s2, world.drag_air(), wind, state.vel, dt);
-        let from = state.pos;
-        let v = state.vel;
-        let to = [from[0] + v[0] * dt, from[1] + v[1] * dt, from[2] + v[2] * dt];
-        let query = SegmentQuery {
-            from,
-            to,
-            radius_m: params.radius_m,
-            ignore_body: state.owner,
-        };
-        seg_from = from;
-        match hits.first_armored_hit(&query) {
-            Some((hit, armor)) => {
-                seg_len = distance(from, hit.point);
-                state.travelled_m += seg_len;
-                state.pos = hit.point;
-                let speed = length(v);
-                let n = hit.normal;
-                let vn = v[0] * n[0] + v[1] * n[1] + v[2] * n[2];
-                let response = match rules {
-                    Some(rules) => armor::respond(
-                        rules,
-                        params,
-                        &armor.unwrap_or(Armor::SOLID),
-                        &hit,
-                        v,
-                        vn,
-                        state.bounces,
-                    ),
-                    None => armor::Response::Plain,
-                };
-                let mut stop = true;
-                match response {
-                    armor::Response::Penetrate {
-                        exit,
-                        path,
-                        vel,
-                        speed: out,
-                    } => {
-                        state.pos = exit;
-                        state.travelled_m += path;
-                        seg_len += path;
-                        state.vel = vel;
-                        stop = false;
-                        event = Some(ContactEvent {
-                            slot: 0,
-                            kind: ContactKind::Penetration,
-                            point: hit.point,
-                            normal: n,
-                            target: hit.target,
-                            speed_in: speed,
-                            speed_out: out,
+        const MAX_CARRY_SUBSTEPS: u16 = 16;
+        let mut remaining_dt = dt;
+        let mut substeps: u16 = 0;
+        loop {
+            let from = state.pos;
+            let v = state.vel;
+            let to = [
+                from[0] + v[0] * remaining_dt,
+                from[1] + v[1] * remaining_dt,
+                from[2] + v[2] * remaining_dt,
+            ];
+            let query = SegmentQuery {
+                from,
+                to,
+                radius_m: params.radius_m,
+                ignore_body: state.owner,
+            };
+            seg_from = from;
+            match hits.first_armored_hit(&query) {
+                Some((hit, armor)) => {
+                    let n = hit.normal;
+                    let contact_pos = if matches!(params.contact, BounceContact::SnapAtTickEnd) {
+                        let d_below = (to[0] - hit.point[0]) * n[0]
+                            + (to[1] - hit.point[1]) * n[1]
+                            + (to[2] - hit.point[2]) * n[2];
+                        if d_below < 0.0 {
+                            [
+                                to[0] - n[0] * d_below,
+                                to[1] - n[1] * d_below,
+                                to[2] - n[2] * d_below,
+                            ]
+                        } else {
+                            to
+                        }
+                    } else {
+                        hit.point
+                    };
+                    seg_len = distance(from, contact_pos);
+                    state.travelled_m += seg_len;
+                    state.pos = contact_pos;
+                    let speed = length(v);
+                    let vn = v[0] * n[0] + v[1] * n[1] + v[2] * n[2];
+                    let response = match rules {
+                        Some(rules) => armor::respond(
+                            rules,
+                            params,
+                            &armor.unwrap_or(Armor::SOLID),
+                            &hit,
+                            v,
+                            vn,
+                            state.bounces,
+                        ),
+                        None => armor::Response::Plain,
+                    };
+                    let mut stop = true;
+                    let mut bounced = false;
+                    match response {
+                        armor::Response::Penetrate {
                             exit,
-                            velocity_out: vel,
-                            age_ticks: state.age_ticks.saturating_add(1),
-                        });
-                    }
-                    armor::Response::Ricochet(vel) => {
-                        state.bounces = state.bounces.saturating_add(1);
-                        state.vel = vel;
-                        let out = length(vel);
-                        stop = out <= params.stop_speed_m_s;
-                        event = Some(ContactEvent {
-                            slot: 0,
-                            kind: ContactKind::Ricochet,
-                            point: hit.point,
-                            normal: n,
-                            target: hit.target,
-                            speed_in: speed,
-                            speed_out: out,
-                            exit: hit.point,
-                            velocity_out: vel,
-                            age_ticks: state.age_ticks.saturating_add(1),
-                        });
-                    }
-                    armor::Response::Plain => {
-                        if state.bounces < params.max_bounces {
-                            state.bounces += 1;
-                            if vn < 0.0 {
-                                let keep_t = 1.0 - params.friction;
-                                let push = vn * params.restitution;
-                                state.vel = [
-                                    (v[0] - n[0] * vn) * keep_t - n[0] * push,
-                                    (v[1] - n[1] * vn) * keep_t - n[1] * push,
-                                    (v[2] - n[2] * vn) * keep_t - n[2] * push,
-                                ];
+                            path,
+                            vel,
+                            speed: out,
+                        } => {
+                            state.pos = exit;
+                            state.travelled_m += path;
+                            seg_len += path;
+                            state.vel = vel;
+                            stop = false;
+                            event.get_or_insert(ContactEvent {
+                                slot: 0,
+                                kind: ContactKind::Penetration,
+                                point: hit.point,
+                                normal: n,
+                                target: hit.target,
+                                speed_in: speed,
+                                speed_out: out,
+                                exit,
+                                velocity_out: vel,
+                                age_ticks: state.age_ticks.saturating_add(1),
+                            });
+                        }
+                        armor::Response::Ricochet(vel) => {
+                            state.bounces = state.bounces.saturating_add(1);
+                            state.vel = vel;
+                            let out = length(vel);
+                            stop = out <= params.stop_speed_m_s;
+                            bounced = !stop;
+                            event.get_or_insert(ContactEvent {
+                                slot: 0,
+                                kind: ContactKind::Ricochet,
+                                point: hit.point,
+                                normal: n,
+                                target: hit.target,
+                                speed_in: speed,
+                                speed_out: out,
+                                exit: hit.point,
+                                velocity_out: vel,
+                                age_ticks: state.age_ticks.saturating_add(1),
+                            });
+                        }
+                        armor::Response::Plain => {
+                            if state.bounces < params.max_bounces {
+                                state.bounces += 1;
+                                if matches!(params.contact, BounceContact::SnapAtTickEnd) {
+                                    if vn < 0.0 {
+                                        let scale = (1.0 + params.restitution) * vn;
+                                        state.vel =
+                                            [v[0] - n[0] * scale, v[1] - n[1] * scale, v[2] - n[2] * scale];
+                                    }
+                                    let v_out = state.vel;
+                                    let speed_sq =
+                                        v_out[0] * v_out[0] + v_out[1] * v_out[1] + v_out[2] * v_out[2];
+                                    let rest_sq = params.stop_speed_m_s * params.stop_speed_m_s;
+                                    stop = speed_sq < rest_sq;
+                                    bounced = !stop;
+                                } else {
+                                    if vn < 0.0 {
+                                        let keep_t = 1.0 - params.friction;
+                                        let push = vn * params.restitution;
+                                        state.vel = [
+                                            (v[0] - n[0] * vn) * keep_t - n[0] * push,
+                                            (v[1] - n[1] * vn) * keep_t - n[1] * push,
+                                            (v[2] - n[2] * vn) * keep_t - n[2] * push,
+                                        ];
+                                    }
+                                    stop = length(state.vel) <= params.stop_speed_m_s;
+                                    bounced = !stop;
+                                }
                             }
-                            stop = length(state.vel) <= params.stop_speed_m_s;
                         }
                     }
-                }
-                if stop {
-                    if params.fuse_s.is_some() {
-                        state.vel = [0.0; 3];
-                        state.resting = true;
-                    } else {
-                        state.alive = false;
-                        ended = Some(Impact {
-                            slot: 0,
-                            order: 0,
-                            point: hit.point,
-                            normal: n,
-                            target: Some(hit.target),
-                            speed,
-                            reason: ImpactReason::Hit,
-                            age_ticks: state.age_ticks.saturating_add(1),
-                        });
+                    if stop {
+                        if params.fuse_s.is_some() {
+                            state.vel = [0.0; 3];
+                            state.resting = true;
+                        } else {
+                            state.alive = false;
+                            ended = Some(Impact {
+                                slot: 0,
+                                order: 0,
+                                point: contact_pos,
+                                normal: n,
+                                target: Some(hit.target),
+                                speed,
+                                reason: ImpactReason::Hit,
+                                age_ticks: state.age_ticks.saturating_add(1),
+                            });
+                        }
+                        break;
                     }
+                    if matches!(params.contact, BounceContact::CarryRemainder)
+                        && bounced
+                        && !(params.max_range_m > 0.0 && state.travelled_m >= params.max_range_m)
+                        && hit.t.is_finite()
+                        && hit.t < 1.0
+                    {
+                        let frac = det_clamp(1.0 - hit.t, 0.0, 1.0);
+                        remaining_dt *= frac;
+                        substeps += 1;
+                        if remaining_dt > 0.0 && substeps < MAX_CARRY_SUBSTEPS {
+                            continue;
+                        }
+                    }
+                    break;
                 }
-            }
-            None => {
-                seg_len = distance(from, to);
-                state.travelled_m += seg_len;
-                state.pos = to;
+                None => {
+                    seg_len = distance(from, to);
+                    state.travelled_m += seg_len;
+                    state.pos = to;
+                    break;
+                }
             }
         }
     }

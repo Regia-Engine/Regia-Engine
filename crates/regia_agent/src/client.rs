@@ -231,6 +231,19 @@ impl Client {
         Self::connect(&endpoint.url, &token)
     }
 
+    /// Connects using the assistant credential minted by setup connect.
+    /// This path never falls back to the ordinary project token.
+    pub fn connect_assistant(project_dir: &Path) -> Result<Self, ClientError> {
+        let dir = crate::endpoint::agent_dir(project_dir);
+        let (endpoint, _) = crate::endpoint::read(&dir).map_err(|source| ClientError::NoEndpoint {
+            path: dir.display().to_string(),
+            source,
+        })?;
+        let token = crate::endpoint::read_assistant_token(&dir)
+            .map_err(|e| ClientError::Connection(e.to_string()))?;
+        Self::connect(&endpoint.url, token.trim())
+    }
+
     /// Connects a launched editor tool (ADR-1523, `book/agents/editor-tools.md`) to the scoped
     /// listener with the endpoint and token its launcher put in the environment. Returns the
     /// client and the tool's manifest id.

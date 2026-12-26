@@ -21,9 +21,10 @@ use super::plan::{MAX_FRAMES, Request, confine_out_dir};
 use super::sink::{Finished, Sink};
 use super::writer::{AovFile, FrameData};
 use super::{Phase, RenderOutJobs};
+use crate::dispatch::LocalReply;
 use crate::protocol::{self, RpcError};
 use crate::render_job::{
-    CutAt, JobBinding, OutputSettings, RenderJob, TakeRange, is_valid_date, is_valid_name,
+    CutAt, JobBinding, OutputSettings, RenderJob, SetupCall, TakeRange, is_valid_date, is_valid_name,
 };
 
 /// The plan's warning when a job names a `.seq.ron`: its markers are used, its tracks are not
@@ -32,6 +33,8 @@ pub(crate) const WARN_SEQUENCE_TRACKS: &str = "sequence_tracks_not_applied";
 /// The plan's warning when a job's binding table leaves targets of its sequence out: they do not
 /// animate (`unbound_targets` in the plan lists them).
 pub(crate) const WARN_UNBOUND_TARGETS: &str = "sequence_targets_unbound";
+/// The plan's warning when the job sets `exposure_ev` and its camera pins its own, which wins.
+pub(crate) const WARN_EXPOSURE_PINNED: &str = "camera_pins_exposure";
 /// The plan's warning when an explicit cut lies at or past the end of the timeline (dropped).
 pub(crate) const WARN_CUT_PAST_END: &str = "cut_past_end";
 
@@ -140,6 +143,12 @@ pub(crate) struct TakePlan {
     pub bindings: Vec<(String, u64)>,
     /// Targets of the sequence the binding table leaves out: they do not animate (v2, ADR-1880).
     pub unbound_targets: Vec<String>,
+    /// The camera entity the job names (v5, ADR-17263).
+    pub camera: Option<u64>,
+    /// The fixed exposure of the job, EV100 (v5, ADR-17263).
+    pub exposure_ev: Option<f32>,
+    /// How many setup calls the job makes (v5, ADR-17263).
+    pub setup_calls: usize,
     /// The product a job renders instead of the world (v3, ADR-2757); `null` without one.
     pub product: Value,
 }
@@ -530,6 +539,9 @@ pub(crate) fn plan(
         sequence_players: 0,
         bindings: Vec::new(),
         unbound_targets: Vec::new(),
+        camera: None,
+        exposure_ev: job.exposure_ev,
+        setup_calls: job.setup.len(),
         product: Value::Null,
     })
 }
@@ -579,6 +591,9 @@ impl TakePlan {
             "sequence_players": self.sequence_players,
             "bindings": self.bindings.iter().map(|(target, entity)| json!({ "target": target, "entity": entity })).collect::<Vec<_>>(),
             "unbound_targets": self.unbound_targets,
+            "camera": self.camera,
+            "exposure_ev": self.exposure_ev,
+            "setup_calls": self.setup_calls,
             "takes": self.takes.iter().map(|take| self.take_json(take)).collect::<Vec<_>>(),
             "product": self.product,
         })
@@ -626,6 +641,8 @@ pub(crate) struct TakeRun {
     pub job_player: Option<Entity>,
     /// What the [`SequenceLibrary`] held under each name the job added, restored at the end.
     pub job_library: Vec<(String, Option<Sequence>)>,
+    /// What the job's camera and exposure replaced, put back at the end ([`begin_view`]).
+    held_view: HeldView,
 }
 
 /// One take's outcome at the end of a job.
@@ -673,6 +690,7 @@ impl TakeRun {
             sequence_players: 0,
             job_player: None,
             job_library: Vec::new(),
+            held_view: HeldView::default(),
         }
     }
 
@@ -815,6 +833,90 @@ impl TakeRun {
     }
 }
 
+/// The camera and the exposure a job names (v5, ADR-17263).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct JobView {
+    /// The camera entity to render from.
+    pub camera: Option<Entity>,
+    /// The fixed exposure, EV100.
+    pub exposure_ev: Option<f32>,
+}
+
+/// What a job's [`JobView`] replaced in the world.
+#[derive(Default)]
+struct HeldView {
+    /// The job's camera and the `order` it had, when the job changed it.
+    order: Option<(Entity, i32)>,
+    /// The camera the shot player was told to drive, when the job chose another.
+    player_camera: Option<Option<Entity>>,
+    /// `auto_exposure`, `use_physical_camera` and `exposure_ev` before the job's exposure.
+    exposure: Option<(bool, bool, f32)>,
+}
+
+/// Makes the job's camera the one the frames are drawn from and its exposure the one of the post
+/// settings, and keeps what they replace for [`end_view`].
+///
+/// A render-out draws the window view with the lowest `order`, so the camera goes below every other
+/// window camera. The shot player picks the highest `order` by itself, so it is told the entity.
+pub(crate) fn begin_view(world: &mut World, run: &mut TakeRun, view: JobView) {
+    if let Some(entity) = view.camera {
+        let mut cameras = world.query::<(Entity, &regia_render::Camera)>();
+        let lowest = cameras
+            .iter(world)
+            .filter(|(other, camera)| *other != entity && draws_to_window(camera))
+            .map(|(_, camera)| camera.order)
+            .min();
+        if let (Some(lowest), Some(mut camera)) = (lowest, world.get_mut::<regia_render::Camera>(entity))
+            && camera.order >= lowest
+        {
+            run.held_view.order = Some((entity, camera.order));
+            camera.order = lowest.saturating_sub(1);
+        }
+        if run.shots.is_some() {
+            let mut player = world.get_resource_or_insert_with(ShotPlayer::default);
+            run.held_view.player_camera = Some(player.camera());
+            player.set_camera(Some(entity));
+        }
+    }
+    if let Some(ev) = view.exposure_ev
+        && let Some(mut settings) = crate::exposure_settings::settings_mut(world)
+    {
+        let post = &mut settings.post;
+        run.held_view.exposure = Some((post.auto_exposure, post.use_physical_camera, post.exposure_ev));
+        post.auto_exposure = false;
+        post.use_physical_camera = false;
+        post.exposure_ev = ev;
+    }
+}
+
+/// Puts back what [`begin_view`] replaced.
+pub(crate) fn end_view(world: &mut World, run: &mut TakeRun) {
+    let held = std::mem::take(&mut run.held_view);
+    if let Some((entity, order)) = held.order
+        && let Some(mut camera) = world.get_mut::<regia_render::Camera>(entity)
+    {
+        camera.order = order;
+    }
+    if let Some(camera) = held.player_camera
+        && let Some(mut player) = world.get_resource_mut::<ShotPlayer>()
+    {
+        player.set_camera(camera);
+    }
+    if let Some((auto_exposure, physical, ev)) = held.exposure
+        && let Some(mut settings) = world.get_resource_mut::<regia_render::RenderSettings>()
+    {
+        let post = &mut settings.post;
+        post.auto_exposure = auto_exposure;
+        post.use_physical_camera = physical;
+        post.exposure_ev = ev;
+    }
+}
+
+/// True for a camera that draws to a window, not into a texture.
+fn draws_to_window(camera: &regia_render::Camera) -> bool {
+    matches!(camera.target, regia_render::RenderTarget::Window)
+}
+
 /// `render.out_job` load: saves what the shot player holds and loads the job's shot list,
 /// stopped at 0. The job seeks it from now on ([`drive_job_shots`]).
 pub(crate) fn begin_shots(world: &mut World, run: &mut TakeRun) {
@@ -954,40 +1056,95 @@ fn unbound_targets(sequence: &Sequence, library: &[(String, Sequence)], job: &Re
         .collect()
 }
 
+/// The entity a [`JobBinding`] names: the lowest entity of that `Name`, or the one with that guid, and
+/// its guid when it has one. The error says what is missing.
+fn find_entity(
+    world: &mut World,
+    binding: &JobBinding,
+) -> Result<(Entity, Option<regia_core::id::Guid>), String> {
+    use regia_scene::components::{EntityGuid, Name};
+    match binding {
+        JobBinding::Name(name) => {
+            let mut query = world.query::<(Entity, &Name, Option<&EntityGuid>)>();
+            query
+                .iter(world)
+                .filter(|(_, n, _)| n.as_str() == name)
+                .min_by_key(|(e, _, _)| e.to_bits())
+                .map(|(e, _, guid)| (e, guid.map(|g| g.0)))
+                .ok_or_else(|| format!("no entity is named `{name}`"))
+        }
+        JobBinding::Guid(text) => {
+            let guid = text.parse::<regia_core::id::Guid>().ok();
+            let mut query = world.query::<(Entity, &EntityGuid)>();
+            query
+                .iter(world)
+                .find(|(_, g)| Some(g.0) == guid)
+                .map(|(e, g)| (e, Some(g.0)))
+                .ok_or_else(|| format!("no entity has guid {text}"))
+        }
+    }
+}
+
+/// The job's `camera` against the world: an entity with a `Camera` that draws to the window.
+fn resolve_job_camera(world: &mut World, camera: &JobBinding) -> Result<Entity, RpcError> {
+    let (entity, _) = find_entity(world, camera)
+        .map_err(|what| job_error("render_job_unbound", format!("`camera`: {what}")))?;
+    match world.get::<regia_render::Camera>(entity) {
+        Some(found) if draws_to_window(found) => Ok(entity),
+        Some(_) => Err(job_error(
+            "render_job_no_camera",
+            "`camera` names a camera that draws into a texture, not the window view",
+        )),
+        None => Err(job_error(
+            "render_job_no_camera",
+            "`camera` names an entity without a Camera component",
+        )),
+    }
+}
+
+/// Makes the job's setup calls in order through the route every client call takes, under the caller
+/// of `render.out_job`: its permissions, scope, rate limits and audit line apply. The first call that
+/// is refused, or that would answer on a later frame, ends the job with `render_job_setup_failed`; the
+/// calls before it stay done.
+fn run_setup(world: &mut World, setup: &[SetupCall]) -> Result<(), RpcError> {
+    for (index, call) in setup.iter().enumerate() {
+        let failed = |code: Value, what: String| {
+            let mut error = job_error(
+                "render_job_setup_failed",
+                format!("setup call {index} (`{}`): {what}", call.method),
+            );
+            if let Some(data) = error.data.as_mut().and_then(Value::as_object_mut) {
+                data.insert("setup_call".into(), json!(index));
+                data.insert("cause".into(), code);
+            }
+            error
+        };
+        match crate::dispatch::call_local(world, &call.method, call.params.clone(), Some("render_job:setup"))
+        {
+            LocalReply::Done(Ok(_)) => {}
+            LocalReply::Done(Err(error)) => {
+                let code = error.data.as_ref().and_then(|data| data.get("code")).cloned();
+                return Err(failed(code.unwrap_or(Value::Null), error.message));
+            }
+            LocalReply::Pending(_) => {
+                return Err(failed(
+                    Value::Null,
+                    "the method answers on a later frame, and a setup call has to finish at once".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The job's binding table against the world: a name binds the lowest entity of that `Name` (by
 /// its guid when it has one), a guid must belong to an entity (`render_job_unbound` otherwise).
 fn resolve_job_bindings(world: &mut World, job: &RenderJob) -> Result<Vec<(String, Binding, u64)>, RpcError> {
-    use regia_scene::components::{EntityGuid, Name};
     let mut out = Vec::with_capacity(job.bindings.len());
     for (target, binding) in &job.bindings {
-        let found = match binding {
-            JobBinding::Name(name) => {
-                let mut query = world.query::<(Entity, &Name, Option<&EntityGuid>)>();
-                query
-                    .iter(world)
-                    .filter(|(_, n, _)| n.as_str() == name)
-                    .min_by_key(|(e, _, _)| e.to_bits())
-                    .map(|(e, _, guid)| (guid.map_or(Binding::Entity(e), |g| Binding::Guid(g.0)), e))
-            }
-            JobBinding::Guid(text) => {
-                let guid = text.parse::<regia_core::id::Guid>().ok();
-                let mut query = world.query::<(Entity, &EntityGuid)>();
-                query
-                    .iter(world)
-                    .find(|(_, g)| Some(g.0) == guid)
-                    .map(|(e, g)| (Binding::Guid(g.0), e))
-            }
-        };
-        let Some((binding, entity)) = found else {
-            let what = match binding {
-                JobBinding::Name(name) => format!("no entity is named `{name}`"),
-                JobBinding::Guid(text) => format!("no entity has guid {text}"),
-            };
-            return Err(job_error(
-                "render_job_unbound",
-                format!("binding `{target}`: {what}"),
-            ));
-        };
+        let (entity, guid) = find_entity(world, binding)
+            .map_err(|what| job_error("render_job_unbound", format!("binding `{target}`: {what}")))?;
+        let binding = guid.map_or(Binding::Entity(entity), Binding::Guid);
         out.push((target.clone(), binding, entity.to_bits()));
     }
     Ok(out)
@@ -1200,7 +1357,13 @@ pub(crate) fn job_error(code: &'static str, message: impl Into<String>) -> RpcEr
         "render_job_preroll_cap" => {
             "start the take nearer frame 0, add a take over the gap, or raise max_preroll_frames"
         }
-        "render_job_unbound" => "scene.query lists entity names and guids; fix the job's `bindings` table",
+        "render_job_unbound" => {
+            "scene.query_entities lists entity names and guids; fix the job's `bindings` table or its `camera`"
+        }
+        "render_job_no_camera" => "scene.query_entities { component: \"Camera\" } lists the level's cameras",
+        "render_job_setup_failed" => {
+            "make the call by hand to see it fail; agent.discover describes every method's parameters"
+        }
         "render_job_bad_package" => {
             "`regia viewer verify` checks a package folder; book/agents/viewer-pack.md"
         }
@@ -1287,6 +1450,35 @@ pub(crate) fn timeline_request(job: &RenderJob, plan: &TakePlan) -> Result<Reque
     params.insert("frames".into(), json!(plan.frames));
     params.insert("cuts".into(), json!(plan.cuts));
     Request::parse(&Value::Object(params))
+}
+
+/// Refuses with `F0018` while a render-out runs.
+fn refuse_while_running(world: &World) -> Result<(), RpcError> {
+    if super::job_running(world) {
+        return Err(RpcError::new(
+            protocol::INVALID_REQUEST,
+            "F0018",
+            "a render-out is already running",
+            "render.out_progress shows it; render.out_cancel stops it",
+        ));
+    }
+    Ok(())
+}
+
+/// True when the camera the job renders from (`camera`, else the window camera with the lowest
+/// `order`) pins its own exposure, which wins over the job's.
+fn pins_exposure(world: &mut World, camera: Option<Entity>) -> bool {
+    if let Some(entity) = camera {
+        return world
+            .get::<regia_render::Camera>(entity)
+            .is_some_and(|camera| camera.exposure_ev.is_some());
+    }
+    let mut cameras = world.query::<&regia_render::Camera>();
+    cameras
+        .iter(world)
+        .filter(|camera| draws_to_window(camera))
+        .min_by_key(|camera| camera.order)
+        .is_some_and(|camera| camera.exposure_ev.is_some())
 }
 
 /// `render.out_job { file | job, date?, dry_run? }`: reads and resolves a `.render_job.ron`,
@@ -1404,6 +1596,22 @@ pub(crate) fn out_job(world: &mut World, params: &Value) -> Result<Value, RpcErr
         }
         _ => None,
     };
+    if !dry_run && !job.setup.is_empty() {
+        // What refuses the job without looking at the world comes before the calls that change it.
+        crate::seeing::GpuDisabled::refuse(world)?;
+        refuse_while_running(world)?;
+        timeline_request(&job, &plan)?.confine_to(&root, &extra_roots)?;
+        run_setup(world, &job.setup)?;
+    }
+    let camera = job
+        .camera
+        .as_ref()
+        .map(|camera| resolve_job_camera(world, camera))
+        .transpose()?;
+    plan.camera = camera.map(Entity::to_bits);
+    if job.exposure_ev.is_some() && pins_exposure(world, camera) {
+        plan.warnings.push(WARN_EXPOSURE_PINNED);
+    }
     // A binding table: the job plays its sequence itself (ADR-1880).
     let job_player = match (&sequence, job.bindings.is_empty()) {
         (Some(sequence), false) => {
@@ -1458,13 +1666,8 @@ pub(crate) fn out_job(world: &mut World, params: &Value) -> Result<Value, RpcErr
         crate::seeing::GpuDisabled::refuse(world)?;
     }
     // A running job is refused before a device is made for another one.
-    if prepared.is_some() && super::job_running(world) {
-        return Err(RpcError::new(
-            protocol::INVALID_REQUEST,
-            "F0018",
-            "a render-out is already running",
-            "render.out_progress shows it; render.out_cancel stops it",
-        ));
+    if prepared.is_some() {
+        refuse_while_running(world)?;
     }
     let product = prepared.map(|prepared| prepared.into_run(&request)).transpose()?;
     super::start_request(
@@ -1475,6 +1678,10 @@ pub(crate) fn out_job(world: &mut World, params: &Value) -> Result<Value, RpcErr
             // A product job samples the shot list itself; the game's shot player stays as it is.
             shots: if product.is_some() { None } else { shots },
             player: job_player,
+            view: JobView {
+                camera,
+                exposure_ev: job.exposure_ev,
+            },
             product,
         }),
     )
@@ -1529,6 +1736,9 @@ mod tests {
             shots: None,
             sequence: None,
             bindings: Default::default(),
+            camera: None,
+            exposure_ev: None,
+            setup: Vec::new(),
             out: "renders".into(),
             path: DEFAULT_PATH.into(),
             output: Default::default(),
@@ -2280,6 +2490,53 @@ mod tests {
         assert_eq!(player.sequence(), Some(&own));
         assert_eq!(player.time(), 2.5);
         assert!(player.is_playing() && player.is_looping());
+    }
+
+    #[test]
+    fn the_job_camera_and_exposure_are_held_for_the_run_and_given_back() {
+        use regia_render::{Camera, RenderSettings, RenderTarget};
+
+        let mut world = World::new();
+        world.insert_resource(RenderSettings::default());
+        let camera = |order: i32, target: RenderTarget| Camera {
+            order,
+            target,
+            ..Camera::default()
+        };
+        world.spawn(camera(-3, RenderTarget::Window));
+        world.spawn(camera(-9, RenderTarget::Texture { asset_id: 1 }));
+        let chosen = world.spawn(camera(5, RenderTarget::Window)).id();
+        let exposure = |world: &World| {
+            let post = &world.resource::<RenderSettings>().post;
+            (post.auto_exposure, post.use_physical_camera, post.exposure_ev)
+        };
+        let before = exposure(&world);
+
+        let job = job(vec![take("a", TakeRange::Whole)]);
+        let list = shots();
+        let sources = Sources {
+            shots: Some(&list),
+            ..Sources::default()
+        };
+        let plan = plan(&job, sources, R30, None).expect("plan");
+        let timeline =
+            Request::parse(&json!({ "out": "/tmp/never", "frames": plan.frames })).expect("request");
+        let mut run = TakeRun::new(plan, &timeline, Some(shots()));
+        begin_view(
+            &mut world,
+            &mut run,
+            JobView {
+                camera: Some(chosen),
+                exposure_ev: Some(9.5),
+            },
+        );
+        assert_eq!(world.get::<Camera>(chosen).expect("camera").order, -4);
+        assert_eq!(world.resource::<ShotPlayer>().camera(), Some(chosen));
+        assert_eq!(exposure(&world), (false, false, 9.5));
+        end_view(&mut world, &mut run);
+        assert_eq!(world.get::<Camera>(chosen).expect("camera").order, 5);
+        assert_eq!(world.resource::<ShotPlayer>().camera(), None);
+        assert_eq!(exposure(&world), before);
     }
 
     #[test]

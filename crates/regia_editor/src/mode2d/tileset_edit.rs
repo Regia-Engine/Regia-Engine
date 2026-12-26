@@ -508,6 +508,7 @@ pub fn tileset_from_image(
             spacing: grid.spacing,
             margin: grid.margin,
             tiles: Vec::new(),
+            properties: std::collections::BTreeMap::new(),
         },
         grid,
         cells,

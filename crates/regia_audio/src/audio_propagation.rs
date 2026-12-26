@@ -177,6 +177,11 @@ pub(super) fn play_wrapped(
                 .play(PathData::new(data, spec))
                 .map_err(crate::sound::play_error)?,
         )),
+        PlayData::RotorSynth(data) => Ok(SoundInstance::from_rotor(
+            track
+                .play(PathData::new(data, spec))
+                .map_err(crate::sound::play_error)?,
+        )),
     }
 }
 
@@ -743,18 +748,37 @@ impl Audio {
         let mut filter_track = self
             .emitter_cue_cutoff(entity, source)
             .and_then(|cutoff| self.buses.add_child_track(bus, super::low_pass_track(cutoff)));
-        let started = asset
-            .play_data_with_gain(&params, handle_gain(ground))
-            .and_then(|data| match filter_track.as_mut() {
-                Some(filter) => play_wrapped(filter, data, spec.clone()),
-                None => {
-                    let track = self
-                        .buses
-                        .track(bus)
-                        .ok_or_else(|| AudioError::UnknownBus(bus.into()))?;
-                    play_wrapped(track, data, spec.clone())
+        let started =
+            match self.rotor_voices.get(&source).cloned() {
+                Some(shared) => {
+                    let rate = self.mixdown().map_or(self.output_sample_rate, |j| j.sample_rate);
+                    let data = PlayData::RotorSynth(crate::rotor_audio::RotorSynthData::new(
+                        shared,
+                        rate,
+                        Duration::ZERO,
+                    ));
+                    match filter_track.as_mut() {
+                        Some(filter) => play_wrapped(filter, data, spec.clone()),
+                        None => self
+                            .buses
+                            .track(bus)
+                            .ok_or_else(|| AudioError::UnknownBus(bus.into()))
+                            .and_then(|track| play_wrapped(track, data, spec.clone())),
+                    }
                 }
-            });
+                None => asset
+                    .play_data_with_gain(&params, handle_gain(ground))
+                    .and_then(|data| match filter_track.as_mut() {
+                        Some(filter) => play_wrapped(filter, data, spec.clone()),
+                        None => {
+                            let track = self
+                                .buses
+                                .track(bus)
+                                .ok_or_else(|| AudioError::UnknownBus(bus.into()))?;
+                            play_wrapped(track, data, spec.clone())
+                        }
+                    }),
+            };
         match started {
             Ok(instance) => {
                 let id = self.register_voice(

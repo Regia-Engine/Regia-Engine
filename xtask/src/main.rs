@@ -55,6 +55,9 @@
 //!   a `book/COVERAGE.md` row, a guide-page mention and a test that calls it.
 //! - `editor-agent-coverage [--update]`: the same rules for every editor agent method, read from
 //!   `docs/api-snapshots/editor-agent-methods.txt` (ADR-7307); `book-check` runs it too.
+//! - `seat-parity [--json]`: every editor and runtime agent method is named by a UI control or classified in
+//!   `crates/regia_editor/agent-ui-paths.ron`, with `gap` counts held by a ratchet (spec 143 § 5.5); `book-check`
+//!   runs it too.
 //! - `book-coverage [--json]`: host extension methods, Cargo features and `regia` subcommands each have a
 //!   `book/COVERAGE.md` row and a guide page (spec 96); `book-check` runs it too.
 //! - `agent-examples [--print-baseline]`: the JSON examples in the agent guide against the protocol (a ratchet over
@@ -138,8 +141,14 @@
 //!   runner, `cargo test -p` per package, deleting each package's test executables after it (ADR-11227).
 //! - `comment-lint [--check] [--by-dir] [--rule ID] [--path PREFIX]`: comments say what the code does and the
 //!   technical reason why; process narrative (who decided, which tool, review history, dates, SHAs) is a hit (ADR-12214).
+//! - `platform-cfg [-p CRATE]... [--list] [--census] [--fix] [--write] [--check-inventory]`: one spelling per
+//!   platform set and no procfs or sysfs path above `regia_platform`, a per-crate ratchet; `--write` regenerates
+//!   `docs/freebsd-port-inventory.md` and `--check-inventory` compares it with a fresh run (ADR-15360).
 //! - `check-partner-names [--branch NAME]...`: no partner-game name in the tree's text or file names, or in the
 //!   given branch names; exit 1 on a hit (ADR-14223).
+//! - `export-roundtrip [--out FILE] [--work DIR] [--tools-dir DIR] [--no-path] [--keep]`: export a sample
+//!   triangle to glTF, OBJ and USDA, re-import each file, and run installed validators as separate
+//!   processes. A missing tool is a skip. Nightly only (ADR-15571).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -192,7 +201,7 @@ enum Cmd {
     /// the `ecs` feature.
     CheckNetCore,
     /// The ECS-free Lua host check (ADR-16218): the no-ECS dependency assertion over
-    /// `cargo tree -p regia_script_lua --no-default-features`, then the library, the
+    /// `cargo tree -p regia_script_lua --no-default-features --features <dialect>`, then the library, the
     /// `game_owned_world` example and its integration test built and run without the `ecs` feature.
     CheckLuaCore,
     /// Compile and lint every optional Cargo feature set the default workspace build never builds
@@ -376,6 +385,13 @@ enum Cmd {
         /// Refresh the snapshot from the editor first (runs the `editor_method_snapshot` test).
         #[arg(long)]
         update: bool,
+    },
+    /// Both halves of the editor's parity rule (spec 143 § 5.5): every agent method has a UI path
+    /// (`crates/regia_editor/agent-ui-paths.ron`), every control an agent path, `gap` counts on a ratchet.
+    SeatParity {
+        /// Print the JSON report (`format_version: 1`) instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// The agent benchmark (`bench/agent_tasks`, spec 23 § 8): play the oracles, serve a task to an
     /// outside MCP client, or check an engine a client has driven (`book/agents/agent-benchmark.md`).
@@ -618,6 +634,10 @@ enum Cmd {
     /// process narrative (who decided or asked, which tool, review history, dates, commit SHAs,
     /// release chatter). Exit 0 with the report; `--check` exits 1 on any hit (ADR-12214).
     CommentLint(xtask::comment_lint::Args),
+    /// One spelling per platform set and no procfs or sysfs path above `regia_platform`, as a per-crate
+    /// ratchet (`docs/04-conventions.md` § 8). `--write` regenerates `docs/freebsd-port-inventory.md`;
+    /// `--check-inventory` exits 1 when that file differs from a fresh run (ADR-15360).
+    PlatformCfg(xtask::platform_cfg::Args),
     /// No partner-game name in the tree: text, file names, and (`--branch NAME`) a branch name before
     /// it is created. Exit 1 on any hit (ADR-14223).
     CheckPartnerNames(xtask::partner_names::Args),
@@ -647,6 +667,12 @@ enum Cmd {
     /// After `mdbook build book`, write each page's Markdown beside its HTML and copy `llms.txt`
     /// to the book output with published URLs (spec 125 § 17.2, ADR-16420).
     BookMd(xtask::book_md::Args),
+    /// Export a sample triangle to glTF, OBJ and USDA, re-import it, and run installed validators
+    /// as separate processes. A missing tool is a skip. Nightly only (ADR-15571).
+    ExportRoundtrip(xtask::export_roundtrip::Args),
+    /// Bump the workspace version in `Cargo.toml`, workspace entries in `Cargo.lock`, and
+    /// `RELEASE_LINES` when crossing a release line (version-early, ADR-15887).
+    ReleaseBump(xtask::release_bump::Args),
 }
 
 /// Every sub-command name and alias of this binary, for `nightly --check`.
@@ -699,10 +725,7 @@ fn run() -> Result<ExitCode> {
                 &root, net, net_args,
             )?));
             // ADR-16218: Lua mods in a game-owned world link no ECS crate.
-            let (lua, lua_args) = layers::LUA_CORE_TREE;
-            errors.extend(layers::check_lua_core_tree(&Graph::tree_with_args(
-                &root, lua, lua_args,
-            )?));
+            errors.extend(xtask::lua_core::check_trees(&root)?);
             // ADR-7972: the player-build pipeline (`default-features = false`) links no TLS stack and
             // no optional importer. Resolved for the crate alone, so the workspace's defaults do not unify in.
             errors.extend(layers::check_pipeline_runtime_tree(&Graph::tree_with_args(
@@ -742,16 +765,18 @@ fn run() -> Result<ExitCode> {
             report("check-net-core", errors)
         }
         Cmd::CheckLuaCore => {
-            let (lua, lua_args) = layers::LUA_CORE_TREE;
-            let mut errors = layers::check_lua_core_tree(&Graph::tree_with_args(&root, lua, lua_args)?);
+            let mut errors = xtask::lua_core::check_trees(&root)?;
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-            for (args, what) in xtask::lua_core::COMMANDS {
-                let status = std::process::Command::new(&cargo)
-                    .current_dir(&root)
-                    .args(*args)
-                    .status()?;
-                if !status.success() {
-                    errors.push(format!("{what} failed: cargo {}", args.join(" ")));
+            for dialect in xtask::lua_core::DIALECTS {
+                for (args, what) in xtask::lua_core::COMMANDS {
+                    let selected = xtask::lua_core::with_dialect(args, dialect);
+                    let status = std::process::Command::new(&cargo)
+                        .current_dir(&root)
+                        .args(&selected)
+                        .status()?;
+                    if !status.success() {
+                        errors.push(format!("{what} failed: cargo {}", selected.join(" ")));
+                    }
                 }
             }
             report("check-lua-core", errors)
@@ -1086,6 +1111,7 @@ fn run() -> Result<ExitCode> {
         Cmd::ReleaseNotes(args) => return release_notes::run(&root, &args),
         Cmd::AgentCoverage => return agent_coverage::run(&root),
         Cmd::EditorAgentCoverage { update } => return xtask::editor_agent_coverage::run(&root, update),
+        Cmd::SeatParity { json } => return xtask::seat_parity::run(&root, json),
         Cmd::AgentBench(args) => return agent_bench::run(&root, &args),
         Cmd::AgentExamples { print_baseline } => return agent_examples::run(&root, print_baseline),
         Cmd::Manual { check, no_mdbook } => {
@@ -1209,6 +1235,7 @@ fn run() -> Result<ExitCode> {
         Cmd::PublicExport(args) => return xtask::public_export::run(&root, &args),
         Cmd::TestShard(args) => return xtask::test_shard::run(&root, &args),
         Cmd::CommentLint(args) => return xtask::comment_lint::run(&root, &args),
+        Cmd::PlatformCfg(args) => return xtask::platform_cfg::run(&root, &args),
         Cmd::CheckPartnerNames(args) => return xtask::partner_names::run(&root, &args),
         Cmd::CheckPublicNames(args) => return xtask::partner_names::run_public(&args),
         Cmd::TreeGuard(args) => return xtask::tree_guard::run(&root, &args),
@@ -1217,6 +1244,8 @@ fn run() -> Result<ExitCode> {
         Cmd::LaunchToPlay(args) => xtask::launch_to_play::run(&root, &args),
         Cmd::DistSize(args) => xtask::dist_size::run(&root, &args),
         Cmd::BookMd(args) => return xtask::book_md::run(&root, &args),
+        Cmd::ExportRoundtrip(args) => return xtask::export_roundtrip::run(&args),
+        Cmd::ReleaseBump(args) => return xtask::release_bump::run(&root, &args),
     })
 }
 

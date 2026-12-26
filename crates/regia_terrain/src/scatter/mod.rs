@@ -45,6 +45,8 @@ pub mod field;
 pub mod impostor;
 pub mod painted;
 pub mod placement;
+// Authored collision of scattered meshes: seat, pose and bake output (ADR-17161).
+pub mod proxies;
 pub mod rock;
 pub mod runtime;
 pub mod season;
@@ -443,6 +445,122 @@ pub fn place(
     for cz in 0..cells_z {
         for cx in 0..cells_x {
             out.extend(place_cell(map, mask, layers, rule, cx, cz));
+        }
+    }
+    out
+}
+
+/// Places one cell of legacy v1 scatter on the terrain underside (`underside` mask), inverting
+/// each instance's surface normal so `gpu/scatter.wgsl` orients it downward from the cave roof
+/// (ADR-16567).
+pub fn place_underside_cell(
+    map: &TerrainMap,
+    mask: Option<&HolesMask>,
+    layers: Option<&TerrainLayers>,
+    rule: &ScatterRule,
+    underside: &HolesMask,
+    cx: i32,
+    cz: i32,
+) -> Vec<ScatterInstance> {
+    if underside.is_empty() {
+        return Vec::new();
+    }
+    let (min, max) = (map.world_min(), map.world_max());
+    let cell = rule.cell_size;
+    let base_x = min[0] + cx as f32 * cell;
+    let base_z = min[1] + cz as f32 * cell;
+    if base_x + cell <= min[0]
+        || base_x >= max[0]
+        || base_z + cell <= min[1]
+        || base_z >= max[1]
+        || !underside.intersects_rect(base_x, base_z, cell)
+    {
+        return Vec::new();
+    }
+    let mut rng = Rng::with_stream(cell_seed(rule.seed, cx, cz), 0x5c17_cea5_5eed_2b68);
+    let full = rule.instances_per_cell.floor();
+    let fraction = rule.instances_per_cell - full;
+    let count = if fraction > 0.0 && rng.chance(fraction) {
+        full as u32 + 1
+    } else {
+        full as u32
+    };
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let x = base_x + rng.f32() * cell;
+        let z = base_z + rng.f32() * cell;
+        if !underside.contains(x, z) {
+            continue;
+        }
+        let y = map.sample_bilinear(x, z);
+        if y < rule.height_min || y > rule.height_max {
+            continue;
+        }
+        let normal = map.normal_at(x, z);
+        let slope = regia_core::math::det_acos(normal[1].clamp(-1.0, 1.0));
+        if slope > rule.slope_max {
+            continue;
+        }
+        if let Some(mask) = mask
+            && rule.avoid_holes
+            && mask.contains(x, z)
+        {
+            continue;
+        }
+        if let (Some(index), Some(layers)) = (rule.layer_index, layers) {
+            let weights = layers.weights_in(
+                slope,
+                y,
+                Some({
+                    let (lo, hi) = map.min_max_height();
+                    [lo, hi]
+                }),
+            );
+            let weight = weights.get(usize::from(index)).copied().unwrap_or(0.0);
+            if weight < rule.layer_min_weight {
+                continue;
+            }
+        }
+        let yaw = if rule.yaw_jitter_radians > 0.0 {
+            rng.f32() * rule.yaw_jitter_radians
+        } else {
+            0.0
+        };
+        let scale = rule.min_scale + (rule.max_scale - rule.min_scale) * rng.f32();
+        let t = rng.f32();
+        let shade = 0.8 + rng.f32() * 0.4;
+        out.push(ScatterInstance {
+            position: [x, y, z],
+            yaw,
+            scale,
+            normal: [-normal[0], -normal[1], -normal[2]],
+            tint: [
+                (0.40 - 0.08 * t) * shade,
+                (0.38 - 0.16 * t) * shade,
+                (0.36 - 0.23 * t) * shade,
+            ],
+        });
+    }
+    out
+}
+
+/// Places legacy v1 scatter instances on the terrain underside over the whole map (ADR-16567).
+pub fn place_underside(
+    map: &TerrainMap,
+    mask: Option<&HolesMask>,
+    layers: Option<&TerrainLayers>,
+    rule: &ScatterRule,
+    underside: &HolesMask,
+) -> Vec<ScatterInstance> {
+    if underside.is_empty() {
+        return Vec::new();
+    }
+    let cells_x = (map.world_width() / rule.cell_size).ceil() as i32;
+    let cells_z = (map.world_depth() / rule.cell_size).ceil() as i32;
+    let mut out = Vec::new();
+    for cz in 0..cells_z {
+        for cx in 0..cells_x {
+            out.extend(place_underside_cell(map, mask, layers, rule, underside, cx, cz));
         }
     }
     out

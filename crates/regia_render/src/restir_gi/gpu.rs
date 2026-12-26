@@ -10,17 +10,20 @@ use regia_core::glam::Mat4;
 use super::{RestirGiAllocation, RestirGiAllocationKind, RestirGiError, RestirGiSettings, RestirGiWork};
 use crate::TrackedDevice;
 use crate::frame_work::counted::*;
+use crate::gi_denoise::gpu::{ACC_SLOTS, HISTORY_SLOTS, INPUT_SLOTS};
 
 /// Full module: ray-query extension declarations must precede every other declaration.
-pub(crate) const SOURCE: &str = concat!(
+/// Uses global-buffer hit-attribute fetch (`rt_hit_attributes.wgsl`), requiring no `vertex_return`.
+pub const SOURCE: &str = concat!(
     "enable wgpu_ray_query;\n",
-    "enable wgpu_ray_query_vertex_return;\n",
     "enable f16;\n",
     include_str!("../../shaders/ddgi_common.wgsl"),
     "\n",
     include_str!("../../shaders/ddgi_sample.wgsl"),
     "\n",
     include_str!("../../shaders/gi_denoise.wgsl"),
+    "\n",
+    include_str!("../../shaders/rt_hit_attributes.wgsl"),
     "\n",
     include_str!("restir_gi.wgsl"),
 );
@@ -30,9 +33,6 @@ const VEC4: u64 = 16;
 // The packed reservoir (ADR-10164): visible/hit/object_hit/weights stay f32, the two octahedral
 // normals and the HDR radiance pack to f16. Five vec4 = 80 bytes, down from the six-vec4 96.
 const RESERVOIR_BYTES: u64 = 80;
-const INPUT_SLOTS: u64 = 3;
-const HISTORY_SLOTS: u64 = 3;
-const ACC_SLOTS: u64 = 2;
 const PARAM_SLOTS: u64 = 1 + crate::gi_denoise::MAX_ATROUS_ITERATIONS as u64;
 const STATS_BYTES: u64 = 13 * 4;
 const FLAG_HISTORY: u32 = 1;
@@ -93,10 +93,16 @@ pub struct RestirGiInputs<'a> {
     pub ddgi_uniform: &'a wgpu::Buffer,
     /// Existing probe data, including the screen region this pass replaces.
     pub ddgi_data: &'a wgpu::Buffer,
-    /// `HitMaterial` records indexed by each opaque instance's `custom_data - 1`.
+    /// `HitMaterial` records indexed by each record's `material_index - 1`.
     pub materials: &'a wgpu::Buffer,
     /// Records in `materials`.
     pub material_count: u32,
+    /// Per-instance [`crate::hwrt::RtHitRecord`] buffer indexed by `instance_custom_data - 1`.
+    pub hit_records: &'a wgpu::Buffer,
+    /// Global `u32` triangle index buffer for ray-hit attribute fetch.
+    pub hit_indices: &'a wgpu::Buffer,
+    /// Global `f32` vertex attribute buffer for ray-hit attribute fetch.
+    pub hit_vertices: &'a wgpu::Buffer,
     /// Camera position.
     pub eye: [f32; 3],
     /// Longest path and visibility ray, world units.
@@ -135,6 +141,73 @@ struct DenoiseParamsGpu {
     edge: [f32; 4],
     extra: [f32; 4],
     antilag: [f32; 4],
+    fast: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct HitMaterialLayout {
+    base_color: [f32; 4],
+    emissive: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct ReservoirLayout {
+    visible: [f32; 4],
+    hit: [f32; 4],
+    normals: [u16; 4],
+    radiance: [u16; 4],
+    object_hit: [f32; 4],
+    weights: [f32; 4],
+}
+
+const _: () = assert!(size_of::<ReservoirLayout>() as u64 == RESERVOIR_BYTES);
+
+/// Shader-contract rows for `restir_gi.wgsl` (`RtHitRecord` is in `hwrt::hit_attr::contract_rows`
+/// and `DdgiUniform` is in `ddgi::contract_rows`).
+pub(crate) fn contract_rows() -> Vec<crate::ContractRow> {
+    const FILE: &str = "restir_gi.wgsl";
+    vec![
+        crate::contract_row!(
+            FILE,
+            "RestirParams",
+            ParamsGpu {
+                world_from_clip,
+                size,
+                cfg,
+                tol,
+                ray,
+                validation,
+                eye
+            }
+        ),
+        crate::contract_row!(
+            FILE,
+            "Params",
+            DenoiseParamsGpu {
+                size,
+                temporal,
+                edge,
+                extra,
+                antilag,
+                fast
+            }
+        ),
+        crate::contract_row!(FILE, "HitMaterial", HitMaterialLayout { base_color, emissive }),
+        crate::contract_row!(
+            FILE,
+            "Reservoir",
+            ReservoirLayout {
+                visible,
+                hit,
+                normals,
+                radiance,
+                object_hit,
+                weights
+            }
+        ),
+    ]
 }
 
 struct Pipelines {
@@ -163,6 +236,9 @@ struct BindKey {
     ddgi_uniform: wgpu::Buffer,
     ddgi_data: wgpu::Buffer,
     materials: wgpu::Buffer,
+    hit_records: wgpu::Buffer,
+    hit_indices: wgpu::Buffer,
+    hit_vertices: wgpu::Buffer,
     scene_epoch: u64,
 }
 
@@ -332,7 +408,7 @@ fn denoise_layout(device: &TrackedDevice) -> wgpu::BindGroupLayout {
 }
 
 impl RestirGiGpu {
-    /// Compiles every pass on a ray-query, hit-vertex-return device.
+    /// Compiles every pass on a ray-query device with `SHADER_F16` (no `vertex_return` required).
     ///
     /// # Errors
     /// [`RestirGiError::InvalidSetting`] or [`RestirGiError::Unsupported`].
@@ -341,9 +417,6 @@ impl RestirGiGpu {
         let features = device.features();
         if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
             return Err(RestirGiError::Unsupported("EXPERIMENTAL_RAY_QUERY"));
-        }
-        if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN) {
-            return Err(RestirGiError::Unsupported("EXPERIMENTAL_RAY_HIT_VERTEX_RETURN"));
         }
         if !features.contains(wgpu::Features::SHADER_F16) {
             return Err(RestirGiError::Unsupported("SHADER_F16"));
@@ -365,7 +438,7 @@ impl RestirGiGpu {
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
                     visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::AccelerationStructure { vertex_return: true },
+                    ty: wgpu::BindingType::AccelerationStructure { vertex_return: false },
                     count: None,
                 },
                 buffer_entry(6, wgpu::BufferBindingType::Uniform),
@@ -376,6 +449,9 @@ impl RestirGiGpu {
                 storage(11, false),
                 storage(12, false),
                 storage(13, false),
+                storage(14, true),
+                storage(15, true),
+                storage(16, true),
             ],
         });
         let restir_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -659,6 +735,9 @@ impl RestirGiGpu {
             ddgi_uniform: inputs.ddgi_uniform.clone(),
             ddgi_data: inputs.ddgi_data.clone(),
             materials: inputs.materials.clone(),
+            hit_records: inputs.hit_records.clone(),
+            hit_indices: inputs.hit_indices.clone(),
+            hit_vertices: inputs.hit_vertices.clone(),
             scene_epoch: inputs.scene_epoch,
         };
         let resources = self
@@ -877,6 +956,12 @@ impl RestirGiGpu {
                     size.0.div_ceil(settings.antilag_block) as f32,
                     size.1.div_ceil(settings.antilag_block) as f32,
                 ],
+                fast: [
+                    settings.fast_frames,
+                    settings.fast_band,
+                    settings.fast_floor,
+                    settings.fast_restart,
+                ],
             }
         };
         for slot in 0..PARAM_SLOTS {
@@ -1025,6 +1110,9 @@ impl RestirGiGpu {
                 buf(11, &resources.reservoirs[parity]),
                 buf(12, &resources.frame_input),
                 buf(13, &resources.stats),
+                buf(14, inputs.hit_records),
+                buf(15, inputs.hit_indices),
+                buf(16, inputs.hit_vertices),
             ],
         });
         let composite = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1185,6 +1273,9 @@ mod tests {
                     ddgi_uniform: params.clone(),
                     ddgi_data: r.frame_input.clone(),
                     materials: r.frame_input.clone(),
+                    hit_records: r.frame_input.clone(),
+                    hit_indices: r.frame_input.clone(),
+                    hit_vertices: r.frame_input.clone(),
                     scene_epoch: 0,
                 },
                 composite: group.clone(),
@@ -1267,12 +1358,10 @@ mod tests {
             .expect("restir_gi.wgsl parses");
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::RAY_QUERY
-                | naga::valid::Capabilities::RAY_HIT_VERTEX_POSITION
-                | naga::valid::Capabilities::SHADER_FLOAT16,
+            naga::valid::Capabilities::RAY_QUERY | naga::valid::Capabilities::SHADER_FLOAT16,
         )
         .validate(&module)
-        .expect("restir_gi.wgsl validates");
+        .expect("restir_gi.wgsl validates without vertex_return");
         for entry in [
             "gi_initial_temporal",
             "gi_spatial",
@@ -1292,11 +1381,11 @@ mod tests {
     #[test]
     fn parameter_layouts_match_wgsl() {
         assert_eq!(size_of::<ParamsGpu>(), 160);
-        assert_eq!(size_of::<DenoiseParamsGpu>(), 80);
+        assert_eq!(size_of::<DenoiseParamsGpu>(), 96);
         assert_eq!(RESERVOIR_BYTES, 80);
         assert_eq!(
             RestirGiGpu::bytes_at(64, 48),
-            64 * 48 * (240 + 160) + 32 * 24 * 16
+            64 * 48 * (240 + 176) + 32 * 24 * 16
         );
     }
 }

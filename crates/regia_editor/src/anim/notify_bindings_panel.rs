@@ -24,7 +24,7 @@ pub(super) fn show(ui: &mut egui::Ui, world: &mut World) {
         ui.collapsing(tr!("ed-anim-notify-bindings", "Notify bindings"), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr!("ed-anim-notify-map", "Map"));
-                ui.add(egui::TextEdit::singleline(&mut state.asset).desired_width(240.0));
+                ui.add(crate::controls::floor_singleline(ui, &mut state.asset).desired_width(240.0));
                 if ui.button(tr!("ed-anim-notify-load", "Load")).clicked() {
                     apply(world, &mut state, json!({"op": "load"}));
                 }
@@ -60,7 +60,10 @@ pub(super) fn show(ui: &mut egui::Ui, world: &mut World) {
                             ui.push_id(index, |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(tr!("ed-anim-notify-match", "Match"));
-                                    ui.add(egui::TextEdit::singleline(&mut row.r#match).desired_width(100.0));
+                                    ui.add(
+                                        crate::controls::floor_singleline(ui, &mut row.r#match)
+                                            .desired_width(100.0),
+                                    );
                                     let mut kind = row.action.kind();
                                     let names = [
                                         tr!("ed-anim-notify-sound", "Sound"),
@@ -105,30 +108,30 @@ pub(super) fn show(ui: &mut egui::Ui, world: &mut World) {
                                     }
                                     match &mut row.action {
                                         NotifyAction::Sound { event, bus } => {
-                                            ui.text_edit_singleline(event);
+                                            ui.add(crate::controls::floor_text_line(ui, event));
                                             optional_text(ui, &tr!("ed-anim-notify-bus", "Bus"), bus);
                                         }
                                         NotifyAction::Vfx { system, attach } => {
-                                            ui.text_edit_singleline(system);
+                                            ui.add(crate::controls::floor_text_line(ui, system));
                                             ui.checkbox(attach, tr!("ed-anim-notify-attach", "Attach"));
                                         }
                                         NotifyAction::Decal {
                                             decal,
                                             project_down_m,
                                         } => {
-                                            ui.text_edit_singleline(decal);
+                                            ui.add(crate::controls::floor_text_line(ui, decal));
                                             ui.label(tr!("ed-anim-notify-project", "Project down (m)"));
                                             ui.add(
                                                 egui::DragValue::new(project_down_m).range(0.001..=10000.0),
                                             );
                                         }
                                         NotifyAction::CameraShake { preset, radius } => {
-                                            ui.text_edit_singleline(preset);
+                                            ui.add(crate::controls::floor_text_line(ui, preset));
                                             ui.label(tr!("ed-anim-notify-radius", "Radius (m)"));
                                             ui.add(egui::DragValue::new(radius).range(0.001..=10000.0));
                                         }
                                         NotifyAction::Event { name } => {
-                                            ui.text_edit_singleline(name);
+                                            ui.add(crate::controls::floor_text_line(ui, name));
                                         }
                                     }
                                     ui.label(tr!("ed-anim-notify-cooldown", "Cooldown (s)"));
@@ -211,7 +214,7 @@ fn optional_text(ui: &mut egui::Ui, label: &str, value: &mut Option<String>) {
     let mut text = value.clone().unwrap_or_default();
     ui.label(label);
     if ui
-        .add(egui::TextEdit::singleline(&mut text).desired_width(90.0))
+        .add(crate::controls::floor_singleline(ui, &mut text).desired_width(90.0))
         .changed()
     {
         *value = (!text.is_empty()).then_some(text);

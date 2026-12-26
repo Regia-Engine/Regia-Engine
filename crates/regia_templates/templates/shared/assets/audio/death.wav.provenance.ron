@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "shared/assets/audio/death.wav",
+    origin: Generated(
+        generator: "regia_templates:audiogen",
+        seed: 1104,
+        params_hash: "b3:04fb7b1e085e006d1e48506aeb317339034f0a13418995df5b6ed878ba72f79d",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:04f383757b7c0594de4c50b25b7dbfdbd9b20944899276e3773a659ee93645ef",
+)

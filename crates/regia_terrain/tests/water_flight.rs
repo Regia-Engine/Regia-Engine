@@ -153,6 +153,7 @@ fn layer_camera(camera: Camera) -> LayerCamera {
     LayerCamera {
         eye: camera.eye,
         target: camera.target,
+        up: [0.0, 1.0, 0.0],
         fov_y: camera.fov_y,
         near: 0.1,
         far: 2000.0,

@@ -12,7 +12,9 @@ use crate::frame_work::counted::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use super::{GhostEntry, GhostTable, LensEffects, MAX_GHOSTS, MIN_GHOST_MAGNIFICATION, default_ghost_table};
+use super::{
+    GhostEntry, GhostTable, LensEffects, LensGlare, MAX_GHOSTS, MIN_GHOST_MAGNIFICATION, default_ghost_table,
+};
 use crate::bind_cache::{BindCache, PerSize};
 use crate::device::TrackedDevice;
 use crate::{FramePass, FramePassContext, FrameRenderer, GraphSlot, RenderError, SlotColorSpace};
@@ -109,21 +111,31 @@ pub struct LensEffectsBudget {
 }
 
 impl LensEffectsBudget {
-    /// The budget of a `width` × `height` view with `effects` (sanitized first). Nothing for
-    /// effects that are all off.
+    /// The budget of a `width` × `height` view with `effects` and `glare` (sanitized first).
     #[must_use]
-    pub fn of(effects: &LensEffects, width: u32, height: u32) -> Self {
+    pub fn of_with_glare(effects: &LensEffects, glare: &LensGlare, width: u32, height: u32) -> Self {
         let effects = effects.sanitized();
-        if !effects.is_active() {
+        let glare = glare.sanitized();
+        if !effects.is_active() && !glare.is_active() {
             return Self::default();
         }
-        let lit = effects.flare_active() || effects.dirt_active() || effects.starburst_active();
+        let lit = effects.flare_active()
+            || effects.dirt_active()
+            || effects.starburst_active()
+            || glare.is_active();
         let render_passes =
             if lit { bright_mips(width, height) } else { 0 } + if effects.flare_active() { 2 } else { 0 } + 1;
         Self {
             render_passes,
             copies: 1 + u32::from(effects.chromatic_aberration_active()),
         }
+    }
+
+    /// The budget of a `width` × `height` view with `effects` (sanitized first). Nothing for
+    /// effects that are all off.
+    #[must_use]
+    pub fn of(effects: &LensEffects, width: u32, height: u32) -> Self {
+        Self::of_with_glare(effects, &LensGlare::OFF, width, height)
     }
 }
 
@@ -201,7 +213,13 @@ struct LensParams {
 }
 
 impl LensParams {
-    fn new(effects: &LensEffects, table: &GhostTable, viewport: [f32; 4], top_mip: u32) -> Self {
+    fn new(
+        effects: &LensEffects,
+        glare: &LensGlare,
+        table: &GhostTable,
+        viewport: [f32; 4],
+        top_mip: u32,
+    ) -> Self {
         let mut ghost_scale = [[0.0; 4]; MAX_GHOSTS];
         let mut ghost_energy = [[0.0; 4]; MAX_GHOSTS];
         let count = if effects.flare_active() {
@@ -219,6 +237,11 @@ impl LensParams {
         } else {
             1.0
         };
+        let (glare_intensity, glare_falloff) = if glare.is_active() {
+            (glare.intensity, glare.falloff)
+        } else {
+            (0.0, 0.0)
+        };
         Self {
             viewport,
             strengths: [
@@ -230,7 +253,12 @@ impl LensParams {
             info: [count as f32, top_mip as f32, aspect, 0.0],
             ghost_scale,
             ghost_energy,
-            extra: [effects.starburst, STARBURST_MIP as f32, 0.0, 0.0],
+            extra: [
+                effects.starburst,
+                STARBURST_MIP as f32,
+                glare_intensity,
+                glare_falloff,
+            ],
         }
     }
 }
@@ -617,8 +645,13 @@ impl LensEffectsPass {
         buffer.clone()
     }
 
-    /// Records the effects of one view (the strengths are already known to be active).
-    fn record_view(&mut self, ctx: &mut FramePassContext<'_>, effects: &LensEffects) -> Result<(), String> {
+    /// Records the effects of one view (at least one of `effects` or `glare` is active).
+    fn record_view(
+        &mut self,
+        ctx: &mut FramePassContext<'_>,
+        effects: &LensEffects,
+        glare: &LensGlare,
+    ) -> Result<(), String> {
         let _span = tracing::info_span!("lens_effects").entered();
         let _crumb = crate::breadcrumbs::frame_pass("lens_effects");
         if ctx.color_space != SlotColorSpace::SceneLinearHdr {
@@ -658,7 +691,7 @@ impl LensEffectsPass {
             .targets
             .get(&targets_key)
             .map_or(0, |targets| targets.bright_mips.len().saturating_sub(1) as u32);
-        let mut params = LensParams::new(effects, &table, viewport, top_mip);
+        let mut params = LensParams::new(effects, glare, &table, viewport, top_mip);
         params.strengths[0] = hdr_threshold(effects.flare_threshold, ctx.pre_exposure, ctx.exposure);
         params.info[3] = DIRT_GLARE_MIP.min(top_mip) as f32;
         if scene_copy.is_none() {
@@ -767,10 +800,13 @@ impl LensEffectsPass {
             ),
         };
 
-        // Bright image and its mips: only the flare and the dirt read them (with neither, the
-        // composite multiplies the old, finite contents by a zero dirt strength, and the ghost
-        // pass below clears its own target).
-        let lit = effects.flare_active() || effects.dirt_active() || effects.starburst_active();
+        // Bright image and its mips: only the flare, dirt, starburst and glare read them (with
+        // none active, the composite multiplies the old, finite contents by zero strengths, and
+        // the ghost pass below clears its own target).
+        let lit = effects.flare_active()
+            || effects.dirt_active()
+            || effects.starburst_active()
+            || glare.is_active();
         for (level, group) in groups.iter().enumerate().filter(|_| lit) {
             let Some(group) = group.as_ref() else {
                 continue;
@@ -1059,9 +1095,11 @@ impl FramePass for LensEffectsPass {
         &["color"]
     }
 
-    /// Only a view that asks for an effect writes (and gets the frame's per-frame copy).
+    /// Only a view that asks for an effect or veiling glare writes (and gets the frame's per-frame copy).
     fn writes_color(&self, post: Option<&crate::PostSettings>) -> bool {
-        post.is_some_and(|post| post.lens_effects.sanitized().is_active())
+        post.is_some_and(|post| {
+            post.lens_effects.sanitized().is_active() || post.lens_glare.sanitized().is_active()
+        })
     }
 
     fn writes(&self) -> &[&'static str] {
@@ -1094,9 +1132,11 @@ impl FramePass for LensEffectsPass {
 
     fn record(&mut self, ctx: &mut FramePassContext<'_>) -> Result<(), String> {
         self.begin_view(ctx.frame_index);
-        let effects = ctx.post.map(|post| post.lens_effects.sanitized());
-        match effects.filter(LensEffects::is_active) {
-            Some(effects) => self.record_view(ctx, &effects),
+        let pair = ctx
+            .post
+            .map(|post| (post.lens_effects.sanitized(), post.lens_glare.sanitized()));
+        match pair.filter(|(effects, glare)| effects.is_active() || glare.is_active()) {
+            Some((effects, glare)) => self.record_view(ctx, &effects, &glare),
             None => {
                 lens_effects_counters().views_idle.fetch_add(1, Ordering::Relaxed);
                 Ok(())
@@ -1316,10 +1356,16 @@ mod tests {
             dirt_intensity: 1.0,
             ..LensEffects::OFF
         };
-        let params = LensParams::new(&dirt_only, &table, [0.0, 0.0, 64.0, 32.0], 3);
+        let params = LensParams::new(&dirt_only, &LensGlare::OFF, &table, [0.0, 0.0, 64.0, 32.0], 3);
         assert_eq!(params.info[0], 0.0);
         assert_eq!(params.info[2], 2.0);
-        let flare = LensParams::new(&LensEffects::CINEMATIC, &table, [0.0, 0.0, 64.0, 32.0], 3);
+        let flare = LensParams::new(
+            &LensEffects::CINEMATIC,
+            &LensGlare::OFF,
+            &table,
+            [0.0, 0.0, 64.0, 32.0],
+            3,
+        );
         assert_eq!(flare.info[0] as usize, table.ghosts.len().min(MAX_GHOSTS));
         assert_eq!(flare.ghost_scale[0][1], table.ghosts[0].magnification[1]);
     }

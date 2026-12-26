@@ -121,12 +121,14 @@ Every tab of the dock has a row here, and `cargo xtask book-check` fails when a 
 | `Bake` | Bake | [Baked lighting panels](bake.md) |
 | `BakeRunner` | Bake runner | [Baked lighting panels](bake.md) |
 | `Lightmaps` | Lightmaps | [Baked lighting panels](bake.md) |
+| `MeshMaps` | Mesh maps | [The Bake panel](../bake-panel.md) |
 | `LookDev` | Look-dev | [Look-dev](lookdev.md) |
 | `Theme` | Theme | [Theme](theme.md) |
 | `Shots` | Shots | [Sequencer](sequencer.md) |
 | `SeqCurves` | Sequence Curves | [Sequencer](sequencer.md) |
 | `Net` | Net | [Play-in-editor](play-in-editor.md) |
 | `Tool` | Tools | [Tools](tools.md) |
+| `ToolView` | the tool's title (or `<id> (not installed)`) | [Tools](tools.md) |
 | `DccFeed` | DCC Feed | [DCC Feed](dcc-feed.md) |
 | `ProcGraph` | Procedural Graph | [Procedural graph](procgen.md) |
 | `ContentChunks` | Content Chunks | [Content chunks](content-chunks.md) |

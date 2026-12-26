@@ -630,7 +630,7 @@ fn cooked_contacts_round_trip_and_a_v1_payload_loads_bit_for_bit() {
     // check-formats trusts this list: every registered source must load.
     assert_eq!(
         crate::motion_matching::cooked_motiondb_migration_sources(),
-        vec![1, 2, 3]
+        vec![1, 2, 3, 4]
     );
     let loaded = MotionDatabase::from_cooked_payload(&v1).expect("v1 loads");
     assert_eq!(loaded.schema(), plain.schema());

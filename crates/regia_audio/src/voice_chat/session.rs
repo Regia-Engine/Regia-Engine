@@ -21,7 +21,7 @@ use super::settings::{
 };
 use super::simulator::{SimulatorSettings, VoiceChatSimulator};
 use super::source::TestSource;
-use super::speaker::{SpeakerState, VoiceSpeaker};
+use super::speaker::{PARKED_ENERGY_SAMPLE_INTERVAL_FRAMES, SpeakerState, VoiceSpeaker};
 use super::transmit::{RETRY_FRAMES, TalkGate, TransmitMachine, TxState, VoiceMode, frame_rms_db};
 use regia_ecs::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -29,6 +29,10 @@ use std::sync::{Arc, Mutex};
 
 /// Frames between re-evaluations of the audible speaker set (spec § 2.4).
 const RANK_INTERVAL_FRAMES: u64 = 10;
+/// Most parked speakers whose energy is sampled on a single voice frame, bounding per-frame work.
+const MAX_PARKED_ENERGY_SAMPLES_PER_FRAME: usize = 16;
+/// Most non-PCM probe decodes run for parked speakers on a single voice frame.
+const MAX_PARKED_PROBES_PER_FRAME: usize = 8;
 
 /// Whole frames of capture backlog kept; older ones are dropped and counted (a stalled game must
 /// not send seconds of old audio).
@@ -413,7 +417,7 @@ pub struct VoiceChatSession {
     network: VoiceChatSimulator,
     speakers: BTreeMap<u16, VoiceSpeaker>,
     last_channel: BTreeMap<u16, u16>,
-    audible: BTreeSet<u16>,
+    audible: Vec<u16>,
     muted_senders: BTreeSet<u16>,
     /// Sender slots the server was told to stop forwarding because their account is muted
     /// (spec 59 § 2.13: an account mute also sends a `mute_hint`).
@@ -452,6 +456,16 @@ pub struct VoiceChatSession {
     errors: BTreeMap<&'static str, (u64, u64)>,
     /// Stateful streaming resampler and staging queue for [`EchoReference::BusTap`] (ADR-11843).
     bus_tap: BusTapQueue,
+    /// Reusable parked Opus decoders, indexed by quality code and reset before each probe.
+    parked_probe_codecs: [Option<Box<dyn VoiceCodec + Send>>; 3],
+    /// Pre-allocated scratch buffer for parked energy probe decoding.
+    parked_probe_pcm: Vec<f32>,
+    /// Voice frame on which parked sample counters were last reset.
+    parked_samples_frame: u64,
+    /// Parked speakers sampled on `parked_samples_frame`.
+    parked_samples_this_frame: usize,
+    /// Non-PCM parked probe decodes run on `parked_samples_frame`.
+    parked_probes_this_frame: usize,
 }
 
 impl VoiceChatSession {
@@ -464,6 +478,7 @@ impl VoiceChatSession {
         let network = VoiceChatSimulator::new(SimulatorSettings::default())?;
         let gate = TalkGate::new(user.mode, settings.vad);
         let provider: SharedCodecProvider = Arc::new(BuiltinCodecs);
+        let max_mixed = usize::from(settings.max_mixed_speakers);
         let encoder = provider.build(VoiceCodecId::Pcm, settings.quality, settings.complexity)?;
         Ok(Self {
             provider,
@@ -507,7 +522,7 @@ impl VoiceChatSession {
             network,
             speakers: BTreeMap::new(),
             last_channel: BTreeMap::new(),
-            audible: BTreeSet::new(),
+            audible: Vec::with_capacity(max_mixed),
             muted_senders: BTreeSet::new(),
             account_hinted: BTreeSet::new(),
             sender_accounts: BTreeMap::new(),
@@ -530,6 +545,11 @@ impl VoiceChatSession {
             emit_decoded: false,
             warned_devices: BTreeSet::new(),
             errors: BTreeMap::new(),
+            parked_probe_codecs: [None, None, None],
+            parked_probe_pcm: vec![0.0; VoiceQuality::High.frame_samples()],
+            parked_samples_frame: 0,
+            parked_samples_this_frame: 0,
+            parked_probes_this_frame: 0,
         })
     }
 
@@ -579,6 +599,12 @@ impl VoiceChatSession {
         }
         self.speakers.clear();
         self.audible.clear();
+        self.parked_probe_codecs =
+            [VoiceQuality::Narrow, VoiceQuality::Standard, VoiceQuality::High].map(|quality| {
+                self.provider
+                    .build(VoiceCodecId::Opus, quality, self.settings.complexity)
+                    .ok()
+            });
         Ok(())
     }
 
@@ -1211,7 +1237,7 @@ impl VoiceChatSession {
     pub fn unbind_sender(&mut self, sender: u16) {
         self.sender_accounts.remove(&sender);
         self.speakers.remove(&sender);
-        self.audible.remove(&sender);
+        self.audible.retain(|&id| id != sender);
         self.last_channel.remove(&sender);
         self.muted_senders.remove(&sender);
         self.account_hinted.remove(&sender);
@@ -1700,6 +1726,58 @@ impl VoiceChatSession {
         }
     }
 
+    /// Samples one parked packet's RMS energy in dBFS without buffering into a jitter buffer or
+    /// allocating on the steady path. Refused payloads use floor energy so the sender cools down
+    /// just as it does after a valid sample. `None` means no sample was attempted.
+    fn sample_parked_packet_energy(&mut self, packet: &VoicePacket<'_>, gain: f32) -> Option<f32> {
+        if self.parked_samples_frame != self.frame {
+            self.parked_samples_frame = self.frame;
+            self.parked_samples_this_frame = 0;
+            self.parked_probes_this_frame = 0;
+        }
+        if self.parked_samples_this_frame >= MAX_PARKED_ENERGY_SAMPLES_PER_FRAME {
+            return None;
+        }
+        match packet.codec {
+            VoiceCodecId::Pcm => {
+                self.parked_samples_this_frame += 1;
+                let _span = tracing::trace_span!("voice_chat_parked_pcm_sample").entered();
+                let level = super::speaker::packet_energy_payload(packet)
+                    .and_then(|payload| super::codec::pcm_payload_rms_db(payload, packet.quality, gain));
+                Some(level.unwrap_or(-120.0))
+            }
+            VoiceCodecId::Opus => {
+                if self.parked_probes_this_frame >= MAX_PARKED_PROBES_PER_FRAME {
+                    return None;
+                }
+                let codec = self.parked_probe_codecs[usize::from(packet.quality.code())].as_mut()?;
+                self.parked_samples_this_frame += 1;
+                self.parked_probes_this_frame += 1;
+                let _span = tracing::trace_span!("voice_chat_parked_opus_probe").entered();
+                let Some(frame_payload) = super::speaker::packet_energy_payload(packet) else {
+                    return Some(-120.0);
+                };
+                let n = packet.quality.frame_samples();
+                codec.reset();
+                let out = &mut self.parked_probe_pcm[..n];
+                out.fill(0.0);
+                let Ok(decoded) = codec.decode(Some(frame_payload), false, out) else {
+                    return Some(-120.0);
+                };
+                let decoded = decoded.min(n);
+                let gain = if gain.is_finite() { gain } else { 0.0 };
+                for s in &mut out[..decoded] {
+                    *s = if s.is_finite() {
+                        (*s * gain).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
+                Some(frame_rms_db(&out[..decoded]))
+            }
+        }
+    }
+
     /// Parses a packet from the transport and routes it into the speaker's jitter buffer.
     pub fn receive_packet(&mut self, bytes: &[u8]) {
         let packet = match VoicePacket::parse(bytes) {
@@ -1739,23 +1817,48 @@ impl VoiceChatSession {
         let provider = &self.provider;
         let complexity = self.settings.complexity;
         let scaling = !self.settings.deterministic;
-        let speaker = self.speakers.entry(sender).or_insert_with(|| {
+        let is_new = !self.speakers.contains_key(&sender);
+        if is_new {
             let mut s = VoiceSpeaker::with_provider(sender, jitter, Arc::clone(provider), complexity);
             s.set_time_scaling(scaling);
-            s
-        });
+            self.speakers.insert(sender, s);
+            self.activity.entry(sender).or_default();
+        }
         // Spec 59 § 2.4: while the audible set is full, a speaker outside it is neither buffered
-        // nor decoded. The packet only keeps it `buffering` for the next ranking (ADR-7279).
+        // nor decoded into a stream decoder. Its energy is sampled on a bounded cadence so a
+        // louder parked speaker can displace a quieter heard one of equal priority.
         let full = self.audible.len() >= usize::from(self.settings.max_mixed_speakers);
         if full && !loopback && !self.audible.contains(&sender) {
-            if speaker.park() {
+            // Let a full pass through the parked speakers fit before earlier speakers can
+            // sample again. MULTI may deliver two voice frames per packet.
+            let parked = self.speakers.len().saturating_sub(self.audible.len());
+            let probe_round = 2 * parked.div_ceil(MAX_PARKED_PROBES_PER_FRAME) as u64;
+            let interval = PARKED_ENERGY_SAMPLE_INTERVAL_FRAMES.max(probe_round);
+            let Some((was_speaking, needs_sample, gain)) = self.speakers.get_mut(&sender).map(|speaker| {
+                let was_speaking = speaker.park();
+                let needs_sample = !packet.flags.contains(VoiceFlags::END_OF_TALK)
+                    && speaker.needs_parked_energy_sample(self.frame, interval);
+                (was_speaking, needs_sample, speaker.gain)
+            }) else {
+                return;
+            };
+            if was_speaking {
                 self.activity.entry(sender).or_default().pending = Some((false, -120.0));
             }
-            speaker.note_parked_packet(&packet, self.frame);
+            let sampled_db = if needs_sample {
+                self.sample_parked_packet_energy(&packet, gain)
+            } else {
+                None
+            };
+            if let Some(speaker) = self.speakers.get_mut(&sender) {
+                speaker.note_parked_packet_with_energy(&packet, self.frame, sampled_db);
+            }
             self.stats.overflow_drops += 1;
             return;
         }
-        speaker.receive(&packet, self.frame);
+        if let Some(speaker) = self.speakers.get_mut(&sender) {
+            speaker.receive(&packet, self.frame);
+        }
     }
 
     fn tick_playout(&mut self) {
@@ -1805,10 +1908,10 @@ impl VoiceChatSession {
                 rank_sorted,
                 rank_kept,
             );
-            let same = audible.len() == rank_kept.len() && rank_kept.iter().all(|id| audible.contains(id));
+            let same = audible.as_slice() == rank_kept.as_slice();
             if !same {
                 audible.clear();
-                audible.extend(rank_kept.iter().copied());
+                audible.extend_from_slice(rank_kept);
             }
             // A speaker that lost the ranking is parked: its buffer and decoder go once, and from
             // now on its packets are neither buffered nor decoded (ADR-7279). One that was heard
@@ -2293,4 +2396,376 @@ pub fn user_gain(db: f32) -> f32 {
         return 1.0;
     }
     10f32.powf(db.clamp(-MAX_USER_GAIN_DB, MAX_USER_GAIN_DB) / 20.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_session(max_mixed_speakers: u8) -> VoiceChatSession {
+        let settings = VoiceChatSettings {
+            deterministic: true,
+            quality: VoiceQuality::Narrow,
+            max_mixed_speakers,
+            ..Default::default()
+        };
+        let mut s = VoiceChatSession::new(settings, VoiceChatUserSettings::default()).expect("session");
+        s.set_channel(2, Some(true), Some(true), None).expect("join");
+        s
+    }
+
+    fn decode_work(s: &VoiceChatSession, sender: u16) -> u64 {
+        let st = s.speaker(sender).expect("known speaker").stats();
+        st.jitter.received
+            + st.jitter.played
+            + st.jitter.recovered
+            + st.jitter.concealed
+            + st.jitter.spare_filled
+    }
+
+    /// KIF-0405: a louder parked speaker on an equal-priority channel displaces a quieter heard
+    /// speaker without requiring the heard speaker to fall silent first.
+    #[test]
+    fn kib_media_voice_lifecycle_parked_louder_speaker_displaces_quieter_equal_priority() {
+        let mut s = test_session(1);
+        s.set_fake_speaker(1, Some(TestSource::sine(300.0, -30.0)));
+        for _ in 0..30 {
+            s.tick(false);
+        }
+        assert!(
+            s.playout().iter().any(|(id, _, _)| *id == 1),
+            "speaker 1 starts heard"
+        );
+        s.set_fake_speaker(2, Some(TestSource::sine(500.0, -6.0)));
+        let mut promoted_frame = None;
+        for frame in 0..40 {
+            s.tick(false);
+            if s.playout().iter().any(|(id, _, _)| *id == 2) {
+                promoted_frame = Some(frame);
+                break;
+            }
+        }
+        assert!(
+            promoted_frame.is_some(),
+            "louder parked speaker 2 must displace quieter equal-priority speaker 1"
+        );
+        assert!(
+            s.speaker(1).expect("speaker 1").is_parked(),
+            "displaced speaker 1 is parked"
+        );
+    }
+
+    /// KIF-0405: a parked speaker that starts quiet stays parked (zero jitter decode work), then
+    /// promotes within a bounded window once it transitions to loud.
+    #[test]
+    fn kib_media_voice_lifecycle_parked_quiet_to_loud_transition_promotes_bounded() {
+        let mut s = test_session(1);
+        s.set_fake_speaker(1, Some(TestSource::sine(300.0, -24.0)));
+        for _ in 0..30 {
+            s.tick(false);
+        }
+        assert!(s.playout().iter().any(|(id, _, _)| *id == 1));
+        s.set_fake_speaker(2, Some(TestSource::sine(500.0, -42.0)));
+        for _ in 0..30 {
+            s.tick(false);
+            assert!(
+                s.playout().iter().all(|(id, _, _)| *id == 1),
+                "quiet parked speaker must not displace louder incumbent"
+            );
+        }
+        assert_eq!(
+            decode_work(&s, 2),
+            0,
+            "parked speaker performs no jitter buffering or stream decode"
+        );
+
+        // Transition parked speaker 2 from quiet (-42 dB) to loud (-4 dB).
+        s.set_fake_speaker(2, Some(TestSource::sine(500.0, -4.0)));
+        let mut promoted_at = None;
+        for frame in 0..35 {
+            s.tick(false);
+            if s.playout().iter().any(|(id, _, _)| *id == 2) {
+                promoted_at = Some(frame);
+                break;
+            }
+        }
+        let promoted_at = promoted_at.expect("quiet-to-loud parked speaker must promote");
+        assert!(
+            promoted_at <= 25,
+            "promotion must occur within bounded window, took {promoted_at} frames"
+        );
+        for _ in 0..40 {
+            s.tick(false);
+            assert!(
+                s.playout().iter().all(|(id, _, _)| *id == 2),
+                "promoted speaker stays audible without flapping"
+            );
+        }
+    }
+
+    /// KIF-0405: equal-level ties and challengers within the stay-in margin do not flap; tied loud
+    /// challengers break deterministically by lower sender id.
+    #[test]
+    fn kib_media_voice_lifecycle_parked_ties_and_hysteresis_stay_bounded() {
+        let mut s = test_session(1);
+        s.set_fake_speaker(1, Some(TestSource::sine(300.0, -12.0)));
+        for _ in 0..30 {
+            s.tick(false);
+        }
+        // Equal-level tie (-12 dB) and within-margin challenger (-10 dB < -12 + 3 dB) never flap.
+        s.set_fake_speaker(2, Some(TestSource::sine(440.0, -12.0)));
+        s.set_fake_speaker(3, Some(TestSource::sine(540.0, -10.0)));
+        for _ in 0..60 {
+            s.tick(false);
+            assert!(
+                s.playout().iter().all(|(id, _, _)| *id == 1),
+                "incumbent keeps slot against equal and within-margin parked speakers"
+            );
+        }
+        assert_eq!(decode_work(&s, 2), 0);
+        assert_eq!(decode_work(&s, 3), 0);
+
+        // Two tied loud challengers (-4 dB) exceed the margin; lower sender id (5 < 9) wins.
+        s.set_fake_speaker(9, Some(TestSource::sine(660.0, -4.0)));
+        s.set_fake_speaker(5, Some(TestSource::sine(720.0, -4.0)));
+        let mut winners = std::collections::BTreeSet::new();
+        for frame in 0..60 {
+            s.tick(false);
+            if frame >= 25 {
+                for (id, _, _) in s.playout() {
+                    winners.insert(*id);
+                }
+            }
+        }
+        assert_eq!(
+            winners.into_iter().collect::<Vec<_>>(),
+            vec![5],
+            "tied loud challengers deterministically promote lowest sender id without flapping"
+        );
+    }
+
+    /// Minimal non-PCM codec carrying a single-byte quantized level for testing the probe path.
+    struct LevelByteCodec(usize);
+
+    impl VoiceCodec for LevelByteCodec {
+        fn encode(&mut self, frame: &[f32], out: &mut [u8]) -> Result<usize, VoiceChatError> {
+            let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len().max(1) as f32).sqrt();
+            out[0] = (rms.clamp(0.0, 1.0) * 255.0).round() as u8;
+            Ok(1)
+        }
+
+        fn decode(
+            &mut self,
+            packet: Option<&[u8]>,
+            _fec: bool,
+            out: &mut [f32],
+        ) -> Result<usize, VoiceChatError> {
+            let level = match packet {
+                Some([level]) => *level,
+                Some(_) => return Err(VoiceChatError::BadPacket("invalid level payload".into())),
+                None => 0,
+            };
+            let amp = f32::from(level) / 255.0;
+            out[..self.0].fill(amp);
+            Ok(self.0)
+        }
+    }
+
+    struct LevelByteProvider;
+
+    #[test]
+    fn kib_media_voice_lifecycle_late_sender_gets_a_probe_under_sustained_load() {
+        let mut s = test_session(1);
+        s.set_codec_provider(Arc::new(LevelByteProvider))
+            .expect("provider");
+        s.set_fake_speaker(1, Some(TestSource::sine(300.0, -24.0)));
+        for _ in 0..25 {
+            s.tick(false);
+        }
+        assert!(s.playout().iter().any(|(id, _, _)| *id == 1));
+
+        let loud = 52;
+        for id in 2..=loud {
+            let db = if id == loud { -4.0 } else { -36.0 };
+            s.set_fake_speaker(id, Some(TestSource::sine(500.0, db)));
+        }
+        assert!(
+            (0..40).any(|_| {
+                s.tick(false);
+                s.playout().iter().any(|(id, _, _)| *id == loud)
+            }),
+            "the loudest sender must promote even when its packets always arrive last"
+        );
+    }
+
+    #[test]
+    fn kib_media_voice_lifecycle_failed_parked_probes_spend_budget() {
+        let mut s = test_session(1);
+        s.set_codec_provider(Arc::new(LevelByteProvider))
+            .expect("provider");
+        let mut packet = VoicePacket {
+            flags: VoiceFlags::default(),
+            sender: 2,
+            channel: 2,
+            seq: 0,
+            timestamp: 0,
+            quality: VoiceQuality::Narrow,
+            codec: VoiceCodecId::Opus,
+            payload: &[],
+        };
+        for _ in 0..MAX_PARKED_PROBES_PER_FRAME {
+            assert_eq!(s.sample_parked_packet_energy(&packet, 1.0), Some(-120.0));
+        }
+        packet.payload = &[128];
+        assert_eq!(s.sample_parked_packet_energy(&packet, 1.0), None);
+        s.frame += 1;
+        assert!(s.sample_parked_packet_energy(&packet, 1.0).is_some());
+    }
+
+    #[test]
+    fn kib_media_voice_lifecycle_rejected_packets_leave_room_on_later_frames() {
+        let mut s = test_session(1);
+        s.set_codec_provider(Arc::new(LevelByteProvider))
+            .expect("provider");
+        s.set_fake_speaker(1, Some(TestSource::sine(300.0, -24.0)));
+        for _ in 0..25 {
+            s.tick(false);
+        }
+        assert!(s.playout().iter().any(|(id, _, _)| *id == 1));
+
+        let mut wire = Vec::new();
+        for seq in 0..40 {
+            for sender in 2..=10 {
+                wire.clear();
+                VoicePacket {
+                    flags: VoiceFlags::default(),
+                    sender,
+                    channel: 2,
+                    seq,
+                    timestamp: u32::from(seq) * FRAME_TIMESTAMP_STEP,
+                    quality: VoiceQuality::Narrow,
+                    codec: VoiceCodecId::Opus,
+                    payload: if sender == 10 { &[128] } else { &[] },
+                }
+                .write(&mut wire);
+                s.receive_packet(&wire);
+            }
+            s.tick(false);
+            if s.playout().iter().any(|(id, _, _)| *id == 10) {
+                return;
+            }
+        }
+        panic!("rejected packets must leave a later frame for the valid sender to sample");
+    }
+
+    #[test]
+    fn kib_media_voice_lifecycle_mixed_quality_parked_probes_reuse_decoders() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProvider(Arc<AtomicUsize>);
+
+        impl super::super::codec::VoiceCodecProvider for CountingProvider {
+            fn preferred(&self) -> VoiceCodecId {
+                VoiceCodecId::Opus
+            }
+
+            fn build(
+                &self,
+                id: VoiceCodecId,
+                quality: VoiceQuality,
+                complexity: u8,
+            ) -> Result<Box<dyn VoiceCodec + Send>, VoiceChatError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                super::super::codec::VoiceCodecProvider::build(&LevelByteProvider, id, quality, complexity)
+            }
+        }
+
+        let mut s = test_session(1);
+        let builds = Arc::new(AtomicUsize::new(0));
+        s.set_codec_provider(Arc::new(CountingProvider(Arc::clone(&builds))))
+            .expect("provider");
+        let initial_builds = builds.load(Ordering::Relaxed);
+        for quality in [VoiceQuality::Standard, VoiceQuality::High, VoiceQuality::Narrow] {
+            let packet = VoicePacket {
+                flags: VoiceFlags::default(),
+                sender: 2,
+                channel: 2,
+                seq: 0,
+                timestamp: 0,
+                quality,
+                codec: VoiceCodecId::Opus,
+                payload: &[128],
+            };
+            assert!(s.sample_parked_packet_energy(&packet, 1.0).is_some());
+        }
+        assert_eq!(builds.load(Ordering::Relaxed), initial_builds);
+    }
+
+    impl super::super::codec::VoiceCodecProvider for LevelByteProvider {
+        fn preferred(&self) -> VoiceCodecId {
+            VoiceCodecId::Opus
+        }
+
+        fn build(
+            &self,
+            id: VoiceCodecId,
+            quality: VoiceQuality,
+            complexity: u8,
+        ) -> Result<Box<dyn VoiceCodec + Send>, VoiceChatError> {
+            if id == VoiceCodecId::Opus {
+                Ok(Box::new(LevelByteCodec(quality.frame_samples())))
+            } else {
+                super::super::codec::new_codec(id, quality, complexity)
+            }
+        }
+    }
+
+    /// KIF-0405: non-PCM codecs sample parked energy through the reusable probe decoder, and
+    /// `END_OF_TALK` clears parked energy while >MAX_PARKED_ENERGY_SAMPLES_PER_FRAME parked
+    /// speakers remain bounded and still promote the loudest sender.
+    #[test]
+    fn kib_media_voice_lifecycle_parked_non_pcm_probe_and_bounded_crowd() {
+        let mut s = test_session(1);
+        s.set_codec_provider(Arc::new(LevelByteProvider))
+            .expect("provider");
+        s.set_fake_speaker(1, Some(TestSource::sine(300.0, -30.0)));
+        for _ in 0..25 {
+            s.tick(false);
+        }
+        assert!(s.playout().iter().any(|(id, _, _)| *id == 1));
+        s.set_fake_speaker(2, Some(TestSource::sine(500.0, -6.0)));
+        let mut promoted = false;
+        for _ in 0..40 {
+            s.tick(false);
+            if s.playout().iter().any(|(id, _, _)| *id == 2) {
+                promoted = true;
+                break;
+            }
+        }
+        assert!(promoted, "non-PCM parked speaker must promote via probe energy");
+
+        // Crowd test: 20 parked PCM speakers (above MAX_PARKED_ENERGY_SAMPLES_PER_FRAME = 16);
+        // sender 25 is loudest and must promote within a bounded window.
+        let mut crowd = test_session(1);
+        crowd.set_fake_speaker(1, Some(TestSource::sine(220.0, -30.0)));
+        for _ in 0..25 {
+            crowd.tick(false);
+        }
+        for id in 10..=29u16 {
+            let db = if id == 25 { -4.0 } else { -36.0 };
+            crowd.set_fake_speaker(id, Some(TestSource::sine(260.0 + f64::from(id) * 10.0, db)));
+        }
+        let mut crowd_promoted = false;
+        for _ in 0..40 {
+            crowd.tick(false);
+            if crowd.playout().iter().any(|(id, _, _)| *id == 25) {
+                crowd_promoted = true;
+                break;
+            }
+        }
+        assert!(
+            crowd_promoted,
+            "loudest speaker in a >cap parked crowd must promote within bounded frames"
+        );
+    }
 }

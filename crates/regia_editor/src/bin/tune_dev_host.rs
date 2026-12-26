@@ -37,7 +37,7 @@ fn main() -> ExitCode {
     let pin_shipped = std::env::args().any(|arg| arg == "--pin-shipped");
     let mut set = TuneSet::new();
     let hover = DialSpec::new("hover.lift", "HOVER", DialKind::F32)
-        .label("Lift")
+        .label("Lift") // l10n: verbatim
         .range(0.0, 100.0)
         .step(1.0)
         .unit("m/s")

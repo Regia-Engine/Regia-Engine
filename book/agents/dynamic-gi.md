@@ -273,12 +273,15 @@ probe new at once, so those sixteen frames trace the whole field. On a large fie
 hitch: High's 1 m grid on the Steam Deck spent about 62 ms a frame in the probe update for sixteen
 frames, where Low's old 2 m grid spent 23 ms (ADR-5938).
 
-`young_budget` caps how many of those young probes one frame traces (ADR-7870). Past the cap a young
-probe waits for a later frame, in this order:
+`young_budget` caps how many of those young probes one frame traces (ADR-7870, ADR-15791). Past the cap a
+young probe waits for a later frame, in this order:
 
-1. nearest to the eye first (in rings one finest probe spacing wide),
-2. then probes in view before probes behind the camera,
-3. then the one that has waited longest.
+1. aged young probes that have waited at least 16 frames without a trace (longest waiting first, then unlit
+   probes before partially traced, then nearest ring, then in view) — preventing far probes from starving
+   under a tight budget while the camera moves,
+2. non-aged young probes nearest to the eye first (in rings one finest probe spacing wide),
+3. then probes in view before probes behind the camera,
+4. then the one that has waited longest.
 
 Settled probes keep their own re-trace cadence and do not count against the cap. The choice is
 exact and the same on every run: the GPU finds the cap-th probe in that order with four counting passes.

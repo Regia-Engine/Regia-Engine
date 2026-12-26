@@ -44,6 +44,21 @@ pub struct PanelState {
     pub(crate) preview_runs: u64,
 }
 
+impl PanelState {
+    /// Typed preview values for `names`. A name the user has not set reads as 0.
+    pub(crate) fn stored_inputs(&self, names: &[String]) -> Vec<(String, f32)> {
+        names
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    self.preview_values.get(name).copied().unwrap_or(0.0),
+                )
+            })
+            .collect()
+    }
+}
+
 /// What the panel asks for after drawing.
 enum Action {
     New(UtilityKind),
@@ -106,11 +121,11 @@ fn perform(world: &mut World, action: Action) {
     }
     let result: Result<(), String> = match action {
         Action::Undo => {
-            crate::command::undo_world(world);
+            crate::command::undo_world_feedback(world);
             Ok(())
         }
         Action::Redo => {
-            crate::command::redo_world(world);
+            crate::command::redo_world_feedback(world);
             Ok(())
         }
         Action::New(kind) => {
@@ -228,7 +243,7 @@ fn toolbar(
             }
         }
         ui.add(
-            egui::TextEdit::singleline(&mut editor.ui.path_field)
+            crate::controls::floor_singleline(ui, &mut editor.ui.path_field)
                 .hint_text(tr!(
                     "ed-utility-editor-assets-ai-utility-ron",
                     "assets/ai/….utility.ron"
@@ -465,7 +480,7 @@ fn document_ui(
             }
             ui.horizontal(|ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut editor.ui.new_input)
+                    crate::controls::floor_singleline(ui, &mut editor.ui.new_input)
                         .hint_text(tr!("ed-utility-editor-input-name", "input name"))
                         .desired_width(120.0),
                 );
@@ -643,7 +658,7 @@ fn option_ui(
     };
     ui.horizontal(|ui| {
         ui.label(tr!("ed-utility-editor-name", "Name"));
-        let response = ui.add(egui::TextEdit::singleline(buffer).desired_width(160.0));
+        let response = ui.add(crate::controls::floor_singleline(ui, buffer).desired_width(160.0));
         if response.lost_focus() && *buffer != name {
             let mut op = option_op(o);
             if let UtilityOp::SetOption { name: n, .. } = &mut op {
@@ -753,7 +768,7 @@ fn consideration_ui(
                     text.clone_from(&key);
                 }
                 ui.label(tr!("ed-utility-editor-key", "key"));
-                let response = ui.add(egui::TextEdit::singleline(text).desired_width(110.0));
+                let response = ui.add(crate::controls::floor_singleline(ui, text).desired_width(110.0));
                 if response.lost_focus() && *text != key {
                     let mut op = consideration_op(o, c);
                     if let UtilityOp::SetConsideration { input, .. } = &mut op {
@@ -893,15 +908,17 @@ fn consideration_ui(
         if let CurveRef::Utility(r) = curve
             && r.kind == regia_ai::CurveKind::Piecewise
         {
+            let points: Vec<[f32; 2]> = r.points.iter().map(|p| [p.x, p.y]).collect();
             ui.weak(tr!(
                 "ed-utility-editor-points",
                 "{ $len } points",
-                len = r.points.len()
+                len = points.len()
             ))
             .on_hover_text(tr!(
                 "ed-utility-editor-agent-editor-utility-edit-set",
                 "Agent: editor.utility_edit set_curve points"
             ));
+            piecewise_points_ui(ui, editor, o, c, &points, actions);
         }
     });
     curve_plot(ui, curve, live_x);
@@ -909,6 +926,99 @@ fn consideration_ui(
 
 /// The curve sampled over 0..1 by the runtime ([`curve_samples`]) and drawn with the painter, with
 /// the live input marked when there is one.
+/// Point rows for one `Piecewise` curve. Each button calls [`super::apply_piecewise_edit`]; a
+/// refused edit sets the panel refusal and does not push a document change.
+fn piecewise_points_ui(
+    ui: &mut egui::Ui,
+    editor: &mut UtilityEditor,
+    o: usize,
+    c: usize,
+    points: &[[f32; 2]],
+    actions: &mut Vec<Action>,
+) {
+    for (index, point) in points.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(format!("#{index}"));
+            let mut x = point[0];
+            let mut y = point[1];
+            let x_changed = ui
+                .add(egui::DragValue::new(&mut x).speed(0.01).prefix("x "))
+                .changed();
+            let y_changed = ui
+                .add(egui::DragValue::new(&mut y).speed(0.01).prefix("y "))
+                .changed();
+            if x_changed || y_changed {
+                push_piecewise(
+                    editor,
+                    actions,
+                    o,
+                    c,
+                    points,
+                    super::PiecewiseEdit::Set { index, x, y },
+                );
+            }
+            if edit_button(ui, index > 0, "Up") {
+                push_piecewise(
+                    editor,
+                    actions,
+                    o,
+                    c,
+                    points,
+                    super::PiecewiseEdit::Move { index, to: index - 1 },
+                );
+            }
+            let last = points.len().saturating_sub(1);
+            if edit_button(ui, index < last, "Down") {
+                push_piecewise(
+                    editor,
+                    actions,
+                    o,
+                    c,
+                    points,
+                    super::PiecewiseEdit::Move { index, to: index + 1 },
+                );
+            }
+            if edit_button(ui, true, "Delete") {
+                push_piecewise(
+                    editor,
+                    actions,
+                    o,
+                    c,
+                    points,
+                    super::PiecewiseEdit::Delete { index },
+                );
+            }
+        });
+    }
+    if edit_button(ui, true, "Add point") {
+        push_piecewise(editor, actions, o, c, points, super::PiecewiseEdit::Add);
+    }
+}
+
+fn push_piecewise(
+    editor: &mut UtilityEditor,
+    actions: &mut Vec<Action>,
+    o: usize,
+    c: usize,
+    points: &[[f32; 2]],
+    edit: super::PiecewiseEdit,
+) {
+    match super::apply_piecewise_edit(points, edit) {
+        Ok(next) => {
+            let mut op = curve_op(o, c);
+            if let UtilityOp::SetCurve { points: slot, .. } = &mut op {
+                *slot = Some(next);
+            }
+            actions.push(edit_action(
+                "piecewise points",
+                Some(format!("curve:{o}:{c}:points")),
+                op,
+            ));
+        }
+        Err(err) => editor.ui.refusal = Some(err.message().to_string()),
+    }
+}
+
 fn curve_plot(ui: &mut egui::Ui, curve: CurveRef<'_>, live_x: Option<f32>) {
     let tokens = crate::theme::ui_tokens(ui.ctx());
     let size = Vec2::new(ui.available_width().clamp(120.0, 320.0), 90.0);
@@ -1035,15 +1145,36 @@ fn decision_grid(ui: &mut egui::Ui, id: &str, decision: &Preview) {
     });
 }
 
-fn live_ui(ui: &mut egui::Ui, editor: &UtilityEditor, doc: &UtilityDoc, actions: &mut Vec<Action>) {
+fn live_ui(ui: &mut egui::Ui, editor: &mut UtilityEditor, doc: &UtilityDoc, actions: &mut Vec<Action>) {
     egui::CollapsingHeader::new(tr!("ed-utility-editor-live-decision", "Live decision"))
         .id_salt("utility-live")
         .default_open(true)
         .show(ui, |ui| {
             if doc.kind() == UtilityKind::DetUtility {
-                ui.weak(
-                    tr!("ed-utility-editor-a-detutility-ron-catalogue-runs", "A .detutility.ron catalogue runs inside the host's lockstep sim; its live view comes from the sim's explain call. Use the preview to score typed-in inputs."),
-                );
+                let names = preview_inputs(doc);
+                ui.horizontal_wrapped(|ui| {
+                    for name in &names {
+                        let value = editor.ui.preview_values.get(name).copied().unwrap_or(0.0);
+                        let mut v = value;
+                        ui.label(name.as_str());
+                        if ui.add(egui::DragValue::new(&mut v).speed(0.01)).changed() {
+                            editor.ui.preview_values.insert(name.clone(), v);
+                        }
+                    }
+                });
+                match &editor.ui.preview {
+                    Some(decision) => decision_grid(ui, "utility-catalogue-live", decision),
+                    None => {
+                        ui.weak(tr!(
+                            "ed-utility-editor-the-document-is-invalid-the",
+                            "The document is invalid: the runtime cannot score it."
+                        ));
+                    }
+                }
+                ui.weak(tr!(
+                    "ed-utility-editor-a-detutility-ron-catalogue-runs",
+                    "These rows are the catalogue explain of the typed inputs (input, raw value, curve output). The lockstep sim's explain call is separate."
+                ));
                 return;
             }
             let Some(live) = &editor.live else {

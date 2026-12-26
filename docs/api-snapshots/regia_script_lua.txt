@@ -14,6 +14,8 @@ DEFAULT_MAX_COMMAND_BYTES	pub const DEFAULT_MAX_COMMAND_BYTES: u64
 DEFAULT_MAX_ENTITIES_PER_MOD	pub const DEFAULT_MAX_ENTITIES_PER_MOD: usize
 DEFAULT_MAX_PENDING_COMMANDS	pub const DEFAULT_MAX_PENDING_COMMANDS: usize
 DEFAULT_SHARED_CELL	pub const DEFAULT_SHARED_CELL: f32
+DIALECT	#[cfg(feature = "luau")] pub const DIALECT: &str
+DIALECT	#[cfg(not(feature = "luau"))] pub const DIALECT: &str
 EcsModWorld	#[cfg(feature = "ecs")] pub struct EcsModWorld<'w> { .. }
 EcsModWorld impl ModWorld	#[cfg(feature = "ecs")] impl ModWorld for EcsModWorld<'_>
 EcsModWorld impl ModWorldView	#[cfg(feature = "ecs")] impl ModWorldView for EcsModWorld<'_>
@@ -53,6 +55,8 @@ LUAMOD_FILE	pub const LUAMOD_FILE: &str
 LUAMOD_FORMAT_VERSION	pub const LUAMOD_FORMAT_VERSION: u32
 LUASTATE_FORMAT_VERSION	pub const LUASTATE_FORMAT_VERSION: u32
 LUASTATE_MAGIC	pub const LUASTATE_MAGIC: &[u8; 4]
+LUAU_LICENSE_NOTICE	pub const LUAU_LICENSE_NOTICE: &str
+LUAU_NATIVE_CODEGEN	pub const LUAU_NATIVE_CODEGEN: bool
 LUA_LICENSE_NOTICE	pub const LUA_LICENSE_NOTICE: &str
 LUA_STATE_SECTION	pub const LUA_STATE_SECTION: &str
 LuaComponent	pub struct LuaComponent { pub decl: String, pub props: BTreeMap<String, LuaValue> }
@@ -66,7 +70,7 @@ LuaComponent::from_decl	pub fn from_decl(_: &ComponentDecl) -> Self
 LuaComponent::get	pub fn get(&self, _: &str) -> Option<&LuaValue>
 LuaComponent::set_values	pub fn set_values(&mut self, _: Vec<(String, ScriptValue)>)
 LuaComponent::values	pub fn values(&self) -> Vec<(String, ScriptValue)>
-LuaErrorCode	pub enum LuaErrorCode { Syntax, Runtime, InstructionBudget, Memory, BadValue, Require, Disabled, Manifest, Io, TooLarge, UnknownMod, State, EntityCap, IdTaken }
+LuaErrorCode	pub enum LuaErrorCode { Syntax, Runtime, InstructionBudget, Memory, BadValue, Require, Disabled, Manifest, Io, TooLarge, UnknownMod, State, EntityCap, IdTaken, Dialect }
 LuaErrorCode impl Clone	derive(Clone)
 LuaErrorCode impl Copy	derive(Copy)
 LuaErrorCode impl Debug	derive(Debug)
@@ -76,7 +80,7 @@ LuaErrorCode impl Eq	derive(Eq)
 LuaErrorCode impl Hash	derive(Hash)
 LuaErrorCode impl PartialEq	derive(PartialEq)
 LuaErrorCode impl Serialize	derive(Serialize)
-LuaErrorCode::ALL	pub const ALL: [LuaErrorCode; 14]
+LuaErrorCode::ALL	pub const ALL: [LuaErrorCode; 15]
 LuaErrorCode::code	pub const fn code(self) -> &'static str
 LuaLimits	pub struct LuaLimits { pub instruction_budget: u64, pub memory_limit_bytes: u64, pub hook_interval: u32, pub max_mod_bytes: u64, pub max_log_lines: usize, pub max_spawns_per_call: u32, pub max_emits_per_call: u32, pub max_state_bytes: u64, pub max_state_items: usize, pub max_state_entities: usize, pub max_state_total_bytes: u64, pub max_emit_bytes_per_call: u64, pub max_call_millis: u32, pub max_entities_per_mod: usize }
 LuaLimits impl Clone	derive(Clone)
@@ -426,6 +430,8 @@ RunOutcome impl Debug	derive(Debug)
 RunOutcome impl Deserialize	derive(Deserialize)
 RunOutcome impl PartialEq	derive(PartialEq)
 RunOutcome impl Serialize	derive(Serialize)
+SANDBOX_MODE	#[cfg(feature = "luau")] pub const SANDBOX_MODE: &str
+SANDBOX_MODE	#[cfg(not(feature = "luau"))] pub const SANDBOX_MODE: &str
 SaveReport	pub struct SaveReport { pub mods: Vec<ModSaveLine>, pub kept: Vec<String>, pub bytes: u64 }
 SaveReport impl Clone	derive(Clone)
 SaveReport impl Debug	derive(Debug)
@@ -514,6 +520,16 @@ TickTimes impl Default	derive(Default)
 TickTimes impl Deserialize	derive(Deserialize)
 TickTimes impl PartialEq	derive(PartialEq)
 TickTimes impl Serialize	derive(Serialize)
+TypeCheckError	pub struct TypeCheckError { pub code: &'static str, pub message: String, pub line: u32 }
+TypeCheckError impl Clone	derive(Clone)
+TypeCheckError impl Debug	derive(Debug)
+TypeCheckError impl Eq	derive(Eq)
+TypeCheckError impl PartialEq	derive(PartialEq)
+TypeCheckReport	pub struct TypeCheckReport { pub dialect: &'static str, pub checked: bool, pub analyzer: &'static str, pub definitions: String, pub errors: Vec<TypeCheckError> }
+TypeCheckReport impl Clone	derive(Clone)
+TypeCheckReport impl Debug	derive(Debug)
+TypeCheckReport impl Eq	derive(Eq)
+TypeCheckReport impl PartialEq	derive(PartialEq)
 decode_lua_rules	pub fn decode_lua_rules(_: &[u8], _: usize) -> Result<ScriptValue, ModError>
 decode_lua_rules_checked	pub fn decode_lua_rules_checked(_: &[u8], _: u64, _: usize) -> Result<ScriptValue, ModError>
 decode_luastate	pub fn decode(_: &[u8], _: &LuaLimits) -> Result<LuaStateFile, ModError>
@@ -528,7 +544,9 @@ luastate_migration_sources	pub fn luastate_migration_sources() -> Vec<u32>
 luastate_schema_fingerprint	pub fn luastate_schema_fingerprint() -> String
 migrate_luamod_ron	pub fn migrate_luamod_ron(_: &str) -> Result<String, String>
 mod_file_body_reads	pub fn mod_file_body_reads() -> u64
+regia_api_definitions	pub fn regia_api_definitions() -> String
 reset_mod_file_body_reads	pub fn reset_mod_file_body_reads()
 reset_vec3_userdata_creates	pub fn reset_vec3_userdata_creates()
+type_check	pub fn type_check(_: &str) -> TypeCheckReport
 upgrade_luastate	pub fn upgrade_luastate(_: &[u8]) -> Result<Vec<u8>, String>
 vec3_userdata_creates	pub fn vec3_userdata_creates() -> u64

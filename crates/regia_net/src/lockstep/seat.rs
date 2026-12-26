@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use super::frame_budget;
 use super::host::HOLD_RELEASE_SAMPLES;
 use super::host::{HASH_RING_TICKS, held_input, put_ring_hash};
 use super::loss::{LossRuns, SeqClass};
@@ -136,6 +137,13 @@ pub struct LockstepSeat<G: NetGame> {
     /// The next tick to hand out: the open capture tick.
     next_step: u64,
     log: VecDeque<LockstepFrame<G::Input>>,
+    /// What each frame of `ready`, and of `log`, costs in the frame budget (ADR-16198), in the
+    /// same order; `frame_bytes` is their sum.
+    ready_costs: VecDeque<usize>,
+    log_costs: VecDeque<usize>,
+    frame_bytes: usize,
+    /// Frames payloads refused for the frame budget.
+    frame_budget_refusals: u64,
     stamper: Stamper,
     /// Stamped inputs the host has not spent yet, by tick.
     stamped: BTreeMap<u64, Vec<u8>>,
@@ -278,6 +286,10 @@ impl<G: NetGame> LockstepSeat<G> {
             stream_backlog: VecDeque::new(),
             next_step: 0,
             log: VecDeque::new(),
+            ready_costs: VecDeque::new(),
+            log_costs: VecDeque::new(),
+            frame_bytes: 0,
+            frame_budget_refusals: 0,
             stamper: Stamper::new(config.initial_delay_ticks),
             stamped: BTreeMap::new(),
             sent_through: None,
@@ -684,6 +696,9 @@ impl<G: NetGame> LockstepSeat<G> {
         self.ready.clear();
         self.stream_backlog.clear();
         self.log.clear();
+        self.ready_costs.clear();
+        self.log_costs.clear();
+        self.frame_bytes = 0;
         self.stamped.clear();
         self.sent_through = None;
         self.votes.clear();
@@ -947,12 +962,28 @@ impl<G: NetGame> LockstepSeat<G> {
         let mut frames = Vec::new();
         let mut epochs = Vec::new();
         let mut cached = Vec::new();
+        // Each body's worst case is checked before it is decoded: a body that repeats every
+        // seat's input in a bit each stands for far more bytes than it carries (ADR-16198).
+        let budget = self.config.frame_budget_bytes();
+        let mut costs = Vec::new();
+        let mut pending = 0usize;
         for (i, body) in bodies.iter().enumerate() {
             let tick = base_tick + i as u64;
             if tick < self.next_expected {
                 continue;
             }
+            let needed = self
+                .frame_bytes
+                .saturating_add(pending)
+                .saturating_add(frame_budget::worst_body_cost(body, &state));
+            if needed > budget {
+                self.frame_budget_refusals += 1;
+                return Err(LockstepError::FrameBudget { needed, budget });
+            }
             let raw = wire::decode_frame_body(body, tick, &mut state, self.config.max_input_bytes)?;
+            let cost = frame_budget::frame_cost(&raw, &state, self.config.missing_input);
+            pending = pending.saturating_add(cost);
+            costs.push(cost);
             cached.push(body.to_vec());
             if let Some(change) = raw.delay_change {
                 epochs.push(change);
@@ -999,6 +1030,8 @@ impl<G: NetGame> LockstepSeat<G> {
         self.next_expected += frames.len() as u64;
         self.hole = false;
         self.ready.extend(frames);
+        self.ready_costs.extend(costs);
+        self.frame_bytes = self.frame_bytes.saturating_add(pending);
         self.cache_bodies(cached);
         for (delay, delay_from) in epochs {
             if self.stamper.set_delay(delay_from, delay) {
@@ -1170,6 +1203,7 @@ impl<G: NetGame> LockstepSeat<G> {
             return None;
         }
         let frame = self.ready.pop_front()?;
+        let cost = self.ready_costs.pop_front().unwrap_or(0);
         self.handed = self.handed.saturating_add(1);
         self.next_step = frame.tick + 1;
         for change in frame.membership.iter().filter(|c| c.seat == self.seat) {
@@ -1200,8 +1234,11 @@ impl<G: NetGame> LockstepSeat<G> {
         }
         if self.log.len() >= self.config.frame_log_ticks {
             self.log.pop_front();
+            let old = self.log_costs.pop_front().unwrap_or(0);
+            self.frame_bytes = self.frame_bytes.saturating_sub(old);
         }
         self.log.push_back(frame.clone());
+        self.log_costs.push_back(cost);
         // Room again: the stream payloads that were held back continue the chain.
         while self.ready.len() < self.config.frame_log_ticks {
             let Some(bytes) = self.stream_backlog.pop_front() else {
@@ -1538,6 +1575,9 @@ impl<G: NetGame> LockstepSeat<G> {
             local_input_lag_ticks: self.rollback.local_input_lag_ticks,
             clock_lead_ticks: self.rollback.clock_lead_ticks,
             pause: self.pause.as_ref().map(LockstepPause::status),
+            frame_bytes: self.frame_bytes as u64,
+            frame_budget_bytes: self.config.frame_budget_bytes() as u64,
+            frame_budget_refusals: self.frame_budget_refusals,
             ..LockstepStatus::default()
         }
     }

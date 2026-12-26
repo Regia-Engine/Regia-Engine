@@ -56,9 +56,9 @@ pub(super) struct ScatterSet {
 /// adopts these too).
 #[derive(Default)]
 pub(super) struct SubsurfacePipes {
-    /// `(sun_rt, per-frame blocks)` → the module, composed by the first variant built. The target
-    /// is always linear HDR.
-    modules: HashMap<(bool, crate::ForwardExtras), Arc<OnceLock<wgpu::ShaderModule>>>,
+    /// `(sun_rt, per-frame blocks, BRDF model tag)` → the module, composed by the first variant
+    /// built. The target is always linear HDR.
+    modules: HashMap<(bool, crate::ForwardExtras, u8), Arc<OnceLock<wgpu::ShaderModule>>>,
     sets: HashMap<PipelineKey, DeferredPipeline<wgpu::RenderPipeline>>,
     scatter_bgl: Option<wgpu::BindGroupLayout>,
     scatter_sampler: Option<wgpu::Sampler>,
@@ -83,10 +83,18 @@ impl SubsurfacePipes {
         if let Some(set) = self.sets.get(&key) {
             return set.clone();
         }
-        let module = self.modules.entry((key.sun_rt, key.extras)).or_default().clone();
+        let module = self
+            .modules
+            .entry((
+                key.sun_rt,
+                key.extras,
+                crate::brdf_energy::module_cache_tag(key.brdf),
+            ))
+            .or_default()
+            .clone();
         let (device, layout) = (wgpu::Device::clone(d), layout.clone());
         let set = DeferredPipeline::new("lab subsurface", move || {
-            let module = module.get_or_init(|| compile(&device, key.sun_rt, key.extras));
+            let module = module.get_or_init(|| compile(&device, key.sun_rt, key.extras, key.brdf));
             color_pipeline(&device, &layout, module, key)
         });
         self.sets.insert(key, set.clone());
@@ -244,23 +252,30 @@ pub(super) fn scatters_into(format: wgpu::TextureFormat) -> bool {
 
 /// The `SUBSURFACE` forward module (alpha test compiled in, like the CPU-path forward module) with
 /// the per-frame blocks `extras` (ADR-10861).
-fn compile(d: &wgpu::Device, sun_rt: bool, extras: crate::ForwardExtras) -> wgpu::ShaderModule {
-    let mut defs = HashMap::new();
-    defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
-    defs.insert("SUBSURFACE".to_string(), ShaderDefValue::Bool(true));
-    defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
-    super::add_sun_rt_def(&mut defs, sun_rt);
-    crate::forward_variants::add_extras_defs(&mut defs, extras);
-    // The engine's own shader with a fixed define set: `shader_check` validates this combination,
-    // so a failure here is a build defect, as for the other forward variants.
-    shader_module(
-        d,
-        "lab_forward_subsurface",
-        include_str!("../../shaders/lab_forward.wgsl"),
-        "lab_forward.wgsl",
-        defs,
-    )
-    .expect("SUBSURFACE forward variant")
+fn compile(
+    d: &wgpu::Device,
+    sun_rt: bool,
+    extras: crate::ForwardExtras,
+    brdf: crate::BrdfEnergy,
+) -> wgpu::ShaderModule {
+    crate::brdf_energy::compose_with_model(brdf, || {
+        let mut defs = HashMap::new();
+        defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
+        defs.insert("SUBSURFACE".to_string(), ShaderDefValue::Bool(true));
+        defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
+        super::add_sun_rt_def(&mut defs, sun_rt);
+        crate::forward_variants::add_extras_defs(&mut defs, extras);
+        // The engine's own shader with a fixed define set: `shader_check` validates this combination,
+        // so a failure here is a build defect, as for the other forward variants.
+        shader_module(
+            d,
+            "lab_forward_subsurface",
+            include_str!("../../shaders/lab_forward.wgsl"),
+            "lab_forward.wgsl",
+            defs,
+        )
+        .expect("SUBSURFACE forward variant")
+    })
 }
 
 fn color_pipeline(
@@ -939,6 +954,7 @@ impl FrameRenderer {
                 studio_off: false,
                 restir_di: false,
                 extras,
+                brdf: crate::brdf_energy::stamp_brdf(),
             };
             let set = pipes.subsurface.set(d, &layout, key);
             let scatter = pipes.subsurface.scatter(d, target.format);

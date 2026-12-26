@@ -297,9 +297,9 @@ fn with_shared<T>(
         if let Some(frame) = frame {
             crate::command::navigate_world_once(world, frame, redo);
         } else if redo {
-            crate::command::redo_world(world);
+            crate::command::redo_world_feedback(world);
         } else {
-            crate::command::undo_world(world);
+            crate::command::undo_world_feedback(world);
         }
     }
     if let Some(depths) = shared_depths(world)
@@ -943,7 +943,7 @@ fn text_field(ui: &mut egui::Ui, form: &mut Form<'_>, path: &str, current: &str)
     let mut buffer = ui
         .data_mut(|d| d.get_temp::<String>(id))
         .unwrap_or_else(|| current.to_owned());
-    let response = ui.add(egui::TextEdit::singleline(&mut buffer).desired_width(180.0));
+    let response = ui.add(crate::controls::floor_singleline(ui, &mut buffer).desired_width(180.0));
     if response.has_focus() {
         ui.data_mut(|d| d.insert_temp(id, buffer));
     } else {
@@ -1186,7 +1186,10 @@ fn plain_field(ui: &mut egui::Ui, form: &mut Form<'_>, path: &str, key: &str, va
                 .show(ui, |ui| {
                     if optional
                         && ui
-                            .small_button(tr!("ed-biome-panel-off", "Off"))
+                            .add(crate::controls::floor_button(
+                                ui,
+                                tr!("ed-biome-panel-off", "Off"),
+                            ))
                             .on_hover_text(tr!("ed-biome-panel-back-to-the-default", "Back to the default"))
                             .clicked()
                     {
@@ -1221,7 +1224,7 @@ fn list(ui: &mut egui::Ui, form: &mut Form<'_>, path: &str, key: &str, items: &[
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if ui
-                                .small_button("▲")
+                                .add(crate::controls::floor_button(ui, "▲"))
                                 .on_hover_text(tr!("ed-biome-panel-move-up", "Move up"))
                                 .clicked()
                                 && i > 0
@@ -1230,7 +1233,7 @@ fn list(ui: &mut egui::Ui, form: &mut Form<'_>, path: &str, key: &str, items: &[
                                     .push(json!({ "op": "move", "path": item_path, "to": i - 1 }));
                             }
                             if ui
-                                .small_button("▼")
+                                .add(crate::controls::floor_button(ui, "▼"))
                                 .on_hover_text(tr!("ed-biome-panel-move-down", "Move down"))
                                 .clicked()
                                 && i + 1 < items.len()
@@ -1238,7 +1241,13 @@ fn list(ui: &mut egui::Ui, form: &mut Form<'_>, path: &str, key: &str, items: &[
                                 form.edits
                                     .push(json!({ "op": "move", "path": item_path, "to": i + 1 }));
                             }
-                            if ui.small_button(tr!("ed-biome-panel-remove", "Remove")).clicked() {
+                            if ui
+                                .add(crate::controls::floor_button(
+                                    ui,
+                                    tr!("ed-biome-panel-remove", "Remove"),
+                                ))
+                                .clicked()
+                            {
                                 form.edits.push(json!({ "op": "remove", "path": item_path }));
                             }
                         });
@@ -1452,7 +1461,7 @@ fn draw(
                 }
             });
         ui.add(
-            egui::TextEdit::singleline(&mut panel.path_input)
+            crate::controls::floor_singleline(ui, &mut panel.path_input)
                 .hint_text(tr!(
                     "ed-biome-panel-assets-biomes-forest-biome-ron",
                     "assets/biomes/forest.biome.ron"
@@ -1524,13 +1533,14 @@ fn draw(
         });
     }
     if let Some(w) = panel.warning() {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Warn,
+            egui::Color32::from_rgb(230, 170, 80),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Warn,
-                egui::Color32::from_rgb(230, 170, 80),
-            ),
-            w,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Warn, w),
         );
     }
     let Some(def) = panel.def.as_ref() else {
@@ -1551,25 +1561,33 @@ fn draw(
         dirty = if panel.dirty() { " *" } else { "" }
     ));
     for issue in def.validate() {
+        let kib_status_color_2 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Warn,
+            egui::Color32::from_rgb(230, 170, 80),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
+            kib_status_color_2,
+            crate::controls::status_line(
                 crate::theme::Tone::Warn,
-                egui::Color32::from_rgb(230, 170, 80),
+                format!("{} {}: {}", issue.code, issue.path, issue.message),
             ),
-            format!("{} {}: {}", issue.code, issue.path, issue.message),
         );
     }
     let Some(Value::Object(root)) = to_json(def) else {
+        let kib_status_color_3 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 90, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
+            kib_status_color_3,
+            crate::controls::status_line(
                 crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 90, 90),
-            ),
-            tr!(
-                "ed-biome-panel-this-file-holds-a-nan",
-                "This file holds a NaN or infinite number: edit its text."
+                tr!(
+                    "ed-biome-panel-this-file-holds-a-nan",
+                    "This file holds a NaN or infinite number: edit its text."
+                ),
             ),
         );
         return;

@@ -8,7 +8,7 @@
 //!
 //! ```ron
 //! (
-//!     format_version: 2,
+//!     format_version: 5,
 //!     root: Split(axis: Horizontal, fraction: 0.17,
 //!         first: Tabs(tabs: ["outliner"], active: 0),
 //!         second: Tabs(tabs: ["viewport", "content"], active: 0)),
@@ -47,6 +47,15 @@
 //! version number only); an editor that reads up to version 3 refuses a version 4 file as newer
 //! and leaves it untouched.
 //!
+//! Version 5 (ADR-15815) adds the view state a restart has to keep: `closed_tabs` (the slot of each
+//! manually closed tab), `grid` (the perspective grid's plane and major interval), `motion_db` (the
+//! motion-database editor window, also saved as the tab `utility:motion_db` beside Motion Matching
+//! while that window is open) and `pinned_inspectors` (each pinned Inspector's rectangle, whether it
+//! is an OS window, and whether it is open). Every field defaults, so a version 1 to 4 file reads as
+//! version 5 with no closed tabs, the built-in grid, the motion-database window closed and no pinned
+//! places. `regia upgrade-project` rewrites only the version number. A file newer than version 5 is
+//! refused and left untouched.
+//!
 //! The agent surface is `editor.layout_get`, `editor.layout_save`, `editor.layout_apply` and
 //! `editor.layout_reset` (`book/agents/editor-preferences.md`).
 
@@ -59,10 +68,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::shell::Panel;
 
-/// Current version of `editor_layout.ron` (4: utility panel tabs, [`UTILITY_TAB_PREFIX`]).
-pub const EDITOR_LAYOUT_FORMAT_VERSION: u32 = 4;
+/// Current version of `editor_layout.ron` (5: closed tabs, grid, motion database, pinned
+/// Inspectors; tool view and extension panel tabs are ids inside the same shape).
+pub const EDITOR_LAYOUT_FORMAT_VERSION: u32 = 5;
+/// Utility panel id of the motion-database editor window's saved layout tab.
+const MOTION_DB_TAB_ID: &str = "motion_db";
 /// The tab id prefix of a utility panel in a saved layout: `utility:<panel id>` (version 4).
 pub const UTILITY_TAB_PREFIX: &str = "utility:";
+/// The tab id prefix of an editor tool view tab in a saved layout: `tool:<tool id>` (ADR-15350).
+pub const TOOL_VIEW_TAB_PREFIX: &str = "tool:";
+/// The tab id prefix of an extension panel tab in a saved layout: `ext:<panel id>` (ADR-15350).
+pub const EXTENSION_TAB_PREFIX: &str = "ext:";
 /// The longest utility panel id a saved tab may name.
 pub const MAX_UTILITY_TAB_ID: usize = 256;
 /// The deepest split nesting a layout may have.
@@ -161,6 +177,7 @@ pub const BUILT_IN_PANELS: &[Panel] = &[
     Panel::TagManager,
     Panel::PhysicsRecorder,
     Panel::LiveTuning,
+    Panel::MeshMaps,
 ];
 
 impl Panel {
@@ -259,6 +276,8 @@ impl Panel {
             Self::TagManager => "tag_manager",
             Self::PhysicsRecorder => "physics_recorder",
             Self::LiveTuning => "live_tuning",
+            Self::ToolView(..) => "tool_view",
+            Self::MeshMaps => "mesh_maps",
         }
     }
 
@@ -324,6 +343,7 @@ const DEFAULT_BOTTOM: &[Panel] = &[
     Panel::CueEditor,
     Panel::AgentChanges,
     Panel::Terrain,
+    Panel::MeshMaps,
     Panel::BehaviorTree,
     Panel::MotionMatching,
     Panel::UiInspector,
@@ -425,6 +445,20 @@ pub struct LayoutDoc {
     /// (a)). A key naming no tab of the layout is dropped on save.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub instances: std::collections::BTreeMap<String, PanelInstanceState>,
+    /// Manually closed tabs, in the order they were closed (version 5). Empty in a file that has
+    /// none, including every version 1 to 4 file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closed_tabs: Vec<SavedClosedTab>,
+    /// The perspective grid's plane and major interval (version 5). Absent means the built-in
+    /// defaults (XZ, 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<SavedGrid>,
+    /// The motion-database editor window while it is open (version 5). Absent means closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_db: Option<SavedMotionDb>,
+    /// Pinned Inspector windows and their remembered rectangles (version 5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_inspectors: Vec<SavedPinnedInspector>,
 }
 
 /// One panel instance's saved state (version 3, ADR-8105 (a)). Every field defaults, so a
@@ -450,6 +484,91 @@ impl PanelInstanceState {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
+}
+
+/// One manually closed tab's slot (version 5, ADR-15815), so a restart can put it back.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedClosedTab {
+    /// The tab id (`outliner`, `utility:<id>`, …).
+    pub panel: String,
+    /// Tab index within its leaf when it was closed.
+    #[serde(default)]
+    pub tab_index: usize,
+    /// Whether this tab was the active tab of its leaf.
+    #[serde(default)]
+    pub was_active: bool,
+    /// Tab ids that sat before this tab in the same leaf.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
+    /// Tab ids that sat after this tab in the same leaf.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+    /// Where the leaf sat when removing this tab emptied it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed: Option<SavedCollapsed>,
+}
+
+/// How an emptied leaf sat when its last tab was closed (version 5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SavedCollapsed {
+    /// A split on the main surface.
+    Split {
+        /// Horizontal or vertical split.
+        axis: SplitAxis,
+        /// `true` when the closed leaf was the first (left or top) child.
+        first: bool,
+        /// The split fraction (first child's share, 0..1).
+        fraction: f32,
+        /// Tab ids that lived in the sibling subtree.
+        sibling_tabs: Vec<String>,
+    },
+    /// A floating window whose last tab was removed.
+    Floating {
+        /// `(x, y, width, height)` in points, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rect: Option<(f32, f32, f32, f32)>,
+    },
+}
+
+/// The perspective grid saved with the layout (version 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedGrid {
+    /// `xz`, `xy` or `yz`. An unknown name restores XZ.
+    pub plane: String,
+    /// Cells per major cell. Restored clamped to 2..=64.
+    pub major_every: u32,
+}
+
+/// The motion-database editor window saved with the layout (version 5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedMotionDb {
+    /// The window is open. A saved record is written only while it is.
+    pub open: bool,
+    /// The open database path, when one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// `(x, y, width, height)` in points. Absent or unusable restores the built-in window size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<(f32, f32, f32, f32)>,
+}
+
+/// One pinned Inspector remembered with the layout (version 5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedPinnedInspector {
+    /// `bits:<u64>` or `guid:<32 hex>`.
+    pub id: String,
+    /// `[x, y, width, height]` in points, relative to the main window's inner top-left.
+    pub rect: [f32; 4],
+    /// The window is its own OS window (false: inside the editor).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub os_window: bool,
+    /// The window is open. A remembered rectangle of a closed window does not reopen it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub open: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The most floating windows a layout may name.
@@ -522,11 +641,12 @@ std::thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Matches two panels by stable identity (for utility panels, by definition id so a placeholder
+/// Matches two panels by stable identity (for utility and extension panels, by id so a placeholder
 /// placed during layout restore matches the loaded tab after its title resolves).
 fn same_panel_identity(a: Panel, b: Panel) -> bool {
     match (a, b) {
-        (Panel::UtilityPanel(id_a, _), Panel::UtilityPanel(id_b, _)) => id_a == id_b,
+        (Panel::UtilityPanel(id_a, _), Panel::UtilityPanel(id_b, _))
+        | (Panel::ExtensionPanel(id_a, _), Panel::ExtensionPanel(id_b, _)) => id_a == id_b,
         _ => a == b,
     }
 }
@@ -674,44 +794,61 @@ impl std::fmt::Display for LayoutError {
 impl std::error::Error for LayoutError {}
 
 /// The `from` versions of the registered `editor_layout.ron` migration steps (1 -> 2 added
-/// `floating`, 2 -> 3 added panel instances, 3 -> 4 added utility panel tab ids).
+/// `floating`, 2 -> 3 added panel instances, 3 -> 4 added utility panel tab ids, 4 -> 5 added
+/// closed tabs, the grid, the motion-database window and pinned Inspectors).
 #[must_use]
 pub fn layout_migration_sources() -> Vec<u32> {
     // 1 -> 2: `floating` is new and defaults to none, so a version 1 file reads as it is.
     // 2 -> 3: `instances` is new and defaults to none, and every bare id is instance 0.
     // 3 -> 4: a tab id may be `utility:<panel id>`; no older file has one, so it reads as it is.
-    vec![1, 2, 3]
+    // 4 -> 5: `closed_tabs`, `grid`, `motion_db` and `pinned_inspectors` default to empty.
+    vec![1, 2, 3, 4]
 }
 
-/// The saved tab id of `panel`: `utility:<panel id>` for a utility panel, else [`Panel::id`].
+/// The saved tab id of `panel`: `utility:<panel id>`, `tool:<tool id>`, `ext:<panel id>`, else
+/// [`Panel::id`].
 #[must_use]
 pub fn tab_id(panel: &Panel) -> String {
     match panel {
         Panel::UtilityPanel(id, _) => format!("{UTILITY_TAB_PREFIX}{id}"),
+        Panel::ToolView(id) => format!("{TOOL_VIEW_TAB_PREFIX}{id}"),
+        Panel::ExtensionPanel(id, _) => format!("{EXTENSION_TAB_PREFIX}{id}"),
         other => other.id().to_owned(),
     }
 }
 
-/// The panel a saved tab id names: a built-in panel ([`Panel::from_id`]) or, for
-/// `utility:<panel id>`, a utility panel tab whose title is its id until the shell loads it.
-/// `None` for an unknown id, an empty or over-long utility id, or one with a control character.
+/// The panel a saved tab id names: a built-in panel ([`Panel::from_id`]), a utility panel
+/// (`utility:<panel id>`), a tool view (`tool:<tool id>`), or an extension panel (`ext:<panel id>`).
+/// `None` for an unknown, empty, over-long or control-character id.
 #[must_use]
 pub fn panel_of_tab(id: &str) -> Option<Panel> {
-    let Some(utility) = id.strip_prefix(UTILITY_TAB_PREFIX) else {
-        return Panel::from_id(id);
-    };
-    let valid = !utility.trim().is_empty()
-        && utility.len() <= MAX_UTILITY_TAB_ID
-        && !utility.chars().any(char::is_control);
-    valid.then(|| {
-        let id = crate::utility_panel::intern(utility);
-        Panel::UtilityPanel(id, id)
-    })
+    if let Some(utility) = id.strip_prefix(UTILITY_TAB_PREFIX) {
+        let valid = !utility.trim().is_empty()
+            && utility.len() <= MAX_UTILITY_TAB_ID
+            && !utility.chars().any(char::is_control);
+        return valid.then(|| {
+            let id = crate::utility_panel::intern(utility);
+            Panel::UtilityPanel(id, id)
+        });
+    }
+    if let Some(tool) = id.strip_prefix(TOOL_VIEW_TAB_PREFIX) {
+        return crate::tools::manifest::valid_id(tool)
+            .then(|| Panel::ToolView(crate::tools::panel::intern_tool_id(tool)));
+    }
+    if let Some(ext) = id.strip_prefix(EXTENSION_TAB_PREFIX) {
+        let valid =
+            !ext.trim().is_empty() && ext.len() <= MAX_UTILITY_TAB_ID && !ext.chars().any(char::is_control);
+        return valid.then(|| {
+            let id = crate::utility_panel::intern(ext);
+            Panel::ExtensionPanel(id, id)
+        });
+    }
+    Panel::from_id(id)
 }
 
-/// Whether a dock tab is saved in a layout (extension panels and game views are not).
+/// Whether a dock tab is saved in a layout (PIE game views are transient and never saved).
 fn saved_tab(panel: &Panel) -> bool {
-    !matches!(panel, Panel::ExtensionPanel(..) | Panel::GameView(_))
+    !matches!(panel, Panel::GameView(_))
 }
 
 /// The serde shape of `editor_layout.ron` and the named layouts (ADR-7902: the `editor-layout`
@@ -725,6 +862,12 @@ pub fn layout_schema_fingerprint() -> String {
         regia_core::schema::serde_variant_names::<LayoutNode>(),
         regia_core::schema::serde_variant_shapes::<LayoutNode>(),
         regia_core::schema::serde_variant_names::<SplitAxis>(),
+        regia_core::schema::serde_field_names::<SavedClosedTab>(),
+        regia_core::schema::serde_variant_names::<SavedCollapsed>(),
+        regia_core::schema::serde_variant_shapes::<SavedCollapsed>(),
+        regia_core::schema::serde_field_names::<SavedGrid>(),
+        regia_core::schema::serde_field_names::<SavedMotionDb>(),
+        regia_core::schema::serde_field_names::<SavedPinnedInspector>(),
     ])
 }
 
@@ -883,6 +1026,10 @@ impl LayoutDoc {
             known_panels: BUILT_IN_PANELS.iter().map(|p| p.id().to_owned()).collect(),
             floating: floating_of(dock, rects),
             instances: std::collections::BTreeMap::new(),
+            closed_tabs: Vec::new(),
+            grid: None,
+            motion_db: None,
+            pinned_inspectors: Vec::new(),
         }
     }
 
@@ -921,9 +1068,18 @@ impl LayoutDoc {
             )));
         }
         let floating_tabs: usize = self.floating.iter().map(|w| w.tabs.len()).sum();
-        if self.root.tab_count() + floating_tabs > MAX_TABS || self.known_panels.len() > MAX_TABS {
+        if self.root.tab_count() + floating_tabs > MAX_TABS
+            || self.known_panels.len() > MAX_TABS
+            || self.closed_tabs.len() > MAX_TABS
+        {
             return Err(LayoutError::Invalid(format!(
                 "the layout names more than {MAX_TABS} tabs"
+            )));
+        }
+        if self.pinned_inspectors.len() > crate::inspector::pinned::REMEMBERED_PLACES {
+            return Err(LayoutError::Invalid(format!(
+                "the layout names more than {} pinned Inspectors",
+                crate::inspector::pinned::REMEMBERED_PLACES
             )));
         }
         Ok(())
@@ -936,7 +1092,234 @@ impl LayoutDoc {
         doc.format_version = EDITOR_LAYOUT_FORMAT_VERSION;
         ron::ser::to_string_pretty(&doc, regia_core::ron_pretty().struct_names(false)).unwrap_or_default()
     }
+}
 
+/// The saved tab id of the motion-database editor window.
+#[must_use]
+pub(crate) fn motion_db_tab_id() -> String {
+    format!("{UTILITY_TAB_PREFIX}{MOTION_DB_TAB_ID}")
+}
+
+/// Whether `id` is the motion-database editor's saved utility tab (the id without the prefix).
+#[must_use]
+pub(crate) fn is_motion_db_tab(id: &str) -> bool {
+    id == MOTION_DB_TAB_ID
+}
+
+/// Writes closed tabs, the grid, the motion-database window and pinned Inspectors onto `doc`.
+///
+/// `closed_tabs` is already capped by the caller. An open motion-database window also gains the
+/// tab [`motion_db_tab_id`] beside Motion Matching; a closed window drops that tab and keeps
+/// Motion Matching where it is.
+pub(crate) fn fill_saved_view_state(doc: &mut LayoutDoc, world: &World, closed_tabs: Vec<SavedClosedTab>) {
+    doc.closed_tabs = closed_tabs.into_iter().take(MAX_TABS).collect();
+    doc.grid = world
+        .get_resource::<crate::grid_display::GridDisplay>()
+        .and_then(|grid| {
+            let display = crate::grid_display::GridDisplay {
+                plane: grid.plane,
+                major_every: grid.major_every.clamp(
+                    crate::grid_display::MAJOR_EVERY_MIN,
+                    crate::grid_display::MAJOR_EVERY_MAX,
+                ),
+            };
+            (display != crate::grid_display::GridDisplay::default()).then(|| SavedGrid {
+                plane: display.plane.name().to_owned(),
+                major_every: display.major_every,
+            })
+        });
+    let motion_open = world
+        .get_resource::<crate::mm_db_editor::MmDbEditor>()
+        .is_some_and(|editor| editor.ui.window_open);
+    if motion_open {
+        let editor = world.resource::<crate::mm_db_editor::MmDbEditor>();
+        doc.motion_db = Some(SavedMotionDb {
+            open: true,
+            path: editor
+                .path
+                .as_ref()
+                .map(|path| path.to_string_lossy().replace('\\', "/")),
+            rect: finite_rect(editor.placed_rect),
+        });
+        ensure_motion_db_tab(doc);
+    } else {
+        doc.motion_db = None;
+        strip_motion_db_tab(doc);
+    }
+    // Clone first: `saved_layout` reads other resources on the same world.
+    let pinned = world
+        .get_resource::<crate::inspector::pinned::PinnedWindowPlaces>()
+        .cloned();
+    doc.pinned_inspectors = pinned
+        .as_ref()
+        .map(|places| places.saved_layout(world))
+        .unwrap_or_default();
+}
+
+/// Installs version 5 view state from `doc`.
+///
+/// An absent grid becomes the built-in default, so a previous session's plane does not stick
+/// when the file has no field. An absent motion-database record closes that window. Pinned
+/// places replace the remembered set and keep the main window rectangle; only records with
+/// `open` reopen a live entity.
+pub(crate) fn apply_saved_view_state(world: &mut World, doc: &LayoutDoc) {
+    let grid = match &doc.grid {
+        Some(saved) => crate::grid_display::GridDisplay {
+            plane: crate::grid_display::GridPlane::from_name(&saved.plane)
+                .unwrap_or(crate::grid_display::GridPlane::Xz),
+            major_every: saved.major_every.clamp(
+                crate::grid_display::MAJOR_EVERY_MIN,
+                crate::grid_display::MAJOR_EVERY_MAX,
+            ),
+        },
+        None => crate::grid_display::GridDisplay::default(),
+    };
+    world.insert_resource(grid);
+    {
+        let mut editor = world.get_resource_or_insert_with(crate::mm_db_editor::MmDbEditor::default);
+        match &doc.motion_db {
+            Some(saved) if saved.open => {
+                editor.ui.window_open = true;
+                editor.placed_rect = saved.rect.and_then(|rect| {
+                    finite_rect(Some([rect.0, rect.1, rect.2, rect.3])).map(|r| [r.0, r.1, r.2, r.3])
+                });
+                if let Some(path) = &saved.path {
+                    editor.path = Some(std::path::PathBuf::from(path));
+                }
+            }
+            _ => {
+                editor.ui.window_open = false;
+                editor.placed_rect = None;
+            }
+        }
+    }
+    crate::inspector::pinned::apply_saved_places(world, &doc.pinned_inspectors);
+}
+
+fn finite_rect(rect: Option<[f32; 4]>) -> Option<(f32, f32, f32, f32)> {
+    let [x, y, w, h] = rect?;
+    (x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0)
+        .then_some((x, y, w, h))
+}
+
+fn ensure_motion_db_tab(doc: &mut LayoutDoc) {
+    let tab = motion_db_tab_id();
+    if doc_has_tab(doc, &tab) {
+        return;
+    }
+    if !insert_tab_after(&mut doc.root, "motion_matching", &tab)
+        && !doc
+            .floating
+            .iter_mut()
+            .any(|window| insert_in_list(&mut window.tabs, "motion_matching", &tab))
+    {
+        let _ = append_first_tabs(&mut doc.root, &tab);
+    }
+}
+
+fn strip_motion_db_tab(doc: &mut LayoutDoc) {
+    let tab = motion_db_tab_id();
+    remove_tab_id(&mut doc.root, &tab);
+    for window in &mut doc.floating {
+        window.tabs.retain(|id| id != &tab);
+    }
+}
+
+fn doc_has_tab(doc: &LayoutDoc, tab: &str) -> bool {
+    node_has_tab(&doc.root, tab)
+        || doc
+            .floating
+            .iter()
+            .any(|window| window.tabs.iter().any(|id| id == tab))
+}
+
+fn node_has_tab(node: &LayoutNode, tab: &str) -> bool {
+    match node {
+        LayoutNode::Tabs { tabs, .. } => tabs.iter().any(|id| id == tab),
+        LayoutNode::Split { first, second, .. } => node_has_tab(first, tab) || node_has_tab(second, tab),
+    }
+}
+
+fn insert_tab_after(node: &mut LayoutNode, anchor: &str, tab: &str) -> bool {
+    match node {
+        LayoutNode::Tabs { tabs, .. } => insert_in_list(tabs, anchor, tab),
+        LayoutNode::Split { first, second, .. } => {
+            insert_tab_after(first, anchor, tab) || insert_tab_after(second, anchor, tab)
+        }
+    }
+}
+
+fn insert_in_list(tabs: &mut Vec<String>, anchor: &str, tab: &str) -> bool {
+    if tabs.iter().any(|id| id == tab) {
+        return tabs.iter().any(|id| id == anchor);
+    }
+    let Some(index) = tabs.iter().position(|id| id == anchor) else {
+        return false;
+    };
+    tabs.insert(index + 1, tab.to_owned());
+    true
+}
+
+fn append_first_tabs(node: &mut LayoutNode, tab: &str) -> bool {
+    match node {
+        LayoutNode::Tabs { tabs, .. } => {
+            if !tabs.iter().any(|id| id == tab) {
+                tabs.push(tab.to_owned());
+            }
+            true
+        }
+        LayoutNode::Split { first, .. } => append_first_tabs(first, tab),
+    }
+}
+
+fn remove_tab_id(node: &mut LayoutNode, tab: &str) {
+    match node {
+        LayoutNode::Tabs { tabs, active } => {
+            if let Some(index) = tabs.iter().position(|id| id == tab) {
+                tabs.remove(index);
+                if *active > index {
+                    *active -= 1;
+                }
+                *active = (*active).min(tabs.len().saturating_sub(1));
+            }
+        }
+        LayoutNode::Split { first, second, .. } => {
+            remove_tab_id(first, tab);
+            remove_tab_id(second, tab);
+        }
+    }
+}
+
+/// Puts the motion-database utility tab beside Motion Matching while the window is open, and
+/// removes that tab when the window is closed. Motion Matching stays where it is.
+pub(crate) fn sync_motion_db_dock_tab(dock: &mut DockState<Panel>, open: bool) {
+    let id = crate::utility_panel::intern(MOTION_DB_TAB_ID);
+    let panel = Panel::UtilityPanel(id, id);
+    let path = dock.find_tab(&panel);
+    if open {
+        if path.is_some() {
+            return;
+        }
+        let anchor = dock.find_tab(&Panel::MotionMatching);
+        if let Some(anchor) = anchor {
+            let at = anchor.tab.0.saturating_add(1);
+            if let Ok(leaf) = dock.leaf_mut(anchor.node_path()) {
+                let at = at.min(leaf.tabs.len());
+                let active = leaf.active.0;
+                leaf.tabs.insert(at, panel);
+                if active >= at {
+                    leaf.active = egui_dock::TabIndex(active + 1);
+                }
+                return;
+            }
+        }
+        dock.main_surface_mut().push_to_focused_leaf(panel);
+    } else if let Some(path) = path {
+        let _ = dock.remove_tab(path);
+    }
+}
+
+impl LayoutDoc {
     /// Every panel id the layout names, depth first.
     #[must_use]
     pub fn panel_ids(&self) -> Vec<&str> {
@@ -1013,7 +1396,11 @@ impl LayoutDoc {
                 .unwrap_or(0);
             let rect = window.rect.map(|(x, y, w, h)| {
                 let (pos, size) = clamp_window([x, y], [w, h], [f32::MAX, f32::MAX]);
-                (pos[0], pos[1], size[0], size[1])
+                // Desktop positions may be left of or above the main window. The
+                // in-window surface below still uses the clamped position.
+                let desktop_x = if x.is_finite() { x } else { pos[0] };
+                let desktop_y = if y.is_finite() { y } else { pos[1] };
+                (desktop_x, desktop_y, size[0], size[1])
             });
             if let Some(rect) = rect {
                 // A profile can hide every tab before this window draws. Each tab retains the
@@ -1031,7 +1418,10 @@ impl LayoutDoc {
             if let Some((x, y, w, h)) = rect
                 && let Some(state) = dock.get_window_state_mut(index)
             {
-                state.set_position(egui::pos2(x, y)).set_size(egui::vec2(w, h));
+                let (pos, size) = clamp_window([x, y], [w, h], [f32::MAX, f32::MAX]);
+                state
+                    .set_position(egui::pos2(pos[0], pos[1]))
+                    .set_size(egui::vec2(size[0], size[1]));
             }
         }
         report.utility = seen
@@ -1116,11 +1506,13 @@ fn node_at(tree: &egui_dock::Tree<Panel>, index: NodeIndex, depth: usize) -> Opt
     }
 }
 
-/// Hashes `panel` as a layout names it, by tab id: a utility panel by its definition id, without
-/// the title that resolves after the restore.
+/// Hashes `panel` as a layout names it, by tab id: utility, tool view and extension panels by id,
+/// without titles resolved after restore.
 fn hash_tab_id(panel: &Panel, hasher: &mut impl std::hash::Hasher) {
     match panel {
         Panel::UtilityPanel(id, _) => (0u8, id).hash(hasher),
+        Panel::ToolView(id) => (2u8, id).hash(hasher),
+        Panel::ExtensionPanel(id, _) => (3u8, id).hash(hasher),
         other => (1u8, other.id()).hash(hasher),
     }
 }
@@ -1257,6 +1649,8 @@ fn hash_group_extras(node: usize, tabs: &[Panel], active: usize, hasher: &mut im
     for tab in tabs {
         if let Panel::UtilityPanel(_, title) = tab {
             (2u8, title).hash(hasher);
+        } else if let Panel::ExtensionPanel(_, title) = tab {
+            (3u8, title).hash(hasher);
         } else if saved_tab(tab) {
             0u8.hash(hasher);
         } else {
@@ -1536,11 +1930,8 @@ mod tests {
         assert_eq!(dock_fingerprint(&shown), dock_fingerprint(&plain));
         assert!(changed(&shown, &plain), "a clicked tab is a dock change");
 
-        // An extension panel and a game view among saved tabs.
+        // A transient game view among saved tabs does not change the saved layout fingerprint.
         let mut unsaved = three_panes();
-        unsaved
-            .main_surface_mut()
-            .push_to_focused_leaf(Panel::ExtensionPanel("test.tools", "Tools"));
         unsaved
             .main_surface_mut()
             .push_to_focused_leaf(Panel::GameView(crate::pie_process::ProcessRole::Server));
@@ -1553,11 +1944,27 @@ mod tests {
         split.main_surface_mut().split_below(
             content,
             0.5,
-            vec![Panel::ExtensionPanel("test.tools", "Tools")],
+            vec![Panel::GameView(crate::pie_process::ProcessRole::Server)],
         );
         assert_eq!(LayoutDoc::from_dock(&split).root, doc.root);
         assert_eq!(dock_fingerprint(&split), dock_fingerprint(&plain));
         assert!(changed(&split, &plain));
+
+        // Extension and tool-view tabs ARE saved and count by id (never by resolved title).
+        let ext = |title: &'static str| {
+            let mut dock = three_panes();
+            dock.main_surface_mut()
+                .push_to_focused_leaf(Panel::ExtensionPanel("test.tools", title));
+            dock
+        };
+        assert_eq!(dock_fingerprint(&ext("Tools")), dock_fingerprint(&ext("Renamed")));
+        assert_ne!(dock_fingerprint(&ext("Tools")), dock_fingerprint(&plain));
+
+        let mut tool_dock = three_panes();
+        tool_dock
+            .main_surface_mut()
+            .push_to_focused_leaf(Panel::ToolView("demo-tool"));
+        assert_ne!(dock_fingerprint(&tool_dock), dock_fingerprint(&plain));
 
         // A floating window counts when it holds a saved tab, not when it holds only unsaved ones.
         let mut window = three_panes();
@@ -1865,6 +2272,10 @@ mod tests {
                 rect: Some((40.0, 60.0, 480.0, 320.0)),
             }],
             instances: Default::default(),
+            closed_tabs: Vec::new(),
+            grid: None,
+            motion_db: None,
+            pinned_inspectors: Vec::new(),
         };
         let (dock, report) = doc.to_dock().unwrap();
         assert!(report.dropped.is_empty(), "{report:?}");
@@ -2020,8 +2431,8 @@ mod tests {
 
     #[test]
     fn a_v2_layout_upgrades_to_the_current_version() {
-        assert_eq!(EDITOR_LAYOUT_FORMAT_VERSION, 4);
-        assert_eq!(layout_migration_sources(), [1, 2, 3]);
+        assert_eq!(EDITOR_LAYOUT_FORMAT_VERSION, 5);
+        assert_eq!(layout_migration_sources(), [1, 2, 3, 4]);
         let doc = LayoutDoc::from_text(V2_LAYOUT).unwrap();
         assert_eq!(doc.format_version, EDITOR_LAYOUT_FORMAT_VERSION);
         assert!(doc.instances.is_empty(), "a version 2 file has no instance state");
@@ -2126,7 +2537,10 @@ mod tests {
         );
         assert_eq!(doc.floating[0].tabs, ["utility:tools/align"]);
         let text = doc.to_text();
-        assert!(text.contains("format_version: 4"), "{text}");
+        assert!(
+            text.contains(&format!("format_version: {EDITOR_LAYOUT_FORMAT_VERSION}")),
+            "{text}"
+        );
         let (back, report) = LayoutDoc::from_text(&text).unwrap().to_dock().unwrap();
         assert_eq!(report.utility, ["tools/rename", "tools/align"]);
         assert!(
@@ -2149,6 +2563,6 @@ mod tests {
         let old =
             LayoutDoc::from_text("(format_version: 3, root: Tabs(tabs: [\"viewport\"], active: 0))").unwrap();
         assert_eq!(old.format_version, EDITOR_LAYOUT_FORMAT_VERSION);
-        assert_eq!(layout_migration_sources(), [1, 2, 3]);
+        assert_eq!(layout_migration_sources(), [1, 2, 3, 4]);
     }
 }

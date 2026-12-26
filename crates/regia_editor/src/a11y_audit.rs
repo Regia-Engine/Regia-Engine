@@ -59,7 +59,7 @@ pub(crate) fn name_lazy(
 
 /// A small glyph button (`glyph` drawn, `spoken` its accessible name and hover text).
 pub fn glyph_button(ui: &mut egui::Ui, glyph: &str, spoken: &str) -> egui::Response {
-    let response = ui.small_button(glyph);
+    let response = ui.add(crate::controls::floor_button(ui, glyph));
     name(response, egui::WidgetType::Button, spoken)
 }
 

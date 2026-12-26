@@ -247,7 +247,7 @@ fn run(tag: &str, takes: &'static [(&'static str, u64, u64)], with_sequence: boo
 
 fn run_slide(tag: &str, takes: &'static [(&'static str, u64, u64)], slide: Slide) -> Outcome {
     let with_sequence = slide != Slide::None;
-    let project = regia_test_utils::unique_temp_dir(&format!("render-out-job-{tag}"));
+    let project = regia_test_utils::unique_drive_project(&format!("render-out-job-{tag}"));
     std::fs::create_dir_all(project.join("shots")).expect("shots dir");
     std::fs::write(project.join("shots").join("two.shots.ron"), SHOTS).expect("shots file");
     std::fs::create_dir_all(project.join("cine")).expect("cine dir");

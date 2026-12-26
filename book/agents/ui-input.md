@@ -373,6 +373,14 @@ says the context was not enabled. When nothing in the window concerns `action`, 
 An unknown `action` is `unknown_action` even while the ring is off. A declared action while the ring is off is
 `input_trace_off`.
 
+Turn the ring on, press the control, then ask:
+
+```text
+input.route_trace { "enable": true, "frames": 600 }
+input.route_query { "action": "jump", "limit": 20 }
+input.route_why { "action": "jump" }
+```
+
 | Code | Meaning |
 |---|---|
 | `input_trace_bad_params` | Parameters are the wrong shape, `frames` or `limit` is out of range, `devices` is empty or names an unknown device, or `since_frame` is after `until_frame`. JSON-RPC `-32602`. |

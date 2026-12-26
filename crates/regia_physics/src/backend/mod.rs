@@ -18,6 +18,8 @@
 #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 pub(crate) mod phys_v2;
 #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+pub(crate) mod phys_v2_character;
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 pub(crate) mod phys_v2_contacts;
 #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
 pub(crate) mod phys_v2_query;

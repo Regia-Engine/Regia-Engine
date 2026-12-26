@@ -75,7 +75,7 @@ struct Planner<'a> {
 
 impl Planner<'_> {
     fn command(&mut self, command: &dyn EditorCommand, depth: usize) -> Option<()> {
-        if downcast_to::<AuthoredEntry>(command).is_some() {
+        if command.collab_origin().is_some() || downcast_to::<AuthoredEntry>(command).is_some() {
             return None;
         }
         if let Some(group) = downcast_to::<CommandGroup>(command) {

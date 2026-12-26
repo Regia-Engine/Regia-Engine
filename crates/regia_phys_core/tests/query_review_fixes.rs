@@ -21,7 +21,7 @@ fn flat_grid(height: f32) -> HeightGrid {
     let frame = GridFrame {
         origin: [-160.0, -160.0],
         spacing: 5.0,
-        height_scale: 1.0,
+        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
         ..GridFrame::default()
     };
     HeightGrid::new(frame, HeightInterp::Bilinear, 64, 64, vec![height; 64 * 64]).expect("flat grid")

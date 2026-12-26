@@ -1683,8 +1683,10 @@ pub fn row_menu(ui: &mut egui::Ui, world: &World, entity: Entity, targets: &[Ent
             "Add tag to selection…"
         ),
         |ui| {
-            let field = ui
-                .add(egui::TextEdit::singleline(&mut draft).hint_text(tr!("ed-outliner-columns-tag", "tag")));
+            let field = ui.add(
+                crate::controls::floor_singleline(ui, &mut draft)
+                    .hint_text(tr!("ed-outliner-columns-tag", "tag")),
+            );
             let field = crate::a11y_audit::name(
                 field,
                 egui::WidgetType::TextEdit,

@@ -2773,7 +2773,10 @@ pub fn engine_chip_row(ui: &mut egui::Ui, world: &mut World) {
     let mut off = false;
     ui.horizontal_wrapped(|ui| {
         ui.weak(tr!("ed-content-index-sources-2", "Sources:"));
-        let response = ui.small_button(format!("{ENGINE_CHIP_LABEL} \u{1f5d9}"));
+        let response = ui.add(crate::controls::floor_button(
+            ui,
+            format!("{ENGINE_CHIP_LABEL} \u{1f5d9}"),
+        ));
         let response = crate::a11y_audit::name(
             response,
             egui::WidgetType::Button,

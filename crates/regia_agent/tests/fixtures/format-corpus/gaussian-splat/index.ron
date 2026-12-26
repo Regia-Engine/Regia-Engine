@@ -1,0 +1,11 @@
+(
+    format: "gaussian-splat",
+    entries: [
+        (
+            version: 1,
+            file: "v1.gsplat",
+            origin: "frozen from the validated v1 encoder (ADR-15477, format batch 4)",
+            exercises: "one degree-zero Gaussian, positive scales, XYZW identity, opacity one, zero SH, checked fixed-width payload and BLAKE3 integrity",
+        ),
+    ],
+)

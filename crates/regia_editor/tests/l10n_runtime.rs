@@ -1460,6 +1460,12 @@ fn pseudo_locale_leaves_no_plain_text() {
             .iter()
             .map(|slot| (*slot).to_owned()),
     );
+    // A render profile's name is the string project files store (spec § 3.2 item 2).
+    data.extend(
+        regia_render::RenderProfilePreset::ALL
+            .iter()
+            .map(|preset| preset.name().to_owned()),
+    );
     // Data and verbatim tokens are taken out of a run together, longest first: a run is allowed
     // only when nothing worded is left.
     let mut tokens: Vec<String> = data

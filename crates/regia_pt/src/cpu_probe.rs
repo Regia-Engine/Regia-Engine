@@ -58,6 +58,7 @@ const SUN: usize = 0;
 const SKY: usize = 1;
 const FILL: usize = 2;
 const EMISSIVE: usize = 3;
+const EXTRA_SUNS: usize = 4;
 
 /// Maximum distance integrated through participating media, metres (`MEDIUM_FAR` in `pt.wgsl`).
 const MEDIUM_FAR: f32 = 2.0e5;
@@ -599,12 +600,12 @@ impl World {
                 component: SUN,
             });
         }
-        // The frame's extra directional lights (ADR-7254): sunlight as well, in the sun component.
+        // The frame's extra directional lights (ADR-7254, ADR-15791): separate `ExtraSuns` component.
         for extra in scene.extra_suns.iter().filter(|s| s.illuminance > 0.0) {
             lights.push(Distant {
                 toward: Vec3::from_array(extra.toward).normalize_or(Vec3::Y),
                 irradiance: Vec3::from_array(extra.color) * extra.illuminance,
-                component: SUN,
+                component: EXTRA_SUNS,
             });
         }
         let mut discs = Vec::new();
@@ -1677,17 +1678,19 @@ mod tests {
         let mut extra = s.clone();
         extra.extra_suns = vec![light];
         let t = trace(&extra, [0.0, 1.0, 0.0]);
-        let down = irradiance(&t.sh[SUN], [0.0, -1.0, 0.0])[0];
+        assert_eq!(t.sh[SUN], [[0.0; 4]; 3], "extra suns stay out of SunBounce");
+        let down = irradiance(&t.sh[EXTRA_SUNS], [0.0, -1.0, 0.0])[0];
         let want = 0.5 * 1000.0 * elevation.sin();
         assert!(down > 0.0, "the extra light reaches the probe");
         assert!((down - want).abs() < 0.08 * want, "{down} vs {want}");
         let mut as_sun = s;
         as_sun.sun = Some(light);
+        let u = trace(&as_sun, [0.0, 1.0, 0.0]);
         assert_eq!(
-            t,
-            trace(&as_sun, [0.0, 1.0, 0.0]),
-            "the same probe as with that light as the sun"
+            t.sh[EXTRA_SUNS], u.sh[SUN],
+            "the extra-sun component matches the same light traced as the primary sun"
         );
+        assert_eq!(u.sh[EXTRA_SUNS], [[0.0; 4]; 3]);
     }
 
     /// The thread count changes nothing: the streams are keyed by probe index.

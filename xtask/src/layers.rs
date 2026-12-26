@@ -61,6 +61,8 @@ pub fn layer_of(name: &str) -> Option<Layer> {
         "regia_nav_det" => Layer::Foundation,
         // Spec 122 § 1: integer voxel fields; no dependency on any other Regia crate (ADR-8116).
         "regia_voxel_core" => Layer::Foundation,
+        // ADR-17180: the Alembic reader and writer; no Regia crate, so an out-of-process tool links it without the engine.
+        "regia_alembic" => Layer::Foundation,
         // ADR-14443: feel recordings and tolerance comparison; serde and ron only, no ECS, GPU or platform crate.
         "regia_feel" => Layer::Foundation,
         // Live dials. tracing only unless the ecs feature is on (ADR-16389).
@@ -75,15 +77,24 @@ pub fn layer_of(name: &str) -> Option<Layer> {
         | "regia_looks" | "regia_viewer_view" | "regia_viewer_pack" | "regia_gen" | "regia_handoff" => {
             Layer::Systems
         }
+        // Spec 146: tier-1 GPU physics; its GPU features draw through the renderer and the particle passes (ADR-15690).
+        "regia_phys_gpu" => Layer::Systems,
         "regia_framework" | "regia_agent" | "regia_steam" | "regia_ai" | "regia_crash" | "regia_quick"
         | "regia_telemetry" | "regia_procgen" | "regia_media" | "regia_script_lua" | "regia_configurator"
         | "regia_web" | "regia_web_game" | "regia_update" => Layer::Gameplay,
-        "regia" | "regia_dylib" => Layer::Umbrella,
+        // Spec 143 § 4.2: the gameplay kit, beside `regia_ai` whose tasks and inbox it uses (ADR-15278).
+        "regia_kit" => Layer::Gameplay,
+        "regia" | "regia_internal" | "regia_dylib" => Layer::Umbrella,
         "regia_asset_pipeline" | "regia_templates" | "regia_release_chunks" | "render_lab" => Layer::Pipeline,
         "regia_cli" | "regia_editor" => Layer::Tools,
         "regia_project_upgrade" => Layer::Pipeline,
         "regia_test_utils" | "regia_net_soak" | "regia_perf_contract" => Layer::TestOnly,
         "xtask" => Layer::Automation,
+        // Compiles Pipeline-generated programs and compares them with the runtime.
+        "regia_eject_proof" => Layer::TestOnly,
+        // Spec 146: the bench spike, which nothing depends on.
+        "regia_phys_gpu_spike" => Layer::TestOnly,
+        "regia_mesh_bool" => Layer::Foundation,
         "hello_window"
         | "hello_window_android"
         | "dedicated_server"
@@ -129,14 +140,17 @@ pub fn layer_of(name: &str) -> Option<Layer> {
         | "hud_draw2d"
         | "lockstep_toy"
         | "handoff_demo"
-        | "handoff_demo_android" => Layer::Sample,
+        | "handoff_demo_android"
+        | "fps_kit"
+        | "fps_kit_android" => Layer::Sample,
+        "regia_sculpt" => Layer::Systems,
         _ => return None,
     })
 }
 
 /// `hot_fixture`'s `hot-reload` feature names the editor so a game rebuild resolves the editor's
 /// features and does not relink `regia_dylib` (specs/20 § 1). The fixture source does not
-/// reference it. The facade feature on `regia` is the project-template form of the same anchor.
+/// reference it. The `regia` facade's `hot-reload` feature names `regia_dylib`, not the editor.
 const FEATURE_ANCHOR: &[(&str, &str)] = &[("hot_fixture", "regia_editor"), ("ext_fixture", "regia_editor")];
 
 /// Dependencies between crates of the same layer that 02 § 1 allows explicitly.
@@ -160,10 +174,15 @@ const SAME_LAYER_ALLOWED: &[(&str, &str)] = &[
     ("regia_matgraph", "regia_render"),
     // A particle emitter draws its billboards with a cooked particle-domain material graph (ADR-16099).
     ("regia_vfx", "regia_matgraph"),
+    // GPU bodies are drawn from the solver's own buffers, without a CPU copy (spec 146, ADR-15690).
+    ("regia_phys_gpu", "regia_render"),
+    ("regia_phys_gpu", "regia_vfx"),
     // The reference path tracer reads the renderer's extracted frame and the terrain map (specs/27 § 1.1).
     ("regia_pt", "regia_render"),
     ("regia_pt", "regia_terrain"),
-    ("regia_dylib", "regia"),
+    ("regia_dylib", "regia_internal"),
+    ("regia", "regia_internal"),
+    ("regia", "regia_dylib"),
     // The agent server exposes framework tools (scripts, cameras, settings, sim bridge) — ADR-018.
     ("regia_agent", "regia_framework"),
     // The agent server reports the quick draw layer (`quick.draw_list`, the `QuickDraw` predicate).
@@ -177,6 +196,9 @@ const SAME_LAYER_ALLOWED: &[(&str, &str)] = &[
     ("regia_agent", "regia_ai"),
     // Smart objects v2 match slots by gameplay tags (`regia_framework::tags`, spec 39 § 2).
     ("regia_ai", "regia_framework"),
+    // The gameplay kit's actions are `BtTask`s and its components raise events into the logic inbox
+    // (spec 143 § 4.2, ADR-15278).
+    ("regia_kit", "regia_ai"),
     // The agent server exposes procedural generators and graphs (`procgen.*`, specs/62 § 9, ADR-1596).
     ("regia_agent", "regia_procgen"),
     // Steam is an optional crate (the `steam` feature of the facade): it registers `steam.status` on the
@@ -223,12 +245,19 @@ const SAME_LAYER_ALLOWED: &[(&str, &str)] = &[
     ("regia_fluid", "regia_physics"),
     // Physics v2 ragdoll bridge maps `regia_animation::Skeleton` and `Pose` to core ragdolls (ADR-14307).
     ("regia_physics", "regia_animation"),
+    // Collision-aware convex decomposition uses capped plane clipping from `regia_gen` (ADR-15487).
+    ("regia_physics", "regia_gen"),
     // The lockstep world geometry calls the lockstep kit's libm trig and `det_*` min/max/clamp (ADR-8166).
     ("regia_world_geom", "regia_detsim"),
     // The lattice ground answers the physics core's shared terrain trait (`geom::TerrainHeight`, ADR-14207).
     ("regia_world_geom", "regia_phys_core"),
     // The lockstep kit re-exports the physics core's math, FP guard, state codec and word mix (ADR-14144).
     ("regia_detsim", "regia_phys_core"),
+    // The physics core and the lockstep kit declare their live dials; the dial registry is a leaf crate with no
+    // workspace dependency (specs/146). The drivetrain, hull and aim dials are plain data packs without its
+    // `ecs` feature (ADR-16406).
+    ("regia_phys_core", "regia_tune"),
+    ("regia_detsim", "regia_tune"),
     // ECS-free match rules use the lockstep tick constants (ADR-8239).
     ("regia_rules", "regia_detsim"),
     // The deterministic navigation takes the lockstep kit's math, `det_*` extrema and golden harness, and the
@@ -602,7 +631,7 @@ pub fn check_net_core_tree(tree: &Graph) -> Vec<String> {
     errors
 }
 
-/// Crates `regia_script_lua --no-default-features` never links (ADR-16218): the ECS library and the
+/// Crates `regia_script_lua --no-default-features --features <dialect>` never links (ADR-16218): the ECS library and the
 /// crates the `ecs` feature brings in, so a game that owns its simulation hosts Lua mods without them.
 pub const LUA_CORE_FORBIDDEN: &[&str] = &[
     "regia_ecs",
@@ -618,7 +647,7 @@ pub const LUA_CORE_FORBIDDEN: &[&str] = &[
 /// [`check_lua_core_tree`] reads).
 pub const LUA_CORE_TREE: (&str, &[&str]) = ("regia_script_lua", &["--no-default-features"]);
 
-/// The resolved normal + build tree of `regia_script_lua --no-default-features` (root = package 0)
+/// The resolved normal + build tree of `regia_script_lua --no-default-features --features <dialect>` (root = package 0)
 /// reaches none of [`LUA_CORE_FORBIDDEN`].
 pub fn check_lua_core_tree(tree: &Graph) -> Vec<String> {
     let mut errors = Vec::new();
@@ -668,7 +697,20 @@ pub fn check_pipeline_runtime_tree(tree: &Graph) -> Vec<String> {
 
 /// Adds the versions of coupled crates in one runtime crate's resolved tree to `into`.
 pub fn collect_coupled(tree: &Graph, into: &mut BTreeMap<String, BTreeSet<String>>) {
-    for reached in tree.reachable(0, skip_allowed(tree)).into_keys() {
+    let skip = skip_allowed(tree);
+    for reached in tree
+        .reachable(0, |from, to| {
+            let parent = &tree.packages[from];
+            let child = &tree.packages[to];
+            // ADR-15402: the unmodified backend isolates its math behind array boundaries.
+            skip(from, to)
+                || (parent.name == "boolmesh"
+                    && parent.version == "0.2.3"
+                    && child.name == "glam"
+                    && child.version == "0.32.1")
+        })
+        .into_keys()
+    {
         let dep = &tree.packages[reached];
         if COUPLED.contains(&dep.name.as_str()) {
             into.entry(dep.name.clone())
@@ -1247,5 +1289,26 @@ mod tests {
         let mdns = other.add("mdns-sd", "0.22.1", false);
         other.link(0, mdns, false);
         assert_eq!(check_runtime_tree(&other).len(), 1);
+    }
+
+    #[test]
+    fn boolmesh_glam_exception_does_not_hide_another_consumer() {
+        let mut graph = tree("regia_mesh_bool");
+        let backend = graph.add("boolmesh", "0.2.3", false);
+        let private_glam = graph.add("glam", "0.32.1", false);
+        let engine_glam = graph.add("glam", "0.33.12", false);
+        graph.link(0, backend, false);
+        graph.link(backend, private_glam, false);
+        graph.link(0, engine_glam, false);
+        let mut versions = BTreeMap::new();
+        collect_coupled(&graph, &mut versions);
+        assert_eq!(versions["glam"], BTreeSet::from(["0.33.12".into()]));
+        graph.link(0, private_glam, false);
+        let mut versions = BTreeMap::new();
+        collect_coupled(&graph, &mut versions);
+        assert_eq!(
+            check_versions(&versions),
+            vec!["glam resolves to 2 versions in runtime crates: 0.32.1, 0.33.12"]
+        );
     }
 }

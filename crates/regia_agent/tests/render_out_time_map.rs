@@ -202,7 +202,7 @@ fn write_replay(project: &Path, ticks: u32) -> PathBuf {
 /// A fresh headless app with a sliding quad and a fixed 50 Hz loop; runs `script` against its
 /// agent and returns the project dir (removed by the caller) and the clock log.
 fn run(tag: &str, script: impl FnOnce(&mut Client, &Path, &Path) + Send + 'static) -> (PathBuf, Vec<Row>) {
-    let project = regia_test_utils::unique_temp_dir(&format!("render-out-time-map-{tag}"));
+    let project = regia_test_utils::unique_drive_project(&format!("render-out-time-map-{tag}"));
     let out = project.join("out");
     let log = ClockLog::default();
 

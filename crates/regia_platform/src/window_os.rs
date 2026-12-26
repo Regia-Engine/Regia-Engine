@@ -69,20 +69,12 @@ pub(crate) fn with_mobile_screen(
 ) -> winit::window::WindowAttributes {
     #[cfg(target_os = "ios")]
     {
-        use winit::platform::ios::{ScreenEdge, ValidOrientations, WindowAttributesExtIOS};
-        let orientations = match screen.orientation {
-            crate::ScreenOrientation::Landscape => ValidOrientations::Landscape,
-            crate::ScreenOrientation::Portrait => ValidOrientations::Portrait,
-            crate::ScreenOrientation::All => ValidOrientations::LandscapeAndPortrait,
-        };
-        let edges = if screen.defer_system_edge_gestures {
-            ScreenEdge::ALL
-        } else {
-            ScreenEdge::NONE
-        };
+        use winit::platform::ios::WindowAttributesExtIOS;
         attrs
-            .with_valid_orientations(orientations)
-            .with_preferred_screen_edges_deferring_system_gestures(edges)
+            .with_valid_orientations(valid_orientations(screen.orientation))
+            .with_preferred_screen_edges_deferring_system_gestures(deferred_edges(
+                screen.defer_system_edge_gestures,
+            ))
             .with_prefers_home_indicator_hidden(screen.hide_home_indicator)
             .with_prefers_status_bar_hidden(true)
     }
@@ -90,6 +82,41 @@ pub(crate) fn with_mobile_screen(
     {
         let _ = screen;
         attrs
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn valid_orientations(orientation: crate::ScreenOrientation) -> winit::platform::ios::ValidOrientations {
+    use winit::platform::ios::ValidOrientations;
+    match orientation {
+        crate::ScreenOrientation::Landscape => ValidOrientations::Landscape,
+        crate::ScreenOrientation::Portrait => ValidOrientations::Portrait,
+        crate::ScreenOrientation::All => ValidOrientations::LandscapeAndPortrait,
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn deferred_edges(defer: bool) -> winit::platform::ios::ScreenEdge {
+    use winit::platform::ios::ScreenEdge;
+    if defer { ScreenEdge::ALL } else { ScreenEdge::NONE }
+}
+
+/// The runner calls these on the main thread, where winit applies them in place.
+#[cfg(target_os = "ios")]
+impl crate::mobile_screen::MobileScreenTarget for winit::window::Window {
+    fn set_orientation(&self, orientation: crate::ScreenOrientation) {
+        use winit::platform::ios::WindowExtIOS;
+        self.set_valid_orientations(valid_orientations(orientation));
+    }
+
+    fn set_defer_edge_gestures(&self, defer: bool) {
+        use winit::platform::ios::WindowExtIOS;
+        self.set_preferred_screen_edges_deferring_system_gestures(deferred_edges(defer));
+    }
+
+    fn set_home_indicator_hidden(&self, hidden: bool) {
+        use winit::platform::ios::WindowExtIOS;
+        self.set_prefers_home_indicator_hidden(hidden);
     }
 }
 
@@ -809,7 +836,7 @@ pub(crate) fn exclusive_focus(
     mut windows: Query<(&Window, &mut WindowStatus)>,
     handles: Option<Res<WindowHandles>>,
 ) {
-    if !exclusive_yields_on_focus_loss(cfg!(target_os = "windows")) {
+    if !exclusive_yields_on_focus_loss(cfg!(windows)) {
         focus.clear();
         return;
     }
@@ -1061,7 +1088,7 @@ mod tests {
         );
         assert_eq!(
             window_attributes(&window, &no_monitors()).0.inner_size.is_none(),
-            cfg!(any(target_os = "ios", target_os = "android"))
+            cfg!(any(target_os = "android", target_os = "ios"))
         );
     }
 

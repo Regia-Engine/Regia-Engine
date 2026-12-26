@@ -69,11 +69,12 @@ name is valid and a project is open. After a successful Create the name field cl
 
 ## Project browser: template picker
 
-Launching the editor without a project shows the project browser. Under **New project**, type a
-**Name**, pick a **Folder** (**Browse…**), choose a **Template** (**Blank**, **First Person**, **Third
-Person**, **Top Down**) and press **Create project**. **Open folder…** opens an existing project, and
-**Recent** lists projects opened before. The agent method is `editor.new_project` with `name`, `path`
-and `template` (`blank`, `first_person`, `third_person`, `top_down`).
+Launching the editor without a project shows the project browser. **New project** opens a dialog of
+three pages: choose a template card (**Blank**, **First Person**, **Third Person**; **More** adds
+**Top Down** and **Net Game**), set the options, then type a **Name**, pick a **Folder** (**Browse…**)
+and press **Create project**. **Import** adds an existing project, and the list shows projects opened
+before. The agent method is `editor.new_project` with `name`, `path` and `template` (`blank`,
+`first_person`, `third_person`, `top_down`, `net_game`).
 
 ## Walk-through: a data asset
 

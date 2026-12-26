@@ -51,17 +51,26 @@ impl HistoryRows {
         ));
         for (offset, entry) in entries.iter().enumerate() {
             let index = offset + 1;
+            let mut suffix = String::new();
+            if let Some(origin) = &entry.collab {
+                if origin.remote {
+                    suffix.push_str(&format!(" · Remote: {} ({})", origin.author_name, origin.author));
+                } else {
+                    suffix.push_str(&format!(" · {} ({})", origin.author_name, origin.author));
+                }
+                if !origin.undoable {
+                    suffix.push_str(" · No longer undoable");
+                }
+            }
+            if index == current {
+                suffix.push_str(" · Current");
+            } else if index > current {
+                suffix.push_str(" · Redo");
+            }
             labels.push(format!(
-                "{index} · {} · {}{}",
+                "{index} · {} · {}{suffix}",
                 entry.description,
                 entry.documents.join(", "),
-                if index == current {
-                    " · Current"
-                } else if index > current {
-                    " · Redo"
-                } else {
-                    ""
-                }
             ));
         }
         Self {
@@ -155,6 +164,19 @@ pub fn history_panel(ui: &mut egui::Ui, world: &mut World) {
             label = label
         ));
     }
+    if matches!(world.get_resource::<crate::collab::coedit::CoeditSession>(), Some(crate::collab::coedit::CoeditSession::Client {client, ..}) if client.counters.snapshots > 0)
+    {
+        ui.label(tr!(
+            "ed-history-panel-collab-cleared",
+            "Undo history cleared by co-editing snapshot resync."
+        ));
+    }
+    if let Some(notice) = world
+        .get_resource::<crate::command::UndoNotice>()
+        .and_then(|n| n.0.as_deref())
+    {
+        ui.colored_label(crate::theme::tokens(world).warn, notice);
+    }
     let mut requested = None;
     // Every row is one button line: the taller of the interact size and a padded button text.
     let row_height = ui
@@ -167,9 +189,27 @@ pub fn history_panel(ui: &mut egui::Ui, world: &mut World) {
         .show_rows(ui, row_height, labels.len(), |ui, range| {
             ROWS_LAID_OUT.with(|count| count.set(range.len()));
             for index in range {
+                let collab = index
+                    .checked_sub(1)
+                    .and_then(|i| entries.get(i))
+                    .and_then(|e| e.collab.as_ref());
                 let response = ui
                     .push_id(index, |ui| {
                         ui.horizontal(|ui| {
+                            if let Some(origin) = collab {
+                                let color = crate::collab::slot_color(world, origin.color_slot);
+                                let dot = ui.label(egui::RichText::new("●").color(color));
+                                let _ = crate::a11y_audit::name(
+                                    dot,
+                                    egui::WidgetType::Label,
+                                    &tr!(
+                                        "ed-history-panel-collab-author",
+                                        "Author: { $name } ({ $id })",
+                                        name = origin.author_name,
+                                        id = origin.author
+                                    ),
+                                );
+                            }
                             let button = crate::agent_parity::action_enabled(
                                 ui,
                                 transaction.is_none(),
@@ -234,7 +274,7 @@ fn markers_section(ui: &mut egui::Ui, world: &mut World, panel: &mut HistoryPane
     let mut create_name: Option<String> = None;
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut panel.marker_name)
+            crate::controls::floor_singleline(ui, &mut panel.marker_name)
                 .hint_text(tr!("ed-history-panel-marker-name-hint", "Marker name"))
                 .id(egui::Id::new("history-marker-name")),
         );
@@ -253,8 +293,10 @@ fn markers_section(ui: &mut egui::Ui, world: &mut World, panel: &mut HistoryPane
         crate::history_markers::editor_history_markers(world, &serde_json::json!({"action": "list"}))
     {
         if let Some(ver) = list["skipped_newer_version"].as_u64() {
-            ui.label(format!(
-                "History markers file is version {ver} (newer than this editor) and was skipped."
+            ui.label(tr!(
+                "ed-history-panel-markers-skipped",
+                "History markers file is version { $version } (newer than this editor) and was skipped.",
+                version = ver
             ));
         }
         if let Some(markers) = list["markers"].as_array() {
@@ -298,8 +340,14 @@ fn markers_section(ui: &mut egui::Ui, world: &mut World, panel: &mut HistoryPane
                     });
                     if panel.confirm_restore.as_deref() == Some(id) {
                         ui.horizontal(|ui| {
-                            ui.label("Restore replaces open documents (one Undo reverts all):");
-                            if ui.button("Confirm restore").clicked() {
+                            ui.label(tr!(
+                                "ed-history-panel-restore-warning",
+                                "Restore replaces open documents (one Undo reverts all):"
+                            ));
+                            if ui
+                                .button(tr!("ed-history-panel-confirm-restore", "Confirm restore"))
+                                .clicked()
+                            {
                                 pending_action = Some(serde_json::json!({
                                     "action": "restore",
                                     "marker": id,
@@ -307,7 +355,7 @@ fn markers_section(ui: &mut egui::Ui, world: &mut World, panel: &mut HistoryPane
                                 }));
                                 panel.confirm_restore = None;
                             }
-                            if ui.button("Cancel").clicked() {
+                            if ui.button(tr!("ed-history-panel-cancel", "Cancel")).clicked() {
                                 panel.confirm_restore = None;
                             }
                         });
@@ -317,8 +365,11 @@ fn markers_section(ui: &mut egui::Ui, world: &mut World, panel: &mut HistoryPane
                         && renaming_id == id
                     {
                         ui.horizontal(|ui| {
-                            ui.text_edit_singleline(draft);
-                            if ui.button("Save name").clicked() {
+                            ui.add(crate::controls::floor_text_line(ui, draft));
+                            if ui
+                                .button(tr!("ed-history-panel-save-name", "Save name"))
+                                .clicked()
+                            {
                                 pending_action = Some(serde_json::json!({
                                     "action": "rename",
                                     "marker": id,
@@ -326,7 +377,7 @@ fn markers_section(ui: &mut egui::Ui, world: &mut World, panel: &mut HistoryPane
                                 }));
                                 clear_renaming = true;
                             }
-                            if ui.button("Cancel").clicked() {
+                            if ui.button(tr!("ed-history-panel-cancel", "Cancel")).clicked() {
                                 clear_renaming = true;
                             }
                         });
@@ -393,11 +444,26 @@ fn markers_section(ui: &mut egui::Ui, world: &mut World, panel: &mut HistoryPane
 
 fn details(ui: &mut egui::Ui, entry: &HistoryEntry) {
     ui.label(&entry.description);
-    ui.weak(format!(
-        "Author: {} · {}",
-        entry.author.display_label(),
-        crate::history_author::format_utc_hms(entry.utc_unix_ms)
+    ui.weak(tr!(
+        "ed-history-panel-author",
+        "Author: { $author } · { $time }",
+        author = entry.author.display_label(),
+        time = crate::history_author::format_utc_hms(entry.utc_unix_ms)
     ));
+    if let Some(origin) = &entry.collab {
+        ui.label(tr!(
+            "ed-history-panel-collab-author",
+            "Author: { $name } ({ $id })",
+            name = origin.author_name,
+            id = origin.author
+        ));
+        if !origin.undoable {
+            ui.label(tr!(
+                "ed-history-panel-no-longer-undoable",
+                "No longer undoable: another commit changed these entities."
+            ));
+        }
+    }
     if entry.touched.is_empty() {
         ui.label(tr!(
             "ed-history-panel-this-command-does-not-report",

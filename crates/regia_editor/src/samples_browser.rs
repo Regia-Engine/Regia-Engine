@@ -399,6 +399,7 @@ pub fn create(sample: &Sample, parent: &Path, name: Option<&str>) -> Result<Crea
             name: name.to_owned(),
             template: tail.to_owned(),
             parent: parent.to_path_buf(),
+            ..Default::default()
         })
         .map_err(|err| match err {
             crate::scaffold::NewProjectError::BadName(_) => {
@@ -708,7 +709,7 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-samples-browser-folder", "Folder"));
-                let field = ui.text_edit_singleline(&mut state.folder);
+                let field = ui.add(crate::controls::floor_singleline(ui, &mut state.folder));
                 crate::a11y_audit::name(
                     field.clone(),
                     egui::WidgetType::TextEdit,
@@ -728,10 +729,12 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
             });
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-samples-browser-name", "Name"));
-                let field = ui.add(egui::TextEdit::singleline(&mut state.name).hint_text(tr!(
-                    "ed-samples-browser-the-sample-s-own-name",
-                    "the sample's own name"
-                )));
+                let field = ui.add(
+                    crate::controls::floor_singleline(ui, &mut state.name).hint_text(tr!(
+                        "ed-samples-browser-the-sample-s-own-name",
+                        "the sample's own name"
+                    )),
+                );
                 crate::a11y_audit::name(
                     field.clone(),
                     egui::WidgetType::TextEdit,
@@ -808,7 +811,7 @@ pub fn extension_samples_section(
     ui.strong(tr!("ed-samples-browser-samples", "Samples"));
     ui.horizontal(|ui| {
         ui.label(tr!("ed-samples-browser-copy-into", "Copy into"));
-        let field = ui.text_edit_singleline(folder);
+        let field = ui.add(crate::controls::floor_singleline(ui, folder));
         crate::a11y_audit::name(
             field,
             egui::WidgetType::TextEdit,

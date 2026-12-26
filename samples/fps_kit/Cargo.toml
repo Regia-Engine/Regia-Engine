@@ -1,0 +1,33 @@
+[package]
+name = "fps_kit"
+description = "First-person weapon feel kit sample (ADR-16614): primitive range, placeholder weapon view model, sway, deterministic .recoil.ron pattern, sight-aligned ADS, hand IK, and montage hooks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT-0"
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+regia = { workspace = true }
+regia_animation = { workspace = true }
+regia_app = { workspace = true }
+regia_core = { workspace = true }
+regia_ecs = { workspace = true }
+regia_framework = { workspace = true }
+regia_input = { workspace = true }
+regia_platform = { workspace = true }
+regia_render = { workspace = true }
+regia_scene = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+regia_agent = { workspace = true }
+regia_test_utils = { workspace = true }
+serde_json = { workspace = true }
+png = { workspace = true }

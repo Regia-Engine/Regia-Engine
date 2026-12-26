@@ -134,7 +134,7 @@ A game that keeps its own simulation (its own entity table, no `regia_ecs` `Worl
 `parallel_tick` included. Build `regia_script_lua` without its default `ecs` feature:
 
 ```toml
-regia_script_lua = { workspace = true, default-features = false }
+regia_script_lua = { path = "../regia_script_lua", default-features = false, features = ["lua51"] }
 ```
 
 That build links no ECS crate (`cargo xtask check-lua-core` checks it). It has `LuaMods`, `ModWorld`, `ModWorldView`,
@@ -181,7 +181,7 @@ another mod's move in the same tick is serial (`parallel_tick: false`), or reads
 
 **The cost.** `examples/game_owned_world.rs` is a match on a `Vec`-backed world: 200 vehicles, 8 player mods of 25
 vehicles with `parallel_tick` (each reads every vehicle and every shell and moves its own), and one serial referee that
-fires, moves, despawns and refires about 100 shells. `cargo bench -p regia_script_lua --no-default-features --bench
+fires, moves, despawns and refires about 100 shells. `cargo bench -p regia_script_lua --no-default-features --features lua51 --bench
 mods_tick -- match` measures one tick (snapshot plus every `on_tick`):
 
 | Calls  | Mode      | 6 idle cores: median / p95 ms | Busy 32-thread desktop: median / p95 ms |

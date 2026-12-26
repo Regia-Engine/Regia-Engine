@@ -26,7 +26,13 @@ struct Scratch(std::path::PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        Self(unique_temp_dir(tag))
+        let root = unique_temp_dir(tag);
+        std::fs::write(
+            root.join("Regia.toml"),
+            "[project]\nname='Process exit'\n[agent]\nseat='drive'\n",
+        )
+        .expect("Drive fixture manifest");
+        Self(root)
     }
 
     /// What the editor wrote to stdout and stderr.

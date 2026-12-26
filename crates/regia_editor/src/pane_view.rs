@@ -469,16 +469,10 @@ fn pane_param(params: &Value) -> Result<Option<usize>, RpcError> {
     }
 }
 
-/// The JSON of pane `index` of the main viewport.
-#[must_use]
-pub fn pane_json(world: &World, index: usize) -> Value {
+/// The JSON of pane `index` of `layout` and `perspective`.
+fn pane_json_for(layout: &ViewportLayout, perspective: &EditorCamera, index: usize) -> Value {
     let index = index.min(3);
-    let layout = world
-        .get_resource::<ViewportLayout>()
-        .cloned()
-        .unwrap_or_default();
-    let perspective = world.get_resource::<EditorCamera>().cloned().unwrap_or_default();
-    let (kind, camera) = pane_camera(&layout, &perspective, index);
+    let (kind, camera) = pane_camera(layout, perspective, index);
     let view = ViewCamera::of(kind, &camera);
     let axes: Vec<Value> = project_ends(&view)
         .iter()
@@ -504,6 +498,72 @@ pub fn pane_json(world: &World, index: usize) -> Value {
     })
 }
 
+fn instance_param(params: &Value) -> Result<Option<u64>, RpcError> {
+    match params.get("instance") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| RpcError::wrong_type("instance", "a viewport instance id")),
+    }
+}
+
+fn read_viewport(world: &World, instance: Option<u64>) -> Result<(ViewportLayout, EditorCamera), RpcError> {
+    match instance {
+        None => Ok((
+            world
+                .get_resource::<ViewportLayout>()
+                .cloned()
+                .unwrap_or_default(),
+            world.get_resource::<EditorCamera>().cloned().unwrap_or_default(),
+        )),
+        Some(id) => world
+            .get_resource::<crate::viewport_instance::ViewportInstances>()
+            .and_then(|registry| {
+                registry
+                    .get(id)
+                    .map(|record| (record.instance.layout.clone(), record.instance.camera.clone()))
+            })
+            .ok_or_else(|| {
+                RpcError::not_found(
+                    format!("no viewport instance {id}"),
+                    "list them with editor.viewport_instances",
+                )
+            }),
+    }
+}
+
+fn apply_instance(
+    world: &mut World,
+    id: u64,
+    index: Option<usize>,
+    op: ViewOp,
+) -> Result<(usize, Value), RpcError> {
+    let (mut layout, mut camera) = read_viewport(world, Some(id))?;
+    let index = index.unwrap_or(layout.active).min(3);
+    apply(&mut layout, &mut camera, index, op);
+    if let Some(mut eases) = world.get_resource_mut::<CameraEases>() {
+        eases.moves.remove(&(id, index));
+    }
+    let out = pane_json_for(&layout, &camera, index);
+    crate::viewport_instance::ViewportInstances::edit(world, id, false, |record| {
+        record.layout = layout.clone();
+        record.camera = camera.clone();
+    });
+    Ok((index, out))
+}
+
+/// The JSON of pane `index` of the main viewport.
+#[must_use]
+pub fn pane_json(world: &World, index: usize) -> Value {
+    let layout = world
+        .get_resource::<ViewportLayout>()
+        .cloned()
+        .unwrap_or_default();
+    let perspective = world.get_resource::<EditorCamera>().cloned().unwrap_or_default();
+    pane_json_for(&layout, &perspective, index)
+}
+
 fn degrees_pair(value: &Value) -> Option<(f32, f32)> {
     let items = value.as_array().filter(|a| a.len() == 2)?;
     let yaw = items[0].as_f64()? as f32;
@@ -516,6 +576,8 @@ fn degrees_pair(value: &Value) -> Option<(f32, f32)> {
 
 /// `editor.pane_view`.
 fn pane_view(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let instance = instance_param(params)?;
+    let (layout_snapshot, camera_snapshot) = read_viewport(world, instance)?;
     let pane = pane_param(params)?;
     let given = |name: &str| params.get(name).filter(|v| !v.is_null());
     let mut changes = 0usize;
@@ -551,12 +613,8 @@ fn pane_view(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         let name = projection
             .as_str()
             .ok_or_else(|| RpcError::wrong_type("projection", "a string"))?;
-        let layout = world
-            .get_resource::<ViewportLayout>()
-            .cloned()
-            .unwrap_or_default();
-        let index = pane.unwrap_or(layout.active).min(3);
-        let ortho = layout.panes[index].kind.is_ortho();
+        let index = pane.unwrap_or(layout_snapshot.active).min(3);
+        let ortho = layout_snapshot.panes[index].kind.is_ortho();
         let toggle = match name {
             "toggle" => true,
             "perspective" => ortho,
@@ -588,21 +646,27 @@ fn pane_view(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             "give at most one of `view`, `end`, `projection` and `orbit`",
         ));
     }
-    let index = match op {
-        Some(op) => apply_main(world, pane, op),
-        None => {
-            let layout = world
-                .get_resource::<ViewportLayout>()
-                .cloned()
-                .unwrap_or_default();
-            pane.unwrap_or(layout.active).min(3)
+    match (instance, op) {
+        (Some(id), Some(op)) => Ok(apply_instance(world, id, pane, op)?.1),
+        (Some(_), None) => {
+            let index = pane.unwrap_or(layout_snapshot.active).min(3);
+            Ok(pane_json_for(&layout_snapshot, &camera_snapshot, index))
         }
-    };
-    Ok(pane_json(world, index))
+        (None, Some(op)) => {
+            let index = apply_main(world, pane, op);
+            Ok(pane_json(world, index))
+        }
+        (None, None) => {
+            let index = pane.unwrap_or(layout_snapshot.active).min(3);
+            Ok(pane_json_for(&layout_snapshot, &camera_snapshot, index))
+        }
+    }
 }
 
 /// `editor.camera_step`.
 fn camera_step(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let instance = instance_param(params)?;
+    let _ = read_viewport(world, instance)?;
     let pane = pane_param(params)?;
     let name = params
         .get("step")
@@ -615,8 +679,13 @@ fn camera_step(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             format!("unknown camera step `{name}` ({})", names.join(", ")),
         )
     })?;
-    let index = apply_main(world, pane, ViewOp::Step(step));
-    let mut out = pane_json(world, index);
+    let mut out = match instance {
+        Some(id) => apply_instance(world, id, pane, ViewOp::Step(step))?.1,
+        None => {
+            let index = apply_main(world, pane, ViewOp::Step(step));
+            pane_json(world, index)
+        }
+    };
     if let Some(map) = out.as_object_mut() {
         map.insert("step".into(), json!(step.name()));
     }
@@ -631,13 +700,20 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.pane_view",
                 tool: "pane_view",
-                description: "Read or set one main-viewport pane's view, as the axis orientation widget does: \
+                description: "Read or set one viewport pane's view, as the axis orientation widget does: \
+                    `instance` names an independent viewport (omitted: the main viewport); \
                     `view` turns it to a named view; `end` clicks an axis end (that end's orthographic view, or \
                     the opposite one when the pane shows it already); `projection` switches between perspective \
                     and orthographic (orthographic snaps to the nearest axis view); `orbit` [yaw, pitch] degrees \
                     orbits like a drag on the widget (an orthographic pane turns perspective first). Give at most \
                     one. Without them, reads the pane. View state only: no undo step.",
                 params: &[
+                    ParamSchema {
+                        name: "instance",
+                        kind: "integer",
+                        required: false,
+                        description: "Viewport instance id (editor.viewport_instances); omitted or null is the main viewport.",
+                    },
                     ParamSchema {
                         name: "pane",
                         kind: "integer",
@@ -679,16 +755,23 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.camera_step",
                 tool: "camera_step",
-                description: "Run one camera step on a main-viewport pane (the step commands and keypad keys): \
+                description: "Run one camera step on a viewport pane (the step commands and keypad keys): \
                     orbit_left, orbit_right, orbit_up or orbit_down by 15 degrees (an orthographic pane turns \
                     perspective first), turn_around (180 degrees about the vertical; an orthographic pane turns \
-                    to the opposite view) or toggle_projection. View state only: no undo step.",
+                    to the opposite view) or toggle_projection. `instance` names an independent viewport (omitted: \
+                    the main viewport). View state only: no undo step.",
                 params: &[
                     ParamSchema {
                         name: "step",
                         kind: "string",
                         required: true,
                         description: "orbit_left, orbit_right, orbit_up, orbit_down, turn_around or toggle_projection.",
+                    },
+                    ParamSchema {
+                        name: "instance",
+                        kind: "integer",
+                        required: false,
+                        description: "Viewport instance id (editor.viewport_instances); omitted or null is the main viewport.",
                     },
                     ParamSchema {
                         name: "pane",
@@ -899,6 +982,83 @@ mod tests {
                 .err()
                 .flatten(),
             Some(json!("bad_step"))
+        );
+    }
+
+    /// KIF-1822: `editor.pane_view` and `editor.camera_step` address independent viewport
+    /// instances (including instance 0 and orthographic pane 0) and refuse unknown ids without
+    /// editing the main viewport or another instance.
+    #[test]
+    fn kib_editor_layout_state_pane_view_and_camera_step_address_instances() {
+        use crate::viewport_instance::{ViewportInstance, ViewportInstances};
+        let mut w = world();
+        ViewportInstances::publish(&mut w, &ViewportInstance::new(0));
+        ViewportInstances::publish(&mut w, &ViewportInstance::new(2));
+
+        let turned = pane_view(&mut w, &json!({ "instance": 0, "pane": 0, "end": "+y" }))
+            .expect("instance 0 pane 0 top");
+        assert_eq!(turned["view"], "top");
+        assert_eq!(
+            w.resource::<ViewportLayout>().panes[0].kind,
+            ViewKind::Perspective,
+            "the main viewport stays perspective"
+        );
+        assert_eq!(
+            w.resource::<ViewportInstances>()
+                .get(0)
+                .expect("instance 0")
+                .instance
+                .layout
+                .panes[0]
+                .kind,
+            ViewKind::Top
+        );
+        assert_eq!(
+            w.resource::<ViewportInstances>()
+                .get(2)
+                .expect("instance 2")
+                .instance
+                .layout
+                .panes[0]
+                .kind,
+            ViewKind::Perspective,
+            "editing instance 0 leaves instance 2 untouched"
+        );
+
+        let stepped = camera_step(
+            &mut w,
+            &json!({ "instance": 0, "pane": 0, "step": "turn_around" }),
+        )
+        .expect("step instance 0");
+        assert_eq!(stepped["view"], "bottom");
+        assert_eq!(stepped["step"], "turn_around");
+        assert_eq!(
+            w.resource::<ViewportLayout>().panes[0].kind,
+            ViewKind::Perspective
+        );
+
+        let err = pane_view(&mut w, &json!({ "instance": 404, "pane": 0, "view": "front" }))
+            .expect_err("unknown instance");
+        assert!(err.message.contains("no viewport instance"), "{err:?}");
+        let err = camera_step(
+            &mut w,
+            &json!({ "instance": 404, "pane": 0, "step": "turn_around" }),
+        )
+        .expect_err("unknown instance step");
+        assert!(err.message.contains("no viewport instance"), "{err:?}");
+        assert_eq!(
+            w.resource::<ViewportLayout>().panes[0].kind,
+            ViewKind::Perspective
+        );
+        assert_eq!(
+            w.resource::<ViewportInstances>()
+                .get(0)
+                .expect("instance 0")
+                .instance
+                .layout
+                .panes[0]
+                .kind,
+            ViewKind::Bottom
         );
     }
 }

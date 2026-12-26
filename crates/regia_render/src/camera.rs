@@ -117,6 +117,32 @@ impl Default for Camera {
     }
 }
 
+/// Opt-in marker on a [`Camera`] entity that renders its full 3D orientation, including roll and
+/// upside-down orientations, by extracting the transform's local `+Y` axis as the view's up vector.
+///
+/// Without this marker the renderer builds views from world `+Y` (matching the default [`Camera`]
+/// contract and keeping existing scenes unchanged). Attach this alongside a gimbal, flight camera,
+/// or multi-axis tumble shake so banking, horizon lock, and head-to-tail flips render accurately.
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[reflect(Component, Default, Clone)]
+pub struct CameraFullOrientation;
+
+/// Marks a [`Camera`] whose pose engine code writes this frame (a camera rig, a shot, a sequence
+/// takeover, photo mode), so its roll is drawn as with [`CameraFullOrientation`].
+///
+/// Runtime state the framework owns: it adds the marker while it writes the pose and takes it off
+/// again, and the type is not reflected, so no scene file stores it. Put [`CameraFullOrientation`]
+/// on a camera that is rolled by its own transform.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CameraRollDriven;
+
+/// Whether the picture of the camera on `entity` follows the roll of its transform: it has
+/// [`CameraFullOrientation`] or [`CameraRollDriven`]. Any other camera is drawn with world `+Y` up.
+#[must_use]
+pub fn camera_draws_roll(entity: regia_ecs::ecs::world::EntityRef<'_>) -> bool {
+    entity.contains::<CameraFullOrientation>() || entity.contains::<CameraRollDriven>()
+}
+
 /// Extracted view used during the render schedule.
 #[derive(Debug, Clone)]
 pub struct RenderView {
@@ -162,7 +188,7 @@ impl crate::ExtractedCamera {
         let view = crate::view_math::look_at_view(
             Vec3::from_array(self.eye),
             Vec3::from_array(self.target),
-            Vec3::Y,
+            Vec3::from_array(self.up),
         );
         // NDC x is left-to-right, NDC y bottom-to-top; framebuffer y is top-to-bottom.
         // Multiplication by this affine clip transform leaves z and w untouched.
@@ -234,6 +260,7 @@ mod tests {
         let camera = ExtractedCamera {
             eye: [0.0, 0.0, 0.0],
             target: [0.0, 0.0, -1.0],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 100.0,
@@ -281,6 +308,7 @@ mod tests {
         let camera = ExtractedCamera {
             eye: [0.0; 3],
             target: [0.0, 0.0, -1.0],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 100.0,

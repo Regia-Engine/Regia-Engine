@@ -572,6 +572,19 @@ impl LogPanelState {
         (first, last)
     }
 
+    /// Empties the kept lines and the shown rows. The ring is not read again: lines written before
+    /// the clear stay out, lines written after it arrive with the next poll. The filters, the
+    /// group state and the overwritten count stay.
+    pub fn clear(&mut self) {
+        // Absolute line indices keep counting from where the history ended.
+        self.dropped += self.history.len() as u64;
+        self.history.clear();
+        self.shown.clear();
+        self.groups.clear();
+        self.links.clear();
+        self.expanded = None;
+    }
+
     /// Lines tested against the filters so far (each new line once, the history once per filter
     /// change).
     #[must_use]
@@ -703,7 +716,7 @@ pub fn output_log_panel(ui: &mut egui::Ui, state: &mut LogPanelState) -> Option<
         });
         // Hinted and narrow, so the row wraps less in a short dock (ADR-8586).
         ui.add(
-            egui::TextEdit::singleline(&mut state.target)
+            crate::controls::floor_singleline(ui, &mut state.target)
                 .hint_text(tr!("ed-log-panel-source", "Source"))
                 .desired_width(110.0),
         )
@@ -712,7 +725,7 @@ pub fn output_log_panel(ui: &mut egui::Ui, state: &mut LogPanelState) -> Option<
             "Show only lines whose source (log target) starts with this"
         ));
         ui.add(
-            egui::TextEdit::singleline(&mut state.contains)
+            crate::controls::floor_singleline(ui, &mut state.contains)
                 .hint_text(tr!("ed-log-panel-search", "Search"))
                 .desired_width(140.0),
         )
@@ -721,7 +734,7 @@ pub fn output_log_panel(ui: &mut egui::Ui, state: &mut LogPanelState) -> Option<
             "Show only lines that contain this text"
         ));
         ui.add(
-            egui::TextEdit::singleline(&mut state.session)
+            crate::controls::floor_singleline(ui, &mut state.session)
                 .hint_text(tr!("ed-log-panel-session", "Session"))
                 .desired_width(80.0),
         )
@@ -730,7 +743,7 @@ pub fn output_log_panel(ui: &mut egui::Ui, state: &mut LogPanelState) -> Option<
             "Show only records stored with this session name"
         ));
         ui.add(
-            egui::TextEdit::singleline(&mut state.peer)
+            crate::controls::floor_singleline(ui, &mut state.peer)
                 .hint_text(tr!("ed-log-panel-peer", "Peer"))
                 .desired_width(48.0),
         )
@@ -739,7 +752,7 @@ pub fn output_log_panel(ui: &mut egui::Ui, state: &mut LogPanelState) -> Option<
             "Show only records stored with this peer id"
         ));
         ui.add(
-            egui::TextEdit::singleline(&mut state.tick)
+            crate::controls::floor_singleline(ui, &mut state.tick)
                 .hint_text(tr!("ed-log-panel-tick", "Tick"))
                 .desired_width(56.0),
         )
@@ -942,7 +955,13 @@ pub fn output_log_panel(ui: &mut egui::Ui, state: &mut LogPanelState) -> Option<
                             .monospace()
                             .color(tokens.muted),
                     );
-                    if ui.small_button(tr!("ed-log-panel-close", "Close")).clicked() {
+                    if ui
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-log-panel-close", "Close"),
+                        ))
+                        .clicked()
+                    {
                         state.expanded = None;
                     }
                 });
@@ -1341,6 +1360,25 @@ mod tests {
             },
             completeness: None,
         }
+    }
+
+    #[test]
+    fn pie13_clear_empties_the_list_and_later_lines_still_arrive() {
+        let mut state = LogPanelState::default();
+        state.ingest([line(1, "INFO", "a", "one"), line(2, "INFO", "b", "two")]);
+        state.refilter();
+        assert_eq!((state.kept(), state.shown()), (2, 2));
+        state.apply_toggles(vec![LogToggle::Expand(2)], 1);
+        state.clear();
+        assert_eq!((state.kept(), state.shown()), (0, 0));
+        assert!(state.groups().is_empty());
+        assert_eq!(state.selected_text(), None);
+        assert_eq!(state.copy_all_text(), "");
+        // A line polled again from before the clear stays out; a newer one is listed.
+        state.ingest([line(2, "INFO", "b", "two"), line(3, "INFO", "c", "three")]);
+        state.refilter();
+        assert_eq!((state.kept(), state.shown()), (1, 1));
+        assert_eq!(state.copy_all_text(), "INFO c three");
     }
 
     #[test]

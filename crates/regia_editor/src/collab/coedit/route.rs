@@ -144,19 +144,22 @@ fn route(world: &mut World, method: &'static str, params: &Value) -> Result<Valu
     if !live || params.get("dry_run").and_then(Value::as_bool) == Some(true) {
         return original(world, params);
     }
-    if method == "editor.duplicate" {
-        return Err(schema(
-            "editor.duplicate does not replicate in a co-editing session: spawn the copies with editor.spawn",
-        ));
-    }
     let wire = package(world, method, params)?;
-    // Validate and find what the edit touches with the host's own decoder: one source of truth for
-    // the request form (a spawn's GUID is already minted, so the decoder never mints).
-    let command = command_from_request(method, &wire, Guid::new_random).map_err(|r| refusal_error(&r))?;
-    let affected = command.touched();
-    let spawned = match &command {
-        super::frame::EditCommand::Spawn { guid, .. } => Some(*guid),
-        _ => None,
+    let (affected, spawned) = if method == "editor.duplicate" {
+        (
+            serde_json::from_value(wire["guids"].clone()).map_err(|e| schema(format!("{e}")))?,
+            None,
+        )
+    } else {
+        let command = command_from_request(method, &wire, Guid::new_random).map_err(|r| refusal_error(&r))?;
+        let spawned = match &command {
+            super::frame::EditCommand::Spawn { guid, .. } => Some(*guid),
+            _ => None,
+        };
+        (
+            super::EditWorld::targets(&mut EcsEditWorld(world), &command),
+            spawned,
+        )
     };
     let Some(mut session) = world.remove_resource::<CoeditSession>() else {
         return original(world, params);
@@ -210,6 +213,12 @@ fn committed(
         "pending": false,
         "undoable": true,
     });
+    if method == "editor.duplicate" {
+        out["copies"] = result.data["copies"].clone();
+    }
+    let spawned = serde_json::from_value(result.data["spawned"].clone())
+        .ok()
+        .or(spawned);
     if method == "editor.spawn"
         && let Some(guid) = spawned
     {
@@ -306,7 +315,10 @@ fn package(world: &World, method: &str, params: &Value) -> Result<Value, RpcErro
                 out.insert("parent".into(), json!(guid_of(world, parent, "parent")?));
             }
         }
-        "editor.delete" => {
+        "editor.duplicate" | "editor.delete" => {
+            if method == "editor.duplicate" {
+                copy(params, &mut out, "offset");
+            }
             let guids = guids_of(world, params, "entity", "entities")?;
             out.insert("guids".into(), json!(guids));
         }

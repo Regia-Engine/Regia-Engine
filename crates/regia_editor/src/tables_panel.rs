@@ -518,7 +518,8 @@ pub struct TablesPanel {
     pub exchange_path: String,
     /// The last import or export.
     pub last_exchange: Option<exchange::ExchangeOutcome>,
-    /// The file each table was last imported from in this session, by asset path (`exchange`).
+    /// The file each table was last imported from, by asset path (`exchange`). Restored from
+    /// `.regia/table-sources.ron` when the panel resource is created.
     sources: std::collections::BTreeMap<String, exchange::TableSource>,
     path_input: String,
     shared_depth: Option<usize>,
@@ -1195,9 +1196,11 @@ fn chooser_json(doc: &ChooserDoc) -> Value {
 /// Draws the panel.
 pub fn tables_panel(ui: &mut egui::Ui, world: &mut World) {
     let project = crate::mesh_source::project_root(world);
-    let mut panel = world.remove_resource::<TablesPanel>().unwrap_or_default();
+    let mut panel = take_panel(world, project.as_deref());
+    let before = exchange::source_binding_snapshot(&panel, project.as_deref());
     prepare_shared(world, &mut panel);
     draw(ui, &mut panel, project.as_deref(), &SchemaLookup::of(world));
+    persist_sources_if_changed(&panel, project.as_deref(), &before);
     finish_shared(world, panel, Some(ui.ctx().cumulative_frame_nr()));
 }
 
@@ -1229,10 +1232,12 @@ fn draw(ui: &mut egui::Ui, panel: &mut TablesPanel, project: Option<&Path>, look
         );
         ui.separator();
         ui.label(tr!("ed-tables-panel-open", "Open"));
-        ui.add(egui::TextEdit::singleline(&mut panel.path_input).hint_text(tr!(
-            "ed-tables-panel-tables-falloff-curves-ron",
-            "tables/falloff.curves.ron"
-        )));
+        ui.add(
+            crate::controls::floor_singleline(ui, &mut panel.path_input).hint_text(tr!(
+                "ed-tables-panel-tables-falloff-curves-ron",
+                "tables/falloff.curves.ron"
+            )),
+        );
         if ui.button(tr!("ed-tables-panel-open", "Open")).clicked() {
             let path = panel.path_input.trim().to_owned();
             if let Err(e) = panel.open_in(project, &path, lookup) {
@@ -1340,7 +1345,7 @@ fn draw_curves(ui: &mut egui::Ui, panel: &mut TablesPanel) -> Result<(), PanelEr
     ui.horizontal(|ui| {
         let name = doc.name_input.trim().to_owned();
         ui.add(
-            egui::TextEdit::singleline(&mut doc.name_input)
+            crate::controls::floor_singleline(ui, &mut doc.name_input)
                 .hint_text(tr!("ed-tables-panel-curve-name", "curve name"))
                 .desired_width(110.0),
         );
@@ -1531,7 +1536,7 @@ fn draw_curves(ui: &mut egui::Ui, panel: &mut TablesPanel) -> Result<(), PanelEr
                                 }
                             }
                             None => {
-                                if ui.small_button("+").on_hover_text(tr!("ed-tables-panel-add-a-key-here", "Add a key here")).clicked() {
+                                if ui.add(crate::controls::floor_button(ui, "+")).on_hover_text(tr!("ed-tables-panel-add-a-key-here", "Add a key here")).clicked() {
                                     let y = doc.table.sample_named(&curve.name, x).unwrap_or(0.0);
                                     edits.push(json!({ "op": "set_key", "name": curve.name, "x": x, "y": y }));
                                 }
@@ -1563,13 +1568,14 @@ fn draw_curves(ui: &mut egui::Ui, panel: &mut TablesPanel) -> Result<(), PanelEr
         }
     });
     for issue in &doc.issues {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Warn,
+            egui::Color32::from_rgb(230, 170, 80),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Warn,
-                egui::Color32::from_rgb(230, 170, 80),
-            ),
-            issue.to_string(),
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Warn, issue.to_string()),
         );
     }
     for edit in edits {
@@ -1830,7 +1836,7 @@ fn draw_chooser(ui: &mut egui::Ui, panel: &mut TablesPanel) -> Result<(), PanelE
             let current = doc.context.input(name).map(value_ron).unwrap_or_default();
             let text = doc.context_text.entry(name.clone()).or_insert(current);
             ui.label(format!("{name} ({})", kind.name()));
-            let response = ui.add(egui::TextEdit::singleline(text).desired_width(90.0));
+            let response = ui.add(crate::controls::floor_singleline(ui, text).desired_width(90.0));
             if response.lost_focus() {
                 context_edits.push((name.clone(), text.clone()));
             }
@@ -1885,7 +1891,7 @@ fn draw_chooser(ui: &mut egui::Ui, panel: &mut TablesPanel) -> Result<(), PanelE
         let current_type = ron::to_string(&doc.table.result_type).unwrap_or_default();
         let response = ui
             .add(
-                egui::TextEdit::singleline(&mut doc.result_type_text)
+                crate::controls::floor_singleline(ui, &mut doc.result_type_text)
                     .desired_width(130.0)
                     .hint_text(tr!("ed-tables-panel-result-type", "result type")),
             )
@@ -1901,7 +1907,7 @@ fn draw_chooser(ui: &mut egui::Ui, panel: &mut TablesPanel) -> Result<(), PanelE
             .unwrap_or_default();
         let response = ui
             .add(
-                egui::TextEdit::singleline(&mut doc.catch_all_text)
+                crate::controls::floor_singleline(ui, &mut doc.catch_all_text)
                     .desired_width(130.0)
                     .hint_text(tr!("ed-tables-panel-catch-all-2", "catch-all")),
             )
@@ -1983,7 +1989,7 @@ fn draw_chooser(ui: &mut egui::Ui, panel: &mut TablesPanel) -> Result<(), PanelE
                     .or_insert_with(|| current.clone());
                 ui.label(format!("{name} ({})", kind.name()));
                 let response = ui
-                    .add(egui::TextEdit::singleline(text).desired_width(90.0))
+                    .add(crate::controls::floor_singleline(ui, text).desired_width(90.0))
                     .on_hover_text(tr!(
                         "ed-tables-panel-the-value-the-catch-all",
                         "The value the catch-all emits for this output as RON; blank = not set"
@@ -2045,7 +2051,7 @@ fn draw_chooser(ui: &mut egui::Ui, panel: &mut TablesPanel) -> Result<(), PanelE
                         if ui.checkbox(&mut on, "").on_hover_text(tr!("ed-tables-panel-column-enabled", "Column enabled")).changed() {
                             edits.push(json!({ "op": "set_column", "column": column.id, "disabled": !on }));
                         }
-                        if ui.small_button("\u{1f5d9}").on_hover_text(tr!("ed-tables-panel-remove-the-column", "Remove the column")).clicked() {
+                        if ui.add(crate::controls::floor_button(ui, "\u{1f5d9}")).on_hover_text(tr!("ed-tables-panel-remove-the-column", "Remove the column")).clicked() {
                             edits.push(json!({ "op": "remove_column", "column": column.id }));
                         }
                     });
@@ -2104,7 +2110,7 @@ fn draw_chooser(ui: &mut egui::Ui, panel: &mut TablesPanel) -> Result<(), PanelE
                             hover = format!("{hover}\n{issue}");
                         }
                         let response = ui
-                            .add(egui::TextEdit::singleline(text).desired_width(80.0))
+                            .add(crate::controls::floor_singleline(ui, text).desired_width(80.0))
                             .on_hover_text(hover);
                         if response.lost_focus() && *text != current {
                             edits.push(json!({ "op": "set_cell", "row": id, "column": column.id, "text": text.clone() }));
@@ -2115,12 +2121,12 @@ fn draw_chooser(ui: &mut egui::Ui, panel: &mut TablesPanel) -> Result<(), PanelE
                 // chooser.set_row runs.
                 let result_text = doc.result_text.entry(id.clone()).or_insert_with(|| result.clone());
                 let response = ui
-                    .add(egui::TextEdit::singleline(result_text).desired_width(90.0))
+                    .add(crate::controls::floor_singleline(ui, result_text).desired_width(90.0))
                     .on_hover_text(tr!("ed-tables-panel-the-row-s-result-as", "The row's result as RON (Value(\"run\"), Asset(\"a.ron\"), Nothing)"));
                 if response.lost_focus() && *result_text != result {
                     edits.push(json!({ "op": "set_row", "row": id, "result": { "ron": result_text.clone() } }));
                 }
-                if ui.small_button("\u{1f5d9}").on_hover_text(tr!("ed-tables-panel-remove-the-row", "Remove the row")).clicked() {
+                if ui.add(crate::controls::floor_button(ui, "\u{1f5d9}")).on_hover_text(tr!("ed-tables-panel-remove-the-row", "Remove the row")).clicked() {
                     edits.push(json!({ "op": "remove_row", "row": id }));
                 }
                 ui.end_row();
@@ -2131,7 +2137,7 @@ fn draw_chooser(ui: &mut egui::Ui, panel: &mut TablesPanel) -> Result<(), PanelE
     // chooser.set_column run.
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut doc.new_row)
+            crate::controls::floor_singleline(ui, &mut doc.new_row)
                 .hint_text(tr!("ed-tables-panel-new-row-id", "new row id"))
                 .desired_width(120.0),
         );
@@ -2154,7 +2160,7 @@ fn draw_chooser(ui: &mut egui::Ui, panel: &mut TablesPanel) -> Result<(), PanelE
     });
     ui.horizontal_wrapped(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut doc.new_column_id)
+            crate::controls::floor_singleline(ui, &mut doc.new_column_id)
                 .hint_text(tr!("ed-tables-panel-new-column-id", "new column id"))
                 .desired_width(120.0),
         );
@@ -2280,13 +2286,14 @@ fn draw_chooser(ui: &mut egui::Ui, panel: &mut TablesPanel) -> Result<(), PanelE
         }
     });
     for issue in &doc.issues {
+        let kib_status_color_2 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Warn,
+            egui::Color32::from_rgb(230, 170, 80),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Warn,
-                egui::Color32::from_rgb(230, 170, 80),
-            ),
-            issue.to_string(),
+            kib_status_color_2,
+            crate::controls::status_line(crate::theme::Tone::Warn, issue.to_string()),
         );
     }
     for edit in edits {
@@ -2303,18 +2310,53 @@ fn draw_chooser(ui: &mut egui::Ui, panel: &mut TablesPanel) -> Result<(), PanelE
 
 // --------------------------------------------------------------------------------------- agent surface
 
+fn take_panel(world: &mut World, project: Option<&Path>) -> TablesPanel {
+    match world.remove_resource::<TablesPanel>() {
+        Some(panel) => panel,
+        None => {
+            let mut panel = TablesPanel::default();
+            if let Some(root) = project {
+                exchange::restore_sources(&mut panel, root);
+            }
+            panel
+        }
+    }
+}
+
+fn persist_sources_if_changed(
+    panel: &TablesPanel,
+    project: Option<&Path>,
+    before: &std::collections::BTreeMap<String, exchange::StoredSource>,
+) {
+    let Some(root) = project else {
+        return;
+    };
+    let after = exchange::source_binding_snapshot(panel, Some(root));
+    if &after != before
+        && let Err(error) = exchange::persist_sources(panel, root)
+    {
+        tracing::warn!(
+            target: "regia_editor",
+            "table source sidecar was not written: {}",
+            error.message
+        );
+    }
+}
+
 fn with_panel<T>(
     world: &mut World,
     f: impl FnOnce(&mut TablesPanel, Option<&Path>) -> Result<T, PanelError>,
 ) -> Result<T, RpcError> {
     let project = crate::mesh_source::project_root(world);
-    let mut panel = world.remove_resource::<TablesPanel>().unwrap_or_default();
+    let mut panel = take_panel(world, project.as_deref());
+    let before = exchange::source_binding_snapshot(&panel, project.as_deref());
     prepare_shared(world, &mut panel);
     let result = f(&mut panel, project.as_deref());
     match &result {
         Ok(_) => panel.error = None,
         Err(e) => panel.error = Some(e.clone()),
     }
+    persist_sources_if_changed(&panel, project.as_deref(), &before);
     finish_shared(world, panel, None);
     result.map_err(|e| e.rpc(HINT))
 }
@@ -2325,13 +2367,15 @@ fn with_panel_lookup<T>(
     f: impl FnOnce(&mut TablesPanel, Option<&Path>, &SchemaLookup<'_>) -> Result<T, PanelError>,
 ) -> Result<T, RpcError> {
     let project = crate::mesh_source::project_root(world);
-    let mut panel = world.remove_resource::<TablesPanel>().unwrap_or_default();
+    let mut panel = take_panel(world, project.as_deref());
+    let before = exchange::source_binding_snapshot(&panel, project.as_deref());
     prepare_shared(world, &mut panel);
     let result = f(&mut panel, project.as_deref(), &SchemaLookup::of(world));
     match &result {
         Ok(_) => panel.error = None,
         Err(e) => panel.error = Some(e.clone()),
     }
+    persist_sources_if_changed(&panel, project.as_deref(), &before);
     finish_shared(world, panel, None);
     result.map_err(|e| e.rpc(HINT))
 }
@@ -2867,7 +2911,7 @@ fn finish_shared(world: &mut World, mut panel: TablesPanel, frame: Option<u64>) 
         if let Some(frame) = frame {
             crate::command::navigate_world_once(world, frame, false);
         } else {
-            crate::command::undo_world(world);
+            crate::command::undo_world_feedback(world);
         }
     }
 }
@@ -2887,7 +2931,8 @@ struct TableEdit {
 
 impl TableEdit {
     fn swap(&mut self, world: &mut World) {
-        let mut panel = world.remove_resource::<TablesPanel>().unwrap_or_default();
+        let project = crate::mesh_source::project_root(world);
+        let mut panel = take_panel(world, project.as_deref());
         let mut docs = world.remove_resource::<TableDocuments>().unwrap_or_default();
         let active = match self.change {
             TableChange::Curves(_) => panel

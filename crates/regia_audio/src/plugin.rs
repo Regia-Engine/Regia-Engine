@@ -62,6 +62,8 @@ impl Plugin for AudioPlugin {
             .init_resource::<AudioRockField>()
             .init_resource::<AudioListenerFollow>()
             .init_resource::<AudioActiveCamera>()
+            .init_resource::<crate::AudioListener2d>()
+            .register_type::<crate::AudioListener2d>()
             .register_type::<AudioListenerFollow>()
             .add_message::<regia_asset::SourceAssetChanged>()
             .add_systems(
@@ -70,6 +72,7 @@ impl Plugin for AudioPlugin {
             )
             .register_type::<AudioListener>()
             .register_type::<AudioEmitter>()
+            .register_type::<crate::impacts::ImpactSetRef>()
             .register_type::<crate::voice::VoiceStreamAnchor>()
             .register_type::<AudioReverbZone>()
             .register_type::<ReverbZoneShape>()
@@ -79,8 +82,12 @@ impl Plugin for AudioPlugin {
             .register_type::<crate::coupling::ListenerCoupling>()
             .register_type::<crate::coupling::AudioPropagation>()
             .register_type::<crate::coupling::AudioInteriorVolume>()
+            .register_type::<crate::supersonic::AudioSupersonic>()
+            .register_type::<crate::supersonic::MachConeState>()
+            .register_type::<crate::supersonic::AtmosphereConditions>()
             .add_message::<regia_scene::streaming::OriginShifted>()
             .add_message::<crate::music::MusicBeat>()
+            .add_message::<crate::supersonic::SonicBoomEvent>()
             .add_systems(
                 Update,
                 drain_one_shots.in_set(regia_app::UpdateAnchor::DrainOneShots),
@@ -120,6 +127,15 @@ impl Plugin for AudioPlugin {
                         .in_set(PostUpdateSet::AudioSync)
                         .in_set(regia_app::PostAnchor::AudioPropagation)
                         .before(audio_sync),
+                    crate::supersonic::audio_supersonic_sync
+                        .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::AudioSupersonic)
+                        .after(crate::propagation_sync::audio_propagation_sync)
+                        .before(audio_sync),
+                    crate::supersonic::send_sonic_booms
+                        .in_set(PostUpdateSet::AudioSync)
+                        .in_set(regia_app::PostAnchor::SendSonicBooms)
+                        .after(audio_sync),
                     crate::propagation_sync::ground_haptics
                         .in_set(PostUpdateSet::AudioSync)
                         .in_set(regia_app::PostAnchor::GroundHaptics)
@@ -232,6 +248,7 @@ pub fn placed_zones(world: &mut World) -> Vec<(Entity, PlacedZone)> {
 #[derive(Default)]
 pub struct AudioSyncState {
     listeners: MotionTracker,
+    exterior: bool,
     emitters: MotionTracker,
     /// Whether the voice-anchor query matched last frame (the stream resets to the flat center
     /// on the frame the last anchor disappears, so a despawned or parked anchor past
@@ -321,6 +338,7 @@ pub fn audio_sync(
     follow: Option<Res<AudioListenerFollow>>,
     camera: Option<Res<AudioActiveCamera>>,
     voice_anchors: VoiceAnchorQuery,
+    listener2d: Option<Res<crate::AudioListener2d>>,
 ) {
     let _span = tracing::debug_span!("audio_sync").entered();
     let dt = time.delta_secs();
@@ -332,24 +350,43 @@ pub fn audio_sync(
 
     // Listeners, sorted by entity so player 0 (the first) is stable. With none in the world the
     // ears follow the active camera, or stay at the origin facing −Z.
+    let range2d = listener2d.as_deref().and_then(|mode| mode.0);
+    let mut camera2d = None;
     let mut frames = std::mem::take(&mut state.listener_frames);
     frames.clear();
-    frames.extend(listeners.iter().map(|(entity, listener, global, local)| {
-        let (position, rotation) = pose(global, local);
-        let mut frame = ListenerFrame::from_rotation(position, rotation);
-        frame.velocity = state.listeners.update(entity, position, dt);
-        frame.hrtf = listener.hrtf;
-        (Some(entity), frame)
-    }));
-    // Entity ids are unique, so unstable sorting keeps the same order without sort scratch.
-    frames.sort_unstable_by_key(|(entity, _)| *entity);
+    let follow = follow.as_deref().copied().unwrap_or_default();
+    let camera = camera.as_deref().and_then(|c| c.0);
+    if state.exterior != audio.exterior_listener() {
+        // Changing the camera offset is a cut. Start velocity estimation from the new position.
+        state.listeners.reset();
+        state.exterior = audio.exterior_listener();
+    }
+    if !audio.exterior_listener() && (follow != AudioListenerFollow::ExteriorCamera || camera.is_none()) {
+        frames.extend(listeners.iter().map(|(entity, listener, global, local)| {
+            let (position, rotation) = pose(global, local);
+            let mut frame = ListenerFrame::from_rotation(position, rotation);
+            frame.velocity = state.listeners.update(entity, position, dt);
+            frame.hrtf = listener.hrtf;
+            (Some(entity), frame)
+        }));
+        // Entity ids are unique, so unstable sorting keeps the same order without sort scratch.
+        frames.sort_unstable_by_key(|(entity, _)| *entity);
+    }
     if frames.is_empty()
-        && follow.as_deref().copied().unwrap_or_default() == AudioListenerFollow::ActiveCamera
-        && let Some(pose) = camera.as_deref().and_then(|camera| camera.0)
+        && follow != AudioListenerFollow::Off
+        && let Some(pose) = camera
     {
-        let mut frame = ListenerFrame::from_rotation(pose.position, pose.rotation);
-        frame.velocity = state.listeners.update(pose.entity, pose.position, dt);
-        frames.push((Some(pose.entity), frame));
+        if let Some(range) = range2d {
+            // The 2D mode (spec 86 § 15.4): at the camera's XY, facing into the screen, at rest.
+            state.listeners.update(pose.entity, pose.position, dt);
+            let frame = crate::camera2d_listener(pose.position);
+            camera2d = Some((frame, range));
+            frames.push((Some(pose.entity), frame));
+        } else {
+            let mut frame = ListenerFrame::from_rotation(pose.position, pose.rotation);
+            frame.velocity = state.listeners.update(pose.entity, pose.position, dt);
+            frames.push((Some(pose.entity), frame));
+        }
     }
     state.listeners.retain_seen();
     audio.set_listeners(&frames);
@@ -358,20 +395,23 @@ pub fn audio_sync(
     // Emitters.
     let mut updates = std::mem::take(&mut state.emitter_frames);
     updates.clear();
-    updates.extend(emitters.iter().map(|(entity, _, global, local)| {
+    updates.extend(emitters.iter().map(|(entity, emitter, global, local)| {
         let (position, rotation) = pose(global, local);
         // An extended source plays at its nearest point (ADR-11235); its velocity stays the
         // entity's, so walking along a creek does not Doppler-shift it.
         let velocity = state.emitters.update(entity, position, dt);
         let position = audio.extended_override(entity).map_or(position, |o| o.position);
-        (
-            entity,
-            EmitterFrame {
+        let frame = match &camera2d {
+            // The 2D mode places the emitter for the mixer so the 3D spatializer gives the 2D
+            // pan and gain (see `listener2d`).
+            Some((listener, range)) => crate::camera2d_emitter(listener, position, emitter, *range),
+            None => EmitterFrame {
                 position,
                 velocity,
                 forward: rotation * Vec3::NEG_Z,
             },
-        )
+        };
+        (entity, frame)
     }));
     updates.sort_unstable_by_key(|(entity, _)| *entity);
     state.emitters.retain_seen();

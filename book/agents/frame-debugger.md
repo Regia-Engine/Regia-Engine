@@ -190,7 +190,7 @@ attachments, then the resolve image when the pass resolves, then depth when stor
 `["oit_accum", "oit_revealage"]`, or `["glass_front_transmittance", "glass_front_depth"]`),
 `target_intermediate` (boolean: true when the draw targets an intermediate image rather than
 only the display `output`), `target_after_slot` and `target_before_slot` (the public
-`GraphSlot` extension checkpoints bracketing the draw's pass, e.g. `null` and `"after_opaque"`),
+`GraphSlot` extension checkpoints bracketing the draw's pass, e.g. `null` and `"before_blended"`),
 and `partial_image` with `partial_image_unavailable` (see
 [Single-draw replay](#single-draw-replay)).
 

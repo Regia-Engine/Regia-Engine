@@ -171,7 +171,8 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
 fn text(ui: &mut egui::Ui, label: &str, value: &mut String) {
     ui.horizontal(|ui| {
         let name = ui.label(label);
-        ui.text_edit_singleline(value).labelled_by(name.id);
+        ui.add(crate::controls::floor_text_line(ui, value))
+            .labelled_by(name.id);
     });
 }
 
@@ -221,6 +222,16 @@ fn controls(ui: &mut egui::Ui, panel: &mut ProfilesPanel) -> (egui::Response, bo
                 &mut draft.target,
                 "external".into(),
                 tr!("ed-launch-profiles-external", "External program"),
+            );
+            ui.selectable_value(
+                &mut draft.target,
+                "ios-simulator".into(),
+                tr!("ed-launch-profiles-ios-simulator", "iOS Simulator"),
+            );
+            ui.selectable_value(
+                &mut draft.target,
+                "ios-device".into(),
+                tr!("ed-launch-profiles-ios-device", "iOS device"),
             );
         });
     text(ui, "Build profile", &mut draft.build_profile);
@@ -486,7 +497,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     name: "profile",
                     kind: "object",
                     required: false,
-                    description: "For save: name, target (standalone, android or external), build_profile, cook, package, device, start_level, extra_arguments, program, working_directory, environment (key and value).",
+                    description: "For save: name, target (standalone, android, external, ios-simulator or ios-device; iOS needs package true), build_profile, cook, package, device, start_level, extra_arguments, program, working_directory, environment (key and value).",
                 },
                 ParamSchema {
                     name: "name",
@@ -516,7 +527,7 @@ mod tests {
     #[test]
     fn launch_profiles_save_is_keyboard_operable() {
         use crate::canvas_keys::test_input::{frame, key, tab_to};
-        for target in ["standalone", "android"] {
+        for target in ["standalone", "android", "ios-simulator", "ios-device"] {
             for scale in [1.0, 1.5] {
                 let ctx = egui::Context::default();
                 ctx.set_zoom_factor(scale);

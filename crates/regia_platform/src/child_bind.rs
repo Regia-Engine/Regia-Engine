@@ -5,6 +5,9 @@
 //! - Linux: [`bind_to_parent`] sets the parent-death signal (`prctl(PR_SET_PDEATHSIG, SIGKILL)`) in
 //!   the child before `exec`. The kernel sends it when the *thread* that spawned the child ends, so
 //!   spawn from a thread that lives as long as the session (the editor's main thread).
+//! - FreeBSD: [`bind_to_parent`] sets the same signal with `procctl(PROC_PDEATHSIG_CTL)`
+//!   (ADR-15360). The kernel sends it when the parent *process* ends, whichever thread spawned the
+//!   child.
 //! - Windows: a [`ChildGroup`] is a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; the system
 //!   closes the job's handle when the editor process ends, which ends every process in it.
 //! - Elsewhere (macOS, Android): best effort; the owner kills its children on stop and on a clean
@@ -12,8 +15,8 @@
 
 use std::process::{Child, Command};
 
-/// Asks the OS to end the process `cmd` starts when this process's spawning thread ends (Linux);
-/// does nothing on other systems.
+/// Asks the OS to end the process `cmd` starts when this process's spawning thread ends (Linux) or
+/// when this process ends (FreeBSD); does nothing on other systems.
 pub fn bind_to_parent(cmd: &mut Command) {
     imp::bind_to_parent(cmd);
 }
@@ -71,11 +74,62 @@ impl ChildGroup {
     }
 
     /// Whether the OS ends this group's processes when this process ends: a job object on
-    /// Windows, the parent-death signal of [`bind_to_parent`] on Linux, neither elsewhere.
+    /// Windows, the parent-death signal of [`bind_to_parent`] on Linux and FreeBSD, neither
+    /// elsewhere.
     #[must_use]
     pub fn os_bound(&self) -> bool {
         self.inner.os_bound()
     }
+
+    /// Applies `limits` to the processes `cmd` starts through this group (ADR-15345). On Linux,
+    /// FreeBSD, Android and macOS `cmd` gets a `pre_exec` hook that lowers `RLIMIT_AS` (memory) and
+    /// `RLIMIT_CPU` (CPU time, `SIGXCPU` at the limit, `SIGKILL` a second later) in the child, each
+    /// per process and never above the limit this process already has; macOS does not enforce
+    /// `RLIMIT_AS`. On Windows the group's job object gets `JOB_OBJECT_LIMIT_JOB_MEMORY` and
+    /// `JOB_OBJECT_LIMIT_JOB_TIME` (user time), counted across every process in the job. Call it
+    /// before [`ChildGroup::spawn`]; an empty `limits` changes nothing.
+    ///
+    /// Returns whether the OS enforces at least one of the limits: `false` for an empty `limits`,
+    /// a Windows group without a job object, and systems with neither mechanism.
+    ///
+    /// # Errors
+    ///
+    /// The OS refused the job limits (Windows `SetInformationJobObject`).
+    pub fn limit(&self, cmd: &mut Command, limits: ProcessLimits) -> std::io::Result<bool> {
+        if limits.is_empty() {
+            return Ok(false);
+        }
+        self.inner.limit(cmd, limits)
+    }
+}
+
+/// Resource limits for the processes of a [`ChildGroup`] ([`ChildGroup::limit`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcessLimits {
+    /// Most memory, in bytes: address space per process on Linux, FreeBSD, Android and macOS (not
+    /// enforced on macOS), committed memory of the whole job on Windows.
+    pub memory_bytes: Option<u64>,
+    /// Most CPU time: per process on Linux, FreeBSD, Android and macOS (whole seconds, rounded up),
+    /// the whole job's user time on Windows.
+    pub cpu: Option<std::time::Duration>,
+}
+
+impl ProcessLimits {
+    /// Whether no limit is set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.memory_bytes.is_none() && self.cpu.is_none()
+    }
+}
+
+/// Whether the child `child` has terminated, without reaping it (Linux and Android:
+/// `waitid(P_PID, …, WEXITED | WNOHANG | WNOWAIT)`; ADR-15345). While it stays unreaped its pid,
+/// and so its process group id, cannot be reused, so an owner that sees `Some(true)` may still
+/// call [`kill_process_group`] on it to end the processes it left behind, then reap it. `None`
+/// where the check is not available (other systems) or the call failed.
+#[must_use]
+pub fn exited_unreaped(child: &Child) -> Option<bool> {
+    imp_kill::exited_unreaped(child)
 }
 
 /// A child [`ChildGroup::spawn`] started.
@@ -122,11 +176,20 @@ pub fn process_group_has_live_members(pgid: u32) -> bool {
 /// # Errors
 ///
 /// The OS refused the teardown call (or cloning the descriptor failed on Linux/Android).
+/// `Unsupported` on FreeBSD, where no call stops a listener for every descriptor copy
+/// (`shutdown(2)` fails with `ENOTCONN` on a socket that is not connected, and there is no
+/// `disconnectx`): the socket listens until its last copy closes, so wake a blocked `accept` with
+/// a connection to the listener's own address.
 pub fn shutdown_listener(listener: &std::net::TcpListener) -> std::io::Result<()> {
     imp_listener::shutdown_listener(listener)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "macos"
+))]
 mod imp_kill {
     fn group(pgid: u32) -> Option<libc::pid_t> {
         libc::pid_t::try_from(pgid).ok().filter(|&g| g > 1)
@@ -141,6 +204,27 @@ mod imp_kill {
         } else {
             Ok(())
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn exited_unreaped(child: &std::process::Child) -> Option<bool> {
+        let pid = libc::id_t::try_from(child.id()).ok()?;
+        // SAFETY: a zeroed `siginfo_t` is a valid out-buffer; `waitid` with WNOWAIT reads the
+        // child's state without reaping it, and WNOHANG returns at once with `si_pid` 0 while the
+        // child still runs.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            if libc::waitid(libc::P_PID, pid, &raw mut info, flags) != 0 {
+                return None;
+            }
+            Some(info.si_pid() != 0)
+        }
+    }
+
+    #[cfg(any(target_os = "freebsd", target_os = "macos"))]
+    pub fn exited_unreaped(_child: &std::process::Child) -> Option<bool> {
+        None
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -185,6 +269,11 @@ mod imp_kill {
             }
         }
         false
+    }
+
+    #[cfg(target_os = "freebsd")]
+    pub fn process_group_has_live_members(pgid: u32) -> bool {
+        group(pgid).is_some_and(crate::platform::freebsd::process_group_has_live_members)
     }
 
     #[cfg(target_os = "macos")]
@@ -241,8 +330,17 @@ mod imp_kill {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "macos"
+)))]
 mod imp_kill {
+    pub fn exited_unreaped(_child: &std::process::Child) -> Option<bool> {
+        None
+    }
+
     pub fn kill_process_group(_pgid: u32) -> std::io::Result<()> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
     }
@@ -281,13 +379,80 @@ mod imp_listener {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+#[cfg(target_os = "freebsd")]
+mod imp_listener {
+    use std::net::TcpListener;
+
+    pub fn shutdown_listener(_listener: &TcpListener) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "macos"
+)))]
 mod imp_listener {
     use std::net::TcpListener;
 
     pub fn shutdown_listener(_listener: &TcpListener) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Installs a `pre_exec` hook on `cmd` that lowers the child's `RLIMIT_AS` and `RLIMIT_CPU`
+/// (Linux, FreeBSD, Android, macOS). Each soft limit is clamped to the hard limit already in force, so the
+/// call never needs privileges; the CPU hard limit sits one second above the soft one, so the
+/// child gets `SIGXCPU` before the kernel's `SIGKILL`.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "macos"
+))]
+fn rlimit_hook(cmd: &mut Command, limits: ProcessLimits) -> bool {
+    use std::os::unix::process::CommandExt as _;
+    let to_rlim = |v: u64| libc::rlim_t::try_from(v).unwrap_or(libc::RLIM_INFINITY);
+    let memory = limits.memory_bytes.map(to_rlim);
+    let cpu = limits
+        .cpu
+        .map(|d| to_rlim(d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0)).max(1)));
+    // SAFETY: the closure runs in the child between fork and exec. It calls only `getrlimit` and
+    // `setrlimit` (async-signal-safe system calls) on stack values, allocates nothing and takes no
+    // lock; the errors it builds from raw OS codes do not allocate.
+    unsafe {
+        cmd.pre_exec(move || {
+            let lower = |resource, soft: libc::rlim_t, slack: libc::rlim_t| -> std::io::Result<()> {
+                let mut current = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(resource, &raw mut current) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let cap = current.rlim_max;
+                let clamp = |v: libc::rlim_t| if cap == libc::RLIM_INFINITY { v } else { v.min(cap) };
+                let wanted = libc::rlimit {
+                    rlim_cur: clamp(soft),
+                    rlim_max: clamp(soft.saturating_add(slack)),
+                };
+                if libc::setrlimit(resource, &raw const wanted) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            };
+            if let Some(bytes) = memory {
+                lower(libc::RLIMIT_AS, bytes, 0)?;
+            }
+            if let Some(secs) = cpu {
+                lower(libc::RLIMIT_CPU, secs, 1)?;
+            }
+            Ok(())
+        });
+    }
+    true
 }
 
 /// `spawn` then [`ChildGroup::add`] (every system but Windows).
@@ -298,11 +463,18 @@ fn spawn_then_add(group: &imp::Group, cmd: &mut Command) -> std::io::Result<Spaw
     Ok(Spawned { child, outside })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod imp {
+    #[cfg(target_os = "linux")]
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command};
 
+    #[cfg(target_os = "freebsd")]
+    pub fn bind_to_parent(cmd: &mut Command) {
+        crate::platform::freebsd::bind_to_parent(cmd);
+    }
+
+    #[cfg(target_os = "linux")]
     pub fn bind_to_parent(cmd: &mut Command) {
         let parent = std::process::id();
         // SAFETY: the closure runs in the child between fork and exec. It calls only `prctl` and
@@ -344,6 +516,10 @@ mod imp {
         pub fn os_bound(&self) -> bool {
             true
         }
+
+        pub fn limit(&self, cmd: &mut Command, limits: super::ProcessLimits) -> std::io::Result<bool> {
+            Ok(super::rlimit_hook(cmd, limits))
+        }
     }
 }
 
@@ -359,8 +535,9 @@ mod imp {
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_JOB_TIME,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
@@ -440,6 +617,40 @@ mod imp {
         pub fn os_bound(&self) -> bool {
             self.job.is_some()
         }
+
+        pub fn limit(&self, _cmd: &mut Command, limits: super::ProcessLimits) -> std::io::Result<bool> {
+            let Some(job) = self.job else {
+                return Ok(false);
+            };
+            // SAFETY: `job` is the live job handle this group owns; the limit structure is a
+            // zeroed POD with its flags and limits set, passed with its own size.
+            let ok = unsafe {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if let Some(bytes) = limits.memory_bytes {
+                    info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                    info.JobMemoryLimit = usize::try_from(bytes).unwrap_or(usize::MAX);
+                }
+                if let Some(cpu) = limits.cpu {
+                    // The job's user time, in 100 ns units.
+                    let ticks = i64::try_from(cpu.as_nanos() / 100).unwrap_or(i64::MAX).max(1);
+                    info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_TIME;
+                    info.BasicLimitInformation.PerJobUserTimeLimit = ticks;
+                }
+                SetInformationJobObject(
+                    job as HANDLE,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    u32::try_from(std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+                        .unwrap_or(u32::MAX),
+                )
+            };
+            if ok == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(true)
+            }
+        }
     }
 
     /// Resumes every thread of the suspended process `pid` (a process created suspended has one,
@@ -503,7 +714,7 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", windows)))]
 mod imp {
     use std::process::{Child, Command};
 
@@ -527,10 +738,20 @@ mod imp {
         pub fn os_bound(&self) -> bool {
             false
         }
+
+        #[cfg(any(target_os = "android", target_os = "macos"))]
+        pub fn limit(&self, cmd: &mut Command, limits: super::ProcessLimits) -> std::io::Result<bool> {
+            Ok(super::rlimit_hook(cmd, limits))
+        }
+
+        #[cfg(not(any(target_os = "android", target_os = "macos")))]
+        pub fn limit(&self, _cmd: &mut Command, _limits: super::ProcessLimits) -> std::io::Result<bool> {
+            Ok(false)
+        }
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "freebsd")))]
 mod tests {
     use super::*;
 
@@ -546,6 +767,7 @@ mod tests {
     }
 
     /// Whether `pid` is gone or a zombie (not running any more).
+    #[cfg(target_os = "linux")]
     fn not_running(pid: &str) -> bool {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Err(_) => true,
@@ -557,6 +779,7 @@ mod tests {
 
     /// `ChildGroup::spawn` runs the child (ADR-7548), and `kill_process_group` ends the group the
     /// child leads, grandchildren included, without running a `kill` program.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_group_spawned_child_runs_and_its_process_group_is_killed() {
         use std::io::BufRead as _;
@@ -601,9 +824,70 @@ mod tests {
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{pgid}");
         }
     }
+
+    /// `ChildGroup::limit` lowers the child's address-space and CPU-time limits (ADR-15345):
+    /// the shell reports them in KiB and seconds.
+    #[test]
+    fn group_limits_reach_the_child() {
+        let group = ChildGroup::new();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "ulimit -v; ulimit -t"]);
+        let limits = ProcessLimits {
+            memory_bytes: Some(512 * 1024 * 1024),
+            cpu: Some(std::time::Duration::from_millis(29_500)),
+        };
+        assert!(
+            group.limit(&mut cmd, limits).expect("limits"),
+            "enforced on Linux"
+        );
+        let out = cmd.output().expect("run sh");
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines, ["524288", "30"], "{text}");
+        assert!(
+            !ChildGroup::new()
+                .limit(&mut Command::new("true"), ProcessLimits::default())
+                .expect("empty")
+        );
+    }
+
+    /// `exited_unreaped` sees a child end without reaping it: the exit status is still there for
+    /// `wait` afterwards.
+    #[test]
+    fn an_exited_child_is_seen_before_it_is_reaped() {
+        use std::io::Write as _;
+
+        let mut child = Command::new("sh")
+            .args(["-c", "read line; exit 7"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        assert_eq!(exited_unreaped(&child), Some(false), "still running");
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin.write_all(b"go\n").expect("write");
+        drop(stdin);
+        // Bounded only to turn a hang into a failure.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while exited_unreaped(&child) != Some(true) {
+            assert!(std::time::Instant::now() < deadline, "the child never exited");
+            std::thread::yield_now();
+        }
+        assert_eq!(exited_unreaped(&child), Some(true), "peeking twice does not reap");
+        let status = child.wait().expect("reap");
+        assert_eq!(status.code(), Some(7));
+    }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos", target_os = "android")))]
+// `test` sits in its own attribute: `xtask/tests/unsafe_policy.rs` tells test items by the opening
+// text of their cfg attribute, and rustfmt breaks that text when the predicate is this long.
+#[cfg(test)]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "macos"
+))]
 mod unix_group_tests {
     use super::*;
 
@@ -616,6 +900,11 @@ mod unix_group_tests {
                     .map(|(_, rest)| rest.starts_with('Z') || rest.starts_with('X'))
             })
             .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "freebsd")]
+    fn is_zombie(pid: u32) -> bool {
+        crate::platform::freebsd::is_zombie(pid)
     }
 
     #[cfg(target_os = "macos")]
@@ -749,6 +1038,7 @@ mod unix_group_tests {
     /// ADR-11360: `shutdown_listener` stops a listening socket from accepting
     /// connections even while a cloned descriptor (as held by a concurrently forked child before
     /// `exec`) is still open — on Linux, Android and macOS.
+    #[cfg(not(target_os = "freebsd"))]
     #[test]
     fn shutdown_listener_stops_accepting_while_a_descriptor_copy_lives() {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind");
@@ -761,6 +1051,21 @@ mod unix_group_tests {
             "a live descriptor copy does not keep a shut-down listener accepting"
         );
         drop(forked_copy);
+    }
+
+    /// FreeBSD cannot stop a listener for every descriptor copy: the call says so instead of
+    /// reporting a teardown that did not happen, and the listener still accepts.
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn shutdown_listener_reports_unsupported_and_leaves_the_listener_accepting() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let err = shutdown_listener(&listener).expect_err("no teardown call on FreeBSD");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(
+            std::net::TcpStream::connect(addr).is_ok(),
+            "the listener still accepts"
+        );
     }
 }
 

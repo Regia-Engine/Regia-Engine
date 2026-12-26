@@ -115,8 +115,8 @@ It runs `regia new` (`--template`, `blank` by default) into a scratch directory 
 
 | Step | Passes when |
 |---|---|
-| `generate` | `regia new` succeeds. A probe binary is added to the game crate (`src/bin/regia_vendored_probe.rs`) whose constant assertion compiles only when `vendored_wgpu_hal()` is true. |
-| `check` | `cargo check -p <game>` succeeds in its own target directory (`cargo xwin check` for a `*-windows-msvc` `--target`). A build on upstream wgpu-hal fails here, also on cross targets, and the line says `vendored_wgpu_hal_missing`. |
+| `generate` | `regia new` succeeds. A probe binary is added to the game crate (`src/bin/regia_vendored_probe.rs`) whose constant assertion compiles only when `vendored_wgpu_hal()` and `vendored_naga()` are true. |
+| `check` | `cargo check -p <game>` succeeds in its own target directory (`cargo xwin check` for a `*-windows-msvc` `--target`). A build on upstream wgpu-hal or naga fails here, also on cross targets, and the line says `vendored_wgpu_hal_missing` or `vendored_naga_missing`. |
 | `doctor` | `regia doctor --platform project --json` lists no failed check. |
 | `upgrade` | On a copy without the root `[patch.crates-io]` and without the `.cargo/config.toml` `[env]` table, `regia upgrade-project --write` puts both back and `check` passes again. |
 
@@ -224,12 +224,13 @@ Lowercase ASCII, digits and `_`; stable.
 | `engine_requirement_invalid` | error | `[project] engine` is not `N.N`, `N.N.N` or `N` (or not a string). |
 | `manifest_missing`, `manifest_invalid` | error | No readable `Regia.toml` where one was needed. |
 | `engine_source_invalid` | error | `--engine` / `--engine-source` is not one of the forms above. |
-| `engine_source_version_mismatch` | error | The `--engine` path, registry version or git tag names another engine than this `regia`. |
+| `engine_source_version_mismatch` | error | The `--engine` path, registry version or git tag names another engine than this `regia`. A date tag (`YYYY.MM.DD`, `YYYY.MM.DD.N`) must be the date tag this `regia` was released under. |
 | `engine_source_missing` | error | The `--engine` path holds no engine (copy the release there first). |
-| `engine_tag_unverified` | warning | The git tag names no engine version; it cannot be fetched to check. A tag that names another version is `engine_source_version_mismatch`. |
+| `engine_tag_unverified` | warning | The git tag names no engine version, or it is a date tag and this `regia` was built without one (`REGIA_SNAPSHOT_TAG`); it cannot be fetched to check. A tag that names another version is `engine_source_version_mismatch`. |
+| `engine_tag_invalid` | error (warning for a tag already in the project) | The git tag starts like a date and is not a valid date tag: `2026.13.40`, `2026.1.2`, `v2026.12.24`. |
 | `engine_crate_missing` | error | A path source lacks `crates/<crate>` for a pinned dependency. |
 | `engine_dep_layout` | error (warning without `--engine`) | An engine dependency is a `[dependencies.x]` table, a dotted key or spans lines; the message names `file:line`. |
-| `engine_pin_stale` | warning | The pinned source names another engine version than this `regia`. |
+| `engine_pin_stale` | warning | The pinned source names another engine version than this `regia`, or an older date tag than the one this `regia` was released under. |
 | `engine_pin_empty` | warning | `--engine` was given, but the project has no engine dependency. |
 | `engine_lock_differs` | warning | The project's `Cargo.lock` locks third-party packages to versions the `--engine` path's lock does not have. |
 | `engine_sources_mixed` | warning | Engine crates come from more than one source. |
@@ -240,6 +241,8 @@ Lowercase ASCII, digits and `_`; stable.
 | `engine_root_invalid` | error | `--engine` for `package` has no `[workspace.package] version`. |
 | `release_dirty` | error | The checkout has uncommitted changes to tracked files. |
 | `release_exists` | error | The release directory already exists. |
+| `release_lock_stale` | error | `package`: the engine's `Cargo.lock` does not match its manifests, so the first build of the release would change it. Run `cargo update --workspace`, commit the lock and package again. |
+| `cargo_failed` | error | `package`: `cargo metadata --locked` could not check the lock; the message is cargo's. |
 | `release_manifest_missing`, `release_manifest_invalid` | error | No `regia-engine.release.ron`, or it is not a regular file, or it lists a path that is absolute or leaves the release. One that is there but cannot be read (permissions) is `io_error`. |
 | `release_format_newer` | error | The manifest's `format_version` is newer than this `regia` reads. |
 | `release_file_missing`, `release_file_changed` | error | A listed file is gone, or its size or BLAKE3 differs. |

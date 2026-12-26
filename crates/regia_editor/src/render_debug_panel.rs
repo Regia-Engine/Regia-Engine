@@ -108,7 +108,7 @@ pub fn body(ui: &mut egui::Ui, world: &mut World) {
     );
     if display.view_mode == ViewMode::ScatterLod {
         ui.label(tr!(
-            "ed-scatter-lod-legend",
+            "ed-render-debug-panel-scatter-lod-legend",
             "Green mesh LOD 0, yellow LOD 1, orange LOD 2, red LOD 3+, magenta fading, cyan impostor"
         ));
     }

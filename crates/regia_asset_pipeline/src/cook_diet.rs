@@ -26,8 +26,10 @@
 //!   material maps of a glTF, capped by the *glTF's* path) is box-filtered until its largest edge is
 //!   at most the cap ([`with_texture_cap`](crate::cook_diet::with_texture_cap), applied by
 //!   [`crate::TextureImporterSettings::fit`]). The cache keys on the cap of each source, so changing
-//!   a cap re-cooks only the sources it covers. A profile's `[profiles.<name>.diet]` texture keys are
-//!   reported but do not re-cook (the cook has no profile).
+//!   a cap re-cooks only the sources it covers. A profile's `[profiles.<name>.diet]` texture keys
+//!   rewrite that profile's pak: an over-cap `CookedTexture` or `CookedImage` is replaced there,
+//!   and the shared cook cache stays at the content cap. A texture the pak cannot shrink (no mip
+//!   at or under the cap, or a payload that will not decode) is reported `diet_texture_over_cap`.
 //! - **The triangle ceiling** and **the variant picks** act when a build profile's pak is written
 //!   ([`plan_diet`](crate::cook_diet::plan_diet)): a mesh whose finest LOD is dropped ships its
 //!   coarser levels only, and a variant that is not picked is left out of the pak.
@@ -67,8 +69,11 @@ pub const DIET_REPORT_FILE: &str = "diet-report.json";
 /// The version of the diet report's JSON layout.
 pub const DIET_REPORT_VERSION: u32 = 1;
 
-/// The cooked mesh type path the ceiling counts.
+/// The cooked mesh type path the ceiling counts (in addition to GPU-ready meshes, meshlet
+/// sub-assets and legacy CPU meshes).
 pub const COOKED_MESH_TYPE_PATH: &str = "regia_asset::CookedMesh";
+
+const LEGACY_CPU_MESH_TYPE_PATH: &str = "regia_asset::CpuMesh";
 
 /// One `texture_caps` entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -792,6 +797,204 @@ pub fn mesh_may_drop(mesh: &CookedMesh) -> bool {
     }
 }
 
+/// Triangles of each LOD of a GPU-ready mesh, finest first (one level when `lods` is empty).
+fn gpu_mesh_lod_triangles(view: &regia_asset::GpuMeshView<'_>) -> Vec<u64> {
+    if view.info.lods.is_empty() {
+        return vec![(view.indices.len() as u64 / 4) / 3];
+    }
+    view.info
+        .lods
+        .iter()
+        .map(|l| u64::from(l.index_count) / 3)
+        .collect()
+}
+
+/// Whether the diet may drop levels of a GPU-ready mesh: at most one submesh, covering LOD0.
+fn gpu_mesh_may_drop(view: &regia_asset::GpuMeshView<'_>) -> bool {
+    match (view.submeshes.as_slice(), view.info.lods.first()) {
+        ([], _) => true,
+        ([only], Some(first)) => {
+            only.first_index == first.first_index && only.index_count == first.index_count
+        }
+        _ => false,
+    }
+}
+
+/// Re-encodes a GPU-ready mesh with its `count` finest LODs dropped and its index buffer compacted.
+fn drop_gpu_mesh_finest_lods(
+    header: &CookedHeader,
+    view: &regia_asset::GpuMeshView<'_>,
+    count: usize,
+) -> Result<Vec<u8>, DietError> {
+    let count = count.min(view.info.lods.len().saturating_sub(1));
+    if !gpu_mesh_may_drop(view) {
+        return Err(DietError::Write(format!(
+            "a GPU mesh with {} submeshes cannot drop LODs",
+            view.submeshes.len()
+        )));
+    }
+    let mut indices = Vec::new();
+    let mut lods = Vec::with_capacity(view.info.lods.len() - count);
+    for lod in &view.info.lods[count..] {
+        let start = lod.first_index as usize * 4;
+        let byte_len = lod.index_count as usize * 4;
+        let range = view
+            .indices
+            .get(start..start + byte_len)
+            .ok_or_else(|| DietError::Write("a GPU mesh LOD range is outside the index buffer".into()))?;
+        let first_index = u32::try_from(indices.len())
+            .map_err(|_| DietError::Write("the GPU mesh index buffer is too large".into()))?;
+        for chunk in range.as_chunks::<4>().0 {
+            indices.push(u32::from_le_bytes(*chunk));
+        }
+        lods.push(regia_asset::GpuMeshLod {
+            screen_relative_size: lod.screen_relative_size,
+            first_index,
+            index_count: lod.index_count,
+        });
+    }
+    let mut submeshes = view.submeshes.clone();
+    if let (Some(sub), Some(first)) = (submeshes.first_mut(), lods.first()) {
+        sub.first_index = first.first_index;
+        sub.index_count = first.index_count;
+    }
+    let info = regia_asset::GpuMeshInfo {
+        aabb_min: view.info.aabb_min,
+        aabb_max: view.info.aabb_max,
+        bounding_sphere: view.info.bounding_sphere,
+        lods,
+    };
+    let parts = regia_asset::GpuMeshParts {
+        info: &info,
+        submeshes: &submeshes,
+        vertices: view.vertices,
+        indices: &indices,
+        extras: view.extras.as_ref(),
+    };
+    regia_asset::encode_gpu_mesh_file_parts(
+        header.asset_id,
+        header.importer_version,
+        header.dependencies.clone(),
+        &parts,
+    )
+    .map_err(|e| DietError::Write(e.to_string()))
+}
+
+/// Effective triangle counts at each simplification cut depth of a standalone meshlet DAG.
+/// Clusters at levels finer than `depth` that are already roots stay part of the surface.
+fn meshlet_lod_triangles(mesh: &regia_render::MeshletMesh) -> Vec<u64> {
+    let levels = mesh.level_count().max(1);
+    (0..levels)
+        .map(|depth| {
+            mesh.meshlets
+                .iter()
+                .filter(|m| {
+                    m.level == depth
+                        || (m.level < depth && m.parent_error >= regia_render::visbuffer::ROOT_ERROR)
+                })
+                .map(|m| u64::from(m.triangle_count))
+                .sum()
+        })
+        .collect()
+}
+
+/// Drops the `count` finest simplification levels of a standalone meshlet DAG, retaining root
+/// clusters and compacting the vertex and triangle arrays.
+fn drop_meshlet_finest_levels(
+    mesh: &regia_render::MeshletMesh,
+    count: usize,
+) -> Result<regia_render::MeshletMesh, DietError> {
+    let levels = mesh.level_count() as usize;
+    let drop_levels = count.min(levels.saturating_sub(1)) as u32;
+    if drop_levels == 0 {
+        return Ok(mesh.clone());
+    }
+    let mut kept: Vec<regia_render::visbuffer::Meshlet> = mesh
+        .meshlets
+        .iter()
+        .filter(|m| m.level >= drop_levels || m.parent_error >= regia_render::visbuffer::ROOT_ERROR)
+        .copied()
+        .collect();
+    for m in &mut kept {
+        if m.level <= drop_levels {
+            m.level = 0;
+            m.lod_error = 0.0;
+        } else {
+            m.level -= drop_levels;
+        }
+    }
+    // Preserve non-decreasing level order required by band streaming (`MeshletMesh::materialize`).
+    kept.sort_by_key(|m| m.level);
+    let mut vertices = Vec::new();
+    let mut triangles = Vec::new();
+    for m in &mut kept {
+        let v_start = m.vertex_offset as usize;
+        let v_end = v_start + m.vertex_count as usize;
+        let t_start = m.triangle_offset as usize;
+        let t_end = t_start + m.triangle_count as usize;
+        let v_slice = mesh
+            .vertices
+            .get(v_start..v_end)
+            .ok_or_else(|| DietError::Write("meshlet vertex range out of bounds".into()))?;
+        let t_slice = mesh
+            .triangles
+            .get(t_start..t_end)
+            .ok_or_else(|| DietError::Write("meshlet triangle range out of bounds".into()))?;
+        m.vertex_offset = u32::try_from(vertices.len())
+            .map_err(|_| DietError::Write("meshlet vertex array too large".into()))?;
+        m.triangle_offset = u32::try_from(triangles.len())
+            .map_err(|_| DietError::Write("meshlet triangle array too large".into()))?;
+        vertices.extend_from_slice(v_slice);
+        triangles.extend_from_slice(t_slice);
+    }
+    let base_tris: u64 = kept
+        .iter()
+        .filter(|m| m.level == 0)
+        .map(|m| u64::from(m.triangle_count))
+        .sum();
+    let source_index_count = u32::try_from(base_tris.saturating_mul(3))
+        .map_err(|_| DietError::Write("meshlet index count overflow".into()))?;
+    let out = regia_render::MeshletMesh {
+        source_vertex_count: mesh.source_vertex_count,
+        source_index_count,
+        bounds: mesh.bounds,
+        meshlets: kept,
+        vertices,
+        triangles,
+        appended_vertices: regia_render::visbuffer::AppendedVertices::default(),
+        disk: None,
+    };
+    out.validate().map_err(|e| DietError::Write(e.to_string()))?;
+    Ok(out)
+}
+
+/// Builds meshlets from LOD 0 of a rewritten GPU-ready mesh payload.
+fn meshlets_for_gpu_mesh(path: &str, payload: &[u8]) -> Result<regia_render::MeshletMesh, DietError> {
+    let view = regia_asset::GpuMeshView::parse(payload)
+        .map_err(|e| DietError::Write(format!("{path}: GPU mesh: {e}")))?;
+    let cpu = view
+        .to_cpu_mesh()
+        .map_err(|e| DietError::Write(format!("{path}: GPU mesh: {e}")))?;
+    let attributes = (cpu.normals.len() == cpu.positions.len() && cpu.uvs.len() == cpu.positions.len())
+        .then_some(crate::meshlet::MeshletAttributes {
+            normals: &cpu.normals,
+            uvs: &cpu.uvs,
+        });
+    crate::meshlet::build_meshlet_mesh_with_attributes(
+        &cpu.positions,
+        attributes,
+        &cpu.indices,
+        &crate::meshlet::MeshletSettings::default(),
+    )
+    .map_err(|e| DietError::Write(format!("{path}: meshlets: {e}")))
+}
+
+enum DietMeshPayload {
+    Compact(Box<CookedMesh>),
+    GpuReady,
+    StandaloneMeshlets(Box<regia_render::MeshletMesh>),
+}
+
 // ---------------------------------------------------------------------------------------------
 // Texture caps in the cook.
 
@@ -923,6 +1126,43 @@ fn read_cooked(cooked_dir: &Path, id: AssetId) -> Result<(Vec<u8>, CookedHeader,
     Ok((bytes, header, start))
 }
 
+/// A cooked file that ships `payload` under `edge`, or `None` when it cannot be shrunk.
+fn capped_texture_file(header: &CookedHeader, payload: &[u8], type_path: &str, edge: u32) -> Option<Vec<u8>> {
+    let next = match type_path {
+        "regia_asset::CookedImage" => {
+            let image = regia_asset::CookedImage::from_postcard(payload).ok()?;
+            let settings = crate::texture_settings::TextureImporterSettings {
+                max_size: Some(edge),
+                ..crate::texture_settings::TextureImporterSettings::default()
+            };
+            let (width, height, rgba8) =
+                with_texture_cap(None, || settings.fit(image.width, image.height, image.rgba8));
+            if width == image.width && height == image.height {
+                return None;
+            }
+            regia_asset::CookedImage { width, height, rgba8 }
+                .to_postcard()
+                .ok()?
+        }
+        "regia_asset::CookedTexture" => {
+            let mut texture = regia_asset::CookedTexture::from_postcard(payload).ok()?;
+            let trimmed = crate::texture_tiers::trim_ktx2(&texture.ktx2, edge).ok()??;
+            let reader = ktx2::Reader::new(&trimmed).ok()?;
+            let dims = reader.header();
+            texture.width = dims.pixel_width;
+            texture.height = dims.pixel_height;
+            texture.ktx2 = trimmed.into();
+            texture.to_postcard().ok()?
+        }
+        _ => return None,
+    };
+    let header = CookedHeader {
+        payload_len: next.len() as u64,
+        ..header.clone()
+    };
+    encode_cooked_file(&header, &next).ok()
+}
+
 fn texture_size(type_path: &str, payload: &[u8]) -> Option<(u32, u32)> {
     match type_path {
         "regia_asset::CookedTexture" => regia_asset::CookedTexture::from_postcard(payload)
@@ -1024,33 +1264,106 @@ pub fn plan_diet(
     }
     report.variants = groups;
 
-    // The ceiling over the meshes that ship.
+    // The ceiling over the meshes that ship: compact CookedMesh, GPU-ready GpuMesh,
+    // standalone MeshletMesh (paired meshlets follow their parent mesh without double-counting),
+    // and legacy CpuMesh.
     // `before` counts every mesh of the closure at its finest LOD, left-out variants included.
+    let mesh_ids: BTreeSet<AssetId> = sorted
+        .iter()
+        .filter(|a| a.type_path == COOKED_MESH_TYPE_PATH || a.type_path == regia_asset::GPU_MESH_TYPE_PATH)
+        .map(|a| a.id)
+        .collect();
+    let mesh_by_path: BTreeMap<&str, AssetId> = sorted
+        .iter()
+        .filter(|a| mesh_ids.contains(&a.id))
+        .map(|a| (a.path.as_str(), a.id))
+        .collect();
+
     let mut meshes = Vec::new();
-    let mut decoded: BTreeMap<AssetId, CookedMesh> = BTreeMap::new();
+    let mut decoded: BTreeMap<AssetId, DietMeshPayload> = BTreeMap::new();
+    let mut paired_meshlets: Vec<(AssetId, &str, AssetId)> = Vec::new();
     let mut triangles_before = 0u64;
     for asset in &sorted {
-        if asset.type_path != COOKED_MESH_TYPE_PATH {
-            continue;
+        let (bytes, header, start) = &files[&asset.id];
+        let payload = &bytes[*start..];
+        match asset.type_path.as_str() {
+            COOKED_MESH_TYPE_PATH => {
+                let mesh = CookedMesh::from_postcard(payload)
+                    .map_err(|e| DietError::Cooked(format!("{}: {e}", asset.path)))?;
+                let lod_tris = mesh_lod_triangles(&mesh);
+                triangles_before += lod_tris.first().copied().unwrap_or(0);
+                if dropped.contains(&asset.id) {
+                    continue;
+                }
+                let mut entry = MeshLods::new(asset.path.clone(), asset.id, lod_tris);
+                if !mesh_may_drop(&mesh) && entry.droppable > 0 {
+                    entry.droppable = 0;
+                    report.warnings.push(format!(
+                        "diet_mesh_pinned: {} has {} submeshes; the ceiling never drops its levels",
+                        asset.path,
+                        mesh.submeshes.len()
+                    ));
+                }
+                meshes.push(entry);
+                decoded.insert(asset.id, DietMeshPayload::Compact(Box::new(mesh)));
+            }
+            regia_asset::GPU_MESH_TYPE_PATH => {
+                let view = regia_asset::GpuMeshView::parse(payload)
+                    .map_err(|e| DietError::Cooked(format!("{}: {e}", asset.path)))?;
+                let lod_tris = gpu_mesh_lod_triangles(&view);
+                triangles_before += lod_tris.first().copied().unwrap_or(0);
+                if dropped.contains(&asset.id) {
+                    continue;
+                }
+                let mut entry = MeshLods::new(asset.path.clone(), asset.id, lod_tris);
+                if !gpu_mesh_may_drop(&view) && entry.droppable > 0 {
+                    entry.droppable = 0;
+                    report.warnings.push(format!(
+                        "diet_mesh_pinned: {} has {} submeshes; the ceiling never drops its levels",
+                        asset.path,
+                        view.submeshes.len()
+                    ));
+                }
+                meshes.push(entry);
+                decoded.insert(asset.id, DietMeshPayload::GpuReady);
+            }
+            regia_render::visbuffer::MESHLET_TYPE_PATH => {
+                let parent_from_dep = header
+                    .dependencies
+                    .iter()
+                    .copied()
+                    .find(|dep| mesh_ids.contains(dep));
+                let parent_from_path = asset.path.split_once("#meshlets/").and_then(|(file, rest)| {
+                    let candidate = format!("{file}#mesh/{rest}");
+                    mesh_by_path.get(candidate.as_str()).copied()
+                });
+                if let Some(parent_id) = parent_from_dep.or(parent_from_path) {
+                    if !dropped.contains(&asset.id) && !dropped.contains(&parent_id) {
+                        paired_meshlets.push((asset.id, asset.path.as_str(), parent_id));
+                    }
+                    continue;
+                }
+                let meshlets = regia_render::MeshletMesh::from_bytes(payload)
+                    .map_err(|e| DietError::Cooked(format!("{}: {e}", asset.path)))?;
+                let lod_tris = meshlet_lod_triangles(&meshlets);
+                triangles_before += lod_tris.first().copied().unwrap_or(0);
+                if dropped.contains(&asset.id) {
+                    continue;
+                }
+                meshes.push(MeshLods::new(asset.path.clone(), asset.id, lod_tris));
+                decoded.insert(asset.id, DietMeshPayload::StandaloneMeshlets(Box::new(meshlets)));
+            }
+            LEGACY_CPU_MESH_TYPE_PATH => {
+                let cpu = regia_asset::CpuMesh::from_postcard(payload)
+                    .map_err(|e| DietError::Cooked(format!("{}: {e}", asset.path)))?;
+                let tris = (cpu.indices.len() / 3) as u64;
+                triangles_before += tris;
+                if !dropped.contains(&asset.id) {
+                    meshes.push(MeshLods::new(asset.path.clone(), asset.id, vec![tris]));
+                }
+            }
+            _ => continue,
         }
-        let (bytes, _, start) = &files[&asset.id];
-        let mesh = CookedMesh::from_postcard(&bytes[*start..])
-            .map_err(|e| DietError::Cooked(format!("{}: {e}", asset.path)))?;
-        triangles_before += mesh_lod_triangles(&mesh).first().copied().unwrap_or(0);
-        if dropped.contains(&asset.id) {
-            continue;
-        }
-        let mut entry = MeshLods::new(asset.path.clone(), asset.id, mesh_lod_triangles(&mesh));
-        if !mesh_may_drop(&mesh) && entry.droppable > 0 {
-            entry.droppable = 0;
-            report.warnings.push(format!(
-                "diet_mesh_pinned: {} has {} submeshes; the ceiling never drops its levels",
-                asset.path,
-                mesh.submeshes.len()
-            ));
-        }
-        meshes.push(entry);
-        decoded.insert(asset.id, mesh);
     }
     let lods = plan_lod_drops(&meshes, rules.max_triangles);
     if !lods.reached {
@@ -1061,44 +1374,108 @@ pub fn plan_diet(
     }
     let mut overrides = BTreeMap::new();
     for drop in &lods.drops {
-        let Some(id) = meshes.iter().find(|m| m.path == drop.path).map(|m| m.id) else {
+        let Some(id) = meshes
+            .iter()
+            .find(|m| m.path == drop.path && m.id.to_string() == drop.id)
+            .map(|m| m.id)
+        else {
             continue;
         };
-        let Some(mut mesh) = decoded.remove(&id) else {
+        let Some(kind) = decoded.remove(&id) else {
             continue;
         };
-        drop_finest_lods(&mut mesh, drop.dropped)?;
-        let payload = mesh
-            .to_postcard()
-            .map_err(|e| DietError::Write(format!("{}: {e}", drop.path)))?;
-        let (_, header, _) = &files[&id];
+        let file = match kind {
+            DietMeshPayload::Compact(mut mesh) => {
+                drop_finest_lods(&mut mesh, drop.dropped)?;
+                let payload = mesh
+                    .to_postcard()
+                    .map_err(|e| DietError::Write(format!("{}: {e}", drop.path)))?;
+                let (_, header, _) = &files[&id];
+                let header = CookedHeader {
+                    payload_len: payload.len() as u64,
+                    ..header.clone()
+                };
+                encode_cooked_file(&header, &payload)
+                    .map_err(|e| DietError::Write(format!("{}: {e}", drop.path)))?
+            }
+            DietMeshPayload::GpuReady => {
+                let (bytes, header, start) = &files[&id];
+                let view = regia_asset::GpuMeshView::parse(&bytes[*start..])
+                    .map_err(|e| DietError::Cooked(format!("{}: {e}", drop.path)))?;
+                drop_gpu_mesh_finest_lods(header, &view, drop.dropped)?
+            }
+            DietMeshPayload::StandaloneMeshlets(meshlets) => {
+                let trimmed = drop_meshlet_finest_levels(&meshlets, drop.dropped)?;
+                let payload = trimmed.to_bytes();
+                let (_, header, _) = &files[&id];
+                let header = CookedHeader {
+                    payload_len: payload.len() as u64,
+                    ..header.clone()
+                };
+                encode_cooked_file(&header, &payload)
+                    .map_err(|e| DietError::Write(format!("{}: {e}", drop.path)))?
+            }
+        };
+        overrides.insert(id, file);
+    }
+    // Rebuild paired meshlet sub-assets whose parent mesh lost finest LODs so the visbuffer
+    // hierarchy matches the trimmed mesh's new finest level.
+    for (meshlet_id, meshlet_path, parent_id) in paired_meshlets {
+        let Some(parent_file) = overrides.get(&parent_id) else {
+            continue;
+        };
+        let (parent_header, parent_payload) = decode_cooked_file(parent_file)
+            .map_err(|e| DietError::Write(format!("{meshlet_path}: parent decode: {e}")))?;
+        let rebuilt = if parent_header.type_tag == regia_asset::AssetTypeTag::mesh().0 {
+            crate::meshlet_cook::meshlets_for_cooked_mesh(meshlet_path, parent_payload)
+                .map_err(|e| DietError::Write(format!("{meshlet_path}: {e}")))?
+        } else if parent_header.type_tag == regia_asset::AssetTypeTag::gpu_mesh().0 {
+            meshlets_for_gpu_mesh(meshlet_path, parent_payload)?
+        } else {
+            continue;
+        };
+        let payload = rebuilt.to_bytes();
+        let (_, header, _) = &files[&meshlet_id];
         let header = CookedHeader {
             payload_len: payload.len() as u64,
             ..header.clone()
         };
         let file = encode_cooked_file(&header, &payload)
-            .map_err(|e| DietError::Write(format!("{}: {e}", drop.path)))?;
-        overrides.insert(id, file);
+            .map_err(|e| DietError::Write(format!("{meshlet_path}: {e}")))?;
+        overrides.insert(meshlet_id, file);
     }
     report.ceiling_reached = lods.reached;
     report.before.triangles = triangles_before;
     report.after.triangles = lods.triangles_after;
     report.lods = lods.drops;
 
-    // Textures a cap applies to (the cook applied it).
+    // Textures a cap applies to. The profile pak ships a shrunk copy; the shared cache is unchanged.
     for asset in sorted.iter().filter(|a| !dropped.contains(&a.id)) {
         let Some((edge, rule)) = rules.cap_rule(source_path(&asset.path)) else {
             continue;
         };
-        let (bytes, _, start) = &files[&asset.id];
-        let Some((width, height)) = texture_size(&asset.type_path, &bytes[*start..]) else {
+        let (bytes, header, start) = &files[&asset.id];
+        let Some((mut width, mut height)) = texture_size(&asset.type_path, &bytes[*start..]) else {
             continue;
         };
         if width.max(height) > edge {
-            report.warnings.push(format!(
-                "diet_texture_over_cap: {} is {width}x{height}, over its cap of {edge}; re-cook (regia cook)",
-                asset.path
-            ));
+            match capped_texture_file(header, &bytes[*start..], &asset.type_path, edge) {
+                Some(file) => {
+                    if let Ok((_, payload)) = decode_cooked_file(&file)
+                        && let Some((w, h)) = texture_size(&asset.type_path, payload)
+                    {
+                        width = w;
+                        height = h;
+                    }
+                    overrides.insert(asset.id, file);
+                }
+                None => {
+                    report.warnings.push(format!(
+                        "diet_texture_over_cap: {} is {width}x{height}, over its cap of {edge}; the pak could not shrink it",
+                        asset.path
+                    ));
+                }
+            }
         }
         report.textures.push(DietTexture {
             path: asset.path.clone(),
@@ -1136,4 +1513,397 @@ pub fn write_report(path: &Path, report: &DietReport) -> Result<(), DietError> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, &json).map_err(|e| DietError::Write(format!("{}: {e}", tmp.display())))?;
     std::fs::rename(&tmp, path).map_err(|e| DietError::Write(format!("{}: {e}", path.display())))
+}
+
+#[cfg(test)]
+mod kib_asset_cook_cache_tests {
+    use super::*;
+    use regia_asset::CookedImage;
+    use regia_core::id::{Guid, TypePathHash};
+
+    fn image_asset(n: u128, edge: u32) -> (DietAsset, CookedImage) {
+        let asset = DietAsset {
+            path: format!("assets/tex/{n}.png"),
+            id: AssetId(Guid::from_u128(n)),
+            type_path: "regia_asset::CookedImage".into(),
+        };
+        let image = CookedImage {
+            width: edge,
+            height: edge,
+            rgba8: [255u8, 0, 0, 255].repeat((edge as usize) * (edge as usize)),
+        };
+        (asset, image)
+    }
+
+    fn write_image(cache: &Path, asset: &DietAsset, image: &CookedImage) {
+        let payload = image.to_postcard().expect("postcard");
+        let header = CookedHeader {
+            format_version: regia_asset::COOKED_FORMAT_VERSION,
+            type_tag: TypePathHash::of(&asset.type_path),
+            asset_id: asset.id,
+            importer_version: 1,
+            dependencies: Vec::new(),
+            payload_len: payload.len() as u64,
+        };
+        let file = encode_cooked_file(&header, &payload).expect("encode");
+        std::fs::write(cache.join(cooked_file_name(asset.id)), file).expect("write");
+    }
+
+    /// A profile diet's texture cap rewrites an over-cap cooked image in that profile's pak.
+    /// An image already within the cap is left as the cache wrote it.
+    #[test]
+    fn kib_asset_cook_cache_profile_texture_cap_rewrites_cooked_image() {
+        let root = regia_test_utils::unique_temp_dir("kib-diet-profile-cap");
+        let cache = root.join("cooked");
+        std::fs::create_dir_all(&cache).expect("mkdir");
+        let (big, big_image) = image_asset(1, 64);
+        let (small, small_image) = image_asset(2, 8);
+        write_image(&cache, &big, &big_image);
+        write_image(&cache, &small, &small_image);
+        let rules = DietRules::from_manifest_toml(
+            "[content.diet]\ndefault_max_edge = 0\n[profiles.mobile.diet]\ndefault_max_edge = 16\n",
+            Some("mobile"),
+        )
+        .expect("parse")
+        .expect("profile diet");
+        let plan = plan_diet(&cache, &[big.clone(), small.clone()], &rules, "mobile", "linux").expect("plan");
+        assert!(
+            !plan.overrides.contains_key(&small.id),
+            "an image already within the profile cap is not rewritten"
+        );
+        let file = plan
+            .overrides
+            .get(&big.id)
+            .expect("the profile cap rewrites the over-cap cooked image");
+        let (_, payload) = decode_cooked_file(file).expect("override decodes");
+        let shipped = CookedImage::from_postcard(payload).expect("image");
+        assert!(
+            shipped.width <= 16 && shipped.height <= 16,
+            "shipped {}x{}, cap 16",
+            shipped.width,
+            shipped.height
+        );
+        assert!(
+            !plan
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.contains(&big.path) && w.starts_with("diet_texture_over_cap")),
+            "a rewritten image is not left over the cap: {:?}",
+            plan.report.warnings
+        );
+    }
+
+    fn write_cooked_file(cache: &Path, asset: &DietAsset, payload: &[u8], deps: &[AssetId]) {
+        let header = CookedHeader {
+            format_version: regia_asset::COOKED_FORMAT_VERSION,
+            type_tag: TypePathHash::of(&asset.type_path),
+            asset_id: asset.id,
+            importer_version: 1,
+            dependencies: deps.to_vec(),
+            payload_len: payload.len() as u64,
+        };
+        let file = encode_cooked_file(&header, payload).expect("encode");
+        std::fs::write(cache.join(cooked_file_name(asset.id)), file).expect("write");
+    }
+
+    fn gpu_mesh_file(id: AssetId, lod_tris: &[usize], split_submeshes: bool) -> Vec<u8> {
+        let vertex_count = 6usize;
+        let vertices = vec![0u8; vertex_count * regia_asset::GPU_VERTEX_STRIDE as usize];
+        let mut indices: Vec<u32> = Vec::new();
+        let mut lods = Vec::with_capacity(lod_tris.len());
+        let patterns = [[0u32, 1, 2], [3, 4, 5], [0, 2, 4]];
+        for (i, &tris) in lod_tris.iter().enumerate() {
+            let first_index = indices.len() as u32;
+            let tri = patterns[i % patterns.len()];
+            for _ in 0..tris {
+                indices.extend_from_slice(&tri);
+            }
+            let screen = if i + 1 == lod_tris.len() {
+                0.0
+            } else {
+                0.5 / (i as f32 + 1.0)
+            };
+            lods.push(regia_asset::GpuMeshLod {
+                screen_relative_size: screen,
+                first_index,
+                index_count: (tris * 3) as u32,
+            });
+        }
+        let first = lods[0];
+        let submeshes = if split_submeshes {
+            let half = (first.index_count / 6) * 3;
+            vec![
+                regia_asset::GpuMeshSubmesh {
+                    first_index: 0,
+                    index_count: half,
+                    material_slot: 0,
+                },
+                regia_asset::GpuMeshSubmesh {
+                    first_index: half,
+                    index_count: first.index_count - half,
+                    material_slot: 1,
+                },
+            ]
+        } else {
+            vec![regia_asset::GpuMeshSubmesh {
+                first_index: first.first_index,
+                index_count: first.index_count,
+                material_slot: 0,
+            }]
+        };
+        let info = regia_asset::GpuMeshInfo {
+            aabb_min: [0.0; 3],
+            aabb_max: [1.0; 3],
+            bounding_sphere: [0.5, 0.5, 0.5, 0.9],
+            lods,
+        };
+        regia_asset::encode_gpu_mesh_file_with_submeshes(
+            id,
+            1,
+            Vec::new(),
+            &info,
+            &submeshes,
+            &vertices,
+            &indices,
+        )
+        .expect("encode gpu mesh")
+    }
+
+    fn uv_sphere_cpu(rings: u32, segments: u32) -> regia_asset::CpuMesh {
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        let mut uvs = Vec::new();
+        for r in 0..=rings {
+            let phi = std::f32::consts::PI * r as f32 / rings as f32;
+            for s in 0..=segments {
+                let theta = std::f32::consts::TAU * s as f32 / segments as f32;
+                let bump = 1.0 + 0.04 * (5.0 * theta).sin() * (7.0 * phi).sin();
+                let n = [phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin()];
+                positions.push([bump * n[0], bump * n[1], bump * n[2]]);
+                normals.push(n);
+                uvs.push([s as f32 / segments as f32, r as f32 / rings as f32]);
+            }
+        }
+        let mut indices = Vec::new();
+        for r in 0..rings {
+            for s in 0..segments {
+                let a = r * (segments + 1) + s;
+                let b = a + segments + 1;
+                indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+        regia_asset::CpuMesh {
+            positions,
+            normals,
+            uvs,
+            tangents: Vec::new(),
+            indices,
+            ..Default::default()
+        }
+    }
+
+    /// The triangle ceiling counts and trims GPU-ready meshes, compacts their indices and submesh
+    /// range, and pins multi-submesh GPU meshes with `diet_mesh_pinned`.
+    #[test]
+    fn kib_asset_cook_cache_ceiling_trims_gpu_mesh_and_pins_multi_submesh() {
+        let root = regia_test_utils::unique_temp_dir("kib-diet-gpu-mesh");
+        let cache = root.join("cooked");
+        std::fs::create_dir_all(&cache).expect("mkdir");
+        let big = DietAsset {
+            path: "assets/hulls/big_gpu.glb".into(),
+            id: AssetId(Guid::from_u128(11)),
+            type_path: regia_asset::GPU_MESH_TYPE_PATH.into(),
+        };
+        let pinned = DietAsset {
+            path: "assets/hulls/pinned_gpu.glb".into(),
+            id: AssetId(Guid::from_u128(12)),
+            type_path: regia_asset::GPU_MESH_TYPE_PATH.into(),
+        };
+        let orig_big = gpu_mesh_file(big.id, &[60, 20, 5], false);
+        let orig_pinned = gpu_mesh_file(pinned.id, &[50, 10], true);
+        std::fs::write(cache.join(cooked_file_name(big.id)), &orig_big).expect("write big");
+        std::fs::write(cache.join(cooked_file_name(pinned.id)), &orig_pinned).expect("write pinned");
+
+        let rules = DietRules::from_manifest_toml("[content.diet]\nmax_triangles = 80\n", None)
+            .expect("parse")
+            .expect("diet");
+        let plan =
+            plan_diet(&cache, &[big.clone(), pinned.clone()], &rules, "mobile", "linux").expect("plan");
+
+        assert_eq!(plan.report.before.triangles, 110);
+        assert_eq!(plan.report.after.triangles, 70);
+        assert!(plan.report.ceiling_reached);
+        assert!(
+            plan.report
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("diet_mesh_pinned:") && w.contains(&pinned.path)),
+            "{:?}",
+            plan.report.warnings
+        );
+        assert!(!plan.overrides.contains_key(&pinned.id));
+
+        let trimmed_bytes = plan
+            .overrides
+            .get(&big.id)
+            .expect("the GPU-ready mesh loses its finest LOD");
+        let (header, payload) = decode_cooked_file(trimmed_bytes).expect("decode trimmed");
+        assert_eq!(header.asset_id, big.id);
+        assert_eq!(header.type_tag, regia_asset::AssetTypeTag::gpu_mesh().0);
+        let view = regia_asset::GpuMeshView::parse(payload).expect("valid gpu mesh");
+        assert_eq!(view.info.lods.len(), 2);
+        assert_eq!(view.info.lods[0].index_count, 20 * 3);
+        assert_eq!(view.info.lods[1].index_count, 5 * 3);
+        let (_, orig_payload) = decode_cooked_file(&orig_big).expect("decode orig");
+        let orig_view = regia_asset::GpuMeshView::parse(orig_payload).expect("orig view");
+        assert_eq!(
+            view.lod_indices(0).expect("new lod0"),
+            orig_view.lod_indices(1).expect("old lod1")
+        );
+        assert_eq!(
+            view.submeshes,
+            vec![regia_asset::GpuMeshSubmesh {
+                first_index: 0,
+                index_count: 20 * 3,
+                material_slot: 0,
+            }]
+        );
+        assert_eq!(view.to_cpu_mesh().expect("cpu mesh").indices.len(), 20 * 3);
+        assert!(plan.report.after.bytes < plan.report.before.bytes);
+    }
+
+    /// Trimming a mesh under the ceiling rebuilds its paired meshlet sub-asset from the new finest
+    /// level without double-counting, and a standalone meshlet asset is counted and trimmed by its
+    /// own cluster hierarchy levels.
+    #[test]
+    fn kib_asset_cook_cache_ceiling_rebuilds_paired_meshlets_and_trims_standalone_meshlets() {
+        let root = regia_test_utils::unique_temp_dir("kib-diet-meshlets");
+        let cache = root.join("cooked");
+        std::fs::create_dir_all(&cache).expect("mkdir");
+
+        // Part A: paired CookedMesh + meshlet sub-asset.
+        let cooked = crate::mesh_cook::pack_cooked_mesh(
+            &crate::mesh_cook::cook_mesh(uv_sphere_cpu(16, 32)),
+            Some(&crate::mesh_cook::MeshLodSettings {
+                count: 3,
+                ratios: vec![1.0, 0.5, 0.25],
+            }),
+        )
+        .expect("pack lods");
+        let lod_tris = mesh_lod_triangles(&cooked);
+        assert!(lod_tris.len() >= 2, "need at least two LODs: {lod_tris:?}");
+        assert!(lod_tris[1] < lod_tris[0], "LOD1 must be coarser: {lod_tris:?}");
+        let mesh_payload = cooked.to_postcard().expect("mesh postcard");
+        let mesh = DietAsset {
+            path: "assets/rock.glb#mesh/Rock/primitive_0".into(),
+            id: AssetId(Guid::from_u128(21)),
+            type_path: COOKED_MESH_TYPE_PATH.into(),
+        };
+        let meshlets_asset = DietAsset {
+            path: "assets/rock.glb#meshlets/Rock/primitive_0".into(),
+            id: AssetId(Guid::from_u128(22)),
+            type_path: regia_render::visbuffer::MESHLET_TYPE_PATH.into(),
+        };
+        let orig_meshlets =
+            crate::meshlet_cook::meshlets_for_cooked_mesh("meshlets/Rock/primitive_0", &mesh_payload)
+                .expect("orig meshlets");
+        write_cooked_file(&cache, &mesh, &mesh_payload, &[]);
+        write_cooked_file(&cache, &meshlets_asset, &orig_meshlets.to_bytes(), &[mesh.id]);
+
+        let tight = DietRules::from_manifest_toml(
+            &format!("[content.diet]\nmax_triangles = {}\n", lod_tris[1]),
+            None,
+        )
+        .expect("parse")
+        .expect("diet");
+        let plan = plan_diet(
+            &cache,
+            &[mesh.clone(), meshlets_asset.clone()],
+            &tight,
+            "mobile",
+            "linux",
+        )
+        .expect("paired plan");
+        assert_eq!(
+            plan.report.before.triangles, lod_tris[0],
+            "paired meshlets must not double-count their parent mesh"
+        );
+        assert_eq!(plan.report.after.triangles, lod_tris[1]);
+        assert!(plan.report.ceiling_reached);
+        assert!(plan.overrides.contains_key(&mesh.id), "parent mesh trimmed");
+        let rebuilt_bytes = plan
+            .overrides
+            .get(&meshlets_asset.id)
+            .expect("paired meshlet sub-asset must rebuild from the trimmed mesh");
+        let rebuilt =
+            regia_render::MeshletMesh::from_cooked_file(rebuilt_bytes).expect("valid rebuilt meshlets");
+        assert_eq!(rebuilt.base_triangle_count() as u64, lod_tris[1]);
+        assert_eq!(rebuilt.source_index_count as u64, lod_tris[1] * 3);
+        assert_eq!(rebuilt.source_vertex_count, orig_meshlets.source_vertex_count);
+
+        let loose = DietRules::from_manifest_toml(
+            &format!("[content.diet]\nmax_triangles = {}\n", lod_tris[0] + 100),
+            None,
+        )
+        .expect("parse")
+        .expect("diet");
+        let kept = plan_diet(&cache, &[mesh, meshlets_asset], &loose, "mobile", "linux").expect("loose plan");
+        assert!(kept.overrides.is_empty(), "untrimmed pair keeps cached files");
+
+        // Part B: standalone multi-level MeshletMesh with no parent mesh in the closure.
+        let solo_cache = root.join("solo");
+        std::fs::create_dir_all(&solo_cache).expect("mkdir solo");
+        let sphere = uv_sphere_cpu(24, 48);
+        let solo_meshlets = crate::meshlet::build_meshlet_mesh(
+            &sphere.positions,
+            &sphere.indices,
+            &crate::meshlet::MeshletSettings::default(),
+        )
+        .expect("build solo meshlets");
+        assert!(solo_meshlets.level_count() > 1, "need multi-level DAG");
+        let solo_tris = solo_meshlets.base_triangle_count() as u64;
+        let solo = DietAsset {
+            path: "assets/solo.glb#meshlets/Solo/primitive_0".into(),
+            id: AssetId(Guid::from_u128(23)),
+            type_path: regia_render::visbuffer::MESHLET_TYPE_PATH.into(),
+        };
+        write_cooked_file(&solo_cache, &solo, &solo_meshlets.to_bytes(), &[]);
+
+        let solo_rules = DietRules::from_manifest_toml(
+            &format!("[content.diet]\nmax_triangles = {}\n", solo_tris - 1),
+            None,
+        )
+        .expect("parse")
+        .expect("diet");
+        let solo_plan = plan_diet(
+            &solo_cache,
+            std::slice::from_ref(&solo),
+            &solo_rules,
+            "mobile",
+            "linux",
+        )
+        .expect("solo plan");
+        assert_eq!(solo_plan.report.before.triangles, solo_tris);
+        assert!(
+            solo_plan.report.after.triangles < solo_tris,
+            "standalone meshlets must drop at least one finest level"
+        );
+        let trimmed_solo = regia_render::MeshletMesh::from_cooked_file(
+            solo_plan
+                .overrides
+                .get(&solo.id)
+                .expect("standalone meshlet override"),
+        )
+        .expect("valid trimmed solo meshlets");
+        assert_eq!(
+            trimmed_solo.base_triangle_count() as u64,
+            solo_plan.report.after.triangles
+        );
+        assert_eq!(
+            trimmed_solo.source_vertex_count,
+            solo_meshlets.source_vertex_count
+        );
+        assert!(solo_plan.report.after.bytes < solo_plan.report.before.bytes);
+    }
 }

@@ -348,11 +348,11 @@ fn tile_palette(
             }
             // Quarter turns rewrite the flip bits, so a scene tile placed with this brush turns too.
             let left = tr!("ed-mode2d-rotate-brush-left", "Rotate left");
-            if ui.small_button(left).clicked() {
+            if ui.add(crate::controls::floor_button(ui, left)).clicked() {
                 actions.push(Action::Brush(Brush2d::Tile(StampOp::RotateCcw.apply_to_gid(raw))));
             }
             let right = tr!("ed-mode2d-rotate-brush-right", "Rotate right");
-            if ui.small_button(right).clicked() {
+            if ui.add(crate::controls::floor_button(ui, right)).clicked() {
                 actions.push(Action::Brush(Brush2d::Tile(StampOp::RotateCw.apply_to_gid(raw))));
             }
         });
@@ -368,8 +368,9 @@ fn tile_palette(
         ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
         // The palette takes what is left of the tab: ScrollArea's default 64 px minimum would run
         // past the tab's bottom edge when the controls above leave less, clipping the last row.
-        // One row stays the floor.
-        let min_height = ui.available_height().clamp(CELL, 64.0);
+        // Half a row stays the floor: a viewport shorter than a row still scrolls to every pixel
+        // of the last one, a taller one past the edge does not.
+        let min_height = ui.available_height().clamp(CELL * 0.5, 64.0);
         let mut area = egui::ScrollArea::vertical()
             .id_salt("mode2d-palette")
             .min_scrolled_height(min_height);
@@ -457,7 +458,13 @@ fn draw(ui: &mut egui::Ui, mode: &Mode2d, state: &PanelState, actions: &mut Vec<
         {
             actions.push(Action::Play(playing));
         }
-        if ui.small_button(tr!("ed-mode2d-rewind", "Rewind")).clicked() {
+        if ui
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-mode2d-rewind", "Rewind"),
+            ))
+            .clicked()
+        {
             actions.push(Action::ResetClock);
         }
     });
@@ -611,7 +618,10 @@ fn patterns_section(ui: &mut egui::Ui, mode: &Mode2d, state: &PanelState, action
                             actions.push(Action::Patterns("use", json!({ "name": pattern.name })));
                         }
                         if ui
-                            .small_button(tr!("ed-mode2d-delete", "Delete"))
+                            .add(crate::controls::floor_button(
+                                ui,
+                                tr!("ed-mode2d-delete", "Delete"),
+                            ))
                             .on_hover_text(tr!(
                                 "ed-mode2d-delete-pattern",
                                 "Delete pattern { $name }",
@@ -627,7 +637,11 @@ fn patterns_section(ui: &mut egui::Ui, mode: &Mode2d, state: &PanelState, action
             let mut name = state.pattern_name.clone();
             ui.horizontal(|ui| {
                 let label = ui.label(tr!("ed-mode2d-name", "Name"));
-                if ui.text_edit_singleline(&mut name).labelled_by(label.id).changed() {
+                if ui
+                    .add(crate::controls::floor_text_line(ui, &mut name))
+                    .labelled_by(label.id)
+                    .changed()
+                {
                     actions.push(Action::PatternName(name.clone()));
                 }
                 let enabled = mode.stamp.is_some() && !name.trim().is_empty();
@@ -711,7 +725,10 @@ fn guides_body(ui: &mut egui::Ui, mode: &Mode2d, actions: &mut Vec<Action>) {
                 ));
             }
             if ui
-                .small_button(tr!("ed-mode2d-remove", "Remove"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-mode2d-remove", "Remove"),
+                ))
                 .on_hover_text(tr!(
                     "ed-mode2d-remove-guide",
                     "Remove guide { $index }",
@@ -861,10 +878,12 @@ fn object_fields(
         .num_columns(2)
         .show(ui, |ui| {
             let label = ui.label(tr!("ed-mode2d-name", "Name"));
-            ui.text_edit_singleline(&mut name).labelled_by(label.id);
+            ui.add(crate::controls::floor_text_line(ui, &mut name))
+                .labelled_by(label.id);
             ui.end_row();
             let label = ui.label(tr!("ed-mode2d-class", "Class"));
-            ui.text_edit_singleline(&mut class).labelled_by(label.id);
+            ui.add(crate::controls::floor_text_line(ui, &mut class))
+                .labelled_by(label.id);
             ui.end_row();
             for (text, values) in [("Position", &mut position), ("Size", &mut size)] {
                 let label = ui.label(text);
@@ -1054,11 +1073,14 @@ fn stamp_section(ui: &mut egui::Ui, mode: &Mode2d, actions: &mut Vec<Action>) {
             ("Flip X", StampOp::FlipX),
             ("Flip Y", StampOp::FlipY),
         ] {
-            if ui.small_button(text).clicked() {
+            if ui.add(crate::controls::floor_button(ui, text)).clicked() {
                 actions.push(Action::Stamp(op));
             }
         }
-        if ui.small_button(tr!("ed-mode2d-drop", "Drop")).clicked() {
+        if ui
+            .add(crate::controls::floor_button(ui, tr!("ed-mode2d-drop", "Drop")))
+            .clicked()
+        {
             actions.push(Action::ClearStamp);
         }
     });

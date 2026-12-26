@@ -2165,7 +2165,9 @@ impl AssetServer {
                 .iter()
                 .filter(|f| self.load_type_of(f.id) == Some(*type_id))
                 .count();
-            if builtin && line.loaded == 0 && line.loading == 0 {
+            // The splat loader is registered at `open` too, but its values live in a generic store.
+            let engine_kind = builtin || *type_id == TypeId::of::<crate::gaussian_splats::SplatAsset>();
+            if engine_kind && line.loaded == 0 && line.loading == 0 {
                 continue;
             }
             kinds.push(line);

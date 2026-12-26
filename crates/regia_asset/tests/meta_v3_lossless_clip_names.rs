@@ -21,17 +21,17 @@ const V2_WITH_BOTH: &str = "(lossless_clips: true, lossless_clip_names: [\"take\
                             0.0, 0.0), bias: 2.0)))))";
 
 #[test]
-fn meta_v4_keeps_the_fracture_step_and_the_anim_field() {
-    assert_eq!(META_FORMAT_VERSION, 4);
+fn meta_v5_keeps_the_fracture_step_and_the_anim_field() {
+    assert_eq!(META_FORMAT_VERSION, 5);
     let sources = meta_migration_sources();
-    assert_eq!(sources, vec![1, 2, 3], "{sources:?}");
+    assert_eq!(sources, vec![1, 2, 3, 4], "{sources:?}");
     assert!(
         meta_schema_fingerprint().contains(LOSSLESS_CLIP_NAMES_KEY),
-        "the v4 schema lists the anim field"
+        "the schema lists the anim field"
     );
 
     let upgraded = MetaSidecar::from_ron(meta_text(2, V2_WITH_BOTH).as_bytes()).expect("v2 loads");
-    assert_eq!(upgraded.format_version, 4);
+    assert_eq!(upgraded.format_version, 5);
     let settings = upgraded.settings.as_deref().expect("settings");
     assert_eq!(
         settings, "(lossless_clips: true, fracture: Some((chunks: 12, seed: 5)))",
@@ -45,7 +45,7 @@ fn meta_v4_keeps_the_fracture_step_and_the_anim_field() {
         "(lossless_clips: false, lossless_clip_names: [\"take\"], fracture: Some((chunks: 12, seed: 5)))";
     // A v3 file ignored `lossless_clip_names`, so v3 -> v4 drops it.
     let v3_upgraded = MetaSidecar::from_ron(meta_text(3, authored).as_bytes()).expect("v3 loads");
-    assert_eq!(v3_upgraded.format_version, 4);
+    assert_eq!(v3_upgraded.format_version, 5);
     assert_eq!(
         v3_upgraded.settings.as_deref(),
         Some("(lossless_clips: false, fracture: Some((chunks: 12, seed: 5)))")
@@ -56,9 +56,9 @@ fn meta_v4_keeps_the_fracture_step_and_the_anim_field() {
             .is_none()
     );
 
-    // A v4 file keeps `lossless_clip_names`.
+    // A v4 file keeps `lossless_clip_names` through v4 -> v5.
     let kept = MetaSidecar::from_ron(meta_text(4, authored).as_bytes()).expect("v4 loads");
-    assert_eq!(kept.format_version, 4);
+    assert_eq!(kept.format_version, 5);
     assert_eq!(kept.settings.as_deref(), Some(authored));
     assert_eq!(
         lossless_clip_names(kept.settings.as_deref()).expect("read"),

@@ -25,9 +25,10 @@ use crate::modeling::ModelingDocument;
 
 use super::{
     DEFAULT_UNWRAP_ANGLE_DEG, DEFAULT_UV_MARGIN, EntityUvPreviewMode, MAX_GRID_SUBDIVISIONS, MAX_UV_ZOOM,
-    MIN_GRID_SUBDIVISIONS, MIN_UV_ZOOM, PackExtendedOptions, PackMode, UnwrapMethod, UvAlign, UvAlignAnchor,
-    UvChannelInit, UvDistribute, UvEditorState, UvError, UvPivotMode, UvProjectMode, UvSelectMode,
-    UvTransformOptions, UvTransformParams, codes, ops, tools,
+    MIN_GRID_SUBDIVISIONS, MIN_PROJECTION_SCALE, MIN_UV_ZOOM, PackExtendedOptions, PackMode, ProjectionFrame,
+    ProjectionGizmoHandle, UnwrapMethod, UvAlign, UvAlignAnchor, UvChannelInit, UvDistribute, UvEditorState,
+    UvError, UvPivotMode, UvProjectMode, UvSelectMode, UvTransformOptions, UvTransformParams, codes, ops,
+    tools,
 };
 
 const HINT: &str = "See book/agents/uv-editor.md";
@@ -109,6 +110,30 @@ fn opt_vec2(p: &Value, key: &str) -> Result<Option<[f32; 2]>, RpcError> {
         return Err(invalid(format!("`{key}` must have 2 elements")));
     }
     let mut out = [0.0f32; 2];
+    for (slot, item) in out.iter_mut().zip(arr.iter()) {
+        let Some(n) = item.as_f64() else {
+            return Err(invalid(format!("`{key}` elements must be numbers")));
+        };
+        let f = n as f32;
+        if !f.is_finite() {
+            return Err(invalid(format!("`{key}` elements must be finite")));
+        }
+        *slot = f;
+    }
+    Ok(Some(out))
+}
+
+fn opt_vec3(p: &Value, key: &str) -> Result<Option<[f32; 3]>, RpcError> {
+    let Some(v) = p.get(key).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(arr) = v.as_array() else {
+        return Err(invalid(format!("`{key}` must be a [x, y, z] array")));
+    };
+    if arr.len() != 3 {
+        return Err(invalid(format!("`{key}` must have 3 elements")));
+    }
+    let mut out = [0.0f32; 3];
     for (slot, item) in out.iter_mut().zip(arr.iter()) {
         let Some(n) = item.as_f64() else {
             return Err(invalid(format!("`{key}` elements must be numbers")));
@@ -243,6 +268,21 @@ fn selection_json(state: &UvEditorState) -> Value {
     })
 }
 
+fn projection_gizmo_json(state: &UvEditorState) -> Value {
+    let g = &state.projection_gizmo;
+    json!({
+        "active": g.active,
+        "mode": g.mode.id(),
+        "channel": g.channel,
+        "origin": g.frame.origin,
+        "rotation": g.frame.euler_deg,
+        "scale": g.frame.scale,
+        "fit": g.fit,
+        "hover_handle": g.hover_handle.map(ProjectionGizmoHandle::id),
+        "active_handle": g.active_handle.map(ProjectionGizmoHandle::id),
+    })
+}
+
 /// Inspects the open model document's UV channels, islands, seams, checker preview and 2D view
 /// (`editor.uv_status`).
 ///
@@ -313,6 +353,7 @@ pub fn status(world: &World, channel: Option<usize>) -> Result<Value, RpcError> 
         "checker_tiles": state.checker_tiles,
         "view": view_json(&state),
         "selection": selection_json(&state),
+        "projection_gizmo": projection_gizmo_json(&state),
         "islands": islands,
         "last_warning": state.last_warning,
     }))
@@ -346,6 +387,27 @@ fn view_method(world: &mut World, p: &Value) -> Result<Value, RpcError> {
     let select_triangles = opt_u32_list(p, "select_triangles")?;
     let select_islands = opt_usize_list(p, "select_islands")?;
     let clear_selection = opt_bool(p, "clear_selection")?.unwrap_or(false);
+    let projection_gizmo = opt_bool(p, "projection_gizmo")?;
+    let projection_mode = opt_str(p, "projection_mode")?;
+    let projection_origin = opt_vec3(p, "projection_origin")?;
+    let projection_rotation = opt_vec3(p, "projection_rotation")?;
+    let projection_scale = opt_vec3(p, "projection_scale")?;
+    let projection_fit = opt_bool(p, "projection_fit")?;
+
+    let parsed_proj_mode = match projection_mode {
+        None => None,
+        Some(s) => Some(
+            UvProjectMode::from_id(s)
+                .ok_or_else(|| invalid(format!("unknown projection_mode `{s}` (planar, box or cylinder)")))?,
+        ),
+    };
+    if let Some(sc) = projection_scale
+        && sc.iter().any(|&v| v < MIN_PROJECTION_SCALE)
+    {
+        return Err(invalid(format!(
+            "projection_scale components must be >= {MIN_PROJECTION_SCALE}"
+        )));
+    }
 
     if let Some(z) = zoom
         && !(MIN_UV_ZOOM..=MAX_UV_ZOOM).contains(&z)
@@ -490,7 +552,45 @@ fn view_method(world: &mut World, p: &Value) -> Result<Value, RpcError> {
     if let Some(isls) = select_islands {
         state.selection.islands = isls.into_iter().collect();
     }
-    let snapshot = state.clone();
+    let existing_proj_mode = state.projection_gizmo.mode;
+    let existing_proj_fit = state.projection_gizmo.fit;
+    let _ = state;
+
+    if let Some(active) = projection_gizmo {
+        if active {
+            let mode = parsed_proj_mode.unwrap_or(existing_proj_mode);
+            let fit = projection_fit.unwrap_or(existing_proj_fit);
+            super::open_projection_gizmo(world, mode, None, None, fit).map_err(from_uv)?;
+        } else {
+            super::close_projection_gizmo(world);
+        }
+    }
+    if parsed_proj_mode.is_some()
+        || projection_origin.is_some()
+        || projection_rotation.is_some()
+        || projection_scale.is_some()
+        || projection_fit.is_some()
+    {
+        let mut state = world.get_resource_or_insert_with(UvEditorState::default);
+        if let Some(m) = parsed_proj_mode {
+            state.projection_gizmo.mode = m;
+        }
+        if let Some(f) = projection_fit {
+            state.projection_gizmo.fit = f;
+        }
+        if let Some(o) = projection_origin {
+            state.projection_gizmo.frame.origin = o;
+        }
+        if let Some(r) = projection_rotation {
+            state.projection_gizmo.frame.euler_deg = r;
+        }
+        if let Some(sc) = projection_scale {
+            state.projection_gizmo.frame.scale = sc;
+        }
+        state.projection_gizmo.frame.validate().map_err(from_uv)?;
+    }
+
+    let snapshot = world.get_resource::<UvEditorState>().cloned().unwrap_or_default();
     if open == Some(true) {
         crate::editor_layout::LayoutRequests::push(
             world,
@@ -505,6 +605,7 @@ fn view_method(world: &mut World, p: &Value) -> Result<Value, RpcError> {
         "checker_tiles": snapshot.checker_tiles,
         "view": view_json(&snapshot),
         "selection": selection_json(&snapshot),
+        "projection_gizmo": projection_gizmo_json(&snapshot),
     }))
 }
 
@@ -634,9 +735,61 @@ fn edit_method(world: &mut World, p: &Value) -> Result<Value, RpcError> {
                     invalid(format!("unknown project mode `{s}` (planar, box or cylinder)"))
                 })?,
             };
-            let fit = opt_bool(p, "fit")?.unwrap_or(true);
-            let count = super::project(world, channel, tris.as_deref(), mode, fit).map_err(from_uv)?;
-            json!({ "projected_triangles": count, "mode": mode.id() })
+            let origin = opt_vec3(p, "origin")?;
+            let rotation = opt_vec3(p, "rotation")?;
+            let proj_scale = opt_vec3(p, "projection_scale")?;
+            let has_frame = origin.is_some() || rotation.is_some() || proj_scale.is_some();
+            let fit = opt_bool(p, "fit")?.unwrap_or(!has_frame);
+            if has_frame {
+                let mut frame = {
+                    let doc = world
+                        .get_resource::<ModelingDocument>()
+                        .ok_or_else(|| from_uv(UvError::no_document()))?;
+                    ProjectionFrame::from_mesh_bounds(doc.mesh(), tris.as_deref())
+                };
+                if let Some(o) = origin {
+                    frame.origin = o;
+                }
+                if let Some(r) = rotation {
+                    frame.euler_deg = r;
+                }
+                if let Some(sc) = proj_scale {
+                    frame.scale = sc;
+                }
+                let count = super::project_with_frame(world, channel, tris.as_deref(), mode, frame, fit)
+                    .map_err(from_uv)?;
+                json!({
+                    "projected_triangles": count,
+                    "mode": mode.id(),
+                    "origin": frame.origin,
+                    "rotation": frame.euler_deg,
+                    "scale": frame.scale,
+                })
+            } else {
+                let count = super::project(world, channel, tris.as_deref(), mode, fit).map_err(from_uv)?;
+                json!({ "projected_triangles": count, "mode": mode.id() })
+            }
+        }
+        "projection_gizmo_drag" => {
+            let handle_s =
+                opt_str(p, "handle")?.ok_or_else(|| invalid("projection_gizmo_drag requires `handle`"))?;
+            let handle = ProjectionGizmoHandle::from_id(handle_s).ok_or_else(|| {
+                invalid(format!(
+                    "unknown projection gizmo handle `{handle_s}` (center, move_x, move_y, move_z, rotate_x, rotate_y, rotate_z, scale_x, scale_y or scale_z)"
+                ))
+            })?;
+            let delta =
+                opt_f32(p, "delta")?.ok_or_else(|| invalid("projection_gizmo_drag requires `delta`"))?;
+            let (frame, count) =
+                super::drag_projection_gizmo_handle(world, handle, delta).map_err(from_uv)?;
+            json!({
+                "handle": handle.id(),
+                "delta": delta,
+                "projected_triangles": count,
+                "origin": frame.origin,
+                "rotation": frame.euler_deg,
+                "scale": frame.scale,
+            })
         }
         "pack" => {
             let islands = opt_usize_list(p, "islands")?;
@@ -772,7 +925,7 @@ fn edit_method(world: &mut World, p: &Value) -> Result<Value, RpcError> {
         }
         other => {
             return Err(invalid(format!(
-                "unknown uv_edit op `{other}` (mark_seams, clear_seams, seams_from_islands, cut, sew, split_triangles, split_bowties, auto_unwrap, unwrap, project, pack, align, distribute, straighten, transform or set_uvs)"
+                "unknown uv_edit op `{other}` (mark_seams, clear_seams, seams_from_islands, cut, sew, split_triangles, split_bowties, auto_unwrap, unwrap, project, projection_gizmo_drag, pack, align, distribute, straighten, transform or set_uvs)"
             )));
         }
     };
@@ -889,6 +1042,61 @@ fn preview_material_method(world: &mut World, p: &Value) -> Result<Value, RpcErr
     let entity = crate::command::entity_from_bits(entity_bits)
         .ok_or_else(|| invalid(format!("invalid entity id `{entity_bits}`")))?;
     let channel = opt_usize(p, "channel")?.unwrap_or(0);
+    if mode_s == "multi_tile" {
+        let mut resolved_tiles = std::collections::BTreeMap::new();
+        if let Some(tiles_val) = p.get("tiles").filter(|v| !v.is_null()) {
+            let Some(obj) = tiles_val.as_object() else {
+                return Err(invalid(
+                    "`tiles` must be an object mapping tile ids (\"1001\", ...) to paths",
+                ));
+            };
+            for (k, v) in obj {
+                let tile_id = k
+                    .parse::<u32>()
+                    .map_err(|_| invalid(format!("invalid tile id key `{k}` (expected 1001..=1100)")))?;
+                if regia_render::uv_tiles::tile_coords_from_id(tile_id).is_none() {
+                    return Err(invalid(format!(
+                        "tile id {tile_id} is out of range (1001..=1100)"
+                    )));
+                }
+                let Some(rel) = v.as_str() else {
+                    return Err(invalid(format!("tile `{k}` path must be a string")));
+                };
+                let disk = regia_agent::req_path::project_path(world, "tiles", rel)?;
+                resolved_tiles.insert(tile_id, (rel.to_owned(), disk));
+            }
+        } else if let Some(pat) = opt_str(p, "pattern")? {
+            let pat_path = regia_agent::req_path::project_path(world, "pattern", pat)?;
+            let found =
+                regia_render::uv_tiles::discover_tile_paths(&pat_path).map_err(|e| invalid(e.to_string()))?;
+            let root = regia_agent::req_path::project_root(world);
+            for (tile_id, disk) in found {
+                let rel = disk
+                    .strip_prefix(&root)
+                    .unwrap_or(&disk)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                resolved_tiles.insert(tile_id, (rel, disk));
+            }
+        } else {
+            return Err(invalid(
+                "multi_tile mode requires `tiles` object or `pattern` path",
+            ));
+        }
+        let tile_ids =
+            super::set_entity_multi_tile_preview(world, entity, &resolved_tiles, channel).map_err(from_uv)?;
+        let count = world
+            .get_resource::<super::LevelUvPreviews>()
+            .map_or(0, super::LevelUvPreviews::len);
+        return Ok(json!({
+            "entity": entity_bits,
+            "mode": "multi_tile",
+            "channel": channel,
+            "tile_count": tile_ids.len(),
+            "tiles": tile_ids,
+            "active_overrides": count,
+        }));
+    }
     let (mode, resolved_tex) = match mode_s {
         "original" => (EntityUvPreviewMode::Original, None),
         "checker" => {
@@ -909,7 +1117,7 @@ fn preview_material_method(world: &mut World, p: &Value) -> Result<Value, RpcErr
         }
         other => {
             return Err(invalid(format!(
-                "unknown preview mode `{other}` (original, checker, texture or clear_all)"
+                "unknown preview mode `{other}` (original, checker, texture, multi_tile or clear_all)"
             )));
         }
     };
@@ -1052,6 +1260,42 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
             false,
             "Clear the 2D UV selection first",
         ),
+        p(
+            "projection_gizmo",
+            "boolean",
+            false,
+            "Show or hide the interactive 3D UV projection gizmo in the 3D viewport",
+        ),
+        p(
+            "projection_mode",
+            "string",
+            false,
+            "3D projection gizmo shape: planar, box or cylinder",
+        ),
+        p(
+            "projection_origin",
+            "array",
+            false,
+            "3D projection gizmo center [x, y, z] in object space",
+        ),
+        p(
+            "projection_rotation",
+            "array",
+            false,
+            "3D projection gizmo XYZ Euler rotation [rx, ry, rz] in degrees",
+        ),
+        p(
+            "projection_scale",
+            "array",
+            false,
+            "3D projection gizmo extents [sx, sy, sz] in metres",
+        ),
+        p(
+            "projection_fit",
+            "boolean",
+            false,
+            "Normalize UVs to [0, 1]^2 when dragging 3D projection gizmo handles",
+        ),
     ];
 
     const CHANNEL_FIELDS: &[ParamSchema] = &[
@@ -1071,7 +1315,7 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
             "op",
             "string",
             true,
-            "mark_seams, clear_seams, seams_from_islands, cut, sew, split_triangles, split_bowties, auto_unwrap, unwrap, project, pack, align, distribute, straighten, transform or set_uvs",
+            "mark_seams, clear_seams, seams_from_islands, cut, sew, split_triangles, split_bowties, auto_unwrap, unwrap, project, projection_gizmo_drag, pack, align, distribute, straighten, transform or set_uvs",
         ),
         p(
             "channel",
@@ -1226,6 +1470,36 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
             false,
             "set_uvs: [[u, v], ...] coordinates matching vertices or all mesh vertices",
         ),
+        p(
+            "origin",
+            "array",
+            false,
+            "project: explicit 3D projection center [x, y, z]",
+        ),
+        p(
+            "rotation",
+            "array",
+            false,
+            "project: explicit 3D projection XYZ Euler degrees [rx, ry, rz]",
+        ),
+        p(
+            "projection_scale",
+            "array",
+            false,
+            "project: explicit 3D projection extents [sx, sy, sz]",
+        ),
+        p(
+            "handle",
+            "string",
+            false,
+            "projection_gizmo_drag: handle id (center, move_x..z, rotate_x..z, scale_x..z)",
+        ),
+        p(
+            "delta",
+            "number",
+            false,
+            "projection_gizmo_drag: handle drag amount (metres or degrees)",
+        ),
     ];
 
     const SAVE_FIELDS: &[ParamSchema] = &[p(
@@ -1258,7 +1532,12 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
             false,
             "Target level entity id (omitted for `clear_all`)",
         ),
-        p("mode", "string", true, "original, checker, texture or clear_all"),
+        p(
+            "mode",
+            "string",
+            true,
+            "original, checker, texture, multi_tile or clear_all",
+        ),
         p(
             "density",
             "number",
@@ -1270,6 +1549,18 @@ pub fn methods() -> Vec<(MethodSchema, crate::viewport_agent::Handler)> {
             "string",
             false,
             "texture: project-relative texture asset path",
+        ),
+        p(
+            "tiles",
+            "object",
+            false,
+            "multi_tile: map of 1001-based tile ids (\"1001\", \"1002\", ...) to project-relative texture paths",
+        ),
+        p(
+            "pattern",
+            "string",
+            false,
+            "multi_tile: project-relative <UDIM> or 1001 tile path pattern",
         ),
         p(
             "channel",

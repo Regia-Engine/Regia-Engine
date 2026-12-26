@@ -307,6 +307,11 @@ impl Probe for System {
                     .and_then(|t| t.trim().parse().ok()),
                 None,
             ),
+            "freebsd" => (
+                self.output("sysctl", &["-n", "kern.smp.cores"])
+                    .and_then(|t| t.trim().parse().ok()),
+                None,
+            ),
             _ => (None, None),
         };
         HostFacts {
@@ -581,9 +586,28 @@ fn macos_major(version: &str) -> Option<u32> {
     number.split('.').next()?.parse().ok()
 }
 
-/// The `os` row: Linux and Windows on x86_64 or aarch64, and macOS on Apple Silicon at macOS 13
-/// or later (ADR-8821), are supported hosts. An Intel Mac is `os_arch_unsupported`, an older
-/// macOS `os_too_old`, anything else `os_unsupported`. An unknown macOS version is not flagged.
+/// The oldest FreeBSD major release Regia Engine supports (ADR-15360).
+const FREEBSD_MIN_MAJOR: u32 = 14;
+
+/// The major release in a FreeBSD `os_version` string (`FreeBSD 14.4-RELEASE (kernel 14.4-RELEASE-p2)` gives
+/// 14): the lower of the userland's and the running kernel's when the string names both, since a program needs
+/// both at the supported release. `None` when the string holds neither number.
+fn freebsd_major(version: &str) -> Option<u32> {
+    let major_after = |marker: &str| -> Option<u32> {
+        let rest = version.split_once(marker)?.1;
+        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        rest[..end].parse().ok()
+    };
+    match (major_after("FreeBSD "), major_after("(kernel ")) {
+        (Some(userland), Some(kernel)) => Some(userland.min(kernel)),
+        (userland, kernel) => userland.or(kernel),
+    }
+}
+
+/// The `os` row: Linux and Windows on x86_64 or aarch64, FreeBSD 14 or later on x86_64 (ADR-15360), and
+/// macOS on Apple Silicon at macOS 13 or later (ADR-8821), are supported hosts. An Intel Mac and FreeBSD on
+/// aarch64 are `os_arch_unsupported`, an older macOS or FreeBSD `os_too_old`, anything else `os_unsupported`.
+/// An unknown macOS or FreeBSD version is not flagged.
 fn check_os(os: &str, facts: &HostFacts) -> Check {
     let s = "host";
     let what = if facts.os_version.is_empty() {
@@ -622,15 +646,37 @@ fn check_os(os: &str, facts: &HostFacts) -> Check {
             "use an Apple Silicon Mac (M1 or later) with the aarch64-apple-darwin build of the tools; under Rosetta, \
              install the native aarch64 Rust toolchain and rebuild",
         ),
+        ("freebsd", "x86_64") => match freebsd_major(&facts.os_version) {
+            Some(major) if major < FREEBSD_MIN_MAJOR => Check::problem(
+                s,
+                "os",
+                CheckStatus::Fail,
+                "os_too_old",
+                format!("{detail}: Regia Engine supports FreeBSD {FREEBSD_MIN_MAJOR} or later"),
+                format!("upgrade the system and its kernel to FreeBSD {FREEBSD_MIN_MAJOR} or later"),
+            ),
+            _ => Check::ok(s, "os", detail),
+        },
+        ("freebsd", "aarch64") => Check::problem(
+            s,
+            "os",
+            CheckStatus::Fail,
+            "os_arch_unsupported",
+            format!(
+                "{detail}: on FreeBSD, Regia Engine supports x86_64 (amd64) only; there is no aarch64 build"
+            ),
+            "use an x86_64 (amd64) FreeBSD machine with the x86_64-unknown-freebsd build of the tools",
+        ),
         _ => Check::problem(
             s,
             "os",
             CheckStatus::Fail,
             "os_unsupported",
             format!(
-                "{detail}: Regia Engine's tools run on Linux and Windows (x86_64 or aarch64) and macOS (Apple Silicon)"
+                "{detail}: Regia Engine's tools run on Linux and Windows (x86_64 or aarch64), FreeBSD (x86_64) and \
+                 macOS (Apple Silicon)"
             ),
-            "use a Linux or Windows machine on x86_64 or aarch64, or an Apple Silicon Mac",
+            "use a Linux or Windows machine on x86_64 or aarch64, a FreeBSD machine on x86_64, or an Apple Silicon Mac",
         ),
     }
 }
@@ -1574,6 +1620,21 @@ fn check_spirv_val(section: &'static str, probe: &dyn Probe) -> Check {
     }
 }
 
+/// The directories Vulkan driver manifests are installed in: the system prefixes, and before them the
+/// package prefix on FreeBSD, where drivers come from packages under `/usr/local` (ADR-15360).
+fn vulkan_icd_dirs(host_os: &str) -> &'static [&'static str] {
+    if host_os == "freebsd" {
+        &[
+            "/usr/local/share/vulkan/icd.d",
+            "/usr/local/etc/vulkan/icd.d",
+            "/usr/share/vulkan/icd.d",
+            "/etc/vulkan/icd.d",
+        ]
+    } else {
+        &["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"]
+    }
+}
+
 fn check_linux(probe: &dyn Probe) -> Vec<Check> {
     let s = "linux";
     let vulkan = match probe.output("vulkaninfo", &["--summary"]) {
@@ -1597,9 +1658,8 @@ fn check_linux(probe: &dyn Probe) -> Vec<Check> {
             }
         }
         None => {
-            let icd = ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"]
-                .into_iter()
-                .any(|d| probe.non_empty_dir(Path::new(d)));
+            let dirs = vulkan_icd_dirs(probe.host_os());
+            let icd = dirs.iter().any(|d| probe.non_empty_dir(Path::new(d)));
             if icd {
                 Check::problem(
                     s,
@@ -1615,7 +1675,7 @@ fn check_linux(probe: &dyn Probe) -> Vec<Check> {
                     "vulkan",
                     CheckStatus::Fail,
                     "vulkan_missing",
-                    "no vulkaninfo and no driver manifest in /usr/share/vulkan/icd.d or /etc/vulkan/icd.d",
+                    format!("no vulkaninfo and no driver manifest in {}", dirs.join(" or ")),
                     "install your GPU's Vulkan driver and vulkan-tools",
                 )
             }
@@ -3091,8 +3151,32 @@ mod tests {
         let mut driver_only = Fake::new("linux", &[]);
         driver_only.dirs.push(PathBuf::from("/usr/share/vulkan/icd.d"));
         assert_eq!(check_linux(&driver_only)[0].code, "vulkaninfo_missing");
-        assert_eq!(check_linux(&Fake::new("linux", &[]))[0].code, "vulkan_missing");
-        assert_eq!(check_linux(&Fake::new("linux", &[]))[1].code, "spirv_val_missing");
+        let none = check_linux(&Fake::new("linux", &[]));
+        assert_eq!(none[0].code, "vulkan_missing");
+        assert_eq!(
+            none[0].detail,
+            "no vulkaninfo and no driver manifest in /usr/share/vulkan/icd.d or /etc/vulkan/icd.d"
+        );
+        assert_eq!(none[1].code, "spirv_val_missing");
+    }
+
+    #[test]
+    fn freebsd_vulkan_manifests_are_found_under_the_package_prefix() {
+        // A driver package installs its manifest under /usr/local on FreeBSD (ADR-15360).
+        let mut packaged = Fake::new("freebsd", &[]);
+        packaged.dirs.push(PathBuf::from("/usr/local/share/vulkan/icd.d"));
+        assert_eq!(check_linux(&packaged)[0].code, "vulkaninfo_missing");
+        // The same directory is not searched on Linux.
+        let mut linux = Fake::new("linux", &[]);
+        linux.dirs.push(PathBuf::from("/usr/local/share/vulkan/icd.d"));
+        assert_eq!(check_linux(&linux)[0].code, "vulkan_missing");
+        let none = check_linux(&Fake::new("freebsd", &[]));
+        assert_eq!(none[0].code, "vulkan_missing");
+        assert!(
+            none[0].detail.contains("/usr/local/share/vulkan/icd.d"),
+            "{:?}",
+            none[0]
+        );
     }
 
     #[test]
@@ -4037,19 +4121,103 @@ mod tests {
         }
         let riscv = os_row("linux", "riscv64", "Test Linux");
         assert_eq!((riscv.code, riscv.status), ("os_unsupported", CheckStatus::Fail));
-        let bsd = os_row("freebsd", "x86_64", "");
-        assert_eq!((bsd.code, bsd.status), ("os_unsupported", CheckStatus::Fail));
+        // An OS outside the supported list is refused, and the sentence names every supported host.
+        let other = os_row("netbsd", "x86_64", "");
+        assert_eq!((other.code, other.status), ("os_unsupported", CheckStatus::Fail));
         assert_eq!(
-            bsd.detail,
-            "freebsd, x86_64 (freebsd): Regia Engine's tools run on Linux and Windows (x86_64 or aarch64) and macOS (Apple Silicon)"
+            other.detail,
+            "netbsd, x86_64 (netbsd): Regia Engine's tools run on Linux and Windows (x86_64 or aarch64), FreeBSD (x86_64) and macOS (Apple Silicon)"
+        );
+        assert_eq!(
+            other.fix.as_deref(),
+            Some(
+                "use a Linux or Windows machine on x86_64 or aarch64, a FreeBSD machine on x86_64, or an Apple Silicon Mac"
+            )
         );
     }
 
     #[test]
+    fn freebsd_hosts_follow_adr_15360() {
+        // FreeBSD 14 or later on x86_64 is a supported host, no warning.
+        for version in [
+            "FreeBSD 14.4-RELEASE (kernel 14.4-RELEASE)",
+            "FreeBSD 14.5-RELEASE-p1 (kernel 14.5-RELEASE-p1)",
+            "FreeBSD 15.2-RELEASE (kernel 15.2-RELEASE)",
+            "FreeBSD 16.0-CURRENT (kernel 16.0-CURRENT)",
+        ] {
+            let row = os_row("freebsd", "x86_64", version);
+            assert_eq!(
+                (row.code, row.status),
+                ("ok", CheckStatus::Ok),
+                "{version}: {row:?}"
+            );
+            assert!(row.fix.is_none(), "{row:?}");
+            assert_eq!(row.detail, format!("{version}, x86_64 (freebsd)"));
+        }
+        // Under FreeBSD 14: the lower of the userland and kernel releases decides.
+        for version in [
+            "FreeBSD 13.5-RELEASE (kernel 13.5-RELEASE)",
+            "FreeBSD 14.4-RELEASE (kernel 13.5-RELEASE)",
+            "FreeBSD 13.5-RELEASE (kernel 14.4-RELEASE)",
+            "FreeBSD (kernel 12.4-RELEASE)",
+        ] {
+            let row = os_row("freebsd", "x86_64", version);
+            assert_eq!(
+                (row.code, row.status),
+                ("os_too_old", CheckStatus::Fail),
+                "{version}: {row:?}"
+            );
+            assert!(row.detail.contains("FreeBSD 14"), "{row:?}");
+            assert!(row.fix.as_deref().is_some_and(|f| f.contains("14")), "{row:?}");
+        }
+        // A system built on FreeBSD names its own release; the kernel's is the FreeBSD one.
+        assert_eq!(
+            os_row("freebsd", "x86_64", "GhostBSD 25.01 (kernel 14.2-STABLE)").code,
+            "ok"
+        );
+        // A version without a number is not read as old.
+        for version in ["", "FreeBSD", "FreeBSD (kernel unknown)"] {
+            assert_eq!(os_row("freebsd", "x86_64", version).code, "ok", "{version}");
+        }
+        // There is no aarch64 build (ADR-15360).
+        let arm = os_row("freebsd", "aarch64", "FreeBSD 15.2-RELEASE (kernel 15.2-RELEASE)");
+        assert_eq!(
+            (arm.code, arm.status),
+            ("os_arch_unsupported", CheckStatus::Fail),
+            "{arm:?}"
+        );
+        assert!(arm.detail.contains("x86_64 (amd64) only"), "{arm:?}");
+        assert!(
+            arm.fix
+                .as_deref()
+                .is_some_and(|f| f.contains("x86_64-unknown-freebsd")),
+            "{arm:?}"
+        );
+        // Another architecture on FreeBSD is not a Regia host at all.
+        assert_eq!(
+            os_row("freebsd", "riscv64", "FreeBSD 15.2-RELEASE").code,
+            "os_unsupported"
+        );
+        assert_eq!(
+            freebsd_major("FreeBSD 14.4-RELEASE (kernel 15.0-RELEASE)"),
+            Some(14)
+        );
+        assert_eq!(freebsd_major("FreeBSD 15.0-RELEASE"), Some(15));
+        assert_eq!(freebsd_major("Test Linux (kernel 7.0.0)"), Some(7));
+        assert_eq!(freebsd_major("FreeBSD"), None);
+    }
+
+    #[test]
     fn os_graphics_api_and_display_codes() {
-        let mut odd = Fake::new("freebsd", &[]);
+        let mut odd = Fake::new("netbsd", &[]);
         odd.facts.arch = "x86_64".into();
         assert_eq!(host_code(&odd, "os"), ("os_unsupported", CheckStatus::Fail));
+        // FreeBSD on x86_64 is a supported host (ADR-15360).
+        let mut bsd = Fake::new("freebsd", &[]);
+        bsd.facts.os_version = "FreeBSD 14.4-RELEASE (kernel 14.4-RELEASE)".into();
+        assert_eq!(host_code(&bsd, "os"), ("ok", CheckStatus::Ok));
+        bsd.facts.os_version = "FreeBSD 13.5-RELEASE (kernel 13.5-RELEASE)".into();
+        assert_eq!(host_code(&bsd, "os"), ("os_too_old", CheckStatus::Fail));
         let mut riscv = Fake::new("linux", &[]);
         riscv.facts.arch = "riscv64".into();
         assert_eq!(host_code(&riscv, "os").0, "os_unsupported");

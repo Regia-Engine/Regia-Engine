@@ -168,6 +168,7 @@ impl VfxLayer {
                 camera: VfxCamera {
                     eye: Vec3::from_array(camera.eye),
                     target: Vec3::from_array(camera.target),
+                    up: Vec3::from_array(camera.up),
                     fov_y: camera.fov_y,
                     near: camera.near,
                     far: camera.far,
@@ -210,6 +211,7 @@ impl VfxLayer {
                 camera: VfxCamera {
                     eye: Vec3::from_array(camera.eye),
                     target: Vec3::from_array(camera.target),
+                    up: Vec3::from_array(camera.up),
                     fov_y: camera.fov_y,
                     near: camera.near,
                     far: camera.far,
@@ -264,6 +266,7 @@ impl TranslucentLayer for VfxLayer {
         let vfx_camera = VfxCamera {
             eye: Vec3::from_array(camera.eye),
             target: Vec3::from_array(camera.target),
+            up: Vec3::from_array(camera.up),
             fov_y: camera.fov_y,
             near: camera.near,
             far: camera.far,
@@ -1313,6 +1316,7 @@ pub(crate) fn upload_runtime_frame(
         view.camera = VfxCamera {
             eye: Vec3::from_array(camera.eye),
             target: Vec3::from_array(camera.target),
+            up: Vec3::from_array(camera.up),
             fov_y: camera.fov_y,
             near: camera.near,
             far: camera.far,
@@ -1481,6 +1485,7 @@ mod tests {
         let camera = LayerCamera {
             eye: [0.0, 2.0, -10.0],
             target: [0.0; 3],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 500.0,
@@ -1640,6 +1645,7 @@ mod tests {
         let camera = LayerCamera {
             eye: [0.0, 2.0, -10.0],
             target: [0.0; 3],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 500.0,
@@ -1765,6 +1771,7 @@ mod tests {
         let camera = LayerCamera {
             eye: [0.0, 2.0, -10.0],
             target: [0.0; 3],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 500.0,
@@ -1842,6 +1849,7 @@ mod tests {
         let camera = LayerCamera {
             eye: [0.0, 2.0, -10.0],
             target: [0.0; 3],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 500.0,

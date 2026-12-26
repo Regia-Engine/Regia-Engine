@@ -190,9 +190,10 @@ pub struct PackageArgs {
     #[arg(long, default_value_t = false)]
     pub server: bool,
     /// Print one JSON object on one stdout line at the end: `ok`, `artifact` (the package's path),
-    /// `platform`, `profile`, `server`, `lobby_hub`, `dry_run`, `symbols` and `build_info` (paths or null). Every
-    /// other line, the build's included, goes to stderr; a failure prints `ok: false` and `error`
-    /// (spec 21 § 1, ADR-7217).
+    /// `platform`, `profile`, `server`, `lobby_hub`, `dry_run`, `symbols` and `build_info` (paths or
+    /// null; for an iOS `.ipa` the `build_info.json` in the `.app` beside it). Every other line, the
+    /// build's included, goes to stderr; a failure prints `ok: false` and `error` (spec 21 § 1,
+    /// ADR-7217).
     #[arg(long, default_value_t = false)]
     pub json: bool,
     /// Audit an existing extracted package only; no cook, build, staging or archive writes.
@@ -263,7 +264,7 @@ pub struct PackageArgs {
 
 /// The `--json` object of a finished `regia package` (spec 21 § 1, ADR-7217): the package's path as
 /// `artifact` (absolute), what was packaged, and the symbols directory and `build_info.json` beside
-/// or inside it when they exist.
+/// or inside it when they exist (an iOS `.ipa`: the file in the `.app` it was made from).
 pub fn json_result(args: &PackageArgs, artifact: &Path) -> serde_json::Value {
     let artifact = std::path::absolute(artifact).unwrap_or_else(|_| artifact.to_path_buf());
     let symbols = artifact
@@ -279,6 +280,7 @@ pub fn json_result(args: &PackageArgs, artifact: &Path) -> serde_json::Value {
             .join("build_info.json"),
     ]
     .into_iter()
+    .chain(ipa_build_info(args, &artifact))
     .find(|file| file.is_file());
     let path = |p: Option<PathBuf>| p.map(|p| p.display().to_string());
     serde_json::json!({
@@ -295,6 +297,20 @@ pub fn json_result(args: &PackageArgs, artifact: &Path) -> serde_json::Value {
         "final_audit": final_audit_json(&args.project, &artifact),
         "codecs": codecs_json(args),
     })
+}
+
+/// Where the `.app` beside an iOS `.ipa` keeps its `build_info.json`: an `.ipa` is one file, and the
+/// bundle it holds stays next to it (spec 140 § 5.2). None for every other artifact.
+fn ipa_build_info(args: &PackageArgs, artifact: &Path) -> Option<PathBuf> {
+    let is_ipa = args.platform == Platform::Ios
+        && artifact.extension().is_some_and(|ext| ext == "ipa")
+        && artifact.is_file();
+    if !is_ipa {
+        return None;
+    }
+    let manifest = Manifest::load(&args.project).ok()?;
+    let bundle = package_macos::app_dir_name(&manifest.project.name).ok()?;
+    Some(artifact.parent()?.join(bundle).join("build_info.json"))
 }
 
 /// The profile's part of the package crate's `cargo build` (`--no-default-features`, `--features`)
@@ -329,21 +345,50 @@ fn codec_target(platform: Platform) -> anyhow::Result<regia_cli::package_codecs:
         .with_context(|| format!("the codec report has no target for platform `{name}`"))
 }
 
+/// The exact Rust target triple `regia package` builds for `platform` on this host, when known.
+fn codec_build_triple(platform: Platform) -> Option<String> {
+    match platform {
+        Platform::Linux if cfg!(target_os = "linux") => {
+            Some(format!("{}-unknown-linux-gnu", std::env::consts::ARCH))
+        }
+        Platform::Windows if !cfg!(windows) => Some(WINDOWS_MSVC_TARGET.to_owned()),
+        Platform::Windows if cfg!(target_env = "msvc") => {
+            Some(format!("{}-pc-windows-msvc", std::env::consts::ARCH))
+        }
+        Platform::Windows if cfg!(target_env = "gnu") => {
+            Some(format!("{}-pc-windows-gnu", std::env::consts::ARCH))
+        }
+        Platform::Android => Some("aarch64-linux-android".to_owned()),
+        Platform::Macos => Some("aarch64-apple-darwin".to_owned()),
+        Platform::Ios => Some("aarch64-apple-ios".to_owned()),
+        _ => None,
+    }
+}
+
+/// Evaluates the package codec report using the exact build triple when this host determines it,
+/// else the platform target.
+fn evaluate_codecs(
+    project_dir: &Path,
+    features: &regia_cli::package_codecs::ProfileFeatures,
+    platform: Platform,
+    server: bool,
+) -> anyhow::Result<regia_cli::package_codecs::CodecReport> {
+    use regia_cli::package_codecs as codecs;
+    let engine = codecs::EngineFeatures::built_in()?;
+    if let Some(triple) = codec_build_triple(platform) {
+        codecs::project_report_for_triple(project_dir, features, &triple, server, &engine)
+    } else {
+        codecs::project_report(project_dir, features, &codec_target(platform)?, server, &engine)
+    }
+}
+
 /// `codecs` of `regia package --json` (FI-31, ADR-11474): whether the build links the AV1, Opus and
 /// Vorbis decoders, the default (`"off"`, O-CODEC) and the opt-in feature. A project whose manifests
 /// cannot be read reports `error` beside the default and the opt-in instead of guessing.
 fn codecs_json(args: &PackageArgs) -> serde_json::Value {
     use regia_cli::package_codecs as codecs;
     let (profile, server) = codec_profile_features(&args.project, &args.profile_name, args.server);
-    match codecs::EngineFeatures::built_in().and_then(|engine| {
-        codecs::project_report(
-            &args.project,
-            &profile,
-            &codec_target(args.platform)?,
-            server,
-            &engine,
-        )
-    }) {
+    match evaluate_codecs(&args.project, &profile, args.platform, server) {
         Ok(report) => report.to_json(),
         Err(err) => serde_json::json!({
             "error": format!("{err:#}"),
@@ -359,15 +404,7 @@ fn codecs_json(args: &PackageArgs) -> serde_json::Value {
 fn codecs_dry_run_line(project_dir: &Path, profile: &ResolvedProfile, platform: Platform) -> String {
     use regia_cli::package_codecs as codecs;
     let features = codecs::ProfileFeatures::from_cargo_args(&build_profile::cargo_extra_args(profile));
-    match codecs::EngineFeatures::built_in().and_then(|engine| {
-        codecs::project_report(
-            project_dir,
-            &features,
-            &codec_target(platform)?,
-            profile.server,
-            &engine,
-        )
-    }) {
+    match evaluate_codecs(project_dir, &features, platform, profile.server) {
         Ok(report) => report.summary_line(),
         Err(err) => format!(
             "codecs: unknown ({err:#}; default {}; opt in with the regia feature `{}`)\n",
@@ -2043,9 +2080,6 @@ fn package_ios_app(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
     let exe_name = target_pkg.bin.clone();
     let staged_exe = flat.join(&exe_name);
     std::fs::copy(&binary, &staged_exe)?;
-    // The SDK stamp (ADR-10753 § 1) before symbols and signing: UIKit refuses a scene-less app
-    // linked against SDK 27+, and winit 0.30 has no UIScene life cycle yet.
-    run_ios_tool(&package_ios::sdk_stamp_command(&staged_exe, target))?;
     keep_shipping_symbols(&binary, &staged_exe, &out_dir, args.profile, SymbolFormat::Dsym)?;
     if args.profile == Profile::Shipping {
         let workspace = cargo_workspace_root(project_dir)?;
@@ -2085,7 +2119,6 @@ fn package_ios_app(project_dir: &Path, manifest: &Manifest, args: &PackageArgs) 
     let mut extra = serde_json::Map::new();
     extra.insert("ios_min".into(), package_ios::MIN_IOS.into());
     extra.insert("ios_target".into(), target.name().into());
-    extra.insert("ios_sdk_stamp".into(), package_ios::SDK_STAMP.into());
     extra.insert("audio_session".into(), audio_session.name().into());
     extra.insert(
         "signature".into(),
@@ -3630,7 +3663,7 @@ fn is_outer_cargo_pkg_env(name: &str) -> bool {
 /// Removes outer-crate Cargo variables from `cmd`'s environment while keeping every Cargo
 /// configuration variable (`CARGO_HOME`, `CARGO_TARGET_DIR`, `CARGO_BUILD_*`, `CARGO_PROFILE_*`,
 /// `CARGO_INCREMENTAL`, `CARGO_TARGET_<TRIPLE>_*`, etc.).
-fn scrub_outer_cargo_pkg_env(cmd: &mut Command) {
+pub(crate) fn scrub_outer_cargo_pkg_env(cmd: &mut Command) {
     for (key, _) in std::env::vars_os() {
         if let Some(name) = key.to_str()
             && is_outer_cargo_pkg_env(name)
@@ -4147,6 +4180,7 @@ fn stage_raw_assets(project_dir: &Path, dest: &Path, profile: Profile, platform:
         sidecars.extend(authoring_ftl_files(
             &project_dir.join(super::loc::LOCALIZATION_DIR),
         ));
+        count += stage_script_font_pack(dest, shipped)?;
     }
     // Conversations ship cooked (`<id>.convc`, spec 56 § 4.3) for the shipped locales.
     let cooked = stage_conversations(project_dir, dest, shipped.as_deref())?;
@@ -4361,6 +4395,35 @@ fn stage_loc_bundles(project_dir: &Path, dest: &Path) -> Result<Option<Vec<Strin
         Some((_, shipped)) => Ok(Some(shipped)),
         None => bail!("localization validation failed; run `regia loc validate` for the findings"),
     }
+}
+
+/// Pulls only the optional CJK/Indic script pack fonts (plus OFL notices and a trimmed `pack.ron`)
+/// required by `shipped_locales` into `dest/fonts/script-pack/` (ADR-15348).
+///
+/// Projects whose locales need no optional pack fonts stage zero files. When a needed pack font
+/// is missing because the optional pack is not installed, logs a clear actionable warning.
+fn stage_script_font_pack(dest: &Path, shipped_locales: &[String]) -> Result<usize> {
+    use regia_ui::script_pack::{SCRIPT_PACK_MANIFEST_FILE, default_install_dir};
+    let pack_dir = default_install_dir().filter(|dir| dir.join(SCRIPT_PACK_MANIFEST_FILE).is_file());
+    stage_script_font_pack_from(dest, shipped_locales, pack_dir.as_deref())
+}
+
+fn stage_script_font_pack_from(
+    dest: &Path,
+    shipped_locales: &[String],
+    pack_dir: Option<&Path>,
+) -> Result<usize> {
+    use regia_ui::script_pack::{required_font_ids_for_locales, stage_pack_for_locales};
+    if required_font_ids_for_locales(shipped_locales).is_empty() {
+        return Ok(0);
+    }
+    let report = stage_pack_for_locales(pack_dir, dest, shipped_locales)
+        .context("staging optional script font pack for export")?;
+    if let Some(msg) = &report.missing_message {
+        tracing::warn!(target: "regia_cli", "{msg}");
+        eprintln!("warning: {msg}");
+    }
+    Ok(report.staged_files.len())
 }
 
 /// Cooks every `assets/conversations/<id>.conv.ron` into `dest/conversations/<id>.convc` for the staged
@@ -8186,6 +8249,150 @@ id = "com.test.proj"
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// KIF-0307, KIF-2163 & KIF-2187 consumer proof: `regia package --json` (`codecs`) and
+    /// `regia package --dry-run` (`codecs:` line) report unified features from external crates,
+    /// short-circuit decisive `target_env`/`target_vendor` cfgs, and surface an error rather than
+    /// a false "off" when an external registry dependency cannot be resolved.
+    #[test]
+    fn kib_codec_feature_evaluation_package_json_and_dry_run_surfaces() {
+        let sandbox = regia_test_utils::unique_temp_dir("kib-package-codecs-surface");
+        let profile = ResolvedProfile {
+            name: "shipping".into(),
+            cargo: Profile::Shipping,
+            spec: None,
+            server: false,
+        };
+        let toml_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
+
+        // 1. Decisive target_env / target_vendor short-circuiting on dry-run and JSON.
+        let cfg_proj = sandbox.join("cfg_short_circuit");
+        std::fs::create_dir_all(&cfg_proj).expect("cfg_proj");
+        std::fs::write(
+            cfg_proj.join("Cargo.toml"),
+            "[package]\nname = \"g\"\n\n[dependencies]\nregia = { path = \"/e/crates/regia\" }\n\n\
+             [target.'cfg(all(target_os = \"windows\", target_env = \"msvc\"))'.dependencies]\n\
+             regia = { path = \"/e/crates/regia\", features = [\"media-codecs\"] }\n",
+        )
+        .expect("cfg manifest");
+        let linux_line = codecs_dry_run_line(&cfg_proj, &profile, Platform::Linux);
+        assert!(
+            linux_line.starts_with("codecs: none (default off;"),
+            "decisive false target_env must report none on Linux: {linux_line}"
+        );
+        let staging = sandbox.join("staging");
+        std::fs::create_dir_all(&staging).expect("staging");
+        let mut args = package_args(&cfg_proj);
+        args.platform = Platform::Linux;
+        let json_off = json_result(&args, &staging);
+        assert_eq!(json_off["codecs"]["media_codecs"], false, "{json_off}");
+
+        std::fs::write(
+            cfg_proj.join("Cargo.toml"),
+            "[package]\nname = \"g\"\n\n[dependencies]\nregia = { path = \"/e/crates/regia\" }\n\n\
+             [target.'cfg(any(target_os = \"linux\", target_vendor = \"apple\"))'.dependencies]\n\
+             regia = { path = \"/e/crates/regia\", features = [\"media-codecs\"] }\n",
+        )
+        .expect("cfg manifest 2");
+        let linux_on_line = codecs_dry_run_line(&cfg_proj, &profile, Platform::Linux);
+        assert!(
+            linux_on_line.starts_with("codecs: av1, opus, vorbis"),
+            "decisive true target_vendor must report codecs on Linux: {linux_on_line}"
+        );
+        let json_on = json_result(&args, &staging);
+        assert_eq!(json_on["codecs"]["media_codecs"], true, "{json_on}");
+
+        // 2. External crate feature unification surfaced through JSON and dry-run.
+        let media = sandbox.join("regia_media");
+        let regia = sandbox.join("regia");
+        let ext = sandbox.join("external_dep");
+        let game = sandbox.join("real_game");
+        for d in [&media, &regia, &ext, &game] {
+            std::fs::create_dir_all(d.join("src")).expect("src dir");
+        }
+        std::fs::write(
+            media.join("Cargo.toml"),
+            "[package]\nname = \"regia_media\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+             [features]\ndefault = []\nav1 = []\nopus = []\nvorbis = []\nvideo = [\"av1\", \"opus\", \"vorbis\"]\n",
+        )
+        .expect("media toml");
+        std::fs::write(media.join("src/lib.rs"), "").expect("media lib");
+        std::fs::write(
+            regia.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"regia\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\nregia_media = {{ path = \"{}\", optional = true }}\n\n\
+                 [features]\ndefault = []\nmedia = [\"dep:regia_media\"]\nmedia-codecs = [\"media\", \"regia_media/video\"]\n",
+                toml_path(&media)
+            ),
+        )
+        .expect("regia toml");
+        std::fs::write(regia.join("src/lib.rs"), "").expect("regia lib");
+        std::fs::write(
+            ext.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"external_dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\nregia = {{ path = \"{}\", features = [\"media-codecs\"] }}\n",
+                toml_path(&regia)
+            ),
+        )
+        .expect("ext toml");
+        std::fs::write(ext.join("src/lib.rs"), "").expect("ext lib");
+        std::fs::write(
+            game.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"real_game\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\nregia = {{ path = \"{}\" }}\nexternal_dep = {{ path = \"{}\" }}\n",
+                toml_path(&regia),
+                toml_path(&ext)
+            ),
+        )
+        .expect("game toml");
+        std::fs::write(game.join("src/main.rs"), "fn main() {}\n").expect("game main");
+
+        let ext_line = codecs_dry_run_line(&game, &profile, Platform::Linux);
+        assert!(
+            ext_line.starts_with("codecs: av1, opus, vorbis"),
+            "external crate unification must appear in dry-run: {ext_line}"
+        );
+        let mut ext_args = package_args(&game);
+        ext_args.platform = Platform::Linux;
+        let ext_json = json_result(&ext_args, &staging);
+        assert_eq!(ext_json["codecs"]["media_codecs"], true, "{ext_json}");
+        assert_eq!(
+            ext_json["codecs"]["codec_features"],
+            serde_json::json!(["av1", "opus", "vorbis"])
+        );
+
+        // 3. Unresolvable external registry dep surfaces `error` / `unknown`, not false "off".
+        let bad_game = sandbox.join("unresolvable_game");
+        std::fs::create_dir_all(bad_game.join("src")).expect("bad_game src");
+        std::fs::write(
+            bad_game.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"bad_game\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\nregia = {{ path = \"{}\" }}\n\
+                 no_such_external_crate_xyz = \"99.99.99\"\n",
+                toml_path(&regia)
+            ),
+        )
+        .expect("bad_game toml");
+        std::fs::write(bad_game.join("src/main.rs"), "fn main() {}\n").expect("bad_game main");
+        let bad_line = codecs_dry_run_line(&bad_game, &profile, Platform::Linux);
+        assert!(
+            bad_line.starts_with("codecs: unknown ("),
+            "unresolvable external dep must report unknown: {bad_line}"
+        );
+        let mut bad_args = package_args(&bad_game);
+        bad_args.platform = Platform::Linux;
+        let bad_json = json_result(&bad_args, &staging);
+        assert!(
+            bad_json["codecs"]["error"].is_string(),
+            "unresolvable external dep must report error: {bad_json}"
+        );
+
+        let _ = std::fs::remove_dir_all(sandbox);
+    }
+
     /// Write a minimal `.gltf` (one triangle) plus an external `.bin` buffer and a `.png` image it
     /// references by URI — the png is a glTF sidecar (cooked through the glTF, no DB row of its own).
     fn write_gltf_with_sidecars(project: &Path) {
@@ -10094,5 +10301,56 @@ keep_screen_on = true
         })();
         std::fs::remove_dir_all(&root)?;
         outcome
+    }
+
+    #[test]
+    fn export_pulls_optional_script_pack_fonts_only_for_needed_locales() -> Result<()> {
+        let base = regia_test_utils::unique_temp_dir("package-script-fonts");
+        let pack_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .join("font-packs")
+            .join(regia_ui::script_pack::SCRIPT_PACK_ID);
+
+        // Latin-only project: pulls zero script pack files.
+        let latin_dest = base.join("latin/assets");
+        let latin_count =
+            stage_script_font_pack_from(&latin_dest, &["en".to_owned(), "fr".to_owned()], Some(&pack_dir))?;
+        assert_eq!(latin_count, 0);
+        assert!(
+            !latin_dest
+                .join(regia_ui::script_pack::EXPORTED_SCRIPT_PACK_SUBDIR)
+                .exists()
+        );
+
+        // Japanese + Bengali project: pulls only JP and Bengali fonts + OFL notices + trimmed pack.ron.
+        let cjk_indic_dest = base.join("ja-bn/assets");
+        let staged = stage_script_font_pack_from(
+            &cjk_indic_dest,
+            &["en".to_owned(), "ja".to_owned(), "bn".to_owned()],
+            Some(&pack_dir),
+        )?;
+        assert!(
+            staged >= 5,
+            "expected JP + Bengali fonts + OFL notices + pack.ron, got {staged}"
+        );
+        let pack_out = cjk_indic_dest.join(regia_ui::script_pack::EXPORTED_SCRIPT_PACK_SUBDIR);
+        assert!(pack_out.join("NotoSansCJKjp-Regular.otf").is_file());
+        assert!(pack_out.join("NotoSansBengali-Regular.ttf").is_file());
+        assert!(pack_out.join("LICENSE-OFL-1.1.txt").is_file());
+        assert!(pack_out.join("NOTICES.md").is_file());
+        assert!(pack_out.join("pack.ron").is_file());
+        assert!(!pack_out.join("NotoSansTamil-Regular.ttf").exists());
+        assert!(!pack_out.join("NotoSansCJKkr-Regular.otf").exists());
+
+        // Missing pack case: stages zero files without panicking.
+        let missing_dest = base.join("missing/assets");
+        let missing_count =
+            stage_script_font_pack_from(&missing_dest, &["en".to_owned(), "ta".to_owned()], None)?;
+        assert_eq!(missing_count, 0);
+
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
     }
 }

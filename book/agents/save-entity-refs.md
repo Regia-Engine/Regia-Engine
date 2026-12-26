@@ -44,11 +44,23 @@ app.register_type::<AiTarget>();
   pointing at a dead or unrelated entity.
 - **A type that holds an `Entity` without registering `MapEntities`**, or holds one as a map key or
   set element, is not saved (`save_entity_ref_unmapped`).
-- **Order.** Level entities first, by level and guid, then runtime entities in spawn order: two saves
-  of the same world are byte-identical apart from the timestamp.
+- **Order.** Level entities first, by level and guid, then runtime entities by their stable
+  monotonic `RuntimeSaveId` (and spawn-slot tie-break): two saves of the same world are
+  byte-identical apart from the timestamp.
+- **Runtime parent attachments (format 3, ADR-16582).** Every runtime-spawned `Saveable` entity
+  without an `EntityGuid` receives a stable monotonic `RuntimeSaveId` from the world's
+  `RuntimeSaveIds` allocator, recorded in `entity_ids` as `SaveEntityId::Runtime(id)` (with the
+  high-water mark persisted in `SaveFileRaw::next_runtime_id`). On load, non-`Saveable`
+  attachments (emitters, camera rigs, pooled children) re-parent to their respawned runtime parent
+  with their local transform restored, regardless of child-first spawn/save order. Attachments of
+  parents absent from the save (including despawned runtime parents whose IDs are never reused)
+  stay alive at the root at their baked world pose. Cyclic `ChildOf` links in a save are refused
+  with `save_entity_hierarchy_cycle` before the world is modified; a re-attachment that would close
+  a cycle is skipped and reported with the same code.
 - **Old saves.** Format 1 files load through a built-in converter: files without entity fields load
   unchanged; any entity field they held (format 1 never kept them) loads as `None` or as a skipped,
-  reported component. `regia upgrade-project` rewrites `.save` v1 files as v2.
+  reported component. Format 2 files infer `next_runtime_id` from their `Runtime` entries.
+  `regia upgrade-project` rewrites `.save` v1 and v2 files as v3.
 
 The notes of the last save or load are in the resource
 `regia_framework::save_entity_refs::SaveEntityRefReport` and in the log (`regia_framework` target).
@@ -66,7 +78,7 @@ A slot's saved entities with their save ids and references, read through the app
 ```json
 { "slot": "Chapter2" }
 → {
-  "slot": "Chapter2", "version": 2, "current_version": 2, "legacy_refs": false,
+  "slot": "Chapter2", "version": 3, "current_version": 3, "legacy_refs": false, "next_runtime_id": 2,
   "entities": [
     { "id": 0, "key": "level:000000000000000000000000000000d0", "components": ["EntityGuid", "Tag"], "refs": [] },
     { "id": 1, "key": "runtime:0", "components": ["AiTarget", "Tag"],
@@ -78,15 +90,16 @@ A slot's saved entities with their save ids and references, read through the app
 }
 ```
 
-- `id` is the save id (position in the file); `key` is `runtime:<n>`, `level:<guid>` or `lost` (a
-  reference a format 1 save could not keep). `externals` are level entities saved components point
-  at without being saved themselves.
+- `id` is the save id (position in the file); `key` is `runtime:<n>` (monotonic `RuntimeSaveId`),
+  `level:<guid>` or `lost` (a reference a format 1 save could not keep). `externals` are level
+  entities saved components point at without being saved themselves. `next_runtime_id` is the
+  persisted high-water mark of the world's `RuntimeSaveIds` allocator.
 - `field` is the path inside the component: `target`, `seats[1].rider`, `0` for a tuple field.
 - `legacy_refs` is `true` for a format 1 file (its references were converted on read).
 
 Errors: `F0003` when the save plugin is missing or the slot does not exist, `F0002` without `slot`,
 `F0001` when the file cannot be read; `data.reason` then carries the save code when there is one
-(`save_entity_ref_out_of_range`, `save_entity_ids_invalid`).
+(`save_entity_ref_out_of_range`, `save_entity_ids_invalid`, `save_entity_hierarchy_cycle`).
 
 ## Codes
 
@@ -98,6 +111,7 @@ Errors: `F0003` when the save plugin is missing or the slot does not exist, `F00
 | `save_entity_ref_unmapped` | warning | The component type holds an `Entity` but does not register `MapEntities`, or holds one as a map key or set element; not saved. |
 | `save_entity_ref_out_of_range` | load error | A reference names a save id past the file's table (a damaged or hostile file); the load is refused and the world is unchanged. |
 | `save_entity_ids_invalid` | load error | The id table is shorter than the entity list or holds a runtime id among the externals; the load is refused. |
+| `save_entity_hierarchy_cycle` | load error / warning | Saved `ChildOf` links form a cycle (load refused with the world unchanged), or re-attaching a non-`Saveable` child would close a cycle (skipped; child stays at root). |
 
 ## Recipe: check that links survive
 

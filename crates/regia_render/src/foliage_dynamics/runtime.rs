@@ -778,9 +778,9 @@ pub struct BoneXform {
     pub pivot: [f32; 3],
 }
 
-/// The joint rotation of bone `b`: `α = Σ_k φ_k(b) q_k + Σ_s R_b,s F_s`, softly clamped to
-/// `α_max`, as a quaternion.
-pub fn local_rotation(sp: &SpeciesTable, b: usize, q: &[f32], forces: &[[f32; 3]]) -> [f32; 4] {
+/// The unclamped joint bending angles `[α₀, α₁]` of bone `b` along its two local bending axes
+/// (`α = Σ_k φ_k(b) q_k + Σ_s R_b,s F_s`), radians.
+pub fn raw_angle_vec(sp: &SpeciesTable, b: usize, q: &[f32], forces: &[[f32; 3]]) -> [f32; 2] {
     let mut a0 = 0.0f32;
     let mut a1 = 0.0f32;
     for k in 0..sp.modes {
@@ -795,6 +795,13 @@ pub fn local_rotation(sp: &SpeciesTable, b: usize, q: &[f32], forces: &[[f32; 3]
         a0 += dot3(r[0], f);
         a1 += dot3(r[1], f);
     }
+    [a0, a1]
+}
+
+/// The joint rotation of bone `b`: `α = Σ_k φ_k(b) q_k + Σ_s R_b,s F_s`, softly clamped to
+/// `α_max`, as a quaternion.
+pub fn local_rotation(sp: &SpeciesTable, b: usize, q: &[f32], forces: &[[f32; 3]]) -> [f32; 4] {
+    let [a0, a1] = raw_angle_vec(sp, b, q, forces);
     let x0 = sp.axis0[b];
     let x1 = sp.axis1[b];
     let v = [
@@ -805,6 +812,40 @@ pub fn local_rotation(sp: &SpeciesTable, b: usize, q: &[f32], forces: &[[f32; 3]
     let m = dot3(v, v).sqrt();
     if m > 0.0 {
         let clamped = sp.alpha_max * (m / sp.alpha_max).tanh();
+        let h = 0.5 * clamped;
+        let k = h.sin() / m;
+        [v[0] * k, v[1] * k, v[2] * k, h.cos()]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+/// The joint rotation of bone `b` with an additive permanent plastic bend `plastic` (radians along
+/// `axis0` / `axis1`). Falls back bit-for-bit to [`local_rotation`] when `plastic` is zero.
+pub fn local_rotation_with_plastic(
+    sp: &SpeciesTable,
+    b: usize,
+    q: &[f32],
+    forces: &[[f32; 3]],
+    plastic: [f32; 2],
+) -> [f32; 4] {
+    if plastic[0] == 0.0 && plastic[1] == 0.0 {
+        return local_rotation(sp, b, q, forces);
+    }
+    let [mut a0, mut a1] = raw_angle_vec(sp, b, q, forces);
+    a0 += plastic[0];
+    a1 += plastic[1];
+    let x0 = sp.axis0[b];
+    let x1 = sp.axis1[b];
+    let v = [
+        a0 * x0[0] + a1 * x1[0],
+        a0 * x0[1] + a1 * x1[1],
+        a0 * x0[2] + a1 * x1[2],
+    ];
+    let m = dot3(v, v).sqrt();
+    if m > 0.0 {
+        let cap = sp.alpha_max.max(super::blowdown::MAX_PERMANENT_LEAN_RAD);
+        let clamped = cap * (m / cap).tanh();
         let h = 0.5 * clamped;
         let k = h.sin() / m;
         [v[0] * k, v[1] * k, v[2] * k, h.cos()]
@@ -829,6 +870,29 @@ pub fn bone_transforms(
     root: &RootFrame,
 ) -> Vec<BoneXform> {
     let local: Vec<[f32; 4]> = (0..sp.bones).map(|b| local_rotation(sp, b, q, forces)).collect();
+    (0..sp.bones)
+        .map(|b| compose_chain(sp, b, |a| local[a], root))
+        .collect()
+}
+
+/// Every bone's posed transform with additive per-bone plastic bend `plastic` (empty or shorter
+/// slices default missing entries to `[0.0, 0.0]`).
+pub fn bone_transforms_with_plastic(
+    sp: &SpeciesTable,
+    q: &[f32],
+    forces: &[[f32; 3]],
+    root: &RootFrame,
+    plastic: &[[f32; 2]],
+) -> Vec<BoneXform> {
+    if plastic.is_empty() {
+        return bone_transforms(sp, q, forces, root);
+    }
+    let local: Vec<[f32; 4]> = (0..sp.bones)
+        .map(|b| {
+            let p = plastic.get(b).copied().unwrap_or([0.0; 2]);
+            local_rotation_with_plastic(sp, b, q, forces, p)
+        })
+        .collect();
     (0..sp.bones)
         .map(|b| compose_chain(sp, b, |a| local[a], root))
         .collect()

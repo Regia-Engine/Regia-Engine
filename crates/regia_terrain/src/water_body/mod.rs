@@ -279,6 +279,8 @@ pub mod hull_water;
 pub mod tincal_physics;
 // ADR-16548: render-only contact ripples. Not read by buoyancy.
 pub mod contact_ripples;
+// ADR-15932: off-screen water reflection policy integration and reflection-plane derivation.
+pub mod reflection;
 
 pub use caustics::WaterCaustics;
 pub use caustics_gpu::{
@@ -324,6 +326,10 @@ pub use query::{
     raycast_all, surface_at,
 };
 pub use query::{lava_raycast_all, lava_surface_at};
+pub use reflection::{
+    MIN_REFLECTION_PLANE_NORMAL_Y, WaterOffscreenReflection, WaterReflector, water_reflection_plane,
+    water_reflection_request, water_shape_name,
+};
 pub use sea_state::{
     MIN_FETCH, SEA_TABLE, SeaRow, SeaState, SeaWind, WeatherSea, apply_weather_sea, quantize_wind,
 };
@@ -332,10 +338,11 @@ pub use shore::{
 };
 pub use swash::{
     AnalyticBed, DeformedBed, HommaSolution, RIM_EDGE_ALL, RIM_EDGE_NEG_X, RIM_EDGE_NEG_Z, RIM_EDGE_POS_X,
-    RIM_EDGE_POS_Z, SWASH_DEFAULT_CALM, SWASH_DEFAULT_FOAM_GAIN, SWASH_DEFAULT_FOAM_LIFE,
-    SWASH_DEFAULT_MANNING, SWASH_DEFAULT_RIM, SWASH_DRIFT_PERIOD, SWASH_DRY, SWASH_MAX_CELL_SIZE,
-    SWASH_MAX_GRID_SIDE, SWASH_MAX_SUBSTEPS, SWASH_MIN_CELL_SIZE, SWASH_WETNESS_DRY_SECONDS,
-    SWASH_WETNESS_THRESHOLD, SwashBedSource, SwashConfig, SwashError, SwashSettings, SwashSim, SwashStats,
+    RIM_EDGE_POS_Z, SWASH_BED_GRID_MAX_SIDE, SWASH_DEFAULT_BED_SLOPE, SWASH_DEFAULT_CALM,
+    SWASH_DEFAULT_FOAM_GAIN, SWASH_DEFAULT_FOAM_LIFE, SWASH_DEFAULT_MANNING, SWASH_DEFAULT_RIM,
+    SWASH_DRIFT_PERIOD, SWASH_DRY, SWASH_MAX_CELL_SIZE, SWASH_MAX_GRID_SIDE, SWASH_MAX_SUBSTEPS,
+    SWASH_MIN_CELL_SIZE, SWASH_WETNESS_DRY_SECONDS, SWASH_WETNESS_THRESHOLD, SwashBed, SwashBedFunction,
+    SwashBedGrid, SwashBedSource, SwashConfig, SwashError, SwashSettings, SwashSim, SwashStats,
     SwashWetnessMask, SwashWetnessSample, swash_strip_overlaps,
 };
 pub use swash_gpu::{
@@ -989,6 +996,26 @@ impl WaterBody {
     #[must_use]
     pub fn reads_scene_at(&self, tier: WaterTier) -> bool {
         self.drawn_tier(tier).composites() || self.low_refraction_at(tier)
+    }
+
+    /// Derives a planar reflection plane for this water body (plane, outline, level or gently
+    /// sloped ribbon stream, or triangle mesh) as viewed from `eye`. Returns `None` for lava or
+    /// surfaces steeper than 60 degrees (ADR-15932).
+    #[must_use]
+    pub fn reflection_plane_for(&self, eye: [f32; 3]) -> Option<regia_render::ReflectionPlane> {
+        reflection::water_reflection_plane(self, eye, [0.0; 3])
+    }
+
+    /// Derives a [`regia_render::PlanarReflectionRequest`] for this water body as viewed from
+    /// `eye`, using `settings` (ADR-15932).
+    #[must_use]
+    pub fn reflection_request_for(
+        &self,
+        id: u64,
+        eye: [f32; 3],
+        settings: regia_render::PlanarReflectionSettings,
+    ) -> Option<regia_render::PlanarReflectionRequest> {
+        reflection::water_reflection_request(self, id, eye, [0.0; 3], settings)
     }
 
     /// A still lake or the sea: a level rectangle.

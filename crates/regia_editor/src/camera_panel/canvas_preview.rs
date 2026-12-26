@@ -17,11 +17,20 @@ use serde_json::{Value, json};
 use super::reason_error;
 use regia_agent::protocol::RpcError;
 
+/// One solid collider copied at Reset. `radius` is the sphere radius, or the radius of a sphere
+/// that contains any other shape. `layer` is `None` when the world had no layer table.
+struct Solid {
+    center: Vec3,
+    radius: f32,
+    layer: Option<String>,
+}
+
 #[derive(Default)]
 struct Scene {
     targets: BTreeMap<String, (Vec3, Quat)>,
     rails: BTreeMap<String, Arc<SplineCurve>>,
     target: Option<(Vec3, Quat)>,
+    solids: Vec<Solid>,
     missing: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
@@ -47,8 +56,38 @@ impl CameraWorld for Scene {
         pose
     }
 
-    fn cast_sphere(&self, _: Vec3, _: Vec3, _: f32, _: f32, _: &[String]) -> Option<f32> {
-        None
+    fn cast_sphere(
+        &self,
+        from: Vec3,
+        dir: Vec3,
+        max: f32,
+        radius: f32,
+        layer_names: &[String],
+    ) -> Option<f32> {
+        // Same early-outs as the runtime cast: a zero direction, a negative reach, or a
+        // non-finite input hits nothing.
+        if dir.length_squared() < 1.0e-8
+            || !from.is_finite()
+            || !dir.is_finite()
+            || !radius.is_finite()
+            || radius < 0.0
+            || !max.is_finite()
+            || max < 0.0
+        {
+            return None;
+        }
+        let dir = dir.normalize();
+        let mut best: Option<f32> = None;
+        for solid in &self.solids {
+            if !solid_on_layers(solid, layer_names) {
+                continue;
+            }
+            let Some(toi) = sweep_spheres(from, dir, max, radius, solid.center, solid.radius) else {
+                continue;
+            };
+            best = Some(best.map_or(toi, |kept| kept.min(toi)));
+        }
+        best
     }
 
     fn rail(&self, name: &str) -> Option<Arc<SplineCurve>> {
@@ -65,6 +104,148 @@ impl CameraWorld for Scene {
         }
         rail
     }
+}
+
+/// An empty name list hits every solid. A listed name hits a solid whose captured layer name
+/// equals one of the names. A solid captured without a layer table (`layer` is `None`) is hit
+/// by every list, matching a runtime cast that has no layer table to resolve against.
+fn solid_on_layers(solid: &Solid, names: &[String]) -> bool {
+    if names.is_empty() {
+        return true;
+    }
+    match &solid.layer {
+        None => true,
+        Some(layer) => names.iter().any(|name| name == layer),
+    }
+}
+
+/// Time along a unit `dir` until a query sphere of `query_radius` first touches a solid sphere.
+///
+/// The solid is grown by `query_radius` (Minkowski sum of the two radii) and the ray is tested
+/// against that sphere. With `m = from - center`, `b = m · dir` and `c = m · m - R²`, the nearer
+/// root is `-b - sqrt(b² - c)`. `c <= 0` means the spheres already overlap, so the time is 0.
+/// A ray that starts outside and points away (`c > 0` and `b > 0`), a negative discriminant, or
+/// a root past `max_distance` misses.
+fn sweep_spheres(
+    from: Vec3,
+    dir: Vec3,
+    max_distance: f32,
+    query_radius: f32,
+    center: Vec3,
+    solid_radius: f32,
+) -> Option<f32> {
+    let combined = query_radius + solid_radius;
+    if !combined.is_finite() || combined < 0.0 {
+        return None;
+    }
+    let offset = from - center;
+    let c = offset.length_squared() - combined * combined;
+    let b = offset.dot(dir);
+    if c <= 0.0 {
+        return Some(0.0);
+    }
+    if b > 0.0 {
+        return None;
+    }
+    let discr = b * b - c;
+    if discr < 0.0 || !discr.is_finite() {
+        return None;
+    }
+    let toi = -b - discr.sqrt();
+    if !toi.is_finite() || toi > max_distance {
+        return None;
+    }
+    Some(toi.max(0.0))
+}
+
+/// Radius of a sphere at the shape's origin that contains the shape. A sphere uses its own
+/// radius. Every other shape uses the smallest such sphere this function knows (a box corner,
+/// a capsule pole, a hull point, and so on), so a cast against those shapes is conservative.
+fn shape_bound(shape: &regia_physics::ColliderShape) -> f32 {
+    match shape {
+        regia_physics::ColliderShape::Sphere { radius } => *radius,
+        regia_physics::ColliderShape::Box { half_extents } => half_extents.length(),
+        regia_physics::ColliderShape::Capsule {
+            half_height, radius, ..
+        } => *half_height + *radius,
+        regia_physics::ColliderShape::Cylinder {
+            half_height, radius, ..
+        }
+        | regia_physics::ColliderShape::Cone {
+            half_height, radius, ..
+        } => (half_height * half_height + radius * radius).sqrt(),
+        regia_physics::ColliderShape::ConvexHull { points } => points
+            .iter()
+            .fold(0.0_f32, |kept, point| kept.max(point.length())),
+        regia_physics::ColliderShape::TriMesh { vertices, .. } => vertices
+            .iter()
+            .fold(0.0_f32, |kept, point| kept.max(point.length())),
+        regia_physics::ColliderShape::HeightField { scale, .. } => 0.5 * scale.length(),
+        regia_physics::ColliderShape::Compound { shapes } => {
+            shapes.iter().fold(0.0_f32, |kept, (pose, child)| {
+                let child_radius = shape_bound(child) * scale_factor(pose.scale);
+                kept.max(pose.translation.length() + child_radius)
+            })
+        }
+    }
+}
+
+/// Largest absolute axis of `scale`, so a scaled shape's bound grows with it. A zero or
+/// non-finite scale contributes nothing.
+fn scale_factor(scale: Vec3) -> f32 {
+    if !scale.is_finite() {
+        return 0.0;
+    }
+    scale.x.abs().max(scale.y.abs()).max(scale.z.abs())
+}
+
+fn pose_of(global: Option<&GlobalTransform>, local: Option<&Transform>) -> Option<(Vec3, Quat)> {
+    if let Some(global) = global {
+        let (_, rotation, position) = global.0.to_scale_rotation_translation();
+        Some((position, rotation))
+    } else {
+        local.map(|local| (local.translation, local.rotation))
+    }
+}
+
+/// A collider row gathered before the physics world is borrowed.
+struct HeldSolid {
+    entity: Entity,
+    offset: Transform,
+    radius: f32,
+    layer_index: u16,
+    fallback: Option<(Vec3, Quat)>,
+}
+
+fn push_solid(
+    solids: &mut Vec<Solid>,
+    pos: Vec3,
+    rot: Quat,
+    item: &HeldSolid,
+    layer_names: &Option<Vec<String>>,
+) {
+    let center = pos + rot * item.offset.translation;
+    if !center.is_finite() {
+        return;
+    }
+    let layer = match layer_names {
+        None => None,
+        Some(names) => {
+            let name = names
+                .get(usize::from(item.layer_index))
+                .map(String::as_str)
+                .unwrap_or("");
+            if name.is_empty() {
+                return;
+            }
+            Some(name.to_owned())
+        }
+    };
+    solids.push(Solid {
+        center,
+        radius: item.radius,
+        layer,
+    });
 }
 
 fn snapshot_transform(local: &Transform, global: Option<&GlobalTransform>) -> Transform {
@@ -222,6 +403,8 @@ impl Preview {
         let selected = world
             .get_resource::<crate::selection::Selection>()
             .and_then(|selection| selection.primary());
+        let mut named: Vec<(Entity, String, (Vec3, Quat))> = Vec::new();
+        let mut drive: Option<(Entity, (Vec3, Quat))> = None;
         for (entity, name, global, local) in world
             .query::<(
                 Entity,
@@ -231,21 +414,77 @@ impl Preview {
             )>()
             .iter(world)
         {
-            let pose = global
-                .map(|global| {
-                    let (_, rotation, position) = global.0.to_scale_rotation_translation();
-                    (position, rotation)
-                })
-                .or_else(|| local.map(|local| (local.translation, local.rotation)));
-            if let Some(pose) = pose {
-                if let Some(name) = name {
-                    self.scene.targets.insert(name.0.to_string(), pose);
-                }
-                if Some(entity) == selected {
-                    self.scene.target = Some(pose);
-                }
+            let Some(pose) = pose_of(global, local) else {
+                continue;
+            };
+            if let Some(name) = name {
+                named.push((entity, name.0.to_string(), pose));
+            }
+            if Some(entity) == selected {
+                drive = Some((entity, pose));
             }
         }
+        let mut held: Vec<HeldSolid> = Vec::new();
+        for (entity, collider, global, local) in world
+            .query::<(
+                Entity,
+                &regia_physics::Collider,
+                Option<&GlobalTransform>,
+                Option<&Transform>,
+            )>()
+            .iter(world)
+        {
+            let Some(role) = collider.effective_role() else {
+                continue;
+            };
+            if role == regia_physics::ColliderRole::Sensor {
+                continue;
+            }
+            let radius = shape_bound(&collider.shape) * scale_factor(collider.offset.scale);
+            if !(radius.is_finite() && radius > 0.0) {
+                continue;
+            }
+            held.push(HeldSolid {
+                entity,
+                offset: collider.offset,
+                radius,
+                layer_index: collider.layer.index,
+                fallback: pose_of(global, local),
+            });
+        }
+        let layer_names = world
+            .get_resource::<regia_physics::PhysicsLayers>()
+            .map(|layers| layers.names.clone());
+        let has_physics_world = world.get_resource::<regia_physics::PhysicsWorld>().is_some();
+        if let Some(physics) = world.get_resource::<regia_physics::PhysicsWorld>() {
+            for (entity, _, pose) in &mut named {
+                if let Some(body) = regia_physics::pd::body_pose(physics, *entity) {
+                    *pose = body;
+                }
+            }
+            if let Some((entity, pose)) = &mut drive
+                && let Some(body) = regia_physics::pd::body_pose(physics, *entity)
+            {
+                *pose = body;
+            }
+            for item in &held {
+                let Some(pose) = regia_physics::pd::body_pose(physics, item.entity).or(item.fallback) else {
+                    continue;
+                };
+                push_solid(&mut self.scene.solids, pose.0, pose.1, item, &layer_names);
+            }
+        } else {
+            for item in &held {
+                let Some(pose) = item.fallback else {
+                    continue;
+                };
+                push_solid(&mut self.scene.solids, pose.0, pose.1, item, &layer_names);
+            }
+        }
+        for (_, name, pose) in named {
+            self.scene.targets.insert(name, pose);
+        }
+        self.scene.target = drive.map(|(_, pose)| pose);
         for (name, spline, global) in world
             .query::<(&Name, &Spline, Option<&GlobalTransform>)>()
             .iter(world)
@@ -283,10 +522,15 @@ impl Preview {
             render_world.spawn((light.clone(), pose, GlobalTransform(pose.compute_affine())));
         }
         self.render_world = Some(render_world);
-        self.diagnostics = vec![tr!(
-            "ed-camera-panel-canvas-no-physics",
-            "Preview has no physics snapshot; collision uses the camera framework's no-physics behavior."
-        )];
+        // A physics world, or any solid collider, is a snapshot: casts miss when nothing is in
+        // the way, and the no-physics diagnostic stays only when neither is present.
+        self.diagnostics = Vec::new();
+        if !has_physics_world && self.scene.solids.is_empty() {
+            self.diagnostics.push(tr!(
+                "ed-camera-panel-canvas-no-physics",
+                "Preview has no physics snapshot; collision uses the camera framework's no-physics behavior."
+            ));
+        }
         if self.scene.target.is_none() {
             self.diagnostics.push(tr!(
                 "ed-camera-panel-canvas-no-target",
@@ -649,10 +893,179 @@ fn override_param(ui: &mut egui::Ui, name: &str, value: &mut ParamValue) -> bool
             ParamValue::Bool(v) => ui.checkbox(v, name),
             ParamValue::Int(v) => ui.add(egui::DragValue::new(v)),
             ParamValue::Float(v) => ui.add(egui::DragValue::new(v).speed(0.01)),
-            ParamValue::Name(v) => ui.text_edit_singleline(v),
+            ParamValue::Name(v) => ui.add(crate::controls::floor_text_line(ui, v)),
             ParamValue::Vec3(_) => unreachable!("vector handled above"),
         };
         response.labelled_by(label.id).changed()
     })
     .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use regia_app::prelude::{App, MinimalPlugins, TimeUpdateStrategy};
+    use regia_physics::{
+        Collider, ColliderRole, ColliderShape, PhysicsWorld, QueryFilter, RigidBody, WorldQueries,
+    };
+    use regia_scene::prelude::Name;
+
+    use super::*;
+
+    /// A synced static sphere whose rapier pose has moved off its authored `Transform`, plus a
+    /// closer sensor that queries must ignore.
+    fn moved_solid() -> (App, regia_ecs::prelude::Entity, Vec3, f32) {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins((regia_scene::ScenePlugin, regia_physics::PhysicsPlugin))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+                1.0 / 60.0,
+            )));
+        app.update();
+        let authored = Vec3::new(0.0, 0.0, 4.0);
+        let moved = Vec3::new(0.0, 0.0, 8.0);
+        let solid = app
+            .world_mut()
+            .spawn((
+                Name::new("mover"),
+                Transform::from_translation(authored),
+                RigidBody::static_body(),
+                Collider {
+                    shape: ColliderShape::Sphere { radius: 0.5 },
+                    ..Collider::default()
+                },
+            ))
+            .id();
+        app.world_mut().spawn((
+            Name::new("trigger"),
+            Transform::from_translation(Vec3::new(0.0, 0.0, 2.0)),
+            RigidBody::static_body(),
+            Collider {
+                shape: ColliderShape::Sphere { radius: 0.5 },
+                sensor: true,
+                role: ColliderRole::Sensor,
+                ..Collider::default()
+            },
+        ));
+        let mut selection = crate::selection::Selection::default();
+        selection.select(solid, crate::selection::SelectMode::Replace);
+        app.world_mut().insert_resource(selection);
+        let mut ready = false;
+        for _ in 0..4 {
+            app.update();
+            ready = app.world().get::<regia_physics::RigidBodyHandle>(solid).is_some();
+            if ready {
+                break;
+            }
+        }
+        assert!(ready, "physics sync did not attach the solid");
+        {
+            let handle = app
+                .world()
+                .get::<regia_physics::RigidBodyHandle>(solid)
+                .expect("body")
+                .to_handle();
+            let mut physics = app.world_mut().resource_mut::<PhysicsWorld>();
+            let body = physics.bodies.get_mut(handle).expect("rapier body");
+            body.set_translation(regia_physics::convert::to_rapier_vec3(moved), true);
+        }
+        app.world_mut()
+            .resource_mut::<PhysicsWorld>()
+            .step_simulation(Vec3::ZERO, 1.0 / 60.0);
+        let query_radius = 0.25;
+        (app, solid, moved, query_radius)
+    }
+
+    #[test]
+    fn kib_camera_runtime_preview_physics_snapshot_matches_moved_body() {
+        let (mut app, solid, moved, query_radius) = moved_solid();
+        let body_pos = regia_physics::pd::body_pose(app.world().resource::<PhysicsWorld>(), solid)
+            .expect("body pose")
+            .0;
+        assert!(
+            (body_pos - moved).length() < 1.0e-3,
+            "setup: the rapier body is at {body_pos:?}, not the authored transform"
+        );
+        let query_toi = {
+            let world = app.world();
+            let physics = world.resource::<PhysicsWorld>();
+            WorldQueries {
+                world: physics,
+                layers: world.get_resource(),
+            }
+            .shapecast(
+                &ColliderShape::Sphere { radius: query_radius },
+                Transform {
+                    translation: Vec3::ZERO,
+                    ..Transform::default()
+                },
+                Vec3::Z,
+                20.0,
+                QueryFilter::new().exclude_sensors(),
+            )
+            .map(|hit| hit.time_of_impact)
+            .expect("the source world hits the moved solid and skips the sensor")
+        };
+        let asset = super::super::edit::new_asset("preview");
+        let mut preview = Preview::default();
+        preview.reset(app.world_mut(), &asset, 1, 0).expect("reset");
+        let captured = preview.scene.target.expect("selected drive target").0;
+        assert!(
+            (captured - moved).length() < 1.0e-3,
+            "preview target {captured:?} follows the physics pose {moved:?}"
+        );
+        let named = preview
+            .scene
+            .targets
+            .get("mover")
+            .copied()
+            .expect("named mover")
+            .0;
+        assert!((named - moved).length() < 1.0e-3, "named target {named:?}");
+        assert!(
+            preview
+                .diagnostics
+                .iter()
+                .all(|line| !line.contains("no physics snapshot")),
+            "a world with physics is not the no-physics fallback: {:?}",
+            preview.diagnostics
+        );
+        let cast = preview
+            .scene
+            .cast_sphere(Vec3::ZERO, Vec3::Z, 20.0, query_radius, &[])
+            .expect("preview collision hits the captured solid");
+        assert!(
+            (cast - query_toi).abs() < 1.0e-3,
+            "preview toi {cast} matches the source capture {query_toi}"
+        );
+        assert!(
+            preview
+                .scene
+                .cast_sphere(Vec3::ZERO, Vec3::ZERO, 20.0, query_radius, &[])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn kib_camera_runtime_preview_without_physics_keeps_the_fallback() {
+        let mut world = World::new();
+        let asset = super::super::edit::new_asset("preview");
+        let mut preview = Preview::default();
+        preview.reset(&mut world, &asset, 1, 0).expect("reset");
+        assert!(
+            preview
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("no physics snapshot")),
+            "{:?}",
+            preview.diagnostics
+        );
+        assert!(
+            preview
+                .scene
+                .cast_sphere(Vec3::ZERO, Vec3::Z, 4.0, 0.25, &[])
+                .is_none()
+        );
+    }
 }

@@ -66,9 +66,9 @@ pub struct SourceCook {
 }
 
 /// The sources to re-cook for a set of changed paths: the cooked kinds themselves, a `.meta`'s
-/// source, the `.gltf` files that reference a changed buffer or image, and the terrain layer
-/// files whose inputs changed. Directly-read kinds (shaders, levels, …) and removed files are not
-/// included.
+/// source, the `.gltf` files that reference a changed buffer or image, the `.bvh` files whose
+/// retarget reads a changed setup or target, and the terrain layer files whose inputs changed.
+/// Directly-read kinds (shaders, levels, …) and removed files are not included.
 #[must_use]
 pub fn affected_sources(assets_root: &Path, platform: &str, changed: &[PathBuf]) -> BTreeSet<PathBuf> {
     let mut out = BTreeSet::new();
@@ -92,6 +92,19 @@ pub fn affected_sources(assets_root: &Path, platform: &str, changed: &[PathBuf])
             pack_owners.entry(input).or_default().push(source.clone());
         }
     }
+    // A BVH retarget reads its setup and its target file at cook time (ADR-16675).
+    let mut retarget_owners: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    if let Some(root) = assets_root.parent() {
+        let is_bvh = |s: &&PathBuf| s.extension().is_some_and(|e| e.eq_ignore_ascii_case("bvh"));
+        for source in sources.iter().filter(is_bvh) {
+            let Some(rel) = crate::import_rules::project_rel(root, source) else {
+                continue;
+            };
+            for input in crate::bvh_import::retarget_inputs(source, &rel, root) {
+                retarget_owners.entry(input).or_default().push(source.clone());
+            }
+        }
+    }
     let mut terrain_owners: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
     for terrain in crate::terrain_cook::discover_terrains(&sources) {
         if let Ok(files) = crate::terrain_cook::terrain_input_files(&terrain.source) {
@@ -103,11 +116,33 @@ pub fn affected_sources(assets_root: &Path, platform: &str, changed: &[PathBuf])
             }
         }
     }
+    // A `.blob.ron` re-cooks when its payload changes, including a payload outside `assets/`.
+    let mut blob_owners: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    if let Some(project_root) = assets_root.parent() {
+        for source in sources
+            .iter()
+            .filter(|s| regia_asset::opaque_blob::is_opaque_blob(s))
+        {
+            let Ok(bytes) = std::fs::read(source) else {
+                continue;
+            };
+            let Ok(desc) = regia_asset::opaque_blob::OpaqueBlobDesc::from_ron(&bytes) else {
+                continue;
+            };
+            blob_owners
+                .entry(project_root.join(&desc.source))
+                .or_default()
+                .push(source.clone());
+        }
+    }
     for path in changed {
         let path = match strip_meta_suffix(path) {
             Some(source) => source,
             None => path.clone(),
         };
+        if let Some(blobs) = blob_owners.get(&path) {
+            out.extend(blobs.iter().cloned());
+        }
         if !path.starts_with(assets_root) || !path.is_file() {
             continue;
         }
@@ -115,6 +150,9 @@ pub fn affected_sources(assets_root: &Path, platform: &str, changed: &[PathBuf])
         // glTF's sidecars).
         if let Some(packs) = pack_owners.get(&path) {
             out.extend(packs.iter().cloned());
+        }
+        if let Some(clips) = retarget_owners.get(&path) {
+            out.extend(clips.iter().cloned());
         }
         let owners: Vec<PathBuf> = sidecar_owners
             .get(&path)
@@ -174,6 +212,7 @@ fn cooks_to_fckd(path: &Path) -> bool {
         || name.ends_with(".spring.ron")
         || name.ends_with(crate::texture_pack::TEXPACK_SUFFIX)
         || crate::data_cook::is_data_table_name(&name)
+        || regia_asset::opaque_blob::is_opaque_blob(path)
 }
 
 /// Adds the material graphs and instances whose cooked bytes embed a changed file: a graph that
@@ -314,9 +353,12 @@ pub(crate) fn cook_sources_until(
         tracing::warn!(target: "regia_asset_pipeline", "{warning}");
     }
     let mut inputs = crate::cook_inputs::CookInputs::open(&options.project_root, &options.platform);
-    let sidecars = crate::cook::gltf_inputs(&targets.iter().cloned().collect::<Vec<_>>());
+    let target_list: Vec<_> = targets.iter().cloned().collect();
+    let sidecars = crate::cook::gltf_inputs(&target_list);
     let _shared_textures =
-        crate::gltf_texture_share::Scope::enter(&options.project_root, &cache_dir, &sidecars)?;
+        crate::gltf_texture_share::Scope::enter(&options.project_root, &cache_dir, &target_list, &sidecars)?;
+    let all_sources = AssetDatabase::discover_sources(&assets_root);
+    let _material_heights = crate::cook::MaterialHeightScope::enter(&all_sources);
     // Sidecars may have lost their standalone heightfield opt-in since the last cook.
     // Its primary id can now hold a shared texture; retire the old standalone skip proof.
     for sidecar in &sidecars {
@@ -397,6 +439,13 @@ pub(crate) fn cook_sources_until(
             result.warnings.push(warning);
         }
     }
+    drop_gone_opaque_descriptors(
+        &options.project_root,
+        &cache_dir,
+        &mut db,
+        &mut ledger,
+        &mut manifest_map,
+    );
     ledger.save()?;
     db.save(&options.project_root)?;
     AssetManifest::from_map(manifest_map)
@@ -435,6 +484,90 @@ pub(crate) fn cook_sources_until(
         tracing::debug!(target: "regia_asset_pipeline", "cook inputs not saved: {e}");
     }
     Ok(out)
+}
+
+/// Drops asset-database rows for `.blob.ron` descriptors that are no longer on disk, and the
+/// manifest entries of those ids when no remaining row keeps them. Other missing sources stay:
+/// a live cook does not sweep every deleted asset.
+fn drop_gone_opaque_descriptors(
+    project_root: &Path,
+    cache_dir: &Path,
+    db: &mut AssetDatabase,
+    ledger: &mut CookLedger,
+    manifest_map: &mut BTreeMap<String, ManifestEntry>,
+) {
+    let gone: Vec<String> = db
+        .entries
+        .keys()
+        .filter(|rel| {
+            rel.starts_with("assets/")
+                && regia_asset::opaque_blob::is_opaque_blob(Path::new(rel))
+                && !project_root.join(rel).is_file()
+        })
+        .cloned()
+        .collect();
+    if gone.is_empty() {
+        return;
+    }
+    let mut gone_ids = BTreeSet::new();
+    let mut cooked = Vec::new();
+    for rel in gone {
+        if let Some(entry) = db.entries.remove(&rel) {
+            gone_ids.insert(entry.asset_id);
+            cooked.push(entry.cooked_rel);
+        }
+        ledger.forget(&rel);
+    }
+    for row in db.entries.values() {
+        gone_ids.remove(&row.asset_id);
+    }
+    manifest_map.retain(|_, entry| !gone_ids.contains(&entry.id));
+    let still: BTreeSet<String> = db
+        .entries
+        .values()
+        .map(|entry| entry.cooked_rel.clone())
+        .chain(
+            manifest_map
+                .values()
+                .map(|entry| regia_asset::cooked_file_name(entry.id)),
+        )
+        .collect();
+    for file in cooked {
+        if !still.contains(&file) {
+            crate::cook::remove_cached(cache_dir, &file);
+        }
+    }
+}
+
+/// Parent directories of opaque-blob payloads that are not already under `assets/` and are not
+/// the project root, `build/` or `target/`. A cooker started later sees a payload directory
+/// created after this scan.
+#[cfg(not(target_os = "android"))]
+fn opaque_payload_dirs(project_root: &Path, assets_root: &Path) -> Vec<PathBuf> {
+    let mut dirs = BTreeSet::new();
+    for source in AssetDatabase::discover_sources(assets_root) {
+        if !regia_asset::opaque_blob::is_opaque_blob(&source) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&source) else {
+            continue;
+        };
+        let Ok(desc) = regia_asset::opaque_blob::OpaqueBlobDesc::from_ron(&bytes) else {
+            continue;
+        };
+        let joined = project_root.join(&desc.source);
+        let Some(parent) = joined.parent() else {
+            continue;
+        };
+        if !parent.is_dir() || parent == project_root || parent.starts_with(assets_root) {
+            continue;
+        }
+        if parent.starts_with(project_root.join("build")) || parent.starts_with(project_root.join("target")) {
+            continue;
+        }
+        dirs.insert(parent.to_path_buf());
+    }
+    dirs.into_iter().collect()
 }
 
 /// Fills the missing buffers and images of the `.gltf` files among `targets` from the project's
@@ -538,9 +671,11 @@ impl LiveCooker {
                     warn!(target: "regia_asset_pipeline", %error, "overlay roots not watched");
                     regia_asset::SourceRoots::new(assets_root.clone(), Vec::new())
                 });
+            let payload_dirs = opaque_payload_dirs(&config.project_root, &assets_root);
             let mut roots = vec![assets_root];
             roots.extend(config.extra_roots.iter().filter(|r| r.is_dir()).cloned());
             roots.extend(sources.overlays().iter().filter(|r| r.is_dir()).cloned());
+            roots.extend(payload_dirs);
             let mut watcher = SourceWatcher::open(&roots, config.quiet)?;
             let roots = watcher.roots().to_vec();
             let stop = Arc::new(AtomicBool::new(false));
@@ -995,5 +1130,114 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn blob_project(name: &str) -> (regia_test_utils::TempDir, PathBuf, PathBuf) {
+        let root = regia_test_utils::TempDir::new(name);
+        let assets = root.join("assets");
+        std::fs::create_dir_all(root.join("data")).expect("data");
+        std::fs::create_dir_all(&assets).expect("assets");
+        let payload = root.join("data/payload.bin");
+        std::fs::write(&payload, b"AAAA").expect("payload");
+        let desc = assets.join("pack.blob.ron");
+        std::fs::write(
+            &desc,
+            "(format_version: 1, source: \"data/payload.bin\", path: \"cooked/pack.bin\", compress: false)\n",
+        )
+        .expect("descriptor");
+        (root, assets, payload)
+    }
+
+    fn manifest_paths(project: &Path) -> BTreeSet<String> {
+        let cache = cooked_cache_dir(project, "linux");
+        AssetManifest::read_from_cache(&cache)
+            .expect("manifest")
+            .unwrap_or_default()
+            .entries
+            .into_iter()
+            .map(|e| e.path)
+            .collect()
+    }
+
+    fn cooked_payload(project: &Path, manifest_path: &str) -> Vec<u8> {
+        let cache = cooked_cache_dir(project, "linux");
+        let manifest = AssetManifest::read_from_cache(&cache)
+            .expect("manifest")
+            .expect("written");
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|e| e.path == manifest_path)
+            .unwrap_or_else(|| panic!("no {manifest_path}"));
+        let bytes = std::fs::read(cache.join(regia_asset::cooked_file_name(entry.id))).expect("cooked");
+        regia_asset::decode_cooked_file(&bytes)
+            .expect("decode")
+            .1
+            .to_vec()
+    }
+
+    /// A payload edit outside `assets/` is a live cook of every `.blob.ron` that names that file.
+    #[test]
+    fn kib_asset_cook_cache_blob_payload_edit_is_a_live_source() {
+        let (root, assets, payload) = blob_project("kib-blob-live");
+        let desc = assets.join("pack.blob.ron");
+        let got = affected_sources(&assets, "linux", &[payload]);
+        assert!(
+            got.contains(&desc),
+            "a payload edit must re-cook its descriptor, got {}",
+            got.iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        drop(root);
+    }
+
+    /// Cooking a descriptor follows a same-size payload edit, skips identical bytes, and a
+    /// renamed descriptor drops the old manifest path.
+    #[test]
+    fn kib_asset_cook_cache_blob_edit_skip_and_rename() {
+        let (root, assets, payload) = blob_project("kib-blob-cook");
+        let desc = assets.join("pack.blob.ron");
+        let options = CookOptions {
+            project_root: root.path().to_path_buf(),
+            platform: "linux".into(),
+            incremental: true,
+        };
+        let first = cook_sources(&options, &BTreeSet::from([desc.clone()])).expect("cook");
+        assert!(first[0].error.is_none(), "{:?}", first[0].error);
+        assert!(!first[0].skipped);
+        assert_eq!(cooked_payload(root.path(), "cooked/pack.bin"), b"AAAA");
+
+        std::fs::write(&payload, b"BBBB").expect("same-size edit");
+        let edited = cook_sources(&options, &BTreeSet::from([desc.clone()])).expect("recook");
+        assert!(edited[0].error.is_none(), "{:?}", edited[0].error);
+        assert!(!edited[0].skipped, "a same-size payload edit recooks");
+        assert_eq!(cooked_payload(root.path(), "cooked/pack.bin"), b"BBBB");
+
+        let again = cook_sources(&options, &BTreeSet::from([desc.clone()])).expect("same bytes");
+        assert!(again[0].error.is_none(), "{:?}", again[0].error);
+        assert!(again[0].skipped, "identical payload bytes are a no-op");
+
+        let renamed = assets.join("moved.blob.ron");
+        std::fs::write(
+            &renamed,
+            "(format_version: 1, source: \"data/payload.bin\", path: \"cooked/moved.bin\", compress: false)\n",
+        )
+        .expect("renamed descriptor");
+        std::fs::remove_file(&desc).expect("old descriptor");
+        let after = cook_sources(&options, &BTreeSet::from([renamed])).expect("renamed cook");
+        assert!(after[0].error.is_none(), "{:?}", after[0].error);
+        let paths = manifest_paths(root.path());
+        assert!(paths.contains("cooked/moved.bin"), "{paths:?}");
+        assert!(
+            !paths.contains("cooked/pack.bin"),
+            "the renamed descriptor's old manifest path is gone: {paths:?}"
+        );
+        let db = AssetDatabase::open(root.path()).expect("db");
+        assert!(
+            !db.entries.contains_key("assets/pack.blob.ron"),
+            "the removed descriptor leaves the asset database"
+        );
     }
 }

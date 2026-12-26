@@ -112,6 +112,13 @@ pub const SWASH_WETNESS_THRESHOLD: f32 = 0.0005;
 /// Maximum cells allowed along either axis of a swash shore strip.
 pub const SWASH_MAX_GRID_SIDE: u32 = 2048;
 
+/// Largest number of samples along one side of a [`SwashBedGrid`].
+pub const SWASH_BED_GRID_MAX_SIDE: u32 = 4096;
+
+/// Beach slope (m/m, rising toward world +Z from the strip origin) of the bed used by
+/// [`SwashBed::Terrain`] in a scene without a [`crate::Terrain`] entity.
+pub const SWASH_DEFAULT_BED_SLOPE: f32 = 0.08;
+
 /// Smallest allowed cell spacing (m).
 pub const SWASH_MIN_CELL_SIZE: f32 = 0.05;
 
@@ -162,6 +169,18 @@ pub enum SwashError {
     GridTooLarge {
         /// Requested `[nx, nz]` cell counts.
         grid: [u32; 2],
+    },
+    /// A [`SwashBedGrid`] is not `size[0] * size[1]` heights with 2 to [`SWASH_BED_GRID_MAX_SIDE`]
+    /// samples per side.
+    #[error(
+        "bed grid {size:?} with {heights} heights needs 2..={SWASH_BED_GRID_MAX_SIDE} samples per side \
+         and one height per sample"
+    )]
+    BedGridSize {
+        /// Requested `[nx, nz]` sample counts.
+        size: [u32; 2],
+        /// Number of heights supplied.
+        heights: usize,
     },
 }
 
@@ -568,6 +587,204 @@ pub struct SwashSettings {
     pub reset_requested: bool,
     /// Pause stepping while keeping the current swash state visible.
     pub paused: bool,
+    /// Where the strip reads its bed heights from.
+    pub bed: SwashBed,
+    /// Monotonic counter incremented when `bed`, or the data behind it, changes
+    /// ([`Self::set_bed`], [`Self::refresh_bed`]).
+    pub bed_revision: u64,
+}
+
+impl SwashSettings {
+    /// Replaces the bed source and bumps [`Self::bed_revision`]. An enabled strip rebuilds on its
+    /// next sync: it samples the new bed and starts again from still sea level.
+    pub fn set_bed(&mut self, bed: SwashBed) {
+        self.bed = bed;
+        self.refresh_bed();
+    }
+
+    /// Bumps [`Self::bed_revision`] so the strip samples the current source again, for a
+    /// [`SwashBed::Function`] whose underlying data moved.
+    pub fn refresh_bed(&mut self) {
+        self.bed_revision = self.bed_revision.wrapping_add(1);
+    }
+}
+
+/// Source of the bed heights under the swash strip ([`SwashSettings::bed`]).
+///
+/// A scene whose sand is a mesh gives the strip its real bed with [`SwashBed::Grid`] or
+/// [`SwashBed::function`]. With any source other than [`SwashBed::Terrain`], terrain edits leave
+/// the strip's bed alone. A cell whose height is not finite sits at sea level.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum SwashBed {
+    /// The first [`crate::Terrain`] entity, following its edits; without one, a plain beach of
+    /// slope [`SWASH_DEFAULT_BED_SLOPE`].
+    #[default]
+    Terrain,
+    /// A plain beach at height 0 on the strip origin, rising toward world +Z.
+    Slope {
+        /// Rise over run (m/m); negative falls toward +Z.
+        slope: f32,
+    },
+    /// Heights computed by the host.
+    Function(SwashBedFunction),
+    /// Heights sampled by the host on a regular world-space grid.
+    Grid(SwashBedGrid),
+}
+
+impl SwashBed {
+    /// A [`SwashBed::Function`] calling `func(x, z)` for the bed height at world `(x, z)` (m).
+    #[must_use]
+    pub fn function(func: impl Fn(f32, f32) -> f32 + Send + Sync + 'static) -> Self {
+        Self::Function(SwashBedFunction(Arc::new(func)))
+    }
+
+    /// Short lower-case name of the source: `terrain`, `slope`, `function` or `grid`.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Terrain => "terrain",
+            Self::Slope { .. } => "slope",
+            Self::Function(_) => "function",
+            Self::Grid(_) => "grid",
+        }
+    }
+}
+
+/// Host function behind [`SwashBed::Function`]. Two are equal when they share one function object.
+#[derive(Clone)]
+pub struct SwashBedFunction(Arc<dyn Fn(f32, f32) -> f32 + Send + Sync>);
+
+impl std::fmt::Debug for SwashBedFunction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SwashBedFunction(..)")
+    }
+}
+
+impl PartialEq for SwashBedFunction {
+    fn eq(&self, other: &Self) -> bool {
+        // Data address only: one closure type can have several vtables across codegen units.
+        std::ptr::addr_eq(Arc::as_ptr(&self.0), Arc::as_ptr(&other.0))
+    }
+}
+
+/// Bed heights on a regular grid aligned to the world axes ([`SwashBed::Grid`]).
+///
+/// Heights between samples are bilinear; past the border the nearest border height holds. Clones
+/// share the samples.
+#[derive(Debug, Clone)]
+pub struct SwashBedGrid {
+    origin: [f32; 2],
+    spacing: [f32; 2],
+    size: [u32; 2],
+    heights: Arc<[f32]>,
+}
+
+impl SwashBedGrid {
+    /// Builds a grid of `size` `[nx, nz]` samples whose sample `(0, 0)` is at world `origin`
+    /// `[x, z]`, `spacing` `[dx, dz]` meters apart, from row-major world `heights` (`x` fastest).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SwashError`] if a value is not finite, a spacing is not positive, a side is
+    /// outside `2..=`[`SWASH_BED_GRID_MAX_SIDE`], or the height count is not `nx * nz`.
+    pub fn new(
+        origin: [f32; 2],
+        spacing: [f32; 2],
+        size: [u32; 2],
+        heights: impl Into<Arc<[f32]>>,
+    ) -> Result<Self, SwashError> {
+        let heights = heights.into();
+        if !origin.iter().all(|v| v.is_finite()) {
+            return Err(SwashError::NotFinite("bed grid origin"));
+        }
+        for step in spacing {
+            check_range("bed grid spacing", step, 1.0e-3, 1.0e4)?;
+        }
+        let sides = 2..=SWASH_BED_GRID_MAX_SIDE;
+        if !size.iter().all(|side| sides.contains(side))
+            || heights.len() != size[0] as usize * size[1] as usize
+        {
+            return Err(SwashError::BedGridSize {
+                size,
+                heights: heights.len(),
+            });
+        }
+        if !heights.iter().all(|h| h.is_finite()) {
+            return Err(SwashError::NotFinite("bed grid height"));
+        }
+        Ok(Self {
+            origin,
+            spacing,
+            size,
+            heights,
+        })
+    }
+
+    /// World `[x, z]` of sample `(0, 0)`.
+    #[must_use]
+    pub const fn origin(&self) -> [f32; 2] {
+        self.origin
+    }
+
+    /// Sample spacing `[dx, dz]` (m).
+    #[must_use]
+    pub const fn spacing(&self) -> [f32; 2] {
+        self.spacing
+    }
+
+    /// Sample counts `[nx, nz]`.
+    #[must_use]
+    pub const fn size(&self) -> [u32; 2] {
+        self.size
+    }
+
+    /// Row-major heights (`x` fastest, m).
+    #[must_use]
+    pub fn heights(&self) -> &[f32] {
+        &self.heights
+    }
+}
+
+impl PartialEq for SwashBedGrid {
+    fn eq(&self, other: &Self) -> bool {
+        // The strip compares its source every frame, and clones share the samples, so the shared
+        // pointer answers before the samples are walked.
+        self.origin == other.origin
+            && self.spacing == other.spacing
+            && self.size == other.size
+            && (Arc::ptr_eq(&self.heights, &other.heights) || self.heights == other.heights)
+    }
+}
+
+impl SwashBedSource for SwashBedGrid {
+    fn bed_height(&self, x: f32, z: f32) -> f32 {
+        let u = (x - self.origin[0]) / self.spacing[0];
+        let v = (z - self.origin[1]) / self.spacing[1];
+        let nx = self.size[0] as usize;
+        crate::sampler::bilinear_grid(self.size[0], self.size[1], u, v, |col, row| {
+            self.heights[row * nx + col]
+        })
+    }
+}
+
+/// A [`SwashBed`] bound to the scene's terrain and the strip origin, ready to sample.
+pub(super) struct ResolvedBed<'a> {
+    pub(super) bed: &'a SwashBed,
+    pub(super) terrain: Option<&'a TerrainMap>,
+    /// Strip origin `[x, z]`, the zero line of the plain slopes.
+    pub(super) origin: [f32; 2],
+}
+
+impl SwashBedSource for ResolvedBed<'_> {
+    fn bed_height(&self, x: f32, z: f32) -> f32 {
+        match (self.bed, self.terrain) {
+            (SwashBed::Terrain, Some(map)) => map.sample_bilinear(x, z),
+            (SwashBed::Terrain, None) => (z - self.origin[1]) * SWASH_DEFAULT_BED_SLOPE,
+            (SwashBed::Slope { slope }, _) => (z - self.origin[1]) * slope,
+            (SwashBed::Function(func), _) => (func.0)(x, z),
+            (SwashBed::Grid(grid), _) => grid.bed_height(x, z),
+        }
+    }
 }
 
 /// Seam trait supplying bed heights to the swash solver (ADR-16505).
@@ -3174,5 +3391,86 @@ mod tests {
         let [gx1, gz1] = sim.config().world_to_grid(wx, wz).expect("after");
         let after_state = sim.state()[gz1.floor() as usize * nx as usize + gx1.floor() as usize];
         assert_eq!(before_state, after_state, "overlap cell must move without pop");
+    }
+
+    #[test]
+    fn bed_grid_is_bilinear_and_holds_its_border() {
+        let grid = SwashBedGrid::new(
+            [10.0, -4.0],
+            [2.0, 0.5],
+            [3, 2],
+            vec![0.0, 1.0, 2.0, 4.0, 5.0, 6.0],
+        )
+        .expect("grid");
+        assert_eq!(grid.bed_height(10.0, -4.0), 0.0);
+        assert_eq!(grid.bed_height(14.0, -3.5), 6.0);
+        assert_eq!(grid.bed_height(11.0, -3.75), 2.5);
+        assert_eq!(grid.bed_height(-100.0, -100.0), 0.0);
+        assert_eq!(grid.bed_height(100.0, 100.0), 6.0);
+    }
+
+    #[test]
+    fn bed_grid_refuses_unusable_samples() {
+        let new = |spacing, size, heights: Vec<f32>| SwashBedGrid::new([0.0; 2], spacing, size, heights);
+        assert_eq!(
+            new([1.0; 2], [2, 2], vec![0.0; 3]),
+            Err(SwashError::BedGridSize {
+                size: [2, 2],
+                heights: 3
+            })
+        );
+        assert!(new([1.0; 2], [1, 4], vec![0.0; 4]).is_err());
+        assert!(new([1.0; 2], [SWASH_BED_GRID_MAX_SIDE + 1, 2], vec![0.0; 8194]).is_err());
+        assert!(new([0.0, 1.0], [2, 2], vec![0.0; 4]).is_err());
+        assert!(new([1.0, f32::NAN], [2, 2], vec![0.0; 4]).is_err());
+        assert!(new([1.0; 2], [2, 2], vec![0.0, 0.0, f32::INFINITY, 0.0]).is_err());
+        assert!(SwashBedGrid::new([f32::NAN, 0.0], [1.0; 2], [2, 2], vec![0.0; 4]).is_err());
+    }
+
+    #[test]
+    fn bed_sources_compare_by_content_and_function_identity() {
+        let flat =
+            |h: f32| SwashBed::Grid(SwashBedGrid::new([0.0; 2], [1.0; 2], [2, 2], vec![h; 4]).expect("grid"));
+        assert_eq!(flat(1.0), flat(1.0));
+        assert_ne!(flat(1.0), flat(2.0));
+        let func = SwashBed::function(|x, _| x);
+        assert_eq!(func, func.clone());
+        assert_ne!(func, SwashBed::function(|x, _| x));
+        assert_eq!(SwashBed::default(), SwashBed::Terrain);
+    }
+
+    #[test]
+    fn setting_or_refreshing_the_bed_bumps_its_revision_only() {
+        let mut settings = SwashSettings::default();
+        settings.set_bed(SwashBed::Slope { slope: 0.1 });
+        assert_eq!((settings.bed_revision, settings.generation), (1, 0));
+        settings.refresh_bed();
+        assert_eq!((settings.bed_revision, settings.generation), (2, 0));
+        assert_eq!(settings.bed, SwashBed::Slope { slope: 0.1 });
+    }
+
+    /// Without a GPU this is the whole of what the strip samples: the default source is the
+    /// terrain bed or the 8 % beach bit for bit, and any other source ignores the terrain.
+    #[test]
+    fn resolved_beds_sample_their_source() {
+        let map = TerrainMap::from_heights(2, 2, vec![0.0, 0.3, 0.6, 1.0], 64.0, 10.0, -5.0).expect("map");
+        let resolve = |bed: &SwashBed, terrain: Option<&TerrainMap>, x: f32, z: f32| {
+            let origin = [3.0, -2.5];
+            ResolvedBed { bed, terrain, origin }.bed_height(x, z).to_bits()
+        };
+        let slope = SwashBed::Slope { slope: 0.25 };
+        let func = SwashBed::function(|x, z| x * z);
+        for (x, z) in [(0.0_f32, 0.0_f32), (3.7, -11.3), (-20.1, 17.9)] {
+            let default = SwashBed::default();
+            assert_eq!(
+                resolve(&default, Some(&map), x, z),
+                map.sample_bilinear(x, z).to_bits()
+            );
+            assert_eq!(resolve(&default, None, x, z), ((z - -2.5) * 0.08).to_bits());
+            for terrain in [None, Some(&map)] {
+                assert_eq!(resolve(&slope, terrain, x, z), ((z - -2.5) * 0.25).to_bits());
+                assert_eq!(resolve(&func, terrain, x, z), (x * z).to_bits());
+            }
+        }
     }
 }

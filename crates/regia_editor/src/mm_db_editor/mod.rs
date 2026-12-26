@@ -110,6 +110,9 @@ pub struct MmDbEditor {
     pub rebuild: Option<RebuildView>,
     /// Window state.
     pub ui: panel::PanelState,
+    /// Last drawn window rectangle `[x, y, width, height]` in points. `None` until the window
+    /// has been shown at a finite positive size, or when a layout without a record is applied.
+    pub placed_rect: Option<[f32; 4]>,
 }
 
 impl MmDbEditor {

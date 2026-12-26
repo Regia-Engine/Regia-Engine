@@ -286,6 +286,21 @@ pub(crate) fn voice_debug_polls() -> u64 {
     VOICE_DEBUG_POLLS.with(|count| count.get())
 }
 
+/// Result of starting a voice clip at an offset (`VoicePlayer::play_from`), used for late joiners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VoiceSeekResult {
+    /// Playback started seeked to the requested offset.
+    Started(VoiceStart),
+    /// The requested offset was at or past the clip's end; nothing was started.
+    PastEnd,
+    /// This player does not support seeking to a non-zero offset; nothing was started (never
+    /// restarts from the beginning).
+    Unsupported,
+    /// The player supports the requested start, but failed to load or start the clip.
+    Failed,
+}
+
 /// Plays voice clips for the runner.
 pub trait VoicePlayer: Send + Sync {
     /// Starts a clip on the Voice bus.
@@ -294,6 +309,30 @@ pub trait VoicePlayer: Send + Sync {
     fn play_at(&mut self, clip: &str, duration_us: Option<u64>, position: Vec3) -> Option<VoiceStart> {
         let _ = position;
         self.play(clip, duration_us)
+    }
+    /// Whether this player can start a clip at a non-zero offset via [`Self::play_from`].
+    /// Defaults to `false`.
+    fn supports_seek(&self) -> bool {
+        false
+    }
+    /// Starts a clip on the Voice bus from `offset_us` microseconds into the clip.
+    ///
+    /// `duration_us` is the full clip length if known. A successful seek reports the
+    /// remaining length in [`VoiceStart::duration_us`] if known.
+    ///
+    /// When `offset_us == 0`, starts from the beginning through [`Self::play`]. When
+    /// `offset_us > 0`, a player that cannot seek returns [`VoiceSeekResult::Unsupported`] without
+    /// calling [`Self::play`] (never restarting the clip from 0). A player that supports seeking
+    /// returns [`VoiceSeekResult::PastEnd`] if `offset_us` is at or past the clip's length.
+    fn play_from(&mut self, clip: &str, duration_us: Option<u64>, offset_us: u64) -> VoiceSeekResult {
+        if offset_us == 0 {
+            return match self.play(clip, duration_us) {
+                Some(start) => VoiceSeekResult::Started(start),
+                None => VoiceSeekResult::Failed,
+            };
+        }
+        let _ = (clip, duration_us);
+        VoiceSeekResult::Unsupported
     }
     /// Whether a started voice is still playing.
     fn playing(&self, handle: u64) -> bool;
@@ -336,6 +375,8 @@ pub struct FrameVoicePlayer {
     pub played: Vec<(u64, String)>,
     /// The positions of spatial plays, in order (handle, position).
     pub positions: Vec<(u64, Vec3)>,
+    /// Start offsets of played clips, in order (handle, offset_us).
+    pub offsets: Vec<(u64, u64)>,
 }
 
 impl FrameVoicePlayer {
@@ -348,6 +389,7 @@ impl FrameVoicePlayer {
             ends: BTreeMap::new(),
             played: Vec::new(),
             positions: Vec::new(),
+            offsets: Vec::new(),
         }
     }
 
@@ -359,22 +401,36 @@ impl FrameVoicePlayer {
 
 impl VoicePlayer for FrameVoicePlayer {
     fn play(&mut self, clip: &str, duration_us: Option<u64>) -> Option<VoiceStart> {
-        self.next += 1;
-        let handle = self.next;
-        let length_frames = duration_us.map_or(0, |us| us.saturating_mul(self.sample_rate) / 1_000_000);
-        self.ends
-            .insert(handle, self.frames.saturating_add(length_frames));
-        self.played.push((handle, clip.to_string()));
-        Some(VoiceStart {
-            handle,
-            start_us: self.clock_us(),
-            duration_us,
-        })
+        match self.play_from(clip, duration_us, 0) {
+            VoiceSeekResult::Started(start) => Some(start),
+            _ => None,
+        }
     }
     fn play_at(&mut self, clip: &str, duration_us: Option<u64>, position: Vec3) -> Option<VoiceStart> {
         let start = self.play(clip, duration_us)?;
         self.positions.push((start.handle, position));
         Some(start)
+    }
+    fn supports_seek(&self) -> bool {
+        true
+    }
+    fn play_from(&mut self, clip: &str, duration_us: Option<u64>, offset_us: u64) -> VoiceSeekResult {
+        if offset_us > 0 && duration_us.is_some_and(|dur| offset_us >= dur) {
+            return VoiceSeekResult::PastEnd;
+        }
+        let remaining = duration_us.map(|dur| dur.saturating_sub(offset_us));
+        self.next += 1;
+        let handle = self.next;
+        let length_frames = remaining.map_or(0, |us| us.saturating_mul(self.sample_rate) / 1_000_000);
+        self.ends
+            .insert(handle, self.frames.saturating_add(length_frames));
+        self.played.push((handle, clip.to_string()));
+        self.offsets.push((handle, offset_us));
+        VoiceSeekResult::Started(VoiceStart {
+            handle,
+            start_us: self.clock_us(),
+            duration_us: remaining,
+        })
     }
     fn playing(&self, handle: u64) -> bool {
         self.ends.get(&handle).is_some_and(|&end| self.frames < end)
@@ -414,15 +470,38 @@ impl AudioVoicePlayer<'_> {
         }
     }
 
-    fn start(&mut self, clip: &str, duration_us: Option<u64>, position: Option<Vec3>) -> Option<VoiceStart> {
+    fn start(
+        &mut self,
+        clip: &str,
+        duration_us: Option<u64>,
+        position: Option<Vec3>,
+        offset_us: u64,
+    ) -> VoiceSeekResult {
+        if offset_us > 0 && duration_us.is_some_and(|dur| offset_us >= dur) {
+            return VoiceSeekResult::PastEnd;
+        }
         let asset = match self.load(clip) {
             Ok(asset) => asset,
             Err(error) => {
                 tracing::warn!(%error, clip, "conversation: cannot load the voice clip");
-                return None;
+                return VoiceSeekResult::Failed;
             }
         };
-        let params = regia_audio::PlaybackParams::on_bus("Voice");
+        let asset_duration_us = {
+            let secs = asset.duration_secs();
+            (secs.is_finite() && secs >= 0.0).then(|| (secs * 1_000_000.0).round() as u64)
+        };
+        if offset_us > 0 && asset_duration_us.is_some_and(|dur| offset_us >= dur) {
+            return VoiceSeekResult::PastEnd;
+        }
+        let playback_duration_us = match (duration_us, asset_duration_us) {
+            (Some(authored), Some(actual)) if offset_us > 0 => Some(authored.min(actual)),
+            (authored, actual) => authored.or(actual),
+        };
+        let mut params = regia_audio::PlaybackParams::on_bus("Voice");
+        if offset_us > 0 {
+            params.start_offset_secs = offset_us as f64 / 1_000_000.0;
+        }
         let started = match position {
             None => self.audio.start_asset(&asset, params).map(Some),
             Some(at) => {
@@ -431,21 +510,19 @@ impl AudioVoicePlayer<'_> {
             }
         };
         match started {
-            Ok(id) => Some(VoiceStart {
-                handle: id?.0,
+            Ok(Some(id)) => VoiceSeekResult::Started(VoiceStart {
+                handle: id.0,
                 start_us: self
                     .audio
                     .sample_clock()
                     .and_then(|clock| self.device.to_caption(clock.micros()))
                     .map_or(self.clock_us, |us| us.max(self.clock_us)),
-                duration_us: duration_us.or_else(|| {
-                    let secs = asset.duration_secs();
-                    (secs.is_finite() && secs >= 0.0).then(|| (secs * 1_000_000.0).round() as u64)
-                }),
+                duration_us: playback_duration_us.map(|dur| dur.saturating_sub(offset_us)),
             }),
+            Ok(None) => VoiceSeekResult::Failed,
             Err(error) => {
                 tracing::warn!(%error, clip, "conversation: cannot start the voice clip");
-                None
+                VoiceSeekResult::Failed
             }
         }
     }
@@ -453,10 +530,22 @@ impl AudioVoicePlayer<'_> {
 
 impl VoicePlayer for AudioVoicePlayer<'_> {
     fn play(&mut self, clip: &str, duration_us: Option<u64>) -> Option<VoiceStart> {
-        self.start(clip, duration_us, None)
+        match self.start(clip, duration_us, None, 0) {
+            VoiceSeekResult::Started(start) => Some(start),
+            _ => None,
+        }
     }
     fn play_at(&mut self, clip: &str, duration_us: Option<u64>, position: Vec3) -> Option<VoiceStart> {
-        self.start(clip, duration_us, Some(position))
+        match self.start(clip, duration_us, Some(position), 0) {
+            VoiceSeekResult::Started(start) => Some(start),
+            _ => None,
+        }
+    }
+    fn supports_seek(&self) -> bool {
+        true
+    }
+    fn play_from(&mut self, clip: &str, duration_us: Option<u64>, offset_us: u64) -> VoiceSeekResult {
+        self.start(clip, duration_us, None, offset_us)
     }
     fn playing(&self, handle: u64) -> bool {
         self.audio.voice_playing(regia_audio::SoundInstanceId(handle))

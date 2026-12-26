@@ -515,6 +515,92 @@ impl DeletedFile {
     }
 }
 
+struct CreatedAsset {
+    full: PathBuf,
+    label: String,
+    folder: bool,
+    file: Option<DeletedFile>,
+    applied: bool,
+}
+
+impl EditorCommand for CreatedAsset {
+    fn apply(&mut self, world: &mut World) {
+        if self.applied {
+            return;
+        }
+        let result = if self.folder {
+            std::fs::create_dir(&self.full)
+        } else if let Some(file) = &self.file {
+            file.restore()
+        } else {
+            return;
+        };
+        match result {
+            Ok(()) => self.applied = true,
+            Err(error) => tracing::warn!("Cannot redo asset creation: {error}"),
+        }
+        crate::content_index::invalidate(world);
+    }
+
+    fn revert(&mut self, world: &mut World) {
+        if !self.applied {
+            return;
+        }
+        let result = if self.folder {
+            std::fs::remove_dir(&self.full)
+        } else {
+            (|| {
+                let bytes = std::fs::read(&self.full)?;
+                let meta = match std::fs::read(regia_asset::meta_path_for(&self.full)) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error),
+                };
+                let file = DeletedFile {
+                    full: self.full.clone(),
+                    bytes,
+                    meta,
+                };
+                file.delete()?;
+                self.file = Some(file);
+                Ok(())
+            })()
+        };
+        match result {
+            Ok(()) => self.applied = false,
+            Err(error) => tracing::warn!("Cannot undo asset creation: {error}"),
+        }
+        crate::content_index::invalidate(world);
+    }
+
+    fn merge(&mut self, _next: &dyn EditorCommand) -> bool {
+        false
+    }
+    fn changes_level_state(&self) -> bool {
+        false
+    }
+    fn description(&self) -> String {
+        self.label.clone()
+    }
+}
+
+/// Records an already-created asset in the shared undo stack, retaining its bytes on undo.
+pub(crate) fn record_created_asset(world: &mut World, root: &Path, rel: &str) {
+    let full = root.join(rel);
+    let folder = full.is_dir();
+    push_undo(
+        world,
+        CreatedAsset {
+            full,
+            label: format!("Create {rel}"),
+            folder,
+            file: None,
+            applied: true,
+        },
+    );
+    crate::content_index::invalidate(world);
+}
+
 /// The undo entry of a retarget (and of a delete with replace): file-only, so it never marks
 /// the level dirty.
 pub struct RewriteFiles {
@@ -2021,7 +2107,9 @@ pub fn picker_window(ctx: &egui::Context, world: &mut World, toast: &mut Option<
                 )),
             };
             let label = ui.label(tr!("ed-content-actions-filter", "Filter"));
-            let field = ui.text_edit_singleline(&mut job.filter).labelled_by(label.id);
+            let field = ui
+                .add(crate::controls::floor_text_line(ui, &mut job.filter))
+                .labelled_by(label.id);
             if !picker.focus_asked {
                 field.request_focus();
                 picker.focus_asked = true;
@@ -2283,7 +2371,7 @@ mod tests {
         let mut text = String::new();
         for events in [vec![], vec![key(Key::ArrowDown, Modifiers::NONE)]] {
             frame(&ctx, [400.0, 300.0], events, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut text).id(field))
+                ui.add(crate::controls::floor_singleline(ui, &mut text).id(field))
                     .request_focus();
                 selection_keys(ui.ctx(), &mut selection, &LISTED, 1, true);
             });

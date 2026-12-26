@@ -96,7 +96,7 @@ fn run_ghost_scene(mode: Mode, use_height_grid: bool) -> u64 {
         let frame = GridFrame {
             origin: [-16.0, -7.0],
             spacing: 1.0,
-            height_scale: 1.0,
+            height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
             ..GridFrame::default()
         };
         let grid = HeightGrid::new(
@@ -605,7 +605,7 @@ fn acceptance_7_floor_agreement_height_grid() {
     let frame = GridFrame {
         origin: [-8.0, -8.0],
         spacing: 1.0,
-        height_scale: 1.0,
+        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
         ..GridFrame::default()
     };
     let grid = HeightGrid::new(

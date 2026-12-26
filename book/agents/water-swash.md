@@ -54,6 +54,30 @@ deterministic CPU `WaterBody` and `ShoreField` surface (`water.surface`, `water.
    (`sync_bed` / `WaterRenderer::sync_swash_bed`) preserves each cell's water column depth `h`, so
    digging a hole in dry sand adjacent to water creates zero water inside the hole and lets
    adjacent water flood in while conserving total volume.
+6. **Bed source.** `SwashSettings::bed` says where the strip reads its bed heights:
+
+   | `SwashBed` | Bed under the strip |
+   |---|---|
+   | `Terrain` (default) | The first `Terrain` entity, following its edits. Without one, a plain beach rising 8 % toward world +Z from the strip origin. |
+   | `Slope { slope }` | A plain beach at height 0 on the strip origin, rising `slope` meters per meter toward world +Z. |
+   | `Grid(SwashBedGrid)` | Heights the host sampled on a regular world-space grid, bilinear between samples; past the border the nearest border height holds. |
+   | `Function` | Heights computed by a host closure (`SwashBed::function`). |
+
+   A scene whose sand is a mesh has no `Terrain`, so it needs one of the last two:
+
+   ```rust,wrap
+   # use regia_terrain::{SwashBed, SwashBedGrid, SwashSettings};
+   # let swash: &mut SwashSettings = todo!();
+   # let heights: Vec<f32> = todo!();
+   let grid = SwashBedGrid::new([-64.0, -24.0], [0.5, 0.5], [257, 97], heights)?;
+   swash.set_bed(SwashBed::Grid(grid));
+   ```
+
+   `set_bed` bumps `SwashSettings::bed_revision`. A running strip then samples the new bed on the
+   next frame and starts again from still sea level; turning it off and on is not needed. Call
+   `refresh_bed` when the data behind a `Function` moved. With any source other than `Terrain`,
+   terrain edits leave the strip's bed alone. `WaterRenderer::rebuild_swash_bed` does the same for
+   code that drives the renderer without the plugin.
 
 ## Agent protocol methods
 
@@ -71,7 +95,7 @@ water.swash_enable {"enabled": true, "reset": true, "paused": false}
 - `reset` (boolean, optional): reset water to still sea level on the next step.
 - `paused` (boolean, optional): freeze stepping while keeping the current sheet drawn.
 
-Returns `{ before, enabled, paused, generation, reset_requested, config }`.
+Returns `{ before, enabled, paused, generation, reset_requested, bed, bed_revision, config }`.
 
 ### `water.swash_set_strip`
 
@@ -108,10 +132,24 @@ water.swash_set_strip {"origin": [0.0, 0.0], "strip_size": [256.0, 48.0], "cell_
 - `breaking_index`: McCowan height-to-depth breaking index (`0.2..=2.0`, default `0.78`).
 - `align_to_shore` (boolean, optional): when `true`, aligns `yaw`, `wave_dir`, and `rim_edges`
   along the local shoreward normal of the scene's first `WaterShore` `ShoreField` at `origin`.
+- `bed` (object, optional): bed source. Setting it, even to the current source, bumps
+  `bed_revision` and restarts the strip's water from still sea level. One of
+  - `{"source": "terrain"}`: the default,
+  - `{"source": "slope", "slope": 0.05}`: a plain beach,
+  - `{"source": "grid", "origin": [x, z], "spacing": [dx, dz], "size": [nx, nz], "heights": [...]}`:
+    `nx * nz` row-major world heights in meters (`x` fastest) with sample `(0, 0)` at `origin`;
+    `2..=4096` samples per side, spacing `0.001..=10000` meters.
+
+  A `function` source can be reported but only host code can set it.
 - `enabled` (boolean, optional): enable toggle applied alongside the strip update.
 - `reset` (boolean, optional): schedule a reset to still sea level after reconfiguring.
 
-Returns `{ before, enabled, generation, grid_size, config }`.
+```text
+water.swash_set_strip {"bed": {"source": "grid", "origin": [-8.0, -4.0], "spacing": [16.0, 8.0], "size": [2, 2], "heights": [-1.0, -1.0, 0.5, 0.75]}}
+```
+
+Returns `{ before, enabled, generation, grid_size, bed, bed_revision, config }`. `bed` names the source and
+its parameters; a grid's heights are not echoed.
 
 ### `water.swash_stats`
 
@@ -126,12 +164,12 @@ water.swash_stats {"readback": false}
   reads back live `water_volume_m3`, `max_depth_m`, `max_speed_m_s`, `wet_cells`, `damp_cells`,
   `max_foam`, `mean_foam`, and `bore_cells` from the GPU (blocks until the GPU completes).
 
-Returns `{ plugin, renderer, enabled, paused, generation, deterministic_sim_path, config, wetness_mask, stats }`.
+Returns `{ plugin, renderer, enabled, paused, generation, deterministic_sim_path, bed, bed_revision, config, wetness_mask, stats }`.
 
 ## Error codes
 
 | Code | Meaning |
 |---|---|
-| `F0002` | Invalid parameter type, non-finite value, out-of-range strip/solver field, zero `wave_dir`, or grid exceeding `2048 × 2048`. |
+| `F0002` | Invalid parameter type, non-finite value, out-of-range strip/solver field, zero `wave_dir`, grid exceeding `2048 × 2048`, or a `bed` with an unknown source, a missing field or unusable samples. |
 | `F0003` | `water.swash_enable` or `water.swash_set_strip` called without `WaterPlugin` (`SwashSettings`). |
 | `F0001` | GPU readback or reply serialization failure on `water.swash_stats { readback: true }`. |

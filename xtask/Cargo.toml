@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+regia_gen = { workspace = true }
 anyhow = { workspace = true }
 blake3 = { workspace = true }
 clap = { workspace = true }
@@ -63,6 +64,8 @@ regia_terrain = { workspace = true }
 regia_world_geom = { workspace = true }
 # `check-formats` hashes the feel recording and tolerance formats (ADR-14443).
 regia_feel = { workspace = true }
+# The fuzz registry reads damaged Alembic archives (ADR-17180).
+regia_alembic = { path = "../crates/regia_alembic" }
 regia_ui = { workspace = true }
 # `check-formats` hashes the update manifest shape; the fuzz registry signs its fixture (`regia_update::sign`).
 regia_update = { workspace = true, features = ["signing"] }

@@ -2,10 +2,11 @@
 //! Cook `.motiondb.ron` (`docs/specs/52-motion-matching.md` § 4, ADR-2409): resolve the skeleton
 //! and clip dependencies, refuse clips with non-finite values, build the feature set and the k-d
 //! index once at cook time and store the cooked payload
-//! (`regia_animation::motion_matching::MotionDatabase::to_cooked_payload`, `motiondb-cooked` v4,
+//! (`regia_animation::motion_matching::MotionDatabase::to_cooked_payload`, `motiondb-cooked` v5,
 //! ADR-2858, ADR-7817, ADR-13933) in a `.fckd` of type `regia_animation::MotionDatabase`.
-//! `.motiondb.ron` v3 (ADR-15797) adds optional per-clip `custom_features` validated on load and
-//! build while keeping `motiondb-cooked` at v4 until runtime search consumes them.
+//! `.motiondb.ron` v3 (ADR-15797, ADR-15976) adds optional per-clip `custom_features` cooked into
+//! the feature vectors with the same per-feature normalization as built-in groups and described in
+//! the section after the v5 payload's body, which sources without custom channels leave out.
 //!
 //! The header's dependency list has a fixed order the runtime loader relies on
 //! (`regia_animation::motion_matching::load_motion_database_file`): the skeleton first, then one
@@ -197,7 +198,7 @@ impl MotionDbInputs for ProjectInputs {
 pub struct CookedMotionDb {
     /// The database as built (for reports and tests).
     pub database: MotionDatabase,
-    /// The cooked payload (`motiondb-cooked` v4, with its trailing content hash).
+    /// The cooked payload (`motiondb-cooked` v5, with its trailing content hash).
     pub payload: Vec<u8>,
     /// The header's dependencies: the skeleton, then one clip per entry.
     pub dependencies: Vec<AssetId>,

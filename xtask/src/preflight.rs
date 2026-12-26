@@ -1980,12 +1980,9 @@ mod tests {
             no_build: true,
             ..args()
         };
-        let root = Path::new("/work/.claude/worktrees/lane-x");
+        let root = Path::new("/work/trees/lane-x");
         let command = wrapper_command_with(&script, root, &args).expect("script exists");
-        assert!(
-            command.starts_with("cd /work/.claude/worktrees/lane-x && "),
-            "{command}"
-        );
+        assert!(command.starts_with("cd /work/trees/lane-x && "), "{command}");
         assert!(
             command.ends_with("-- cargo xtask preflight --changed --no-build"),
             "{command}"

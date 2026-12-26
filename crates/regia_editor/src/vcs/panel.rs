@@ -688,7 +688,7 @@ fn setup_form(ui: &mut egui::Ui, panel: &mut VcsPanel) {
     egui::Grid::new("vcs-setup-form").num_columns(2).show(ui, |ui| {
         let label = ui.label(tr!("ed-vcs-author-name", "Author name"));
         ui.add(
-            egui::TextEdit::singleline(&mut panel.author_name)
+            crate::controls::floor_singleline(ui, &mut panel.author_name)
                 .desired_width(200.0)
                 .hint_text(tr!("ed-vcs-optional", "Optional")),
         )
@@ -696,7 +696,7 @@ fn setup_form(ui: &mut egui::Ui, panel: &mut VcsPanel) {
         ui.end_row();
         let label = ui.label(tr!("ed-vcs-author-email", "Author email"));
         ui.add(
-            egui::TextEdit::singleline(&mut panel.author_email)
+            crate::controls::floor_singleline(ui, &mut panel.author_email)
                 .desired_width(200.0)
                 .hint_text(tr!("ed-vcs-optional", "Optional")),
         )
@@ -748,7 +748,7 @@ fn branch_row(ui: &mut egui::Ui, panel: &mut VcsPanel, status: &RepoStatus) {
             panel.pending.push(Op::Switch(chosen));
         }
         let label = ui.label(tr!("ed-vcs-new-branch", "New branch"));
-        ui.add(egui::TextEdit::singleline(&mut panel.new_branch).desired_width(120.0))
+        ui.add(crate::controls::floor_singleline(ui, &mut panel.new_branch).desired_width(120.0))
             .labelled_by(label.id);
         let can_create = !panel.new_branch.trim().is_empty();
         if ui
@@ -1206,7 +1206,7 @@ fn stashes_tab(ui: &mut egui::Ui, panel: &mut VcsPanel, status: &RepoStatus) {
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-vcs-stash-message", "Stash message"));
         ui.add(
-            egui::TextEdit::singleline(&mut panel.stash_message)
+            crate::controls::floor_singleline(ui, &mut panel.stash_message)
                 .desired_width(220.0)
                 .hint_text(tr!("ed-vcs-optional", "Optional")),
         )

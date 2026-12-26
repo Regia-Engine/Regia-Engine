@@ -3,8 +3,9 @@
 //!
 //! A [`WeatherState`] is one weather: cloud coverage, cloud type, density, wind and
 //! precipitation. [`Weather`] holds the current state, an optional eased transition to a target
-//! state, the weather clock and the wind drift integrated over that clock. Every `Update`
-//! [`drive_cloud_weather`] steps it by the game's [`Time`] (so it pauses and scales with the game)
+//! state, the weather clock and the wind drift integrated over that clock. Every `PostUpdate`,
+//! after transform propagation, [`drive_cloud_weather`] steps it by the game's [`Time`] (so it
+//! pauses and scales with the game)
 //! and writes the result into the renderer's [`CloudSettings`] resource. Coverage, type,
 //! density, wind, the clock and the drift are always written. A genus preset also writes
 //! heights, noise tiles and look (see **Cloud genera** below). `shadow_map`, `fog_coupling`
@@ -118,8 +119,29 @@ pub const WEATHER_VALUE_STEP: f32 = 1.0 / 256.0;
 /// Density step written while a transition runs, in octaves (a ratio of `2^(1/64)` ≈ 1.011).
 pub const WEATHER_DENSITY_OCTAVE_STEP: f32 = 1.0 / 64.0;
 
+/// Reflection wrapper for [`CloudGenus`] (that enum lives in the renderer and is not reflected).
+#[bevy_reflect::reflect_remote(regia_render::CloudGenus)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[reflect(Clone)]
+enum CloudGenusRemote {
+    FairCumulus,
+    Cumulus,
+    Stratocumulus,
+    Cirrus,
+}
+
+/// Reflection wrapper for `Option<CloudGenus>`, so a saved weather keeps its genus.
+#[bevy_reflect::reflect_remote(Option<regia_render::CloudGenus>)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[reflect(Clone)]
+enum OptionalCloudGenus {
+    None,
+    Some(#[reflect(remote = CloudGenusRemote)] regia_render::CloudGenus),
+}
+
 /// One weather: what the sky does when it is not changing.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Reflect)]
+#[reflect(Default, Clone)]
 pub struct WeatherState {
     /// Fraction of the sky the cloud layer covers, `0..1`.
     pub coverage: f32,
@@ -133,6 +155,7 @@ pub struct WeatherState {
     pub precipitation: f32,
     /// The cloud genus whose heights, noise tiles and look this weather writes (ADR-1408).
     /// `None` leaves those renderer fields as they are.
+    #[reflect(remote = OptionalCloudGenus)]
     pub genus: Option<CloudGenus>,
     /// Air temperature near the ground, °C.
     pub temperature_c: f32,
@@ -888,9 +911,9 @@ pub fn level_clouds(level: Option<&regia_scene::level::LevelSettings>) -> CloudS
     params.clouds
 }
 
-/// `Update`: steps the [`Weather`] by the game's frame time and writes it into the
-/// [`CloudSettings`] resource, inserting one (from the level's layer) when there is none.
-/// Does nothing without a [`Weather`] resource.
+/// `PostUpdate`, after transform propagation and [`blend_weather_volumes`]: steps the [`Weather`]
+/// by the game's frame time and writes it into the [`CloudSettings`] resource, inserting one
+/// (from the level's layer) when there is none. Does nothing without a [`Weather`] resource.
 pub fn drive_cloud_weather(
     time: Option<Res<Time>>,
     weather: Option<ResMut<Weather>>,
@@ -923,28 +946,42 @@ pub fn drive_cloud_weather(
 /// inserts a default [`WeatherVolumeProbe`] (the camera's eye; one already inserted is kept),
 /// reads the project's [`WeatherConfig`] at `Startup`, and lights strikes in `PostUpdate`
 /// ([`drive_lightning`]) (added by [`crate::VfxPlugin`]).
+///
+/// [`start_level_weather`] stays in `Update`. The blend and the drivers run in `PostUpdate` after
+/// [`PostUpdateSet::TransformPropagate`], so a camera or volume moved this frame is the one sampled
+/// this frame. [`WeatherVolume`] is registered for scene save.
 pub struct WeatherPlugin;
 
 impl Plugin for WeatherPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<WeatherVolumeProbe>()
-            .init_resource::<LightningMeshes>();
+            .init_resource::<LightningMeshes>()
+            .register_type::<CloudGenusRemote>()
+            .register_type::<OptionalCloudGenus>()
+            .register_type::<PrecipitationKind>()
+            .register_type::<WeatherState>()
+            .register_type::<WeatherVolumeShape>()
+            .register_type::<WeatherVolume>();
         app.add_systems(
             Startup,
             load_weather_config.in_set(regia_app::StartupAnchor::LoadWeather),
         )
         .add_systems(
             Update,
+            start_level_weather.in_set(regia_app::UpdateAnchor::StartLevelWeather),
+        )
+        .add_systems(
+            PostUpdate,
             (
-                start_level_weather.in_set(regia_app::UpdateAnchor::StartLevelWeather),
-                blend_weather_volumes.in_set(regia_app::UpdateAnchor::BlendWeatherVolumes),
-                drive_cloud_weather.in_set(regia_app::UpdateAnchor::DriveCloudWeather),
-                drive_scene_wind.in_set(regia_app::UpdateAnchor::DriveSceneWind),
-                drive_surface_weather.in_set(regia_app::UpdateAnchor::DriveSurfaceWeather),
-                drive_weather_air.in_set(regia_app::UpdateAnchor::DriveWeatherAir),
-                crate::precip::step_precipitation.in_set(regia_app::UpdateAnchor::StepPrecipitation),
+                blend_weather_volumes.in_set(regia_app::PostAnchor::BlendWeatherVolumes),
+                drive_cloud_weather.in_set(regia_app::PostAnchor::DriveCloudWeather),
+                drive_scene_wind.in_set(regia_app::PostAnchor::DriveSceneWind),
+                drive_surface_weather.in_set(regia_app::PostAnchor::DriveSurfaceWeather),
+                drive_weather_air.in_set(regia_app::PostAnchor::DriveWeatherAir),
+                crate::precip::step_precipitation.in_set(regia_app::PostAnchor::StepPrecipitation),
             )
-                .chain(),
+                .chain()
+                .after(PostUpdateSet::TransformPropagate),
         )
         // After every `Update` system, so a strike made there lights the same frame.
         .add_systems(

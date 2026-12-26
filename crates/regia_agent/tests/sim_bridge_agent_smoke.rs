@@ -53,7 +53,7 @@ fn call(client: &mut Client, method: &str, params: Value) -> Value {
 fn sim_bridge_agent_smoke_wait_until_and_expect() {
     let project = std::env::temp_dir().join(format!("regia-agent-smoke-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&project);
-    std::fs::create_dir_all(&project).expect("project dir");
+    regia_test_utils::drive_seat(&project);
 
     // The log ring (logs.read) only fills when the RingLayer subscriber is installed; in a test
     // binary that is usually free to do. When it is not (a subscriber already set), the logs

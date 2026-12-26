@@ -266,6 +266,50 @@ fn history_markers_load(text: &str) -> Result<String, String> {
     crate::history_markers::markers_to_text(&file)
 }
 
+fn collab_session_log_fixture() -> String {
+    concat!(
+        r#"{"format_version":1,"kind":"regia.collab.session_log","epoch":7,"project":"arena","level":"main","seq":1,"first":1,"rows":1}"#,
+        "\n",
+        r#"{"seq":1,"author":1,"method":"editor.spawn","affected":["00000000-0000-0000-0000-000000000001"],"outcome":"committed","undo_of":null}"#,
+        "\n"
+    )
+    .to_owned()
+}
+
+fn collab_session_log_load(text: &str) -> Result<String, String> {
+    let (header, rows) = crate::collab::coedit::files::parse_export(text)?;
+    Ok(crate::collab::coedit::files::format_export(&header, &rows))
+}
+
+fn collab_frame_fixture() -> Vec<u8> {
+    use crate::collab::coedit::frame::{Capability, Document, Frame, encode_frame};
+    let frame = Frame::Welcome {
+        epoch: 7,
+        participant: 2,
+        seq: 12,
+        scope: vec![Capability::Observe, Capability::Edit],
+        lease_digest: "000000000000002a".into(),
+        document: Document {
+            project: "arena".into(),
+            level: "main".into(),
+        },
+    };
+    encode_frame(&frame).unwrap_or_default()
+}
+
+fn collab_frame_load(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use crate::collab::coedit::frame::{FrameReader, encode_frame};
+    let mut reader = FrameReader::new();
+    reader.push(bytes).map_err(|e| e.detail)?;
+    let mut out = Vec::new();
+    while let Some(frame) = reader.next_frame().map_err(|e| e.detail)? {
+        let reencoded = encode_frame(&frame).map_err(|e| e.detail)?;
+        out.extend_from_slice(&reencoded);
+    }
+    reader.finish().map_err(|e| e.detail)?;
+    Ok(out)
+}
+
 /// A round-trip text target.
 fn text_target(
     name: &'static str,
@@ -282,8 +326,8 @@ fn text_target(
     }
 }
 
-/// The thirteen targets.
-pub fn targets() -> [FuzzTarget; 13] {
+/// The fifteen targets.
+pub fn targets() -> [FuzzTarget; 15] {
     [
         FuzzTarget {
             name: "editor.prefs",
@@ -375,6 +419,22 @@ pub fn targets() -> [FuzzTarget; 13] {
             history_markers_fixture,
             history_markers_load,
         ),
+        text_target(
+            "editor.collab_session_log",
+            crate::collab::coedit::files::COLLAB_SESSION_LOG_FORMAT_VERSION,
+            collab_session_log_fixture,
+            collab_session_log_load,
+        ),
+        FuzzTarget {
+            name: "editor.collab_frame",
+            format: None,
+            format_version: crate::collab::coedit::frame::FRAME_VERSION as u32,
+            round_trip: true,
+            input: FuzzInput::Bytes {
+                fixture: collab_frame_fixture,
+                load: collab_frame_load,
+            },
+        },
     ]
 }
 

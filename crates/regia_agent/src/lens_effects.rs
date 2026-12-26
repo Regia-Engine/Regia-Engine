@@ -16,10 +16,11 @@ use std::sync::atomic::Ordering;
 use regia_app::prelude::*;
 use regia_render::lens_effects::{
     CHROMATIC_ABERRATION_RANGE, DIRT_INTENSITY_RANGE, FLARE_INTENSITY_RANGE, FLARE_THRESHOLD_RANGE,
-    LENS_EFFECTS_PASS_NAME, STARBURST_RANGE, default_ghost_table, lens_effects_counters,
+    GLARE_FALLOFF_RANGE, GLARE_INTENSITY_RANGE, LENS_EFFECTS_PASS_NAME, STARBURST_RANGE, default_ghost_table,
+    lens_effects_counters,
 };
 use regia_render::post_volumes::{VolumeContribution, blend_post_volumes, gather_contributions};
-use regia_render::{LensEffects, PostVolume, RenderSettings, RuntimeRenderer, gate_lens_effects};
+use regia_render::{LensEffects, LensGlare, PostVolume, RenderSettings, RuntimeRenderer, gate_lens_effects};
 use regia_scene::GlobalTransform;
 use serde_json::{Map, Value, json};
 
@@ -36,6 +37,8 @@ pub(crate) const SET_FIELDS: &[&str] = &[
     "chromatic_aberration",
     "starburst",
     "after_dof",
+    "glare_intensity",
+    "glare_falloff",
     "remove",
 ];
 
@@ -82,12 +85,23 @@ fn effects_json(effects: &LensEffects) -> Value {
     })
 }
 
+fn glare_json(glare: &LensGlare) -> Value {
+    json!({
+        "intensity": glare.intensity,
+        "falloff": glare.falloff,
+        "active": glare.is_active(),
+    })
+}
+
 /// The strengths the camera's view resolves to, as `extract_frame` builds them: the project's
 /// (and the level look), the camera's component, the post volumes at its eye, then the gate.
-fn resolved(world: &mut World, camera: Entity) -> (LensEffects, LensEffects) {
+fn resolved(world: &mut World, camera: Entity) -> (LensEffects, LensEffects, LensGlare, LensGlare) {
     let mut post = base_post(world);
     if let Some(effects) = world.get::<LensEffects>(camera) {
         effects.apply_camera(&mut post);
+    }
+    if let Some(glare) = world.get::<LensGlare>(camera) {
+        glare.apply_camera(&mut post);
     }
     if let Some(eye) = world
         .get::<GlobalTransform>(camera)
@@ -101,11 +115,12 @@ fn resolved(world: &mut World, camera: Entity) -> (LensEffects, LensEffects) {
         blend_post_volumes(&mut post, &mut contributions);
     }
     let requested = post.lens_effects;
+    let requested_glare = post.lens_glare;
     if let Some(settings) = world.get_resource::<RenderSettings>() {
         gate_lens_effects(&mut post, &settings.profile);
         regia_render::gate_local_tone(&mut post, &settings.profile);
     }
-    (requested, post.lens_effects)
+    (requested, post.lens_effects, requested_glare, post.lens_glare)
 }
 
 /// The pass's row in the runtime renderer's graph, `null` without a runtime renderer.
@@ -157,7 +172,8 @@ pub(crate) fn get(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     let light = light_param(map)?;
     let camera = lens_target(world, map)?;
     let component = world.get::<LensEffects>(camera).copied();
-    let (requested, effective) = resolved(world, camera);
+    let glare_component = world.get::<LensGlare>(camera).copied();
+    let (requested, effective, requested_glare, effective_glare) = resolved(world, camera);
     let allowed = world
         .get_resource::<RenderSettings>()
         .is_none_or(|s| s.profile.lens_effects);
@@ -209,6 +225,12 @@ pub(crate) fn get(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         "component": component.as_ref().map(effects_json),
         "requested": effects_json(&requested),
         "effective": effects_json(&effective),
+        "glare": {
+            "has_component": glare_component.is_some(),
+            "component": glare_component.as_ref().map(glare_json),
+            "requested": glare_json(&requested_glare),
+            "effective": glare_json(&effective_glare),
+        },
         "preset_allows": allowed,
         "pass": pass_json(world),
         "counters": {
@@ -238,6 +260,7 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     check_fields(map, SET_FIELDS)?;
     let camera = lens_target(world, map)?;
     let existing = world.get::<LensEffects>(camera).copied();
+    let existing_glare = world.get::<LensGlare>(camera).copied();
     let remove = match map.get("remove") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -250,20 +273,22 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
                 "`remove: true` takes no strengths; remove, then set",
             ));
         }
-        if existing.is_none() {
+        if existing.is_none() && existing_glare.is_none() {
             return Err(missing(
                 "nothing_to_remove",
                 format!("camera {} has no LensEffects", camera.to_bits()),
                 "the camera already uses the project's lens effects",
             ));
         }
-        world.entity_mut(camera).remove::<LensEffects>();
+        world.entity_mut(camera).remove::<(LensEffects, LensGlare)>();
         return Ok(json!({
             "entity": camera.to_bits(),
             "created": false,
             "removed": true,
             "before": existing.as_ref().map(effects_json),
             "after": Value::Null,
+            "glare_before": existing_glare.as_ref().map(glare_json),
+            "glare_after": Value::Null,
         }));
     }
     let flare = ranged(map, "flare_intensity", FLARE_INTENSITY_RANGE)?;
@@ -272,6 +297,8 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
     let dirt = ranged(map, "dirt_intensity", DIRT_INTENSITY_RANGE)?;
     let aberration = ranged(map, "chromatic_aberration", CHROMATIC_ABERRATION_RANGE)?;
     let starburst = ranged(map, "starburst", STARBURST_RANGE)?;
+    let glare_intensity = ranged(map, "glare_intensity", GLARE_INTENSITY_RANGE)?;
+    let glare_falloff = ranged(map, "glare_falloff", GLARE_FALLOFF_RANGE)?;
     let after_dof = match map.get("after_dof") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(b)) => Some(*b),
@@ -300,12 +327,26 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         effects.chromatic_aberration = v;
     }
     world.entity_mut(camera).insert(effects);
+    let mut glare = existing_glare.unwrap_or_default();
+    let mut glare_changed = false;
+    if let Some(v) = glare_intensity {
+        glare.intensity = v;
+        glare_changed = true;
+    }
+    if let Some(v) = glare_falloff {
+        glare.falloff = v;
+        glare_changed = true;
+    }
+    if glare_changed {
+        world.entity_mut(camera).insert(glare);
+    }
     Ok(json!({
         "entity": camera.to_bits(),
         "created": existing.is_none(),
         "removed": false,
         "before": existing.as_ref().map(effects_json),
         "after": effects_json(&effects),
+        "glare": glare_json(&glare),
     }))
 }
 

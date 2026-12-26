@@ -1012,7 +1012,9 @@ fn resource_snapshot(world: &mut World, name: &str) -> Result<Value, String> {
         "Diagnostics" => Ok(diagnostics_value(world)),
         "StreamStats" => Ok(crate::stream::stats_snapshot(world)),
         "BoxCutCache" => Ok(crate::destruction_draw::box_cut_snapshot(world)),
+        "Sculpt" => crate::sculpt::snapshot(world).map_err(|e| e.message),
         "QuickDraw" => crate::quick::snapshot(world),
+        "Splats" => crate::gaussian_splats::inspect(world, &json!({})).map_err(|e| e.message),
         "QuickDraw2d" => crate::quick::draw2d_snapshot(world),
         "QuickModel" => crate::quick_app::model_snapshot(world),
         "QuickLoop" => crate::quick_app::loop_snapshot(world),
@@ -1086,11 +1088,35 @@ fn resource_snapshot(world: &mut World, name: &str) -> Result<Value, String> {
             }))
         }
         "BeachLab" => crate::beach_lab::snapshot(world),
-        other => Err(format!(
-            "resource {other:?} has no predicate snapshot — supported: GameSettings, StreamStats, \
-             BoxCutCache, SimCounters, Diagnostics, Time, QuickDraw, QuickDraw2d, QuickModel, QuickLoop, Content, Stage, InputRebind, Announcer, Weather, Clouds, RenderStats, PhysicsRecorder, BeachLab"
-        )),
+        "GpuPhysics" => crate::gpu_physics::expect_snapshot(world),
+        other => reflected_resource_snapshot(world, other).ok_or_else(|| {
+            format!(
+                "resource {other:?} has no predicate snapshot — supported: GameSettings, StreamStats, \
+                 BoxCutCache, SimCounters, Diagnostics, Time, Sculpt, QuickDraw, QuickDraw2d, QuickModel, QuickLoop, Content, Stage, InputRebind, Announcer, Weather, Clouds, RenderStats, PhysicsRecorder, BeachLab, Splats, GpuPhysics, \
+                 and any resource registered with #[reflect(Resource)] by short or full type path (e.g. KitGameState)"
+            )
+        }),
     }
+}
+
+/// A reflected resource as JSON, found by short or full type path: the fallback for gameplay
+/// resources (e.g. the kit's `KitGameState`) that have no typed handler. `None` when the type is
+/// not registered as a reflected resource or is not in the world.
+fn reflected_resource_snapshot(world: &World, name: &str) -> Option<Value> {
+    use regia_ecs::reflect::serde::TypedReflectSerializer;
+    let registry = world.get_resource::<AppTypeRegistry>()?.clone();
+    let registry = registry.read();
+    let registration = registry
+        .get_with_short_type_path(name)
+        .or_else(|| registry.get_with_type_path(name))?;
+    // A `#[reflect(Resource)]` type is a marker, not a `ReflectComponent`. Bevy stores each
+    // resource as a component on its resource entity; `get_reflect` reads that value.
+    registration.data::<ReflectResource>()?;
+    let type_id = registration.type_id();
+    let id = world.components().get_valid_id(type_id)?;
+    let entity = world.resource_entities().get(id)?;
+    let value = world.get_reflect(entity, type_id).ok()?;
+    serde_json::to_value(TypedReflectSerializer::new(value.as_partial_reflect(), &registry)).ok()
 }
 
 /// The Diagnostics resource as JSON (also `play.get_diagnostics`).
@@ -1720,6 +1746,36 @@ mod tests {
         });
         let snap = resource_snapshot(&mut world, "QuickDraw").expect("snapshot");
         assert_eq!(json_path(&snap, "texts.0"), Some(&serde_json::json!("GAME OVER")));
+    }
+
+    /// A gameplay resource without a typed handler.
+    #[derive(Resource, Reflect, Default)]
+    #[reflect(Resource, Default)]
+    struct ScoreBoard {
+        score: i64,
+    }
+
+    #[test]
+    fn reflected_resources_are_predicate_resources_by_type_path() {
+        let mut world = World::new();
+        world.init_resource::<AppTypeRegistry>();
+        world
+            .resource::<AppTypeRegistry>()
+            .write()
+            .register::<ScoreBoard>();
+        assert!(
+            resource_snapshot(&mut world, "ScoreBoard").is_err(),
+            "registered, not inserted"
+        );
+        world.insert_resource(ScoreBoard { score: 5 });
+        let snap = resource_snapshot(&mut world, "ScoreBoard").expect("snapshot");
+        assert_eq!(json_path(&snap, "score"), Some(&serde_json::json!(5)));
+        let full = std::any::type_name::<ScoreBoard>();
+        assert!(resource_snapshot(&mut world, full).is_ok(), "{full}");
+        let atom = serde_json::json!({ "resource": "ScoreBoard", "path": "score", "op": "gte", "value": 5 });
+        assert!(evaluate(&mut world, &atom).holds);
+        let unknown = resource_snapshot(&mut world, "NoSuchResource").expect_err("unknown");
+        assert!(unknown.contains("#[reflect(Resource)]"), "{unknown}");
     }
 
     #[test]

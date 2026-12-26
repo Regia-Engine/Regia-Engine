@@ -10,8 +10,70 @@ pub(super) struct TimerSlot {
     pub(super) staging: wgpu::Buffer,
     pub(super) state: std::sync::Arc<std::sync::atomic::AtomicU8>,
     pub(super) submitted_frame: u64,
+    /// Number of queries resolved into `staging` for `submitted_frame` (`>= TIMESTAMP_QUERIES`).
+    pub(super) used_queries: u32,
     /// Which node recorded each stamp of the frame copied into this slot (ADR-5386).
     pub(super) nodes: GpuStampNodes,
+    /// Extra interleaved water passes timed past `TIMESTAMP_QUERIES` (ADR-16620).
+    pub(super) extra_water: Vec<ExtraWaterRun>,
+}
+
+/// One extra interleaved water render pass timed beyond the fixed `WATER_HDR_QUERY_BASE`
+/// or `WATER_LDR_QUERY_BASE` pair (ADR-16620).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ExtraWaterRun {
+    /// Begin timestamp query index (`>= TIMESTAMP_QUERIES`).
+    pub(super) begin: u32,
+    /// End timestamp query index (`begin + 1`).
+    pub(super) end: u32,
+    /// Frame-graph node that owns this pass (`TranslucentHdr` or `TranslucentLayers`).
+    pub(super) owner: BuiltinNode,
+    /// Open-node tag when `begin` was written (`0` if unwritten).
+    pub(super) begin_tag: u8,
+    /// Open-node tag when `end` was written (`0` if unwritten).
+    pub(super) end_tag: u8,
+}
+
+/// Which frame-graph pass records a water render pass (`translucent_hdr` vs `translucent_layers`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::frame) enum WaterPassKind {
+    /// Water drawn in the HDR translucent pass (`BuiltinNode::TranslucentHdr`).
+    Hdr,
+    /// Water drawn in the display-referred translucent pass (`BuiltinNode::TranslucentLayers`).
+    Ldr,
+}
+
+impl WaterPassKind {
+    const fn base_query(self) -> u32 {
+        match self {
+            Self::Hdr => WATER_HDR_QUERY_BASE,
+            Self::Ldr => WATER_LDR_QUERY_BASE,
+        }
+    }
+
+    const fn owner(self) -> BuiltinNode {
+        match self {
+            Self::Hdr => BuiltinNode::TranslucentHdr,
+            Self::Ldr => BuiltinNode::TranslucentLayers,
+        }
+    }
+}
+
+/// Handle for an in-progress water pass's GPU timestamp interval (ADR-16620).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::frame) enum WaterStampToken {
+    /// First water run of its pass kind: closes at `end_query` in the fixed range.
+    Fixed {
+        /// Fixed closing query index (`WATER_HDR_QUERY_BASE + 1` or `WATER_LDR_QUERY_BASE + 1`).
+        end_query: u32,
+    },
+    /// Additional interleaved water run: closes at `extra_index` in `StampLog::extra_water`.
+    Extra {
+        /// Index into `StampLog::extra_water`.
+        extra_index: usize,
+        /// Closing query index (`begin + 1`, `>= TIMESTAMP_QUERIES`).
+        end_query: u32,
+    },
 }
 
 /// Per query: the tag of the node whose record site was open when the frame wrote it (ADR-5386;
@@ -19,12 +81,19 @@ pub(super) struct TimerSlot {
 /// recording, read into the timer slot at submit. Allocated once with the timer.
 pub(super) struct StampLog {
     tags: [std::sync::atomic::AtomicU8; TIMESTAMP_QUERIES as usize],
+    /// Count of extra interleaved water pairs allocated this frame (0 on single-run frames, so
+    /// common frames never lock `extra_water`).
+    extra_water_count: std::sync::atomic::AtomicU32,
+    /// Extra interleaved water run records for the frame being encoded (ADR-16620).
+    extra_water: std::sync::Mutex<Vec<ExtraWaterRun>>,
 }
 
 impl StampLog {
     fn new() -> Self {
         Self {
             tags: std::array::from_fn(|_| std::sync::atomic::AtomicU8::new(0)),
+            extra_water_count: std::sync::atomic::AtomicU32::new(0),
+            extra_water: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -32,6 +101,16 @@ impl StampLog {
     pub(super) fn clear(&self) {
         for tag in &self.tags {
             tag.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        if self
+            .extra_water_count
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
+            != 0
+        {
+            self.extra_water
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
         }
     }
 
@@ -43,12 +122,92 @@ impl StampLog {
         }
     }
 
-    /// The frame's tags, with the nodes it recorded (`FrameDispatch::frame_recorded_mask`).
-    pub(super) fn snapshot(&self, recorded: u32) -> GpuStampNodes {
+    /// Allocates a sequential `(begin, begin + 1)` query pair past `TIMESTAMP_QUERIES` for an
+    /// extra interleaved water run when `query_capacity` has room; returns `None` at capacity.
+    fn alloc_extra_water(
+        &self,
+        query_capacity: u32,
+        owner: BuiltinNode,
+        begin_tag: u8,
+    ) -> Option<(usize, u32)> {
+        let mut guard = self
+            .extra_water
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let offset = u32::try_from(guard.len()).ok()?.checked_mul(2)?;
+        let begin = TIMESTAMP_QUERIES.checked_add(offset)?;
+        let end = begin.checked_add(1)?;
+        if end >= query_capacity {
+            return None;
+        }
+        let index = guard.len();
+        guard.push(ExtraWaterRun {
+            begin,
+            end,
+            owner,
+            begin_tag,
+            end_tag: 0,
+        });
+        self.extra_water_count
+            .store(guard.len() as u32, std::sync::atomic::Ordering::Relaxed);
+        Some((index, begin))
+    }
+
+    /// Records the open-node tag for an extra water run's closing stamp.
+    fn finish_extra_water(&self, extra_index: usize, end_tag: u8) {
+        let mut guard = self
+            .extra_water
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(run) = guard.get_mut(extra_index) {
+            run.end_tag = end_tag;
+        }
+    }
+
+    /// Total number of queries used by the frame being recorded (`TIMESTAMP_QUERIES` plus any
+    /// extra interleaved water pairs).
+    pub(super) fn used_queries(&self) -> u32 {
+        TIMESTAMP_QUERIES.saturating_add(
+            self.extra_water_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .saturating_mul(2),
+        )
+    }
+
+    /// Copies the extra interleaved water run records for the frame being submitted.
+    pub(super) fn copy_extra_water(&self, runs: &mut Vec<ExtraWaterRun>) {
+        runs.clear();
+        if self.extra_water_count.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let records = self
+                .extra_water
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            runs.extend_from_slice(&records);
+        }
+    }
+
+    /// The frame's tags, with the nodes it recorded (`FrameDispatch::frame_recorded_mask`)
+    /// and the retained extra interleaved water runs copied into the timer slot.
+    pub(super) fn snapshot_with_extra(&self, recorded: u32, extra_water: &[ExtraWaterRun]) -> GpuStampNodes {
+        let (extra_hdr_water, extra_ldr_water) = if extra_water.is_empty() {
+            (ExtraWaterStampSpan::default(), ExtraWaterStampSpan::default())
+        } else {
+            summarize_extra_water_spans(extra_water)
+        };
         GpuStampNodes {
             tags: std::array::from_fn(|q| self.tags[q].load(std::sync::atomic::Ordering::Relaxed)),
             recorded,
+            extra_hdr_water,
+            extra_ldr_water,
         }
+    }
+
+    /// The frame's tags, with the nodes it recorded (`FrameDispatch::frame_recorded_mask`).
+    #[cfg(test)]
+    pub(super) fn snapshot(&self, recorded: u32) -> GpuStampNodes {
+        let mut extra_water = Vec::new();
+        self.copy_extra_water(&mut extra_water);
+        self.snapshot_with_extra(recorded, &extra_water)
     }
 }
 
@@ -58,6 +217,7 @@ impl StampLog {
 #[derive(Clone)]
 pub(in crate::frame) struct FrameStamps {
     set: wgpu::QuerySet,
+    query_capacity: u32,
     log: std::sync::Arc<StampLog>,
     node: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// How the stamps are written (ADR-8828): between passes, or by marker passes.
@@ -70,6 +230,7 @@ impl FrameStamps {
         timer.log.clear();
         Self {
             set: timer.set.clone(),
+            query_capacity: timer.query_capacity,
             log: std::sync::Arc::clone(&timer.log),
             node: std::sync::Arc::clone(&timer.node),
             mode: timer.mode,
@@ -86,6 +247,47 @@ impl FrameStamps {
     pub(in crate::frame) fn write(&self, encoder: &mut wgpu::CommandEncoder, query: u32) {
         self.mode.write(encoder, &self.set, query);
         self.note(query, 1);
+    }
+
+    /// Starts timing one water render pass (`run_index == 0` uses the fixed
+    /// `WATER_HDR_QUERY_BASE`/`WATER_LDR_QUERY_BASE` pair; subsequent interleaved runs allocate
+    /// sequential pairs past `TIMESTAMP_QUERIES`, ADR-16620). Returns `None` if the query set
+    /// reached its capacity so no out-of-bounds query is written.
+    pub(in crate::frame) fn begin_water_run(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        kind: WaterPassKind,
+        run_index: usize,
+    ) -> Option<WaterStampToken> {
+        if run_index == 0 {
+            let begin = kind.base_query();
+            self.write(encoder, begin);
+            return Some(WaterStampToken::Fixed { end_query: begin + 1 });
+        }
+        let tag = self.node.load(std::sync::atomic::Ordering::Relaxed);
+        let (extra_index, begin) = self
+            .log
+            .alloc_extra_water(self.query_capacity, kind.owner(), tag)?;
+        self.mode.write(encoder, &self.set, begin);
+        Some(WaterStampToken::Extra {
+            extra_index,
+            end_query: begin + 1,
+        })
+    }
+
+    /// Closes a water render pass started with [`Self::begin_water_run`].
+    pub(in crate::frame) fn end_water_run(&self, encoder: &mut wgpu::CommandEncoder, token: WaterStampToken) {
+        match token {
+            WaterStampToken::Fixed { end_query } => self.write(encoder, end_query),
+            WaterStampToken::Extra {
+                extra_index,
+                end_query,
+            } => {
+                self.mode.write(encoder, &self.set, end_query);
+                let tag = self.node.load(std::sync::atomic::Ordering::Relaxed);
+                self.log.finish_extra_water(extra_index, tag);
+            }
+        }
     }
 
     /// Writes stamp `query` inside a render pass (`TIMESTAMP_QUERY_INSIDE_PASSES`).
@@ -108,13 +310,27 @@ impl FrameStamps {
     }
 }
 
+/// Raw timestamp readback retained by `GpuTimer` under `#[cfg(test)]` so GPU tests can verify
+/// that resolved `GpuTimings::water_ms` matches the exact sum of actual GPU timestamp intervals.
+#[cfg(test)]
+pub(super) struct ResolvedTimestampsForTest {
+    pub(super) stamps: Vec<u64>,
+    pub(super) period: f32,
+    pub(super) nodes: GpuStampNodes,
+    pub(super) extra_water: Vec<ExtraWaterRun>,
+}
+
 /// Persistent per-frame GPU-timing state (`specs/13` § 11).
 ///
 /// The query set and resolve buffer are reused every frame (submits on one
-/// queue stay ordered). The staging ring is what the CPU maps, two frames late.
+/// queue stay ordered) and grow on demand when interleaved water runs need
+/// query pairs beyond `TIMESTAMP_QUERIES` (ADR-16620). The staging ring is
+/// what the CPU maps, two frames late.
 pub(super) struct GpuTimer {
     pub(super) set: wgpu::QuerySet,
     pub(super) resolve: wgpu::Buffer,
+    /// Current query capacity of `set` and `resolve` (`>= TIMESTAMP_QUERIES`).
+    pub(super) query_capacity: u32,
     pub(super) slots: [TimerSlot; crate::readback::READBACK_SLOTS],
     /// Which node wrote each stamp of the frame being recorded (ADR-5386).
     pub(super) log: std::sync::Arc<StampLog>,
@@ -122,6 +338,9 @@ pub(super) struct GpuTimer {
     pub(super) node: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// How the stamps are written (ADR-8828); never `None` while the timer exists.
     pub(super) mode: crate::GpuTimestampMode,
+    /// Last resolved raw timestamp readback for exact interval checks in tests.
+    #[cfg(test)]
+    pub(super) last_resolved: Option<ResolvedTimestampsForTest>,
 }
 
 impl GpuTimer {
@@ -210,8 +429,9 @@ pub struct GpuTimings {
     /// After the upscale to the end of the frame encoder: translucent layers (VFX, water), the
     /// post stack (bloom, exposure, tonemap, grade) and the display-pass effects.
     pub post_ms: f32,
-    /// Water render pass inside the frame's translucent step (HDR or display pass; 0 when no
-    /// active water layer draws; ADR-11579). Inside [`Self::post_ms`].
+    /// Sum of every water render pass inside the frame's translucent steps (HDR and/or display
+    /// pass, including interleaved runs separated by non-water layers; 0 when no active water
+    /// layer draws; ADR-11579, ADR-16620). Inside [`Self::post_ms`].
     pub water_ms: f32,
     /// The whole frame encoder, first stamp to last (`scene + taau + post`).
     pub frame_ms: f32,
@@ -245,12 +465,71 @@ pub struct GpuTimings {
     pub stamp_nodes: GpuStampNodes,
 }
 
+/// Compact summary of contiguous extra water timestamp queries for one pass kind, kept inside
+/// [`GpuStampNodes`] so `GpuTimings` stays `Copy` (ADR-16620).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ExtraWaterStampSpan {
+    /// First query index (`>= TIMESTAMP_QUERIES`), or `0` when `queries == 0`.
+    first_query: u16,
+    /// Count of written extra queries in this span.
+    queries: u16,
+    /// Open-node tag recorded when these stamps were written; prefers any offending (non-owner)
+    /// tag if mixed so site violations are never masked.
+    tag: u8,
+}
+
+fn decode_node_tag(tag: u8) -> Option<BuiltinNode> {
+    tag.checked_sub(super::frame_graph::STAMP_NODE_TAG)
+        .and_then(|node| BuiltinNode::from_index(usize::from(node)))
+}
+
+fn merge_site_tag(current: u8, incoming: u8, owner: BuiltinNode) -> u8 {
+    if incoming == 0 {
+        return current;
+    }
+    if current == 0 {
+        return incoming;
+    }
+    let current_ok = decode_node_tag(current).is_some_and(|node| node.site() == owner.site());
+    let incoming_ok = decode_node_tag(incoming).is_some_and(|node| node.site() == owner.site());
+    if current_ok && !incoming_ok {
+        incoming
+    } else {
+        current
+    }
+}
+
+fn summarize_extra_water_spans(runs: &[ExtraWaterRun]) -> (ExtraWaterStampSpan, ExtraWaterStampSpan) {
+    let mut hdr = ExtraWaterStampSpan::default();
+    let mut ldr = ExtraWaterStampSpan::default();
+    for run in runs {
+        let span = match run.owner {
+            BuiltinNode::TranslucentHdr => &mut hdr,
+            BuiltinNode::TranslucentLayers => &mut ldr,
+            _ => continue,
+        };
+        let written_count = u16::from(run.begin_tag != 0) + u16::from(run.end_tag != 0);
+        if written_count == 0 {
+            continue;
+        }
+        if span.queries == 0 {
+            span.first_query = u16::try_from(run.begin).unwrap_or(u16::MAX);
+        }
+        span.queries = span.queries.saturating_add(written_count);
+        span.tag = merge_site_tag(span.tag, run.begin_tag, run.owner);
+        span.tag = merge_site_tag(span.tag, run.end_tag, run.owner);
+    }
+    (hdr, ldr)
+}
+
 /// Which frame-graph node wrote each GPU timestamp of one [`GpuTimings`] sample, and which nodes
 /// that frame recorded (ADR-5386). Empty (nothing written) without timing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpuStampNodes {
     tags: [u8; TIMESTAMP_QUERIES as usize],
     recorded: u32,
+    extra_hdr_water: ExtraWaterStampSpan,
+    extra_ldr_water: ExtraWaterStampSpan,
 }
 
 impl Default for GpuStampNodes {
@@ -258,6 +537,8 @@ impl Default for GpuStampNodes {
         Self {
             tags: [0; TIMESTAMP_QUERIES as usize],
             recorded: 0,
+            extra_hdr_water: ExtraWaterStampSpan::default(),
+            extra_ldr_water: ExtraWaterStampSpan::default(),
         }
     }
 }
@@ -267,6 +548,8 @@ impl GpuStampNodes {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.tags.iter().all(|&tag| tag == 0)
+            && self.extra_hdr_water.queries == 0
+            && self.extra_ldr_water.queries == 0
     }
 
     fn written(&self, query: u32) -> bool {
@@ -281,8 +564,7 @@ impl GpuStampNodes {
     /// or never.
     fn written_in(&self, query: u32) -> Option<BuiltinNode> {
         let tag = *self.tags.get(query as usize)?;
-        tag.checked_sub(super::frame_graph::STAMP_NODE_TAG)
-            .and_then(|node| BuiltinNode::from_index(usize::from(node)))
+        decode_node_tag(tag)
     }
 }
 
@@ -429,10 +711,12 @@ impl GpuTimings {
     pub fn node_passes(&self) -> Vec<GpuNodePass> {
         let passes = self.passes();
         let lookup_ms = self.gi_stages_ms[4];
-        let hdr_water = self.stamp_nodes.written(WATER_HDR_QUERY_BASE + 1)
+        let hdr_water = (self.stamp_nodes.written(WATER_HDR_QUERY_BASE + 1)
+            || self.stamp_nodes.extra_hdr_water.queries >= 2)
             && self.stamp_nodes.recorded(BuiltinNode::TranslucentHdr);
         let ldr_water = !hdr_water
-            && self.stamp_nodes.written(WATER_LDR_QUERY_BASE + 1)
+            && (self.stamp_nodes.written(WATER_LDR_QUERY_BASE + 1)
+                || self.stamp_nodes.extra_ldr_water.queries >= 2)
             && self.stamp_nodes.recorded(BuiltinNode::TranslucentLayers);
         let mut out: Vec<GpuNodePass> = NODE_PASSES
             .iter()
@@ -478,7 +762,7 @@ impl GpuTimings {
     /// written outside its node: its pass time mixes in another node's work.
     #[must_use]
     pub fn stamps(&self) -> Vec<GpuStamp> {
-        (0..TIMESTAMP_QUERIES)
+        let mut out: Vec<GpuStamp> = (0..TIMESTAMP_QUERIES)
             .filter(|&query| self.stamp_nodes.written(query))
             .map(|query| {
                 let owner = stamp_owner(query);
@@ -494,7 +778,30 @@ impl GpuTimings {
                     in_owner,
                 }
             })
-            .collect()
+            .collect();
+        let mut extras = [
+            (self.stamp_nodes.extra_hdr_water, BuiltinNode::TranslucentHdr),
+            (self.stamp_nodes.extra_ldr_water, BuiltinNode::TranslucentLayers),
+        ];
+        extras.sort_by_key(|(span, _)| span.first_query);
+        for (span, owner) in extras {
+            if span.queries == 0 {
+                continue;
+            }
+            let written_in = decode_node_tag(span.tag);
+            let in_owner = written_in.is_some_and(|node| node.site() == owner.site());
+            let first = u32::from(span.first_query);
+            let end = first.saturating_add(u32::from(span.queries));
+            for query in first..end {
+                out.push(GpuStamp {
+                    query,
+                    owner: owner.name(),
+                    written_in: written_in.map(BuiltinNode::name),
+                    in_owner,
+                });
+            }
+        }
+        out
     }
 
     /// `name 0.00 ms` for every timed pass, then the scene total.
@@ -526,12 +833,58 @@ impl GpuTimings {
     }
 }
 
-/// Timestamp queries per frame: ten pass boundaries (ADR-027), three outdoor
+/// Fixed timestamp queries per frame: ten pass boundaries (ADR-027), three outdoor
 /// begin/end pairs (atmosphere, clouds, fog), one stamp after the outdoor
 /// composite that starts the upscale interval, and one at the end of the encoder; the
 /// sub-stage stamps follow (canopy medium fill/derive stamps at 49..52, ADR-16450;
-/// temporal split at 52..54, ADR-10792; water pass HDR/LDR pairs at 54..58, ADR-11579).
+/// temporal split at 52..54, ADR-10792; first water pass HDR/LDR pairs at 54..58, ADR-11579).
+/// Additional interleaved water passes allocate sequential pairs starting at
+/// `TIMESTAMP_QUERIES` up to `MAX_FRAME_TIMESTAMP_QUERIES` (ADR-16620).
 pub(super) const TIMESTAMP_QUERIES: u32 = 58;
+
+/// Upper bound on timestamp queries in one frame's query set (matches WebGPU's 4096-query limit
+/// on `GPUQuerySet`).
+pub(super) const MAX_FRAME_TIMESTAMP_QUERIES: u32 = 4096;
+
+/// Maximum number of extra interleaved water passes (beyond one fixed HDR pair and one fixed
+/// LDR pair) that `layer_count` translucent layers can produce in one frame, clamped to the
+/// query-set limit.
+pub(super) fn max_extra_water_runs(layer_count: usize) -> u32 {
+    let max_pairs = ((MAX_FRAME_TIMESTAMP_QUERIES - TIMESTAMP_QUERIES) / 2) as usize;
+    layer_count.saturating_sub(2).min(max_pairs) as u32
+}
+
+/// Computes the total water GPU duration (ms) across the fixed HDR/LDR water timestamp pairs
+/// and any additional interleaved water runs recorded in the same frame (ADR-16620).
+///
+/// Tick deltas are accumulated in `u64` before converting with `period` (ns/tick) so summing
+/// multiple runs avoids per-run float rounding drift. Unwritten or incomplete pairs and
+/// out-of-range query indices contribute 0; reversed timestamps saturate to 0.
+pub(super) fn resolve_water_ms(
+    stamps: &[u64],
+    period: f32,
+    nodes: &GpuStampNodes,
+    extra_water: &[ExtraWaterRun],
+) -> f32 {
+    let mut total_ticks = 0u64;
+    let mut add_pair = |a: u32, b: u32| {
+        if let (Some(&start), Some(&end)) = (stamps.get(a as usize), stamps.get(b as usize)) {
+            total_ticks = total_ticks.saturating_add(end.saturating_sub(start));
+        }
+    };
+    if nodes.written(WATER_HDR_QUERY_BASE) && nodes.written(WATER_HDR_QUERY_BASE + 1) {
+        add_pair(WATER_HDR_QUERY_BASE, WATER_HDR_QUERY_BASE + 1);
+    }
+    if nodes.written(WATER_LDR_QUERY_BASE) && nodes.written(WATER_LDR_QUERY_BASE + 1) {
+        add_pair(WATER_LDR_QUERY_BASE, WATER_LDR_QUERY_BASE + 1);
+    }
+    for run in extra_water {
+        if run.begin_tag != 0 && run.end_tag != 0 {
+            add_pair(run.begin, run.end);
+        }
+    }
+    total_ticks as f32 * period / 1_000_000.0
+}
 
 /// Stamps around the dedicated water render pass inside `translucent_hdr` (`[before, after]`,
 /// ADR-11579). Written only when an active water layer draws in the HDR pass.
@@ -765,6 +1118,16 @@ pub struct ShadowCacheReport {
     /// Bytes of the static depth layer (one depth texture per active cascade); 0 until a caster
     /// first moves.
     pub overlay_static_bytes: u64,
+    /// Extra directional shadow cascades redrawn whole this frame (ADR-16567).
+    pub extra_cascades_drawn: u32,
+    /// Extra directional shadow cascades kept untouched from the page cache this frame.
+    pub extra_cascades_skipped: u32,
+    /// Dirty pages redrawn in kept extra directional cascades (`cascade` is the flat extra
+    /// cascade index `0..MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES`).
+    pub extra_dirty_pages: Vec<crate::paged_shadow::PageId>,
+    /// What the shared draw (terrain/grass) did per extra directional cascade: 0 nothing, 1 whole
+    /// cascade, 2 only the region under redrawn mesh pages.
+    pub shared_per_extra_cascade: [u8; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
 }
 
 /// Which screen-space passes the last frame recorded into its encoder.
@@ -847,6 +1210,43 @@ impl FrameRenderer {
             .map_or(crate::GpuTimestampMode::None, |timer| timer.mode)
     }
 
+    fn required_timer_queries(&self) -> u32 {
+        TIMESTAMP_QUERIES + max_extra_water_runs(self.translucent.len()) * 2
+    }
+
+    /// Grows the GPU timer's query set, resolve buffer, and any idle staging slots when the
+    /// installed translucent layers could produce more interleaved water passes than the current
+    /// capacity holds (ADR-16620).
+    pub(super) fn ensure_water_query_capacity(&mut self, device: &wgpu::Device) {
+        let needed = self.required_timer_queries();
+        let Some(timer) = self.gpu_timer.as_mut() else {
+            return;
+        };
+        if timer.query_capacity < needed {
+            let new_cap = needed.min(MAX_FRAME_TIMESTAMP_QUERIES);
+            timer.set = device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("frame timestamps"),
+                ty: wgpu::QueryType::Timestamp,
+                count: new_cap,
+            });
+            timer.resolve = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("timestamp resolve"),
+                size: u64::from(new_cap) * 8,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            timer.query_capacity = new_cap;
+        }
+        let required_bytes = u64::from(timer.query_capacity) * 8;
+        for (index, slot) in timer.slots.iter_mut().enumerate() {
+            if slot.state.load(std::sync::atomic::Ordering::Acquire) == crate::readback::ST_IDLE
+                && slot.staging.size() < required_bytes
+            {
+                slot.staging = create_timer_staging(device, index, timer.query_capacity);
+            }
+        }
+    }
+
     /// Creates the timer in `mode` (replacing one in another mode), or releases it for `None`.
     pub(super) fn start_gpu_timer(&mut self, device: &RenderDevice, mode: crate::GpuTimestampMode) {
         if self.gpu_timer.as_ref().is_some_and(|timer| timer.mode != mode) {
@@ -855,39 +1255,36 @@ impl FrameRenderer {
             self.pending_timer_slot = None;
         }
         if mode.is_timed() && self.gpu_timer.is_none() {
+            let capacity = self.required_timer_queries().min(MAX_FRAME_TIMESTAMP_QUERIES);
             let set = device.device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("frame timestamps"),
                 ty: wgpu::QueryType::Timestamp,
-                count: TIMESTAMP_QUERIES,
+                count: capacity,
             });
             let resolve = device.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("timestamp resolve"),
-                size: u64::from(TIMESTAMP_QUERIES) * 8,
+                size: u64::from(capacity) * 8,
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
             let slot = |index: usize| TimerSlot {
-                staging: device.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(match index {
-                        0 => "timestamp staging 0",
-                        1 => "timestamp staging 1",
-                        _ => "timestamp staging 2",
-                    }),
-                    size: u64::from(TIMESTAMP_QUERIES) * 8,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                }),
+                staging: create_timer_staging(&device.device, index, capacity),
                 state: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(crate::readback::ST_IDLE)),
                 submitted_frame: 0,
+                used_queries: TIMESTAMP_QUERIES,
                 nodes: GpuStampNodes::default(),
+                extra_water: Vec::new(),
             };
             self.gpu_timer = Some(GpuTimer {
                 set,
                 resolve,
+                query_capacity: capacity,
                 slots: [slot(0), slot(1), slot(2)],
                 log: std::sync::Arc::new(StampLog::new()),
                 node: self.extension_passes.dispatch.stamp_node(),
                 mode,
+                #[cfg(test)]
+                last_resolved: None,
             });
         }
         if !mode.is_timed() {
@@ -987,9 +1384,13 @@ impl FrameRenderer {
             }
             ready.sort_by_key(|pair| pair.0);
             let mut newest = None;
+            #[cfg(test)]
+            let mut last_resolved = None;
             for (_, index) in ready {
                 let slot = &timer.slots[index];
-                let Ok(mapped) = slot.staging.slice(..).get_mapped_range() else {
+                let byte_len =
+                    (u64::from(slot.used_queries.max(TIMESTAMP_QUERIES)) * 8).min(slot.staging.size());
+                let Ok(mapped) = slot.staging.slice(..byte_len).get_mapped_range() else {
                     slot.state
                         .store(crate::readback::ST_IDLE, std::sync::atomic::Ordering::Release);
                     continue;
@@ -1022,6 +1423,16 @@ impl FrameRenderer {
                         0.0
                     }
                 };
+                let water_ms = resolve_water_ms(&stamps, period, &slot.nodes, &slot.extra_water);
+                #[cfg(test)]
+                {
+                    last_resolved = Some(ResolvedTimestampsForTest {
+                        stamps: stamps.clone(),
+                        period,
+                        nodes: slot.nodes,
+                        extra_water: slot.extra_water.clone(),
+                    });
+                }
                 newest = Some(GpuTimings {
                     frame_id: Some(slot.submitted_frame),
                     sample_id: next_timing_sample_id(),
@@ -1070,8 +1481,7 @@ impl FrameRenderer {
                     },
                     scene_ms: ms(0, 16),
                     post_ms: ms(9, END_QUERY as usize),
-                    water_ms: written_ms(WATER_HDR_QUERY_BASE, WATER_HDR_QUERY_BASE + 1)
-                        + written_ms(WATER_LDR_QUERY_BASE, WATER_LDR_QUERY_BASE + 1),
+                    water_ms,
                     frame_ms: ms(0, END_QUERY as usize),
                     shared_prepass_ms: ms(SHARED_QUERY_BASE as usize, SHARED_QUERY_BASE as usize + 1),
                     shared_forward_ms: ms(SHARED_QUERY_BASE as usize + 2, SHARED_QUERY_BASE as usize + 3),
@@ -1092,6 +1502,10 @@ impl FrameRenderer {
                     stamp_nodes: slot.nodes,
                 });
             }
+            #[cfg(test)]
+            if last_resolved.is_some() {
+                timer.last_resolved = last_resolved;
+            }
             newest
         };
         if let Some(timings) = newest {
@@ -1100,6 +1514,19 @@ impl FrameRenderer {
             self.last_timings = timings;
         }
     }
+}
+
+fn create_timer_staging(device: &wgpu::Device, index: usize, capacity: u32) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(match index {
+            0 => "timestamp staging 0",
+            1 => "timestamp staging 1",
+            _ => "timestamp staging 2",
+        }),
+        size: u64::from(capacity) * 8,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    })
 }
 
 /// A renderer's process-unique identity: every `FrameRenderer` built (`new` or `Default`) takes
@@ -1449,5 +1876,838 @@ mod tests {
         assert_ne!(water.node, post.node);
         assert_eq!(water.ms, frame.water_ms);
         assert_ne!(water.ms, post.ms);
+    }
+
+    struct SyntheticWaterTestLayer {
+        name: &'static str,
+        water: bool,
+        hdr: bool,
+        draws: u32,
+        device: wgpu::Device,
+        pipelines: std::sync::Mutex<Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>>,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl SyntheticWaterTestLayer {
+        fn arc(
+            device: &RenderDevice,
+            name: &'static str,
+            water: bool,
+            hdr: bool,
+            draws: u32,
+            log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        ) -> std::sync::Arc<dyn crate::translucent::TranslucentLayer> {
+            std::sync::Arc::new(Self {
+                name,
+                water,
+                hdr,
+                draws,
+                device: device.device.clone(),
+                pipelines: std::sync::Mutex::new(Vec::new()),
+                log,
+            })
+        }
+
+        fn pipeline(&self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+            let mut guard = self
+                .pipelines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((_, pipe)) = guard.iter().find(|(f, _)| *f == format) {
+                return pipe.clone();
+            }
+            let shader = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("kib water timing test shader"),
+                source: wgpu::ShaderSource::Wgsl(
+                    "@vertex fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {\n\
+                     var pos = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));\n\
+                     return vec4<f32>(pos[idx], 0.5, 1.0);\n\
+                     }\n\
+                     @fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {\n\
+                     var acc = p.x * 0.001 + p.y * 0.001;\n\
+                     for (var i = 0u; i < 16u; i = i + 1u) { acc = sin(acc + f32(i)); }\n\
+                     return vec4<f32>(0.0, 0.0, abs(acc) * 0.01, 0.01);\n\
+                     }\n"
+                    .into(),
+                ),
+            });
+            let layout = self
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("kib water timing test layout"),
+                    bind_group_layouts: &[],
+                    immediate_size: 0,
+                });
+            let pipe = self
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("kib water timing test pipe"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: wgpu::TextureFormat::Depth32Float,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::Always),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            guard.push((format, pipe.clone()));
+            pipe
+        }
+
+        fn note(&self, what: &str) {
+            self.log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(format!("{} {what}", self.name));
+        }
+
+        fn draw_quads(&self, pass: &mut wgpu::RenderPass<'_>, format: wgpu::TextureFormat) {
+            if self.draws == 0 {
+                return;
+            }
+            let pipe = self.pipeline(format);
+            pass.set_pipeline(&pipe);
+            for _ in 0..self.draws {
+                pass.draw(0..3, 0..1);
+            }
+        }
+    }
+
+    impl crate::translucent::TranslucentLayer for SyntheticWaterTestLayer {
+        fn simulate(
+            &self,
+            _depth: &wgpu::TextureView,
+            _camera: &crate::translucent::LayerCamera,
+            _encoder: &mut wgpu::CommandEncoder,
+        ) {
+        }
+
+        fn draw(&self, pass: &mut wgpu::RenderPass<'_>, format: wgpu::TextureFormat) {
+            self.note("draw");
+            self.draw_quads(pass, format);
+        }
+
+        fn draw_decals(&self, _pass: &mut wgpu::RenderPass<'_>, _format: wgpu::TextureFormat) {
+            self.note("decals");
+        }
+
+        fn participates_in_hdr(&self) -> bool {
+            self.hdr
+        }
+
+        fn draw_hdr(&self, pass: &mut wgpu::RenderPass<'_>, format: wgpu::TextureFormat) {
+            self.note("draw_hdr");
+            self.draw_quads(pass, format);
+        }
+
+        fn is_water_pass(&self) -> bool {
+            self.water
+        }
+    }
+
+    fn timing_test_scene<'a>(
+        verts: &'a [LabVertex],
+        indices: &'a [u32],
+        mat: &'a LabMaterial,
+        post: Option<&'a PostSettings>,
+    ) -> FrameScene<'a> {
+        let mut quality = FrameQuality::LAB;
+        quality.msaa_samples = 1;
+        quality.taau = false;
+        quality.render_scale_permille = 1000;
+        quality.upscale_quality = None;
+        FrameScene {
+            width: 64,
+            height: 64,
+            eye: [0.0, 2.0, 4.0],
+            target: [0.0, 0.0, 0.0],
+            fov_y: 0.8,
+            near: 0.1,
+            far: 100.0,
+            depth_prepass: true,
+            directional_shadows: false,
+            ibl: true,
+            exposure_ev: 14.0,
+            ambient_lux: 8_000.0,
+            double_sided: false,
+            post,
+            fog: crate::FogSettings::default(),
+            directional: DirectionalLightUniform::new([0.2, -0.9, -0.3], [1.0; 3], 100_000.0),
+            local_lights: &[],
+            quality,
+            meshes: vec![FrameMesh {
+                is_static: false,
+                mesh_key: 1,
+                material_key: 1,
+                object_key: 1,
+                vertices: verts,
+                indices,
+                material: mat,
+                model: regia_core::glam::Mat4::IDENTITY.to_cols_array_2d(),
+                joints: &[],
+                receiver_layer: 0,
+                shadow: ShadowCast::Off,
+                uv1: &[],
+                lod_dither: 0.0,
+            }],
+        }
+    }
+
+    fn timing_test_quad() -> (Vec<LabVertex>, Vec<u32>, LabMaterial) {
+        let verts = vec![
+            LabVertex::from_pos_normal_uv([-2.0, 0.0, -2.0], [0.0, 1.0, 0.0], [0.0, 0.0]),
+            LabVertex::from_pos_normal_uv([2.0, 0.0, -2.0], [0.0, 1.0, 0.0], [1.0, 0.0]),
+            LabVertex::from_pos_normal_uv([2.0, 0.0, 2.0], [0.0, 1.0, 0.0], [1.0, 1.0]),
+            LabVertex::from_pos_normal_uv([-2.0, 0.0, 2.0], [0.0, 1.0, 0.0], [0.0, 1.0]),
+        ];
+        let indices = vec![0, 2, 1, 0, 3, 2];
+        let mat = LabMaterial {
+            base_color: [0.7, 0.7, 0.7, 1.0],
+            roughness: 0.7,
+            ..LabMaterial::default()
+        };
+        (verts, indices, mat)
+    }
+
+    /// Two HDR water layers separated by a non-water translucent layer must stamp and time
+    /// both water passes while preserving layer draw order.
+    #[test]
+    fn kib_water_gpu_accounting_interleaved_hdr_runs_stamp_both_passes() {
+        let device = crate::test_device();
+        let (verts, indices, mat) = timing_test_quad();
+        let post = PostSettings {
+            auto_exposure: false,
+            exposure_ev: 14.0,
+            bloom: false,
+            taa: false,
+            ..PostSettings::golden_deterministic()
+        };
+        let scene = timing_test_scene(&verts, &indices, &mat, Some(&post));
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut renderer = FrameRenderer::new();
+        renderer.set_gpu_timing(&device, true);
+        renderer.set_translucent_layers(vec![
+            SyntheticWaterTestLayer::arc(&device, "water_a", true, true, 4, log.clone()),
+            SyntheticWaterTestLayer::arc(&device, "divider", false, true, 2, log.clone()),
+            SyntheticWaterTestLayer::arc(&device, "water_b", true, true, 4, log.clone()),
+        ]);
+
+        for _ in 0..4 {
+            log.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            renderer
+                .render_offscreen(&device, &scene)
+                .expect("interleaved hdr water frame");
+        }
+        let calls = log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            calls,
+            [
+                "water_a decals",
+                "divider decals",
+                "water_b decals",
+                "water_a draw_hdr",
+                "divider draw_hdr",
+                "water_b draw_hdr",
+            ]
+        );
+
+        let gpu = renderer.gpu_timings();
+        if !device.capabilities.timestamp_mode.is_timed() {
+            assert_eq!(gpu.water_ms, 0.0);
+            return;
+        }
+        let hdr_stamps: Vec<_> = gpu
+            .stamps()
+            .into_iter()
+            .filter(|s| s.owner == "translucent_hdr")
+            .collect();
+        let hdr_queries: Vec<u32> = hdr_stamps.iter().map(|s| s.query).collect();
+        assert_eq!(
+            hdr_queries,
+            vec![
+                WATER_HDR_QUERY_BASE,
+                WATER_HDR_QUERY_BASE + 1,
+                TIMESTAMP_QUERIES,
+                TIMESTAMP_QUERIES + 1,
+            ],
+            "two interleaved HDR water runs must write 4 translucent_hdr stamps: {hdr_stamps:?}"
+        );
+        assert!(
+            hdr_stamps.iter().all(|s| s.in_owner),
+            "every HDR water stamp must sit inside translucent_hdr: {hdr_stamps:?}"
+        );
+        let resolved = renderer
+            .gpu_timer
+            .as_ref()
+            .and_then(|t| t.last_resolved.as_ref())
+            .expect("resolved timestamps");
+        assert_eq!(resolved.extra_water.len(), 1);
+        let run1 = resolved.extra_water[0];
+        assert_eq!(run1.owner, BuiltinNode::TranslucentHdr);
+        assert_eq!((run1.begin, run1.end), (TIMESTAMP_QUERIES, TIMESTAMP_QUERIES + 1));
+        let d0 = resolved.stamps[WATER_HDR_QUERY_BASE as usize + 1]
+            .saturating_sub(resolved.stamps[WATER_HDR_QUERY_BASE as usize]);
+        let d1 = resolved.stamps[run1.end as usize].saturating_sub(resolved.stamps[run1.begin as usize]);
+        let expected_ms = d0.saturating_add(d1) as f32 * resolved.period / 1_000_000.0;
+        assert_eq!(
+            gpu.water_ms, expected_ms,
+            "water_ms must equal the exact sum of both HDR water timestamp intervals"
+        );
+        assert!(
+            resolved.stamps[run1.begin as usize] >= resolved.stamps[WATER_HDR_QUERY_BASE as usize + 1],
+            "second water run starts at or after first water run ends (divider lies in between)"
+        );
+        assert!(
+            gpu.water_ms > 0.0 && gpu.water_ms.is_finite(),
+            "interleaved HDR water_ms must be positive: {}",
+            gpu.water_ms
+        );
+        assert!(
+            gpu.water_ms <= gpu.post_ms + 1.0e-3,
+            "water_ms ({}) must stay inside post_ms ({})",
+            gpu.water_ms,
+            gpu.post_ms
+        );
+        let water_node = gpu
+            .node_passes()
+            .into_iter()
+            .find(|p| p.pass == "water")
+            .expect("water node pass");
+        assert_eq!(water_node.node, "translucent_hdr");
+        assert_eq!(water_node.ms, gpu.water_ms);
+        assert!(
+            gpu.passes()
+                .iter()
+                .any(|(name, ms)| *name == "water" && *ms == gpu.water_ms)
+        );
+    }
+
+    /// Two display-pass (LDR) water layers separated by a non-water layer must stamp and time
+    /// both water passes while preserving layer and decal order.
+    #[test]
+    fn kib_water_gpu_accounting_interleaved_ldr_runs_stamp_both_passes() {
+        let device = crate::test_device();
+        let (verts, indices, mat) = timing_test_quad();
+        let scene = timing_test_scene(&verts, &indices, &mat, None);
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut renderer = FrameRenderer::new();
+        renderer.set_gpu_timing(&device, true);
+        renderer.set_translucent_layers(vec![
+            SyntheticWaterTestLayer::arc(&device, "water_a", true, false, 4, log.clone()),
+            SyntheticWaterTestLayer::arc(&device, "divider", false, false, 2, log.clone()),
+            SyntheticWaterTestLayer::arc(&device, "water_b", true, false, 4, log.clone()),
+        ]);
+
+        for _ in 0..4 {
+            log.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            renderer
+                .render_offscreen(&device, &scene)
+                .expect("interleaved ldr water frame");
+        }
+        let calls = log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            calls,
+            [
+                "water_a decals",
+                "water_a draw",
+                "divider decals",
+                "divider draw",
+                "water_b decals",
+                "water_b draw",
+            ]
+        );
+
+        let gpu = renderer.gpu_timings();
+        if !device.capabilities.timestamp_mode.is_timed() {
+            assert_eq!(gpu.water_ms, 0.0);
+            return;
+        }
+        let ldr_stamps: Vec<_> = gpu
+            .stamps()
+            .into_iter()
+            .filter(|s| s.owner == "translucent_layers")
+            .collect();
+        let ldr_queries: Vec<u32> = ldr_stamps.iter().map(|s| s.query).collect();
+        assert_eq!(
+            ldr_queries,
+            vec![
+                WATER_LDR_QUERY_BASE,
+                WATER_LDR_QUERY_BASE + 1,
+                TIMESTAMP_QUERIES,
+                TIMESTAMP_QUERIES + 1,
+            ],
+            "two interleaved LDR water runs must write 4 translucent_layers stamps: {ldr_stamps:?}"
+        );
+        assert!(
+            ldr_stamps.iter().all(|s| s.in_owner),
+            "every LDR water stamp must sit inside translucent_layers: {ldr_stamps:?}"
+        );
+        let resolved = renderer
+            .gpu_timer
+            .as_ref()
+            .and_then(|t| t.last_resolved.as_ref())
+            .expect("resolved timestamps");
+        assert_eq!(resolved.extra_water.len(), 1);
+        let run1 = resolved.extra_water[0];
+        assert_eq!(run1.owner, BuiltinNode::TranslucentLayers);
+        let d0 = resolved.stamps[WATER_LDR_QUERY_BASE as usize + 1]
+            .saturating_sub(resolved.stamps[WATER_LDR_QUERY_BASE as usize]);
+        let d1 = resolved.stamps[run1.end as usize].saturating_sub(resolved.stamps[run1.begin as usize]);
+        let expected_ms = d0.saturating_add(d1) as f32 * resolved.period / 1_000_000.0;
+        assert_eq!(
+            gpu.water_ms, expected_ms,
+            "water_ms must equal the exact sum of both LDR water timestamp intervals"
+        );
+        assert!(
+            resolved.stamps[run1.begin as usize] >= resolved.stamps[WATER_LDR_QUERY_BASE as usize + 1],
+            "second LDR water run starts at or after first LDR water run ends"
+        );
+        assert!(
+            gpu.water_ms > 0.0 && gpu.water_ms.is_finite(),
+            "interleaved LDR water_ms must be positive: {}",
+            gpu.water_ms
+        );
+        let water_node = gpu
+            .node_passes()
+            .into_iter()
+            .find(|p| p.pass == "water")
+            .expect("water node pass");
+        assert_eq!(water_node.node, "translucent_layers");
+        assert_eq!(water_node.ms, gpu.water_ms);
+    }
+
+    /// A frame with no water layers (empty list or only non-water layers) writes zero water
+    /// stamps and reports 0.0 ms.
+    #[test]
+    fn kib_water_gpu_accounting_empty_frame_reports_zero_water_ms() {
+        let device = crate::test_device();
+        let (verts, indices, mat) = timing_test_quad();
+        let post = PostSettings {
+            auto_exposure: false,
+            exposure_ev: 14.0,
+            bloom: false,
+            taa: false,
+            ..PostSettings::golden_deterministic()
+        };
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut renderer = FrameRenderer::new();
+        renderer.set_gpu_timing(&device, true);
+
+        for layers in [
+            Vec::new(),
+            vec![SyntheticWaterTestLayer::arc(
+                &device,
+                "non_water",
+                false,
+                true,
+                2,
+                log.clone(),
+            )],
+        ] {
+            renderer.set_translucent_layers(layers);
+            for with_post in [true, false] {
+                let scene = timing_test_scene(&verts, &indices, &mat, with_post.then_some(&post));
+                for _ in 0..4 {
+                    renderer
+                        .render_offscreen(&device, &scene)
+                        .expect("no-water frame");
+                }
+                let gpu = renderer.gpu_timings();
+                assert_eq!(gpu.water_ms, 0.0);
+                assert!(
+                    !gpu.stamps()
+                        .iter()
+                        .any(|s| s.owner == "translucent_hdr" || s.owner == "translucent_layers"),
+                    "no water layers must write zero water stamps: {:?}",
+                    gpu.stamps()
+                );
+                assert!(!gpu.node_passes().iter().any(|p| p.pass == "water"));
+                assert!(
+                    gpu.passes()
+                        .iter()
+                        .any(|(name, ms)| *name == "water" && *ms == 0.0)
+                );
+                if let Some(resolved) = renderer.gpu_timer.as_ref().and_then(|t| t.last_resolved.as_ref()) {
+                    assert!(resolved.extra_water.is_empty());
+                    assert_eq!(
+                        resolve_water_ms(
+                            &resolved.stamps,
+                            resolved.period,
+                            &resolved.nodes,
+                            &resolved.extra_water,
+                        ),
+                        0.0
+                    );
+                }
+            }
+        }
+    }
+
+    /// Growing a live timer dynamically from 0 layers to mixed interleaved HDR + LDR water runs
+    /// (4 total water runs) sums all four intervals exactly, and shrinking back drops extra stamps.
+    #[test]
+    fn kib_water_gpu_accounting_mixed_hdr_ldr_growth_and_shrink() {
+        let device = crate::test_device();
+        let (verts, indices, mat) = timing_test_quad();
+        let post = PostSettings {
+            auto_exposure: false,
+            exposure_ev: 14.0,
+            bloom: false,
+            taa: false,
+            ..PostSettings::golden_deterministic()
+        };
+        let scene = timing_test_scene(&verts, &indices, &mat, Some(&post));
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut renderer = FrameRenderer::new();
+        // Start timing while 0 layers are installed (initial capacity == TIMESTAMP_QUERIES).
+        renderer.set_gpu_timing(&device, true);
+        for _ in 0..2 {
+            renderer
+                .render_offscreen(&device, &scene)
+                .expect("warmup empty frame");
+        }
+
+        // Install 2 interleaved HDR water runs + 2 interleaved LDR water runs on the live timer.
+        renderer.set_translucent_layers(vec![
+            SyntheticWaterTestLayer::arc(&device, "hdr_w1", true, true, 3, log.clone()),
+            SyntheticWaterTestLayer::arc(&device, "hdr_div", false, true, 1, log.clone()),
+            SyntheticWaterTestLayer::arc(&device, "hdr_w2", true, true, 3, log.clone()),
+            SyntheticWaterTestLayer::arc(&device, "ldr_w1", true, false, 3, log.clone()),
+            SyntheticWaterTestLayer::arc(&device, "ldr_div", false, false, 1, log.clone()),
+            SyntheticWaterTestLayer::arc(&device, "ldr_w2", true, false, 3, log.clone()),
+        ]);
+        for _ in 0..4 {
+            renderer
+                .render_offscreen(&device, &scene)
+                .expect("mixed interleaved water frame");
+        }
+        let gpu = renderer.gpu_timings();
+        if !device.capabilities.timestamp_mode.is_timed() {
+            assert_eq!(gpu.water_ms, 0.0);
+            return;
+        }
+        let hdr_queries: Vec<u32> = gpu
+            .stamps()
+            .into_iter()
+            .filter(|s| s.owner == "translucent_hdr")
+            .map(|s| {
+                assert!(s.in_owner, "HDR water stamp outside owner: {s:?}");
+                s.query
+            })
+            .collect();
+        let ldr_queries: Vec<u32> = gpu
+            .stamps()
+            .into_iter()
+            .filter(|s| s.owner == "translucent_layers")
+            .map(|s| {
+                assert!(s.in_owner, "LDR water stamp outside owner: {s:?}");
+                s.query
+            })
+            .collect();
+        assert_eq!(
+            hdr_queries,
+            vec![
+                WATER_HDR_QUERY_BASE,
+                WATER_HDR_QUERY_BASE + 1,
+                TIMESTAMP_QUERIES,
+                TIMESTAMP_QUERIES + 1,
+            ]
+        );
+        assert_eq!(
+            ldr_queries,
+            vec![
+                WATER_LDR_QUERY_BASE,
+                WATER_LDR_QUERY_BASE + 1,
+                TIMESTAMP_QUERIES + 2,
+                TIMESTAMP_QUERIES + 3,
+            ]
+        );
+        let resolved = renderer
+            .gpu_timer
+            .as_ref()
+            .and_then(|t| t.last_resolved.as_ref())
+            .expect("resolved mixed timestamps");
+        assert_eq!(resolved.extra_water.len(), 2);
+        let total_ticks = resolved.stamps[WATER_HDR_QUERY_BASE as usize + 1]
+            .saturating_sub(resolved.stamps[WATER_HDR_QUERY_BASE as usize])
+            .saturating_add(
+                resolved.stamps[WATER_LDR_QUERY_BASE as usize + 1]
+                    .saturating_sub(resolved.stamps[WATER_LDR_QUERY_BASE as usize]),
+            )
+            .saturating_add(
+                resolved.stamps[TIMESTAMP_QUERIES as usize + 1]
+                    .saturating_sub(resolved.stamps[TIMESTAMP_QUERIES as usize]),
+            )
+            .saturating_add(
+                resolved.stamps[TIMESTAMP_QUERIES as usize + 3]
+                    .saturating_sub(resolved.stamps[TIMESTAMP_QUERIES as usize + 2]),
+            );
+        let expected_ms = total_ticks as f32 * resolved.period / 1_000_000.0;
+        assert_eq!(gpu.water_ms, expected_ms);
+        assert!(gpu.water_ms > 0.0 && gpu.water_ms.is_finite());
+
+        // Shrink back to a single HDR water layer: extra stamps disappear cleanly.
+        renderer.set_translucent_layers(vec![SyntheticWaterTestLayer::arc(
+            &device, "hdr_only", true, true, 3, log,
+        )]);
+        for _ in 0..4 {
+            renderer
+                .render_offscreen(&device, &scene)
+                .expect("shrunk single water frame");
+        }
+        let single_gpu = renderer.gpu_timings();
+        let single_water: Vec<u32> = single_gpu
+            .stamps()
+            .into_iter()
+            .filter(|s| s.owner == "translucent_hdr" || s.owner == "translucent_layers")
+            .map(|s| s.query)
+            .collect();
+        assert_eq!(single_water, vec![WATER_HDR_QUERY_BASE, WATER_HDR_QUERY_BASE + 1]);
+        assert!(single_gpu.water_ms > 0.0 && single_gpu.water_ms.is_finite());
+
+        // Shrink to empty: zero stamps and 0.0 ms.
+        renderer.set_translucent_layers(Vec::new());
+        for _ in 0..4 {
+            renderer
+                .render_offscreen(&device, &scene)
+                .expect("shrunk empty frame");
+        }
+        let empty_gpu = renderer.gpu_timings();
+        assert_eq!(empty_gpu.water_ms, 0.0);
+        assert!(!empty_gpu.node_passes().iter().any(|p| p.pass == "water"));
+    }
+
+    /// Forced `PassBoundaries` timestamp mode also stamps and sums interleaved water runs.
+    #[test]
+    fn kib_water_gpu_accounting_pass_boundaries_mode_sums_interleaved_runs() {
+        let device = crate::test_device();
+        if !crate::GpuTimestampMode::PassBoundaries
+            .supported_on(device.capabilities.backend, device.device.features())
+        {
+            return;
+        }
+        let (verts, indices, mat) = timing_test_quad();
+        let post = PostSettings {
+            auto_exposure: false,
+            exposure_ev: 14.0,
+            bloom: false,
+            taa: false,
+            ..PostSettings::golden_deterministic()
+        };
+        let scene = timing_test_scene(&verts, &indices, &mat, Some(&post));
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut renderer = FrameRenderer::new();
+        assert!(renderer.set_gpu_timing_mode(&device, crate::GpuTimestampMode::PassBoundaries));
+        renderer.set_translucent_layers(vec![
+            SyntheticWaterTestLayer::arc(&device, "w1", true, true, 3, log.clone()),
+            SyntheticWaterTestLayer::arc(&device, "div", false, true, 1, log.clone()),
+            SyntheticWaterTestLayer::arc(&device, "w2", true, true, 3, log),
+        ]);
+        for _ in 0..4 {
+            renderer
+                .render_offscreen(&device, &scene)
+                .expect("pass-boundaries interleaved frame");
+        }
+        let gpu = renderer.gpu_timings();
+        let hdr_stamps: Vec<_> = gpu
+            .stamps()
+            .into_iter()
+            .filter(|s| s.owner == "translucent_hdr")
+            .collect();
+        assert_eq!(hdr_stamps.len(), 4, "{hdr_stamps:?}");
+        assert!(hdr_stamps.iter().all(|s| s.in_owner));
+        let resolved = renderer
+            .gpu_timer
+            .as_ref()
+            .and_then(|t| t.last_resolved.as_ref())
+            .expect("resolved timestamps");
+        let expected = resolve_water_ms(
+            &resolved.stamps,
+            resolved.period,
+            &resolved.nodes,
+            &resolved.extra_water,
+        );
+        assert_eq!(gpu.water_ms, expected);
+        assert!(gpu.water_ms > 0.0 && gpu.water_ms.is_finite());
+    }
+
+    /// Pure deterministic verification of synthetic multi-run water timestamp intervals,
+    /// empty frames, incomplete/reversed pairs, capacity refusal, and site-violation reporting.
+    #[test]
+    fn kib_water_gpu_accounting_synthetic_intervals_and_refusal_edge_cases() {
+        // 1. Empty frame (no water stamps written) -> 0.0 ms.
+        let empty_nodes = GpuStampNodes::default();
+        let empty_stamps = vec![0u64; TIMESTAMP_QUERIES as usize];
+        assert_eq!(resolve_water_ms(&empty_stamps, 1.0, &empty_nodes, &[]), 0.0);
+        assert!(empty_nodes.is_empty());
+
+        // 2. Two interleaved HDR water runs separated by a 2.0 ms non-water divider gap:
+        //    run 0 = [1.0 ms .. 1.4 ms] (0.4 ms), divider = [1.4 ms .. 3.4 ms] (excluded),
+        //    run 1 = [3.4 ms .. 4.1 ms] (0.7 ms) -> total = 1.1 ms exact.
+        let log = StampLog::new();
+        log.note(WATER_HDR_QUERY_BASE, 2, tag(BuiltinNode::TranslucentHdr));
+        let (idx1, q1) = log
+            .alloc_extra_water(
+                TIMESTAMP_QUERIES + 4,
+                BuiltinNode::TranslucentHdr,
+                tag(BuiltinNode::TranslucentHdr),
+            )
+            .expect("extra run 1");
+        assert_eq!(q1, TIMESTAMP_QUERIES);
+        log.finish_extra_water(idx1, tag(BuiltinNode::TranslucentHdr));
+        assert_eq!(log.used_queries(), TIMESTAMP_QUERIES + 2);
+
+        let mut extra = Vec::with_capacity(8);
+        let capacity = extra.capacity();
+        log.copy_extra_water(&mut extra);
+        assert_eq!(extra.capacity(), capacity);
+        let nodes = log.snapshot(1 << BuiltinNode::TranslucentHdr as u32);
+        let mut raw = vec![0u64; (TIMESTAMP_QUERIES + 2) as usize];
+        raw[WATER_HDR_QUERY_BASE as usize] = 1_000_000;
+        raw[WATER_HDR_QUERY_BASE as usize + 1] = 1_400_000;
+        raw[TIMESTAMP_QUERIES as usize] = 3_400_000;
+        raw[TIMESTAMP_QUERIES as usize + 1] = 4_100_000;
+        let total = resolve_water_ms(&raw, 1.0, &nodes, &extra);
+        assert!((total - 1.1).abs() < 1e-6, "expected 1.1 ms, got {total}");
+
+        // 3. Mixed HDR + LDR with 4 total runs and non-unit period (12.5 ns/tick):
+        //    HDR0 = 80_000 ticks (1.0 ms), HDR1 = 40_000 ticks (0.5 ms),
+        //    LDR0 = 20_000 ticks (0.25 ms), LDR1 = 60_000 ticks (0.75 ms) -> total = 2.5 ms.
+        let log_mix = StampLog::new();
+        log_mix.note(WATER_HDR_QUERY_BASE, 2, tag(BuiltinNode::TranslucentHdr));
+        log_mix.note(WATER_LDR_QUERY_BASE, 2, tag(BuiltinNode::TranslucentLayers));
+        let (h_idx, h_q) = log_mix
+            .alloc_extra_water(
+                TIMESTAMP_QUERIES + 4,
+                BuiltinNode::TranslucentHdr,
+                tag(BuiltinNode::TranslucentHdr),
+            )
+            .expect("extra hdr");
+        log_mix.finish_extra_water(h_idx, tag(BuiltinNode::TranslucentHdr));
+        let (l_idx, l_q) = log_mix
+            .alloc_extra_water(
+                TIMESTAMP_QUERIES + 4,
+                BuiltinNode::TranslucentLayers,
+                tag(BuiltinNode::TranslucentLayers),
+            )
+            .expect("extra ldr");
+        log_mix.finish_extra_water(l_idx, tag(BuiltinNode::TranslucentLayers));
+        assert_eq!((h_q, l_q), (TIMESTAMP_QUERIES, TIMESTAMP_QUERIES + 2));
+        // Capacity refusal: a third extra allocation past `TIMESTAMP_QUERIES + 4` returns None.
+        assert!(
+            log_mix
+                .alloc_extra_water(
+                    TIMESTAMP_QUERIES + 4,
+                    BuiltinNode::TranslucentLayers,
+                    tag(BuiltinNode::TranslucentLayers)
+                )
+                .is_none()
+        );
+        assert_eq!(log_mix.used_queries(), TIMESTAMP_QUERIES + 4);
+
+        let mut mix_extra = Vec::new();
+        log_mix.copy_extra_water(&mut mix_extra);
+        let mix_nodes = log_mix.snapshot(
+            (1 << BuiltinNode::TranslucentHdr as u32) | (1 << BuiltinNode::TranslucentLayers as u32),
+        );
+        let mut mix_raw = vec![0u64; (TIMESTAMP_QUERIES + 4) as usize];
+        mix_raw[WATER_HDR_QUERY_BASE as usize] = 10_000;
+        mix_raw[WATER_HDR_QUERY_BASE as usize + 1] = 90_000;
+        mix_raw[h_q as usize] = 200_000;
+        mix_raw[h_q as usize + 1] = 240_000;
+        mix_raw[WATER_LDR_QUERY_BASE as usize] = 500_000;
+        mix_raw[WATER_LDR_QUERY_BASE as usize + 1] = 520_000;
+        mix_raw[l_q as usize] = 600_000;
+        mix_raw[l_q as usize + 1] = 660_000;
+        assert_eq!(resolve_water_ms(&mix_raw, 12.5, &mix_nodes, &mix_extra), 2.5);
+
+        // 4. Incomplete pair (begin written, end unwritten) and reversed timestamps saturate to 0.
+        let mut partial_extra = mix_extra.clone();
+        partial_extra[0].end_tag = 0; // incomplete extra HDR run -> excluded
+        mix_raw[l_q as usize] = 700_000; // reversed: start > end -> saturates to 0
+        mix_raw[l_q as usize + 1] = 650_000;
+        assert_eq!(resolve_water_ms(&mix_raw, 12.5, &mix_nodes, &partial_extra), 1.25);
+
+        // 5. Out-of-bounds extra run index does not panic and contributes 0.
+        let oob_extra = [ExtraWaterRun {
+            begin: TIMESTAMP_QUERIES + 20,
+            end: TIMESTAMP_QUERIES + 21,
+            owner: BuiltinNode::TranslucentHdr,
+            begin_tag: tag(BuiltinNode::TranslucentHdr),
+            end_tag: tag(BuiltinNode::TranslucentHdr),
+        }];
+        assert_eq!(
+            resolve_water_ms(&empty_stamps, 1.0, &empty_nodes, &oob_extra),
+            0.0
+        );
+
+        // 6. Site violation on an extra water stamp is surfaced as `in_owner == false`.
+        let log_bad = StampLog::new();
+        let (bad_idx, _) = log_bad
+            .alloc_extra_water(
+                TIMESTAMP_QUERIES + 2,
+                BuiltinNode::TranslucentHdr,
+                tag(BuiltinNode::TranslucentHdr),
+            )
+            .expect("bad extra");
+        log_bad.finish_extra_water(bad_idx, tag(BuiltinNode::Forward));
+        let bad_timings = GpuTimings {
+            stamp_nodes: log_bad.snapshot(1 << BuiltinNode::TranslucentHdr as u32),
+            ..GpuTimings::default()
+        };
+        let bad_stamps = bad_timings.stamps();
+        assert_eq!(bad_stamps.len(), 2);
+        assert!(
+            bad_stamps
+                .iter()
+                .all(|s| !s.in_owner && s.written_in == Some("forward"))
+        );
+
+        // 7. `max_extra_water_runs` tight bounds and WebGPU query-set clamp.
+        assert_eq!(max_extra_water_runs(0), 0);
+        assert_eq!(max_extra_water_runs(1), 0);
+        assert_eq!(max_extra_water_runs(2), 0);
+        assert_eq!(max_extra_water_runs(3), 1);
+        assert_eq!(max_extra_water_runs(4), 2);
+        assert!(TIMESTAMP_QUERIES + max_extra_water_runs(100_000) * 2 <= MAX_FRAME_TIMESTAMP_QUERIES);
+
+        // 8. Clear forgets extra water runs cleanly.
+        log_mix.clear();
+        assert_eq!(log_mix.used_queries(), TIMESTAMP_QUERIES);
+        log_mix.copy_extra_water(&mut extra);
+        assert!(extra.is_empty());
+        assert_eq!(extra.capacity(), capacity);
+        assert!(log_mix.snapshot(0).is_empty());
     }
 }

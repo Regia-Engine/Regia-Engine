@@ -434,6 +434,52 @@ fn the_typed_inspector_and_ron_give_identical_nodes_for_every_kind() {
     }
 }
 
+/// Every value type a shared parameter offers is accepted over the agent protocol; an unknown type
+/// changes neither the node nor its undo depth.
+#[test]
+fn a_shared_param_type_row_refuses_an_unknown_type_without_an_edit() {
+    let mut world = World::new();
+    world.insert_resource(UndoStack::new());
+    ok(&mut world, "editor.matgraph_open", json!({ "create": true }));
+    ok(
+        &mut world,
+        "editor.matgraph_edit",
+        json!({
+            "op": "add",
+            "name": "shared",
+            "node": r#"SharedParam(set: "weather", name: "tint", ty: Float)"#
+        }),
+    );
+    for ty in ["Float", "Vec2", "Vec3", "Vec4"] {
+        ok(
+            &mut world,
+            "editor.matgraph_node_set",
+            json!({ "name": "shared", "field": "ty", "value": ty }),
+        );
+        let out = ok(
+            &mut world,
+            "editor.matgraph_node_fields",
+            json!({ "name": "shared" }),
+        );
+        assert_eq!(out["fields"][2]["kind"], "value_type");
+        assert_eq!(out["fields"][2]["value"], ty);
+    }
+    let before = world.resource::<MatGraphEditor>().doc.graph.nodes["shared"].clone();
+    let depth = world.resource::<UndoStack>().undo_depth();
+    let err = call(
+        &mut world,
+        "editor.matgraph_node_set",
+        json!({ "name": "shared", "field": "ty", "value": "Matrix" }),
+    )
+    .expect_err("unknown type");
+    assert!(err.message.contains("unknown value type"), "{err:?}");
+    assert_eq!(
+        world.resource::<MatGraphEditor>().doc.graph.nodes["shared"],
+        before
+    );
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth);
+}
+
 /// Typed edits keep values in range: `Noise` octaves 1..8, finite numbers only, enums by name.
 #[test]
 fn typed_edits_clamp_and_refuse_bad_values() {

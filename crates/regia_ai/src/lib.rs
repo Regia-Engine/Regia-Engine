@@ -32,6 +32,7 @@ pub mod attack_tokens;
 pub mod blackboard;
 pub mod bt_debug;
 pub mod bt_edit;
+pub mod crowd_brain;
 pub mod formation;
 pub mod formation_asset;
 pub mod goap;
@@ -124,7 +125,8 @@ pub use squad::{
 #[cfg(debug_assertions)]
 pub use state_tree::StateTreeDebug;
 pub use state_tree::{StateTree, StateTreeDef, StateTreeInbox, StateTreeRunStatus, StateTreeStatus};
-pub use task::{BtContext, BtStatus, BtTask, BtTaskRegistration};
+pub use task::{BtContext, BtStatus, BtTask, BtTaskRegistration, ParamDoc, ParamKind, TaskDoc};
+pub use task::{EjectArg, EjectCall, EjectResult, TaskEject};
 pub use tick_budget::{AiImportance, AiTickAgentInfo, AiTickBudget, AiTickStats, AiTickTier};
 pub use tree::{
     BehaviorTree, BehaviorTreeBuilder, BehaviorTreeDef, BehaviorTreeStatus, BtCompileError, BtTaskRegistry,
@@ -205,6 +207,8 @@ impl Plugin for AiPlugin {
             .register_type::<logic::LogicLocalStatus>()
             .register_type::<logic::LogicWorldBlackboards>()
             .register_type::<LogicInbox>()
+            .register_type::<logic::LogicEventPayload>()
+            .register_type::<Vec<(usize, logic::LogicEventPayload)>>()
             // Logic authored on prefab and level entities (P-165, ADR-8566).
             .register_type::<logic::LogicGraphRef>()
             .register_type::<logic::LogicLocalOverride>()

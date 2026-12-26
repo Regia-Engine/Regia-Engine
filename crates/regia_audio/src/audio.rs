@@ -44,7 +44,9 @@ mod layout;
 mod mix;
 mod persistent;
 
-pub use debug::{VoiceInfo, voice_kind_name};
+pub use debug::{
+    VOICE_EVENT_LOG_CAP, VoiceEventBatch, VoiceInfo, VoiceLifecycleEvent, VoiceLifecycleKind, voice_kind_name,
+};
 pub(crate) use emitters::EmitterUpdateRef;
 pub use emitters::{EmitterStatus, EmitterUpdate};
 pub use mix::BusStatus;
@@ -118,6 +120,8 @@ struct CuePick {
 enum CuePlace {
     /// 2D, centred, on the cue's bus (`play_cue`).
     Flat,
+    /// 2D, centred, with caller volume and pitch offsets (`play_cue_seeded_flat_with_bus`).
+    FlatOffset { volume_db: f32, pitch: f32 },
     /// A one-shot at a world position with emitter spatial parameters (`play_cue_at`).
     At { position: Vec3, emitter: AudioEmitter },
     /// Attached to an entity's emitter, following it every frame (`play_cue_on`).
@@ -129,6 +133,8 @@ struct PatchPlayer {
     id: u64,
     patch: AudioPatch,
     params: HashMap<String, SmoothedParam>,
+    rates: Vec<crate::patch_rate::Rate>,
+    space: Option<patch_space::AttachedPatch>,
     layers: Vec<PatchLayerRuntime>,
     /// The bus the layers play on.
     bus: String,
@@ -139,6 +145,7 @@ struct PatchPlayer {
 /// One layer of a spawned patch.
 struct PatchLayerRuntime {
     kind: PatchLayerKind,
+    spatial: Option<patch_space::SpatialLayer>,
     loops: Vec<PatchLoop>,
     /// The layer's filtered child track under the patch bus: its loops, grains and one-shots
     /// play on it (dropping it removes the track once they have faded). `None` without
@@ -156,7 +163,7 @@ struct PatchLayerRuntime {
 #[derive(Resource)]
 pub struct Audio {
     backend: OutputBackend,
-    buses: Buses,
+    pub(crate) buses: Buses,
     bus_layout: BusLayout,
     bus_mix: HashMap<String, BusBlend>,
     user_base_db: HashMap<String, f32>,
@@ -202,6 +209,7 @@ pub struct Audio {
     cue_captions: Vec<crate::cue::CueCaptionPlay>,
     emitters: IdMap<Entity, emitters::EmitterState>,
     listeners: Vec<(Option<Entity>, ListenerFrame)>,
+    pub(crate) exterior_listener: bool,
     hrir: emitters::HrirState,
     reverb: emitters::ReverbState,
     zone_field: crate::audio_zone::ZoneField,
@@ -294,6 +302,10 @@ pub struct Audio {
     activation_locked: bool,
     /// Drain calls so far: the hold's age unit (one per frame in an app).
     drain_frames: u64,
+    /// Shared control blocks for live procedural multirotor voices (ADR-15930).
+    rotor_voices: HashMap<SoundInstanceId, Arc<crate::rotor_audio::RotorSynthShared>>,
+    /// Supersonic Doppler, retarded-time propagation and sonic booms (`supersonic/`, ADR-15929).
+    pub(crate) supersonic: crate::supersonic::SupersonicState,
 }
 
 /// The cue picker's seed: at creation, and again when a render-out mixdown starts (ADR-1520).
@@ -405,6 +417,7 @@ impl Audio {
             cue_captions: Vec::new(),
             emitters: IdMap::default(),
             listeners: vec![(None, ListenerFrame::default())],
+            exterior_listener: false,
             hrir: emitters::HrirState::default(),
             reverb: emitters::ReverbState::default(),
             zone_field: crate::audio_zone::ZoneField::default(),
@@ -454,6 +467,8 @@ impl Audio {
             activation_hold: crate::web_unlock::OneShotHold::default(),
             activation_locked: false,
             drain_frames: 0,
+            rotor_voices: HashMap::new(),
+            supersonic: crate::supersonic::SupersonicState::default(),
         }
     }
 
@@ -1068,6 +1083,44 @@ impl Audio {
         self.cues.insert(Arc::from(cue.name.as_str()), cue);
     }
 
+    /// True when a cue named `name` is registered on this mixer.
+    #[must_use]
+    pub fn has_cue(&self, name: &str) -> bool {
+        self.cues.contains_key(name)
+    }
+
+    /// Plays a seeded 2D cue with caller volume (dB) and pitch offsets, optionally overriding the
+    /// cue's bus for this play only.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Audio::play_cue_seeded`], including an unknown cue or bus.
+    pub fn play_cue_seeded_flat_with_bus(
+        &mut self,
+        name: &str,
+        seed: u64,
+        volume_offset_db: f32,
+        pitch_multiplier: f32,
+        bus: Option<&str>,
+    ) -> Result<Option<SoundInstanceId>, AudioError> {
+        self.play_cue_placed_with_bus(
+            name,
+            Some(seed),
+            CuePlace::FlatOffset {
+                volume_db: if volume_offset_db.is_finite() {
+                    volume_offset_db
+                } else {
+                    0.0
+                },
+                pitch: if pitch_multiplier.is_finite() && pitch_multiplier > 0.0 {
+                    pitch_multiplier
+                } else {
+                    1.0
+                },
+            },
+            bus,
+        )
+    }
+
     /// Plays a registered cue: cooldown, variation limits and steal policy apply. Returns the
     /// started voice, or `None` when the cue refused to play (cooldown, limit with
     /// [`StealPolicy::None`], unknown name is an error).
@@ -1323,8 +1376,12 @@ impl Audio {
         place: CuePlace,
     ) -> Result<Option<SoundInstanceId>, AudioError> {
         Ok(match place {
-            CuePlace::Flat => {
+            CuePlace::Flat | CuePlace::FlatOffset { .. } => {
                 let mut params = pick.params.clone();
+                if let CuePlace::FlatOffset { volume_db, pitch } = place {
+                    params.volume_db += volume_db;
+                    params.pitch *= pitch;
+                }
                 let bus = resolved_params_bus(&mut params, Some(&pick.asset));
                 let (instance, filter_track) = match pick.filter_cutoff_hz {
                     None => (self.play_on_bus(&bus, &pick.asset, &params)?, None),
@@ -1588,11 +1645,13 @@ impl Audio {
 
     /// Stops a voice (fade) and marks it for removal.
     pub fn stop_voice(&mut self, id: SoundInstanceId, fade: Duration) {
+        self.voices.note_finished_events();
         if let Some(entry) = self.voices.get_mut(id) {
             entry.stopping = true;
             if let Some(mut instance) = entry.instance.take() {
                 instance.stop(fade);
             }
+            self.voices.note_stopping(id);
         }
     }
 
@@ -1808,6 +1867,15 @@ impl Audio {
     /// Returns [`AudioError::UnknownBus`] when the patch bus is not in the layout, including
     /// while the mixer is down. Other layer errors match a live spawn.
     pub fn spawn_patch(&mut self, patch: AudioPatch) -> Result<u64, AudioError> {
+        self.spawn_patch_inner(patch, None)
+    }
+
+    fn spawn_patch_inner(
+        &mut self,
+        patch: AudioPatch,
+        space: Option<patch_space::AttachedPatch>,
+    ) -> Result<u64, AudioError> {
+        let rates = crate::patch_rate::compile(&patch.def)?;
         let mut params = HashMap::new();
         for def in patch.def.parameters.clone() {
             params.insert(def.name.clone(), SmoothedParam::new(def));
@@ -1821,7 +1889,7 @@ impl Audio {
             }
             Vec::new()
         } else {
-            self.build_patch_layers(&patch, &params)?
+            self.build_patch_layers(&patch, &params, space.as_ref().map(|s| s.hearing))?
         };
         let id = self.next_patch_id;
         self.next_patch_id += 1;
@@ -1829,6 +1897,8 @@ impl Audio {
             id,
             patch,
             params,
+            rates,
+            space,
             layers,
             bus,
             clock_secs: 0.0,
@@ -1841,6 +1911,7 @@ impl Audio {
         &mut self,
         patch: &AudioPatch,
         params: &HashMap<String, SmoothedParam>,
+        hearing: Option<PatchHearing>,
     ) -> Result<Vec<PatchLayerRuntime>, AudioError> {
         let bus = patch.def.bus.clone().unwrap_or_else(|| "Sfx".to_string());
         let mut layers = Vec::new();
@@ -1852,7 +1923,10 @@ impl Audio {
                     return Err(error);
                 }
             };
-            let initial = layer_outputs(layer, params);
+            let mut initial = layer_outputs(layer, params);
+            if let Some(h) = hearing {
+                h.apply(&mut initial);
+            }
             let looping = PlaybackParams {
                 bus: Some(bus.clone()),
                 loop_region: Some(LoopRegion {
@@ -1867,8 +1941,8 @@ impl Audio {
             // A filtered layer plays on its own child track under the bus, carrying the low-pass
             // `filter_curves` drive (the emitter pattern): bus volume, ducking and snapshots
             // still apply, and the cutoff shapes what is heard.
-            let (mut track, filter) = if layer.filter_curves.is_empty() {
-                (None, None)
+            let (mut track, filter, spatial) = if layer.filter_curves.is_empty() && hearing.is_none() {
+                (None, None, None)
             } else {
                 // Persist until the loops finish, so a despawn's fade-out is heard in full.
                 let mut builder = TrackBuilder::new().persist_until_sounds_finish(true);
@@ -1878,17 +1952,36 @@ impl Audio {
                         .cutoff(initial.cutoff_hz.unwrap_or(20_000.0))
                         .resonance(0.0),
                 );
+                let spatial = hearing.map(|h| {
+                    use kira::effect::panning_control::PanningControlBuilder;
+                    let panner = builder.add_effect(PanningControlBuilder(kira::Panning(h.pan).into()));
+                    patch_space::SpatialLayer {
+                        panner,
+                        gain: h.gain,
+                        pan: h.pan,
+                    }
+                });
+                if let Some(h) = hearing {
+                    builder = builder.volume(kira::Decibels(crate::spatial::gain_to_db(h.gain)));
+                }
                 match self.buses.add_child_track(&bus, builder) {
-                    Some(track) => (Some(track), Some(filter)),
+                    Some(track) => (Some(track), Some(filter), spatial),
                     None => {
                         if !self.buses.contains(&bus) {
                             return Err(AudioError::UnknownBus(bus.clone()));
+                        }
+                        if hearing.is_some() {
+                            stop_patch_loops(&mut [], &mut layers);
+                            return Err(AudioError::PlayFailed(format!(
+                                "no spatial track for '{}'",
+                                layer.name
+                            )));
                         }
                         tracing::warn!(
                             target: "regia_audio",
                             "patch layer `{}`: no filter track, playing unfiltered", layer.name
                         );
-                        (None, None)
+                        (None, None, None)
                     }
                 }
             };
@@ -1979,6 +2072,7 @@ impl Audio {
             let applied_cutoff = initial.cutoff_hz.filter(|_| filter.is_some());
             layers.push(PatchLayerRuntime {
                 kind,
+                spatial,
                 loops,
                 track,
                 filter,
@@ -1999,7 +2093,12 @@ impl Audio {
             return Err(AudioError::UnknownEntry(format!("patch {id}")));
         };
         match player.params.get_mut(name) {
-            Some(param) => param.set_target(value),
+            Some(param) if param.def.derivative.is_none() => param.set_target(value),
+            Some(_) => {
+                return Err(AudioError::Invalid(format!(
+                    "derived parameter `{name}` is read-only"
+                )));
+            }
             None => return Err(AudioError::Invalid(format!("patch has no parameter `{name}`"))),
         }
         Ok(())
@@ -2026,6 +2125,7 @@ impl Audio {
         if self.mixer_down() {
             return;
         }
+        self.refresh_patch_hearing();
         let micro = Duration::from_millis((dt * 2_000.0).clamp(1.0, 50.0) as u64);
         let Audio {
             patches,
@@ -2035,31 +2135,35 @@ impl Audio {
             ..
         } = self;
         for player in patches.iter_mut() {
-            for param in player.params.values_mut() {
-                param.tick(dt);
-            }
-            if dt.is_finite() && dt > 0.0 {
-                player.clock_secs += dt;
+            if player.space.is_none() && dt.is_finite() && dt > 0.0 {
+                patch_space::advance(player, buses, dt);
             }
             let PatchPlayer {
                 patch,
                 params,
                 layers,
-                bus,
-                clock_secs,
+                space,
                 ..
             } = player;
             for (layer_def, layer) in patch.def.layers.iter().zip(layers.iter_mut()) {
-                let out = layer_outputs(layer_def, params);
+                let mut out = layer_outputs(layer_def, params);
+                if let Some(space) = space.as_ref() {
+                    let h = space.hearing;
+                    h.apply(&mut out);
+                    if let (Some(spatial), Some(track)) = (&mut layer.spatial, &mut layer.track) {
+                        if spatial.gain != h.gain {
+                            track
+                                .set_volume(kira::Decibels(crate::spatial::gain_to_db(h.gain)), tween(micro));
+                            spatial.gain = h.gain;
+                        }
+                        if spatial.pan != h.pan {
+                            spatial.panner.set_panning(kira::Panning(h.pan), tween(micro));
+                            spatial.pan = h.pan;
+                        }
+                    }
+                }
                 match layer.kind {
                     PatchLayerKind::OneShot => {
-                        let mut ctx = patch_layers::ShotContext {
-                            buses: &mut *buses,
-                            bus: bus.as_str(),
-                            sounds: &patch.key_sounds,
-                            clock: *clock_secs,
-                        };
-                        patch_layers::tick_one_shot(&mut ctx, layer_def, layer, params, &out);
                         patch_layers::retarget_filter(layer, &out, micro);
                         continue;
                     }
@@ -2427,7 +2531,7 @@ impl Audio {
     /// The device mixer is down: output is suspended and no render-out take is mixing.
     /// A take keeps its own offline mixer, so patch layers and persistent loops still play
     /// there when the device output is suspended.
-    fn mixer_down(&self) -> bool {
+    pub(crate) fn mixer_down(&self) -> bool {
         self.suspended && self.mixdown.is_none()
     }
 
@@ -2780,6 +2884,7 @@ impl Audio {
     /// Renders `frames` stereo frames (offline backend only; used by tests and tooling).
     pub fn render_offline(&mut self, frames: usize) -> Result<Vec<f32>, AudioError> {
         let out = self.backend.render_offline(frames)?;
+        self.voices.note_finished_events();
         self.note_rendered_frames(frames);
         Ok(out)
     }
@@ -2851,6 +2956,16 @@ impl Audio {
             }
         }
         counts.into_iter().filter(|(_, n)| *n > 0).collect()
+    }
+
+    /// Current simulation audio clock time in seconds (accumulated across [`Audio::tick`]).
+    #[must_use]
+    pub fn now_secs(&self) -> f64 {
+        self.now_secs
+    }
+
+    pub(crate) fn has_instantaneous_emitter(&self, entity: Entity) -> bool {
+        self.emitters.contains_key(&entity)
     }
 
     /// The voice limit in effect.
@@ -3016,6 +3131,9 @@ impl Audio {
 
         // Patches (world sound: a zero step while the gameplay pause is on).
         self.tick_patches(self.world_step(dt));
+        // Forget shared rotor synth blocks whose voices ended.
+        let voices = &self.voices;
+        self.rotor_voices.retain(|id, _| voices.get(*id).is_some());
         // Last: tool debug mutes override every volume write above.
         self.reassert_debug_mutes();
     }
@@ -3034,9 +3152,20 @@ impl Audio {
         let gain = entry.gain;
         let asset = entry.asset.clone();
         let bus = entry.bus.clone();
-        let played = asset
-            .play_data_with_gain(&params, gain)
-            .and_then(|data| self.play_revived(id, &bus, data));
+        let played = match self.rotor_voices.get(&id).cloned() {
+            Some(shared) => {
+                let rate = self.mixdown().map_or(self.output_sample_rate, |j| j.sample_rate);
+                let data = PlayData::RotorSynth(crate::rotor_audio::RotorSynthData::new(
+                    shared,
+                    rate,
+                    Duration::from_millis(30),
+                ));
+                self.play_revived(id, &bus, data)
+            }
+            None => asset
+                .play_data_with_gain(&params, gain)
+                .and_then(|data| self.play_revived(id, &bus, data)),
+        };
         match played {
             Ok(mut instance) => {
                 instance.watch_render_clock(self.backend.limiter().render_clock());
@@ -3104,6 +3233,9 @@ fn play_data_on(buses: &mut Buses, bus: &str, data: PlayData) -> Result<SoundIns
         PlayData::Streaming(data) => Ok(SoundInstance::from_streaming(
             track.play(data).map_err(crate::sound::play_error)?,
         )),
+        PlayData::RotorSynth(data) => Ok(SoundInstance::from_rotor(
+            track.play(data).map_err(crate::sound::play_error)?,
+        )),
     }
 }
 
@@ -3115,6 +3247,9 @@ fn play_data_on_track(track: &mut TrackHandle, data: PlayData) -> Result<SoundIn
         )),
         #[cfg(not(target_arch = "wasm32"))]
         PlayData::Streaming(data) => Ok(SoundInstance::from_streaming(
+            track.play(data).map_err(crate::sound::play_error)?,
+        )),
+        PlayData::RotorSynth(data) => Ok(SoundInstance::from_rotor(
             track.play(data).map_err(crate::sound::play_error)?,
         )),
     }
@@ -4362,6 +4497,8 @@ mod lowpass_voice;
 
 // One-shot and granular patch layers, the patch state for tools (`.audiopatch.ron` v2, ADR-7226).
 mod patch_layers;
+mod patch_space;
+pub use patch_space::PatchHearing;
 
 // The output rate follows the opened device (ADR-14509).
 #[cfg(test)]

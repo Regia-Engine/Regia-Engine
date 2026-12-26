@@ -311,9 +311,12 @@ to the preview rig). `smooth` steps the preview point `steps` times by `dt` seco
 **New clip.** The recorder section of the Parameters panel has a **New clip** form: a name, the
 source (**Current pose** or **Recorded frames** with first, last and frames per second), and
 **Overwrite**. **Create clip** writes a cooked clip to `assets/clips/<name>.cooked`, adds it to the
-preview rig and opens it in the Clip panel. A pose becomes a one-frame clip; recorded frames are
-keyed at their play-frame times (frame number divided by the frames per second), joints that do
-not move get one static key, and rotations are kept on one hemisphere so the clip does not spin
+preview rig and opens it in the Clip panel. A pose becomes a one-frame clip. Recorded frames
+that store a simulation time are keyed on that clock: the first sample is at 0 and each later
+sample is the elapsed simulation seconds, so a 30 Hz recording keeps that duration even when the
+form's frames per second is 60. A pause advances the frame counter and adds no frame. Frames with
+no simulation time still use the play-frame counter divided by the frames per second. Joints that
+do not move get one static key, and rotations are kept on one hemisphere so the clip does not spin
 between keys. Writing a file is not an undo step.
 
 ```json

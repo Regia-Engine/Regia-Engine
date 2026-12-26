@@ -12,9 +12,10 @@
 //!   (or that the game does not have).
 //! - [`push_delta`] scans, diffs and sends each changed file through a [`CookedSink`], and updates
 //!   the manifest of what the game has as each send succeeds. [`AgentSink`] sends over the game's
-//!   agent connection (`assets.push`, ADR-7836; the device's through its adb forward, ADR-8472), so
-//!   the game writes the file into its data dir and hot-reloads it in the same call; [`DirSink`]
-//!   writes into a directory (a device data dir reachable as files, and the tests' fake device).
+//!   agent connection (`assets.push`, ADR-7836; an Android device's through its adb forward, ADR-8472,
+//!   an iOS device's over the LAN), so the game writes the file into its data dir and hot-reloads it in
+//!   the same call; [`DirSink`] writes into a directory (a device data dir reachable as files, and the
+//!   tests' fake device).
 //! - The [`FastIterate`] resource keeps, per launch, the manifest of what the launched game has. When
 //!   a launch reaches *running* ([`observe`], called every editor frame by
 //!   `asset_watch::pump_asset_watch`), a worker hashes the launch platform's cooked cache as the
@@ -62,7 +63,8 @@ pub mod codes {
     pub const NO_PROJECT: &str = "fast_iterate_no_project";
     /// No launch is running (start one with `editor.launch`).
     pub const NO_LAUNCH: &str = "fast_iterate_no_launch";
-    /// The running Android launch has no open agent transport (its adb forward did not open).
+    /// The running Android or iOS launch has no open agent transport (the adb forward did not open,
+    /// or the iOS app has not said where it listens).
     pub const NO_TRANSPORT: &str = "fast_iterate_no_transport";
     /// A fast-iterate push is already running.
     pub const BUSY: &str = "fast_iterate_busy";
@@ -762,7 +764,8 @@ fn refuse(code: &str, message: impl Into<String>, hint: &str) -> RpcError {
 /// # Errors
 ///
 /// [`codes::NO_PROJECT`], [`codes::NO_LAUNCH`], [`codes::NO_TRANSPORT`] (an Android launch without
-/// its forward), [`codes::BUSY`] or [`codes::SPAWN_FAILED`].
+/// its forward, or an iOS launch whose agent address is not known), [`codes::BUSY`] or
+/// [`codes::SPAWN_FAILED`].
 pub fn start(world: &mut World) -> Result<u64, RpcError> {
     observe(world);
     let Some(project) = project_root(world) else {
@@ -784,14 +787,15 @@ pub fn start(world: &mut World) -> Result<u64, RpcError> {
             crate::launch::launch_agent_dir(world).map(|(_, dir)| dir)
         }
         LaunchTarget::Android => crate::launch::device_agent_dir(world).map(|(_, _, dir)| dir),
-        // No fast iterate into an iOS launch yet (ADR-10926): it answers no transport.
-        LaunchTarget::IosSimulator | LaunchTarget::IosDevice => None,
+        LaunchTarget::IosSimulator | LaunchTarget::IosDevice => {
+            crate::launch::ios_agent_dir(world).map(|(_, dir)| dir)
+        }
     };
     let Some(agent_dir) = agent_dir else {
         return Err(refuse(
             codes::NO_TRANSPORT,
-            "the device game has no agent transport (its adb forward did not open)",
-            "launch a dev build again; editor.launch_status shows `transport` once the forward is open",
+            "the launched game's agent transport is not open",
+            "wait until editor.launch_status shows the game's agent address, or launch a dev build again",
         ));
     };
     let (connector, cooker) = {
@@ -920,7 +924,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 description: "Fast iterate (P-300): cook the changed sources for the running launch's platform \
                     (android for a device launch), hash the cooked cache, and push only the cooked files whose \
                     content differs from what the launched game has into it over its agent connection \
-                    (assets.push; a device through its adb forward), where each is hot-reloaded. The baseline is \
+                    (assets.push; Android through its adb forward, an iOS device over the LAN), where each is hot-reloaded. The baseline is \
                     the cooked cache when the launch started running. The report has pushed ids, unchanged and \
                     failed counts and timing_ms { cook, hash, transfer, reload, total }. Waits at most 1 s \
                     (wait_ms); a longer push answers pending: true (poll editor.fast_iterate_status). Refusals: \

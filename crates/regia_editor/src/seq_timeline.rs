@@ -68,6 +68,8 @@ pub mod waveform;
 pub mod effects;
 // Shot section thumbnails, preferences and derived-data cache (`editor.seq_shot_thumbs`, ADR-14895).
 pub mod shot_thumbs;
+// Phase-B synthesis path-track lane UI, speed profiles, verb table and saved constraints (ADR-15747).
+pub mod path_lane;
 
 pub use filter::{TrackFilter, track_kind, visible_tracks};
 
@@ -868,7 +870,7 @@ fn exact_time_field(
     let cancel = ui.memory(|memory| memory.has_focus(widget_id))
         && ui.input(|input| input.key_pressed(egui::Key::Escape));
     let response = ui.add(
-        egui::TextEdit::singleline(&mut draft.text)
+        crate::controls::floor_singleline(ui, &mut draft.text)
             .id(widget_id)
             .desired_width(ui.spacing().interact_size.x * 8.0),
     );
@@ -2026,6 +2028,23 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
                         ui.visuals().text_color(),
                     );
                 }
+                if row.component.is_none() && path_lane::is_path_track(track) {
+                    let key_rect = egui::Rect::from_min_max(egui::pos2(left, rect.top()), rect.max);
+                    let cfg = world
+                        .get_resource::<path_lane::SeqPathAuthoring>()
+                        .map(|a| a.lane_or_default(player, &track.name))
+                        .unwrap_or_else(|| path_lane::PathLaneConfig::for_track(&track.name));
+                    let top_speed = path_lane::loaded_top_speed(world, &cfg.asset.database);
+                    path_lane::draw_lane_overlay(
+                        &painter.with_clip_rect(key_rect),
+                        key_rect,
+                        left,
+                        &timeline.view,
+                        track,
+                        &cfg,
+                        top_speed,
+                    );
+                }
                 if row.component.is_none() && matches!(track.keys, Channel::Audio(_)) {
                     let key_rect = egui::Rect::from_min_max(egui::pos2(left, rect.top()), rect.max);
                     waveform::draw_track(
@@ -2184,6 +2203,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
     keyboard(ui, panel, timeline, world, hovered, playhead);
     exact_time_properties(ui, world, panel, timeline, &sequence, fps);
     draw_marks_list(ui, panel, timeline, world, &sequence, &rows, fps);
+    path_lane::draw_section(ui, panel, timeline, world, player, &sequence, playhead);
     ui.label(tr!(
         "ed-seq-timeline-key-s-selected",
         "{ $n } / { $n2 }   { $len ->\n    [one] { $len } key\n   *[other] { $len } keys\n} selected{ $n3 }",
@@ -2196,9 +2216,11 @@ fn draw(ui: &mut egui::Ui, panel: &mut SeqCurvePanel, timeline: &mut SeqTimeline
             .map_or(String::new(), |c| format!(", {} on the clipboard", c.len()))
     ));
     if let Some(error) = &timeline.error {
+        let kib_status_color_1 =
+            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-            error,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, error),
         );
     }
     for action in track_actions {
@@ -2231,7 +2253,13 @@ fn mark_row_name(sequence: &Sequence, mark: MarkRef) -> String {
     match mark {
         MarkRef::Key(key) => {
             let track = sequence.tracks.get(key.track).map_or("", |t| t.name.as_str());
-            crate::seq_curve_panel::key_row_name(track, key.index, time)
+            tr!(
+                "ed-seq-timeline-key-row",
+                "{ $track } timeline key { $index } at { $time } s",
+                track = track,
+                index = key.index,
+                time = format!("{time:.3}")
+            )
         }
         MarkRef::SectionEnd { track, index, end } => {
             let name = sequence.tracks.get(track).map_or("", |t| t.name.as_str());
@@ -3547,7 +3575,7 @@ fn marker_fields(
             let mut name = marker.name.clone();
             // Accessible names for the marker and CSV fields (ADR-7383's panel audit).
             if crate::a11y_audit::name(
-                ui.add(egui::TextEdit::singleline(&mut name).desired_width(100.0)),
+                ui.add(crate::controls::floor_singleline(ui, &mut name).desired_width(100.0)),
                 egui::WidgetType::TextEdit,
                 &tr!("ed-seq-timeline-marker-name", "Marker name"),
             )
@@ -3560,7 +3588,7 @@ fn marker_fields(
             let mut payload = marker.payload.clone();
             if crate::a11y_audit::name(
                 ui.add(
-                    egui::TextEdit::singleline(&mut payload)
+                    crate::controls::floor_singleline(ui, &mut payload)
                         .hint_text(tr!("ed-seq-timeline-payload", "payload"))
                         .desired_width(140.0),
                 ),
@@ -3584,7 +3612,7 @@ fn marker_fields(
         }
         crate::a11y_audit::name(
             ui.add(
-                egui::TextEdit::singleline(&mut timeline.csv_path)
+                crate::controls::floor_singleline(ui, &mut timeline.csv_path)
                     .hint_text(tr!("ed-seq-timeline-markers-csv", "markers .csv"))
                     .desired_width(120.0),
             ),
@@ -3922,10 +3950,12 @@ pub fn state_json(world: &mut World, panel: &SeqCurvePanel, timeline: &SeqTimeli
                 "track": r.track,
                 "name": track.name,
                 "kind": track.keys.kind(),
+                "path_lane": path_lane::is_path_track(track),
                 "keys": key_times(&sequence, r.track).unwrap_or_default(),
                 "sections": sections,
             })
         }).collect::<Vec<_>>(),
+        "path_lanes": path_lane::timeline_lanes_json(world, entity, &sequence),
         "selection": keys_json(&sequence, &timeline.selection),
         "clipboard": timeline.clipboard.as_ref().map_or(0, KeyClip::len),
         "markers": sequence.markers.iter().map(|m| json!({ "name": m.name, "time": m.time, "payload": m.payload })).collect::<Vec<_>>(),

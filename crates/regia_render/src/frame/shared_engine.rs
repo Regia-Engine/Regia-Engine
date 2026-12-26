@@ -52,6 +52,12 @@ pub(super) struct SharedEngineInputs<'a> {
     pub(super) planet_ibl: bool,
     /// The probe or baked GI buffers light this frame.
     pub(super) ddgi_live: bool,
+    /// Shadow jobs planned this frame (for extracting dirty local-light atlas tiles).
+    pub(super) shadow_jobs: &'a [super::shadow_plan::ShadowJob],
+    /// Active sun cascade count (slot offset into `plan.tiles`).
+    pub(super) cascade_count: usize,
+    /// The CPU shadow plan.
+    pub(super) plan: &'a super::shadow_plan::ShadowPlan,
 }
 
 /// Hands the shared draw this frame's engine views and buffers and runs its per-frame uploads
@@ -90,6 +96,9 @@ pub(super) fn set_shared_engine_inputs(
         contact_active,
         planet_ibl,
         ddgi_live,
+        shadow_jobs,
+        cascade_count,
+        plan,
     } = *inputs;
     // The shared draw's cascades: engine views for its colour pass.
     if samples == 1
@@ -141,6 +150,31 @@ pub(super) fn set_shared_engine_inputs(
         draw.set_engine_lights(engine_lights.as_ref());
         if let Some(info) = shared_info.as_ref() {
             let mut upload = crate::SharedUpload::new(belt, d);
+            if draw.has_local_shadow_casters() {
+                let local_shadow_tiles: Vec<crate::SharedLocalShadowTile> = shadow_jobs
+                    .iter()
+                    .filter(|job| job.kind == 4 && job.extra_cascade.is_none() && !job.overlay)
+                    .filter_map(|job| {
+                        let tile_index = job.slot.checked_sub(cascade_count)?;
+                        if Some(tile_index) == plan.near_tile || Some(tile_index) == plan.precip_tile {
+                            return None;
+                        }
+                        let tile = plan.tiles.get(tile_index)?;
+                        let (light_center, light_radius) = plan
+                            .light_faces
+                            .iter()
+                            .find(|faces| faces.tiles.contains(&tile_index))
+                            .map_or(([0.0; 3], f32::INFINITY), |f| (f.center, f.radius));
+                        Some(crate::SharedLocalShadowTile {
+                            tile_index: tile_index as u32,
+                            view_proj: tile.gpu.view_proj,
+                            light_center,
+                            light_radius,
+                        })
+                    })
+                    .collect();
+                draw.set_local_shadow_tiles(&local_shadow_tiles, &mut upload);
+            }
             draw.finish_prepare(info, &mut upload);
             shared_upload_last.0 += upload.writes();
             shared_upload_last.1 += upload.bytes();

@@ -10,8 +10,9 @@
 //! [`MaterialAssetRon::specular`] and [`MaterialAssetRon::sheen`]. v9 adds optional
 //! [`MaterialAssetRon::real_size_mm`], [`MaterialAssetRon::card_maps`] (T2 strand and T3 flow
 //! slots; T0 color+alpha reuses [`StandardMaterialParams::base_color_map`] and T1 normal XY reuses
-//! [`StandardMaterialParams::normal_map`], ADR-15797), and [`MaterialAssetRon::mesh_blend_px`]
-//! (ADR-16524).
+//! [`StandardMaterialParams::normal_map`], ADR-15797), [`MaterialAssetRon::mesh_blend_px`]
+//! (ADR-16524), and the [`MaterialAssetRon::silhouette_pom`] block (ADR-16683; absent keeps the
+//! previous march).
 //! Cooked payloads are a separate postcard document at [`COOKED_MATERIAL_VERSION`]:
 //! texture slots are externally tagged there, because postcard cannot decode an untagged enum.
 
@@ -35,8 +36,9 @@ use crate::id::AssetId;
 /// appends [`MaterialAssetRon::transmission_roughness`] (frosted glass, ADR-2075). v8 appends
 /// [`MaterialAssetRon::specular`] and [`MaterialAssetRon::sheen`] (`KHR_materials_specular`,
 /// `KHR_materials_sheen`, ADR-14859). v9 appends [`MaterialAssetRon::real_size_mm`],
-/// [`MaterialAssetRon::card_maps`] (ADR-15797), and [`MaterialAssetRon::mesh_blend_px`]
-/// (ADR-16524). Older files migrate on load; a newer version is rejected.
+/// [`MaterialAssetRon::card_maps`] (ADR-15797), [`MaterialAssetRon::mesh_blend_px`] (ADR-16524),
+/// and [`MaterialAssetRon::silhouette_pom`] (ADR-16683), which is folded into v9 because a release
+/// steps a format once (ADR-7724). Older files migrate on load; a newer version is rejected.
 pub const MATERIAL_FORMAT_VERSION: u32 = 9;
 
 /// Cooked standard-material payload version stored in the postcard blob.
@@ -50,13 +52,13 @@ pub const MATERIAL_FORMAT_VERSION: u32 = 9;
 /// appends the v4 thin film. Version 6 appends the v5 weather response. Version 7 appends the v6
 /// subsurface scattering. Version 8 appends the v7 transmission roughness. Version 9 appends the v8
 /// specular and sheen blocks. Version 10 appends the v9 real-world tile size, baked card-map
-/// slots, and mesh-blend width.
-/// [`CookedStandardMaterial::from_postcard`] also reads versions 9, 8, 7, 6, 5 and 4 (every pak
-/// shipped so far), which migrate with no physical size, no card-map slots, no mesh blend, the
-/// default dielectric reflectance and no sheen, clear glass, no subsurface scattering, the default
-/// weather response (and, from 4, no film). Loaders reject every other value so the cooker rebuilds
-/// the cache instead of surfacing a decode error.
-pub const COOKED_MATERIAL_VERSION: u32 = 10;
+/// slots, and mesh-blend width. Version 11 appends the silhouette-POM block (ADR-16683).
+/// [`CookedStandardMaterial::from_postcard`] also reads versions 10, 9, 8, 7, 6, 5 and 4 (every
+/// pak shipped so far), which migrate with no silhouette block, no physical size, no card-map
+/// slots, no mesh blend, the default dielectric reflectance and no sheen, clear glass, no
+/// subsurface scattering, the default weather response (and, from 4, no film). Loaders reject
+/// every other value so the cooker rebuilds the cache instead of surfacing a decode error.
+pub const COOKED_MATERIAL_VERSION: u32 = 11;
 
 /// An older cooked version: its body is the current one without the trailing film, weather,
 /// subsurface, roughness, specular, sheen, physical size and card-map slots.
@@ -75,14 +77,36 @@ const COOKED_MATERIAL_VERSION_NO_SUBSURFACE: u32 = 6;
 const COOKED_MATERIAL_VERSION_NO_ROUGHNESS: u32 = 7;
 
 /// An older cooked version: its body is the current one without the trailing specular, sheen,
-/// physical size, card-map slots, and mesh-blend width.
+/// physical size, card-map slots, mesh-blend width and silhouette-POM block.
 const COOKED_MATERIAL_VERSION_NO_SPECULAR: u32 = 8;
 
-/// The previous cooked version: its body is the current one without the trailing physical size,
-/// card-map slots, and mesh-blend width.
+/// An older cooked version: its body is the current one without the trailing physical size,
+/// card-map slots, mesh-blend width and silhouette-POM block.
 const COOKED_MATERIAL_VERSION_NO_V9_EXTRAS: u32 = 9;
+/// The previous cooked version: its body is the current one without the trailing silhouette-POM
+/// block.
+const COOKED_MATERIAL_VERSION_NO_SILHOUETTE: u32 = 10;
 /// Maximum masked overlay layers (paint, dust, wear, wetness) in the standard shader.
 pub const MAX_MATERIAL_LAYERS: usize = 4;
+
+/// Convert a material's physical tile size in millimetres (`[width_mm, height_mm]`) into a
+/// world-space UV scale in tiles per metre (`[1000 / width_mm, 1000 / height_mm]`), for
+/// world-aligned or triplanar texture projections on geometry in metres (ADR-15974).
+///
+/// A 500 mm × 500 mm material produces `[2.0, 2.0]`, so a 1 m × 1 m world-aligned plane spans
+/// `0.0..=2.0` in U and V and tiles exactly twice in each direction.
+///
+/// Returns `None` when either component is non-finite, zero, negative, or so small that its
+/// reciprocal overflows `f32`.
+#[must_use]
+pub fn real_size_mm_to_uv_scale(size_mm: [f32; 2]) -> Option<[f32; 2]> {
+    let [w, h] = size_mm;
+    if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let scale = [1000.0 / w, 1000.0 / h];
+    (scale[0].is_finite() && scale[1].is_finite()).then_some(scale)
+}
 
 /// Authored material asset on disk.
 ///
@@ -162,6 +186,11 @@ pub struct MaterialAssetRon {
     /// `1..=16` is the width. A value above 16 is rejected.
     #[serde(default)]
     pub mesh_blend_px: Option<u32>,
+    /// Silhouette-clipped parallax occlusion (v9, ADR-16683). `None` keeps the previous
+    /// march: desktop profiles still displace when the height scale is set, with the default
+    /// 12 m / 24 m fade, and mobile and web stay on the geometric surface until `opt_in`.
+    #[serde(default)]
+    pub silhouette_pom: Option<SilhouettePomParams>,
 }
 
 /// Dielectric specular response authored with `KHR_materials_specular`, v8.
@@ -268,6 +297,56 @@ pub struct CardMapSlots {
     /// T3 linear XY tangent-space flow direction map (`encoded = direction * 0.5 + 0.5`).
     #[serde(default)]
     pub flow_map: Option<TextureSlot>,
+}
+
+fn default_pom_fade_start() -> f32 {
+    12.0
+}
+
+fn default_pom_fade_end() -> f32 {
+    24.0
+}
+
+/// Distance fade, mobile opt-in, silhouette clip and curvature cook opt-in for parallax occlusion
+/// (ADR-16683, ADR-16822).
+///
+/// The height map, scale and step counts stay on [`ParallaxParams`]. This block adds the clip and
+/// the optional cook-time curvature fit. A fade of `(0, 0)` means 12 m and 24 m. A negative
+/// `fade_end` leaves the relief on at every distance. `opt_in` is what mobile and web profiles
+/// read; desktop profiles from Medium upward march whenever the parallax scale is set.
+/// `compute_curvature` is stored for tools; the cook does not read it, because a mesh is cooked
+/// without loading the materials assigned to it. The mesh's import settings hold the option that
+/// fits `CURVATURE`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SilhouettePomParams {
+    /// Distance in metres where the relief starts to fade.
+    #[serde(default = "default_pom_fade_start")]
+    pub fade_start: f32,
+    /// Distance in metres where the relief is off. Negative skips the distance fade.
+    #[serde(default = "default_pom_fade_end")]
+    pub fade_end: f32,
+    /// March on mobile and web, which leave the profile flag off.
+    #[serde(default)]
+    pub opt_in: bool,
+    /// Also reject a hit where the height map's green channel is below one half.
+    #[serde(default)]
+    pub clip_mask: bool,
+    /// Wish for a per-vertex `CURVATURE` fit on meshes using this material (ADR-16822). Stored
+    /// only: the mesh's import settings decide the fit. Default `false`.
+    #[serde(default)]
+    pub compute_curvature: bool,
+}
+
+impl Default for SilhouettePomParams {
+    fn default() -> Self {
+        Self {
+            fade_start: default_pom_fade_start(),
+            fade_end: default_pom_fade_end(),
+            opt_in: false,
+            clip_mask: false,
+            compute_curvature: false,
+        }
+    }
 }
 
 /// Which measured or authored diffusion profile a material's light scatters with, v6.
@@ -947,7 +1026,7 @@ where
 impl Serialize for MaterialAssetRon {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let human_readable = serializer.is_human_readable();
-        let mut state = serializer.serialize_struct("MaterialAssetRon", 20)?;
+        let mut state = serializer.serialize_struct("MaterialAssetRon", 21)?;
         state.serialize_field("format_version", &self.format_version)?;
         serialize_optional_field(&mut state, human_readable, "name", &self.name)?;
         state.serialize_field("shader", &self.shader)?;
@@ -973,6 +1052,7 @@ impl Serialize for MaterialAssetRon {
         serialize_optional_field(&mut state, human_readable, "real_size_mm", &self.real_size_mm)?;
         serialize_optional_field(&mut state, human_readable, "card_maps", &self.card_maps)?;
         serialize_optional_field(&mut state, human_readable, "mesh_blend_px", &self.mesh_blend_px)?;
+        serialize_optional_field(&mut state, human_readable, "silhouette_pom", &self.silhouette_pom)?;
         state.end()
     }
 }
@@ -1127,10 +1207,11 @@ impl CookedStandardMaterial {
         postcard::to_allocvec(self)
     }
 
-    /// Deserialize a cooked payload at [`COOKED_MATERIAL_VERSION`], or at version 9 (migrated with
-    /// no physical size, card-map slots, or mesh blend), 8 (also default dielectric reflectance and
-    /// no sheen), 7 (also clear glass), 6 (also no subsurface scattering), 5 (also the default
-    /// weather response) or 4 (also no film), and reject any other version.
+    /// Deserialize a cooked payload at [`COOKED_MATERIAL_VERSION`], or at version 10 (migrated with
+    /// no silhouette block), 9 (also no physical size, card-map slots, or mesh blend), 8 (also
+    /// default dielectric reflectance and no sheen), 7 (also clear glass), 6 (also no subsurface
+    /// scattering), 5 (also the default weather response) or 4 (also no film), and reject any other
+    /// version.
     ///
     /// The version integer is checked before the rest of the blob, so a version-1
     /// cache (untagged texture slots) returns [`MaterialLoadError::UnsupportedVersion`]
@@ -1146,12 +1227,13 @@ impl CookedStandardMaterial {
         // Postcard is positional and the fields a version lacks are the last ones: the body is a
         // current one short of their `None` bytes.
         let missing_fields = match version {
-            COOKED_MATERIAL_VERSION_NO_FILM => 9,
-            COOKED_MATERIAL_VERSION_NO_WEATHER => 8,
-            COOKED_MATERIAL_VERSION_NO_SUBSURFACE => 7,
-            COOKED_MATERIAL_VERSION_NO_ROUGHNESS => 6,
-            COOKED_MATERIAL_VERSION_NO_SPECULAR => 5,
-            COOKED_MATERIAL_VERSION_NO_V9_EXTRAS => 3,
+            COOKED_MATERIAL_VERSION_NO_FILM => 10,
+            COOKED_MATERIAL_VERSION_NO_WEATHER => 9,
+            COOKED_MATERIAL_VERSION_NO_SUBSURFACE => 8,
+            COOKED_MATERIAL_VERSION_NO_ROUGHNESS => 7,
+            COOKED_MATERIAL_VERSION_NO_SPECULAR => 6,
+            COOKED_MATERIAL_VERSION_NO_V9_EXTRAS => 4,
+            COOKED_MATERIAL_VERSION_NO_SILHOUETTE => 1,
             _ => 0,
         };
         if missing_fields > 0 {
@@ -1298,6 +1380,20 @@ impl MaterialAssetRon {
                 value: width as f32,
             });
         }
+        if let Some(block) = &self.silhouette_pom {
+            if !block.fade_start.is_finite() {
+                return Err(MaterialError::InvalidParam {
+                    name: "pom_fade_start",
+                    value: block.fade_start,
+                });
+            }
+            if !block.fade_end.is_finite() {
+                return Err(MaterialError::InvalidParam {
+                    name: "pom_fade_end",
+                    value: block.fade_end,
+                });
+            }
+        }
         let b = &self.base;
         let unit = |name: &'static str, v: f32| {
             if (0.0..=1.0).contains(&v) {
@@ -1349,6 +1445,14 @@ impl MaterialAssetRon {
         Ok(self.format_version)
     }
 
+    /// World-space UV scale in tiles per metre derived from [`Self::real_size_mm`]
+    /// (`[1000 / width_mm, 1000 / height_mm]`), for world-aligned or triplanar mapping
+    /// (ADR-15974). Returns `None` when [`Self::real_size_mm`] is absent or invalid.
+    #[must_use]
+    pub fn world_uv_scale(&self) -> Option<[f32; 2]> {
+        self.real_size_mm.and_then(real_size_mm_to_uv_scale)
+    }
+
     /// Default grey standard material.
     pub fn default_standard() -> Self {
         Self {
@@ -1384,6 +1488,7 @@ impl MaterialAssetRon {
             real_size_mm: None,
             card_maps: None,
             mesh_blend_px: None,
+            silhouette_pom: None,
         }
     }
 }
@@ -1487,16 +1592,21 @@ pub fn migrate_material_v7_to_v8(mat: &mut MaterialAssetRon) -> Result<(), Strin
     Ok(())
 }
 
-/// v8 → v9: [`MaterialAssetRon::real_size_mm`], [`MaterialAssetRon::card_maps`], and
-/// [`MaterialAssetRon::mesh_blend_px`] are absent, which is what a v8 file authored. Nothing a v8
-/// file says changes meaning (ADR-15797, ADR-16524).
+/// v8 → v9: [`MaterialAssetRon::real_size_mm`], [`MaterialAssetRon::card_maps`],
+/// [`MaterialAssetRon::mesh_blend_px`], and [`MaterialAssetRon::silhouette_pom`] are absent, which
+/// is what a v8 file authored. Nothing a v8 file says changes meaning (ADR-15797, ADR-16524,
+/// ADR-16683).
 pub fn migrate_material_v8_to_v9(mat: &mut MaterialAssetRon) -> Result<(), String> {
     // A v8 file cannot hold the v9 fields: one that does is mislabelled (a hand edit or
     // a downgrade tool), and clearing them would lose data silently.
-    if mat.real_size_mm.is_some() || mat.card_maps.is_some() || mat.mesh_blend_px.is_some() {
+    if mat.real_size_mm.is_some()
+        || mat.card_maps.is_some()
+        || mat.mesh_blend_px.is_some()
+        || mat.silhouette_pom.is_some()
+    {
         return Err(
-            "a v8 material has a `real_size_mm`, `card_maps`, or `mesh_blend_px` field, which \
-             format version 9 added; fix its `format_version`"
+            "a v8 material has a `real_size_mm`, `card_maps`, `mesh_blend_px`, or `silhouette_pom` \
+             field, which format version 9 added; fix its `format_version`"
                 .to_owned(),
         );
     }
@@ -1591,6 +1701,7 @@ pub fn material_schema_fingerprint() -> String {
         regia_core::schema::serde_field_names::<SpecularParams>(),
         regia_core::schema::serde_field_names::<SheenParams>(),
         regia_core::schema::serde_field_names::<CardMapSlots>(),
+        regia_core::schema::serde_field_names::<SilhouettePomParams>(),
         regia_core::schema::serde_variant_names::<MaterialShaderRef>(),
         regia_core::schema::serde_variant_names::<AlphaMode>(),
         regia_core::schema::serde_variant_names::<CullMode>(),
@@ -1768,9 +1879,10 @@ mod tests {
         let mut cooked = CookedStandardMaterial::new(MaterialAssetRon::default_standard());
         cooked.version = COOKED_MATERIAL_VERSION_NO_FILM;
         let mut bytes = postcard::to_allocvec(&cooked).expect("encode");
-        // Drop the trailing `None` bytes added after version 4 (film, weather, subsurface,
-        // roughness, physical size, card maps): a body as a version 4 cook wrote it, which loads.
-        bytes.truncate(bytes.len() - 6);
+        // Drop the ten trailing `None` bytes of the fields added after version 4 (film, weather,
+        // subsurface, roughness, specular, sheen, physical size, card maps, mesh blend, silhouette):
+        // a body as a version 4 cook wrote it, which loads.
+        bytes.truncate(bytes.len() - 10);
         assert!(CookedStandardMaterial::from_postcard(&bytes).is_ok());
         bytes.truncate(bytes.len() / 2);
         let err = CookedStandardMaterial::from_postcard(&bytes).expect_err("truncated");
@@ -1779,6 +1891,34 @@ mod tests {
             "{err}"
         );
         assert!(err.to_string().contains("recook"), "{err}");
+    }
+
+    #[test]
+    fn real_size_mm_to_uv_scale_tiles_world_aligned_planes_accurately() {
+        let scale = real_size_mm_to_uv_scale([500.0, 500.0]).expect("valid 500 mm tile");
+        assert_eq!(scale, [2.0, 2.0]);
+        // On a 1.0 m world-aligned plane, u and v span 0..2 (two full tiles).
+        let plane_m = [1.0f32, 1.0f32];
+        assert_eq!([plane_m[0] * scale[0], plane_m[1] * scale[1]], [2.0, 2.0]);
+
+        let rect = real_size_mm_to_uv_scale([250.0, 1000.0]).expect("valid rectangular tile");
+        assert_eq!(rect, [4.0, 1.0]);
+
+        let mut mat = MaterialAssetRon::default_standard();
+        assert_eq!(mat.world_uv_scale(), None);
+        mat.real_size_mm = Some([500.0, 500.0]);
+        assert_eq!(mat.world_uv_scale(), Some([2.0, 2.0]));
+
+        for bad in [
+            [0.0, 500.0],
+            [500.0, 0.0],
+            [-100.0, 500.0],
+            [f32::NAN, 500.0],
+            [f32::INFINITY, 500.0],
+            [f32::MIN_POSITIVE * 1.0e-5, 500.0],
+        ] {
+            assert_eq!(real_size_mm_to_uv_scale(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
@@ -1791,9 +1931,10 @@ mod tests {
         let mut cooked = CookedStandardMaterial::new(authored.clone());
         cooked.version = COOKED_MATERIAL_VERSION_NO_SUBSURFACE;
         let mut bytes = postcard::to_allocvec(&cooked).expect("encode");
-        // Drop the trailing `None` bytes added after version 6 (subsurface, roughness, physical
-        // size, card maps): a body as a version 6 cook wrote it.
-        bytes.truncate(bytes.len() - 4);
+        // Drop the eight trailing `None` bytes of the fields added after version 6 (subsurface,
+        // roughness, specular, sheen, physical size, card maps, mesh blend, silhouette): a body as a
+        // version 6 cook wrote it.
+        bytes.truncate(bytes.len() - 8);
         let loaded = CookedStandardMaterial::from_postcard(&bytes).expect("version 6");
         assert_eq!(loaded.version, COOKED_MATERIAL_VERSION);
         assert_eq!(loaded.authored, authored);
@@ -1875,6 +2016,13 @@ mod tests {
             flow_map: Some(TextureSlot::Asset(asset_id())),
         });
         mat.mesh_blend_px = Some(8);
+        mat.silhouette_pom = Some(SilhouettePomParams {
+            fade_start: 8.0,
+            fade_end: 20.0,
+            opt_in: true,
+            clip_mask: true,
+            compute_curvature: true,
+        });
         mat
     }
 
@@ -1887,6 +2035,7 @@ mod tests {
             mat.real_size_mm = None;
             mat.card_maps = None;
             mat.mesh_blend_px = None;
+            mat.silhouette_pom = None;
         }
         if version < 8 {
             mat.specular = None;
@@ -1948,6 +2097,7 @@ mod tests {
                 && latest.sheen.is_some()
                 && latest.subsurface.is_some()
                 && latest.mesh_blend_px == Some(8)
+                && latest.silhouette_pom.is_some()
                 && latest.transmission_roughness.is_some()
                 && latest.weather.is_some()
                 && latest.thin_film.is_some()
@@ -1972,14 +2122,17 @@ mod tests {
         // Bodies older cooks wrote: the authored document of their day, short of the trailing
         // fields' `None` bytes.
         for (cooked_version, authored_version, missing) in [
-            (COOKED_MATERIAL_VERSION_NO_FILM, 3, 9),
-            (COOKED_MATERIAL_VERSION_NO_WEATHER, 4, 8),
-            (COOKED_MATERIAL_VERSION_NO_SUBSURFACE, 5, 7),
-            (COOKED_MATERIAL_VERSION_NO_ROUGHNESS, 6, 6),
-            (COOKED_MATERIAL_VERSION_NO_SPECULAR, 7, 5),
-            (COOKED_MATERIAL_VERSION_NO_V9_EXTRAS, 8, 3),
+            (COOKED_MATERIAL_VERSION_NO_FILM, 3, 10),
+            (COOKED_MATERIAL_VERSION_NO_WEATHER, 4, 9),
+            (COOKED_MATERIAL_VERSION_NO_SUBSURFACE, 5, 8),
+            (COOKED_MATERIAL_VERSION_NO_ROUGHNESS, 6, 7),
+            (COOKED_MATERIAL_VERSION_NO_SPECULAR, 7, 6),
+            (COOKED_MATERIAL_VERSION_NO_V9_EXTRAS, 8, 4),
+            (COOKED_MATERIAL_VERSION_NO_SILHOUETTE, 9, 1),
         ] {
-            let authored = at_version(&full, authored_version);
+            let mut authored = at_version(&full, authored_version);
+            // No older cook wrote the silhouette block, although authored v9 holds it.
+            authored.silhouette_pom = None;
             let mut cooked = CookedStandardMaterial::new(authored.clone());
             cooked.version = cooked_version;
             let mut bytes = postcard::to_allocvec(&cooked).expect("encode");
@@ -2151,10 +2304,12 @@ mod tests {
     }
 
     #[test]
-    fn a_v8_file_with_mesh_blend_px_is_refused_as_mislabelled() {
-        let text = "(format_version: 8, shader: standard, base: (), mesh_blend_px: 4)";
-        let err = MaterialAssetRon::from_ron(text.as_bytes()).expect_err("mislabelled");
-        assert!(err.to_string().contains("format version 9"), "{err}");
+    fn a_v8_file_with_a_v9_field_is_refused_as_mislabelled() {
+        for field in ["mesh_blend_px: 4", "silhouette_pom: ()"] {
+            let text = format!("(format_version: 8, shader: standard, base: (), {field})");
+            let err = MaterialAssetRon::from_ron(text.as_bytes()).expect_err("mislabelled");
+            assert!(err.to_string().contains("format version 9"), "{err}");
+        }
     }
 
     #[test]
@@ -2309,7 +2464,7 @@ mod tests {
         }
     }
 
-    /// A cooked body of version 4 to 9 keeps loading: a current body without its trailing
+    /// A cooked body of version 4 to 10 keeps loading: a current body without its trailing
     /// fields decodes to its older meaning, and a broken one gets the recook advice.
     /// Each count is the trailing `None` bytes that version lacks, matching `from_postcard`.
     #[test]
@@ -2319,12 +2474,13 @@ mod tests {
         let cooked = CookedStandardMaterial::new(mat.clone());
         let current = cooked.to_postcard().expect("postcard");
         for (version, trailing) in [
-            (9u8, 3usize),
-            (8u8, 5usize),
-            (7u8, 6usize),
-            (6u8, 7usize),
-            (5u8, 8usize),
-            (4u8, 9usize),
+            (10u8, 1usize),
+            (9u8, 4usize),
+            (8u8, 6usize),
+            (7u8, 7usize),
+            (6u8, 8usize),
+            (5u8, 9usize),
+            (4u8, 10usize),
         ] {
             // The `None` bytes are at the very end of a body without either block.
             let mut old = current[..current.len() - trailing].to_vec();
@@ -2685,7 +2841,10 @@ mod tests {
 
 #[cfg(test)]
 mod shader_spelling_tests {
-    use super::{MaterialShaderRef, SheenParams, SpecularParams, material_schema_fingerprint};
+    use super::{
+        CookedStandardMaterial, MaterialAssetRon, MaterialShaderRef, SheenParams, SilhouettePomParams,
+        SpecularParams, material_schema_fingerprint,
+    };
 
     #[test]
     fn both_v1_shader_spellings_load() {
@@ -2719,8 +2878,44 @@ mod shader_spelling_tests {
         }
     }
 
-    /// The specular and sheen blocks are nested structs, so their field lists must be hashed
-    /// for a field change inside either block to trip `check-formats`.
+    /// A missing silhouette block stays off, and a set block round-trips through RON and postcard.
+    #[test]
+    fn silhouette_pom_block_round_trips_and_a_missing_block_stays_off() {
+        let plain = MaterialAssetRon::default_standard();
+        assert!(plain.silhouette_pom.is_none());
+        let text = plain.to_ron_string().expect("ron");
+        assert!(!text.contains("silhouette_pom"), "{text}");
+        assert_eq!(
+            MaterialAssetRon::from_ron(text.as_bytes())
+                .expect("parse")
+                .silhouette_pom,
+            None
+        );
+        let mut mat = plain;
+        mat.silhouette_pom = Some(SilhouettePomParams {
+            fade_start: 8.0,
+            fade_end: -1.0,
+            opt_in: true,
+            clip_mask: true,
+            compute_curvature: true,
+        });
+        let text = mat.to_ron_string().expect("ron");
+        assert!(text.contains("opt_in: true"), "{text}");
+        let loaded = MaterialAssetRon::from_ron(text.as_bytes()).expect("parse");
+        assert_eq!(loaded.silhouette_pom, mat.silhouette_pom);
+        let cooked = CookedStandardMaterial::new(loaded);
+        let bytes = cooked.to_postcard().expect("cook");
+        assert_eq!(
+            CookedStandardMaterial::from_postcard(&bytes)
+                .expect("decode")
+                .authored
+                .silhouette_pom,
+            mat.silhouette_pom
+        );
+    }
+
+    /// The specular, sheen and silhouette blocks are nested structs, so their field lists must be
+    /// hashed for a field change inside a block to trip `check-formats`.
     #[test]
     fn fingerprint_hashes_the_specular_and_sheen_blocks() {
         let fingerprint = material_schema_fingerprint();
@@ -2732,6 +2927,10 @@ mod shader_spelling_tests {
             (
                 "sheen",
                 regia_core::schema::try_serde_field_names::<SheenParams>(),
+            ),
+            (
+                "silhouette_pom",
+                regia_core::schema::try_serde_field_names::<SilhouettePomParams>(),
             ),
         ] {
             let fields = fields.unwrap_or_else(|e| panic!("{name}: {e}")).join(",");

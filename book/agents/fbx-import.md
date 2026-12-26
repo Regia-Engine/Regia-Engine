@@ -302,6 +302,9 @@ Errors are `invalid_params` with `data.usd_error`:
 The cook reports the same codes. `regia import file.usdz [--out GLB] [--scale F] [--json]` prints the same report;
 `--out` writes the converted GLB.
 
+Binary crate export, UsdSkel, time samples and the MaterialX `standard_surface` subset are
+[`editor.usd_export`](usd-export.md) and [`editor.usd_import_report`](usd-export.md).
+
 ### Fuzzing
 
 `import.usd` (mutated text layers) and `import.usdz` (mutated packages holding a binary crate layer and a PNG) run

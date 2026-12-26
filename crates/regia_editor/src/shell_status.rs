@@ -215,6 +215,14 @@ pub enum StatusClick {
 /// Draws the indicators into the status bar's row. Every one is a focusable button with its text
 /// as its name (keyboard: Tab to it, Enter or Space).
 pub fn indicators(ui: &mut egui::Ui, world: &mut World) -> Option<StatusClick> {
+    if regia_agent::seat::current(world) == regia_agent::seat::Seat::Drive {
+        ui.label(tr!("ed-shell-status-driving", "Driving"));
+        if parity::action_button(ui, &parity::SEAT_STOP).clicked()
+            && let Err(error) = regia_agent::seat::set_owner(world, regia_agent::seat::Seat::Assist)
+        {
+            return Some(StatusClick::Toast(error.message));
+        }
+    }
     let values = values(world);
     let tokens = crate::theme::ui_tokens(ui.ctx());
     let mut click = None;
@@ -514,6 +522,7 @@ pub fn quick_settings(ui: &mut egui::Ui, world: &mut World) {
 /// `editor.status_bar`.
 fn status_bar_method(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     let mut out = values_json(&values(world));
+    out["driving"] = json!(regia_agent::seat::current(world) == regia_agent::seat::Seat::Drive);
     // The Asset Jobs window's counts, as the "Asset jobs: N" indicator shows them (KI-ED-046).
     let counts = crate::asset_jobs_panel::job_counts(world);
     out["asset_jobs"] = json!({

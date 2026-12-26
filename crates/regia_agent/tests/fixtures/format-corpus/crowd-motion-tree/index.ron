@@ -1,0 +1,11 @@
+(
+    format: "crowd-motion-tree",
+    entries: [
+        (
+            version: 1,
+            file: "v1.motiontree.ron",
+            origin: "handwritten for format version 1 (format batch 4, ADR-16641)",
+            exercises: "terrain settings, sync markers, a locomotion state and actions with both finishes, transitions with every sync mode, and additive and override layers",
+        ),
+    ],
+)

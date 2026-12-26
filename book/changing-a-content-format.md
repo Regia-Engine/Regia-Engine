@@ -53,6 +53,11 @@ The steps below are the procedure for the day you need a new version.
   A run that is killed mid-way can leave a staging directory (`.<name>.<pid>.stage`); the
   upgrade plan and the cook never read it as a second copy of the level, the next dry run lists it
   ("--write would remove it") and the next `--write` removes it with a printed note (ADR-8861).
+  `--write` (and the editor's project upgrade) holds an exclusive per-project lock
+  (`.regia-upgrade.lock`, backed by OS file locking and released automatically on completion,
+  rollback, or process crash, ADR-16585): a second concurrent `--write` on the same project is
+  refused fail-closed with `upgrade_in_progress` without touching active staging directories,
+  backups, or project files.
 - **`cargo xtask check-formats`** hashes each format's serde field list — the root struct *and every
   nested struct* (its `schema_fingerprint()`) — and compares it to
   `docs/formats/format-hashes.ron`. A changed hash with an unchanged version is a build failure, and

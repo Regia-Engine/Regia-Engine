@@ -721,6 +721,13 @@ fn agent_methods_through_the_dispatcher() {
         MotionDatabaseSource::from_ron_str(&text).expect("loads"),
         new_document("")
     );
+    assert_eq!(
+        world.resource::<UndoStack>().undo_depth(),
+        1,
+        "creating the fixture is one undo step"
+    );
+    // Asset creation has its own entry; isolate the database edit history.
+    world.insert_resource(UndoStack::new());
 
     for method in ["editor.mm_db_edit", "editor.mm_db_save"] {
         let err = call(

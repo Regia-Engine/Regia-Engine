@@ -37,6 +37,32 @@ ArtImage::height	pub fn height(&self) -> u32
 ArtImage::rgba	pub fn rgba(&self) -> &[u8]
 ArtImage::solid	pub fn solid(_: [u8; 4]) -> Self
 ArtImage::width	pub fn width(&self) -> u32
+AttachedEmitter	pub struct AttachedEmitter { pub effect: String, pub heat_haze: Option<AttachedHeatHaze>, pub local_offset: Vec3, pub subframe_spawning: bool, pub velocity_override: Option<Vec3>, pub scale: f32, pub intensity: f32, pub max_distance_m: Option<f32>, pub active: bool, pub seed: u64 }
+AttachedEmitter impl Clone	derive(Clone)
+AttachedEmitter impl Component	derive(Component)
+AttachedEmitter impl Debug	derive(Debug)
+AttachedEmitter impl Default	impl Default for AttachedEmitter
+AttachedEmitter impl PartialEq	derive(PartialEq)
+AttachedEmitter impl Reflect	derive(Reflect)
+AttachedEmitterLinks	pub struct AttachedEmitterLinks { .. }
+AttachedEmitterLinks impl Debug	derive(Debug)
+AttachedEmitterLinks impl Default	derive(Default)
+AttachedEmitterLinks impl Resource	derive(Resource)
+AttachedEmitterLinks::is_empty	pub fn is_empty(&self) -> bool
+AttachedEmitterLinks::len	pub fn len(&self) -> usize
+AttachedEmitterLinks::shift_origin	pub fn shift_origin(&mut self, _: Vec3)
+AttachedEmitterLinks::statuses	pub fn statuses(&self) -> Vec<AttachedEmitterStatus>
+AttachedEmitterStatus	pub struct AttachedEmitterStatus { pub entity_bits: u64, pub effect: String, pub effect_instance: Option<u64>, pub haze_instance: Option<u64>, pub speed_mps: f32, pub subframe_spawning: bool }
+AttachedEmitterStatus impl Clone	derive(Clone)
+AttachedEmitterStatus impl Debug	derive(Debug)
+AttachedEmitterStatus impl PartialEq	derive(PartialEq)
+AttachedHeatHaze	pub struct AttachedHeatHaze { pub strength_px: f32, pub radius_m: f32, pub trail_lifetime_s: f32, pub spawn_rate: f32, pub velocity_inherit: f32, pub subframe_spawning: bool, pub rise_speed_mps: f32, pub max_distance_m: f32, pub seed: u64 }
+AttachedHeatHaze impl Clone	derive(Clone)
+AttachedHeatHaze impl Component	derive(Component)
+AttachedHeatHaze impl Debug	derive(Debug)
+AttachedHeatHaze impl Default	impl Default for AttachedHeatHaze
+AttachedHeatHaze impl PartialEq	derive(PartialEq)
+AttachedHeatHaze impl Reflect	derive(Reflect)
 BirdMode	pub enum BirdMode { Flock, Soaring }
 BirdMode impl Clone	derive(Clone)
 BirdMode impl Copy	derive(Copy)
@@ -343,6 +369,13 @@ DeterministicEffectSim::state_hash	pub fn state_hash(&self) -> u64
 DeterministicEffectSim::step	pub fn step(&mut self, _: &VfxSystemDef, _: Vec3, _: Vec3)
 DeterministicEffectSim::step_count	pub fn step_count(&self) -> u64
 DeterministicEffectSim::stop_spawning	pub fn stop_spawning(&mut self)
+DistortionMode	pub enum DistortionMode { HeatHaze = 0, ShockRing = 1 }
+DistortionMode impl Clone	derive(Clone)
+DistortionMode impl Copy	derive(Copy)
+DistortionMode impl Debug	derive(Debug)
+DistortionMode impl Default	derive(Default)
+DistortionMode impl Eq	derive(Eq)
+DistortionMode impl PartialEq	derive(PartialEq)
 DropSample	pub struct DropSample { pub position_m: [f32; 3], pub velocity_m_per_s: [f32; 3], pub diameter_mm: f32, pub alpha: f32 }
 DropSample impl Clone	derive(Clone)
 DropSample impl Copy	derive(Copy)
@@ -415,6 +448,40 @@ EventTrigger impl Deserialize	derive(Deserialize)
 EventTrigger impl Eq	derive(Eq)
 EventTrigger impl PartialEq	derive(PartialEq)
 EventTrigger impl Serialize	derive(Serialize)
+FIRE_LIGHT_PERSISTENT	pub const FIRE_LIGHT_PERSISTENT: u64
+FarFlashExposure	pub struct FarFlashExposure { .. }
+FarFlashExposure impl Clone	derive(Clone)
+FarFlashExposure impl Copy	derive(Copy)
+FarFlashExposure impl Debug	derive(Debug)
+FarFlashExposure impl Default	derive(Default)
+FarFlashExposure impl PartialEq	derive(PartialEq)
+FarFlashExposure impl Resource	derive(Resource)
+FarFlashExposure::linear_multiplier	pub fn linear_multiplier(&self) -> f32
+FarFlashExposure::reset	pub fn reset(&mut self)
+FarFlashExposure::stop_down_ev	pub fn stop_down_ev(&self) -> f32
+FarFlashExposure::target_ev	pub fn target_ev(&self) -> f32
+FarFlashSnapshot	pub struct FarFlashSnapshot { pub id: u64, pub position: Vec3, pub elapsed_s: f32, pub duration_s: f32, pub envelope: f32, pub current_radiance: f32 }
+FarFlashSnapshot impl Clone	derive(Clone)
+FarFlashSnapshot impl Debug	derive(Debug)
+FarFlashSnapshot impl PartialEq	derive(PartialEq)
+FarFlashSpec	pub struct FarFlashSpec { pub position: Vec3, pub physical_radius_m: f32, pub peak_radiance: f32, pub angular_veil_deg: f32, pub veil_strength: f32, pub rise_s: f32, pub hold_s: f32, pub decay_s: f32, pub color: [f32; 3], pub max_stop_down_ev: f32, pub attack_s: f32, pub release_s: f32, pub seed: u64 }
+FarFlashSpec impl Clone	derive(Clone)
+FarFlashSpec impl Copy	derive(Copy)
+FarFlashSpec impl Debug	derive(Debug)
+FarFlashSpec impl Default	impl Default for FarFlashSpec
+FarFlashSpec impl PartialEq	derive(PartialEq)
+FarFlashSpec::envelope	pub fn envelope(&self, _: f32) -> f32
+FarFlashSpec::total_duration_s	pub fn total_duration_s(&self) -> f32
+FarFlashes	pub struct FarFlashes { .. }
+FarFlashes impl Debug	derive(Debug)
+FarFlashes impl Default	derive(Default)
+FarFlashes impl Resource	derive(Resource)
+FarFlashes::is_empty	pub fn is_empty(&self) -> bool
+FarFlashes::len	pub fn len(&self) -> usize
+FarFlashes::shift_origin	pub fn shift_origin(&mut self, _: Vec3)
+FarFlashes::snapshots	pub fn snapshots(&self) -> Vec<FarFlashSnapshot>
+FarFlashes::step	pub fn step(&mut self, _: &mut VfxScene, _: &mut FarFlashExposure, _: &VfxCamera, _: f32)
+FarFlashes::trigger	pub fn trigger(&mut self, _: FarFlashSpec) -> u64
 FireLight	pub struct FireLight { pub base_intensity: f32, pub color_temperature_k: f32, pub flicker_depth: f32, pub flicker_hz: f32, pub seed: u64, pub lifetime_frames: u64 }
 FireLight impl Clone	derive(Clone)
 FireLight impl Copy	derive(Copy)
@@ -422,6 +489,7 @@ FireLight impl Debug	derive(Debug)
 FireLight impl Default	impl Default for FireLight
 FireLight impl PartialEq	derive(PartialEq)
 FireLight::fade	pub fn fade(&self, _: u64) -> f32
+FireLight::is_persistent	pub fn is_persistent(&self) -> bool
 FireLight::sample	pub fn sample(&self, _: u64) -> FireLightSample
 FireLightInstance	pub struct FireLightInstance { pub position: Vec3, pub radius: f32, pub light: FireLight, pub start_frame: u64 }
 FireLightInstance impl Clone	derive(Clone)
@@ -438,7 +506,9 @@ FireLights impl Clone	derive(Clone)
 FireLights impl Debug	derive(Debug)
 FireLights impl Default	derive(Default)
 FireLights impl Resource	derive(Resource)
+FireLights::advance_frame	pub fn advance_frame(&mut self)
 FireLights::candidates	pub fn candidates(&self) -> Vec<ParticleLight>
+FireLights::candidates_within	pub fn candidates_within(&self, _: Vec3, _: Option<f32>) -> Vec<ParticleLight>
 FireLights::clear	pub fn clear(&mut self)
 FireLights::fires	pub fn fires(&self) -> &[FireLightInstance]
 FireLights::frame	pub fn frame(&self) -> u64
@@ -467,6 +537,11 @@ HiddenStaticDecals impl Default	derive(Default)
 HiddenStaticDecals impl Resource	derive(Resource)
 HiddenStaticDecals::ids	pub fn ids(&self) -> &[DecalId]
 HiddenStaticDecals::set	pub fn set(&mut self, _: impl IntoIterator<Item = DecalId>)
+HighSpeedTrailSpec	pub struct HighSpeedTrailSpec { pub smoke_spacing_m: f32, pub fire_rate_hz: f32, pub fire_velocity_inherit: f32, pub smoke_velocity_inherit: f32, pub core_size_m: f32, pub smoke_size_m: f32, pub smoke_lifetime_s: f32, pub fire_emissive: f32, pub budget: u32 }
+HighSpeedTrailSpec impl Clone	derive(Clone)
+HighSpeedTrailSpec impl Debug	derive(Debug)
+HighSpeedTrailSpec impl Default	impl Default for HighSpeedTrailSpec
+HighSpeedTrailSpec impl PartialEq	derive(PartialEq)
 HitSurface	pub enum HitSurface { Metal, Concrete, Glass }
 HitSurface impl Clone	derive(Clone)
 HitSurface impl Copy	derive(Copy)
@@ -508,6 +583,12 @@ HoverWash::instance	pub fn instance(&self) -> Option<u64>
 HoverWash::intensity	pub fn intensity(&self) -> f32
 HoverWash::new	pub fn new(_: HoverSurface, _: f32) -> Self
 HoverWash::playing	pub fn playing(&self) -> Option<&str>
+ImpactDebrisSpec	pub struct ImpactDebrisSpec { pub count: u32, pub fragment_budget: u32, pub speed_min_mps: f32, pub speed_max_mps: f32, pub scale_min: f32, pub scale_max: f32, pub lifetime_s: f32, pub seed: u64 }
+ImpactDebrisSpec impl Clone	derive(Clone)
+ImpactDebrisSpec impl Copy	derive(Copy)
+ImpactDebrisSpec impl Debug	derive(Debug)
+ImpactDebrisSpec impl Default	impl Default for ImpactDebrisSpec
+ImpactDebrisSpec impl PartialEq	derive(PartialEq)
 ImpactDetail	pub enum ImpactDetail { Minimal, Reduced, Full }
 ImpactDetail impl Clone	derive(Clone)
 ImpactDetail impl Copy	derive(Copy)
@@ -518,6 +599,26 @@ ImpactDetail impl PartialEq	derive(PartialEq)
 ImpactDetail::for_tier	pub const fn for_tier(_: QualityTier) -> Self
 ImpactDetail::from_name	pub fn from_name(_: &str) -> Option<Self>
 ImpactDetail::name	pub fn name(self) -> &'static str
+ImpactEffectHandle	pub struct ImpactEffectHandle { pub shock_ring_id: Option<u64>, pub ejecta_instance_id: Option<u64>, pub debris_burst_id: Option<u64>, pub flash_id: Option<u64>, pub fire_site_id: Option<u64> }
+ImpactEffectHandle impl Clone	derive(Clone)
+ImpactEffectHandle impl Copy	derive(Copy)
+ImpactEffectHandle impl Debug	derive(Debug)
+ImpactEffectHandle impl Default	derive(Default)
+ImpactEffectHandle impl Eq	derive(Eq)
+ImpactEffectHandle impl PartialEq	derive(PartialEq)
+ImpactEffectSetSpec	pub struct ImpactEffectSetSpec { pub center: Vec3, pub normal: Vec3, pub shock_ring: Option<ShockFrontRingSpec>, pub ejecta: Option<ImpactEjectaSpec>, pub debris: Option<ImpactDebrisSpec>, pub flash: Option<FarFlashSpec>, pub persistent_fire: Option<PersistentFireSiteSpec> }
+ImpactEffectSetSpec impl Clone	derive(Clone)
+ImpactEffectSetSpec impl Debug	derive(Debug)
+ImpactEffectSetSpec impl Default	impl Default for ImpactEffectSetSpec
+ImpactEffectSetSpec impl PartialEq	derive(PartialEq)
+ImpactEjectaSpec	pub struct ImpactEjectaSpec { pub count: u32, pub speed_min_mps: f32, pub speed_max_mps: f32, pub cone_angle_deg: f32, pub lifetime_s: f32, pub scale: f32, pub seed: u64 }
+ImpactEjectaSpec impl Clone	derive(Clone)
+ImpactEjectaSpec impl Copy	derive(Copy)
+ImpactEjectaSpec impl Debug	derive(Debug)
+ImpactEjectaSpec impl Default	impl Default for ImpactEjectaSpec
+ImpactEjectaSpec impl PartialEq	derive(PartialEq)
+ImpactFxPlugin	pub struct ImpactFxPlugin;
+ImpactFxPlugin impl Plugin	impl Plugin for ImpactFxPlugin
 ImpactSitePlugin	pub struct ImpactSitePlugin;
 ImpactSitePlugin impl Clone	derive(Clone)
 ImpactSitePlugin impl Copy	derive(Copy)
@@ -575,6 +676,8 @@ LAYER_CHARACTER	pub const LAYER_CHARACTER: u32
 LAYER_STATIC_MESH	pub const LAYER_STATIC_MESH: u32
 LAYER_TERRAIN	pub const LAYER_TERRAIN: u32
 LAYER_WORLD	pub const LAYER_WORLD: u32
+MAX_FAR_FLASH_RADIANCE	pub const MAX_FAR_FLASH_RADIANCE: f32
+MAX_PERSISTENT_FIRE_SEATS	pub const MAX_PERSISTENT_FIRE_SEATS: u32
 MAX_TILES	pub const MAX_TILES: u64
 OverrideLayer	pub enum OverrideLayer { Runtime, Placed }
 OverrideLayer impl Clone	derive(Clone)
@@ -606,6 +709,50 @@ ParticulateLook impl PartialEq	derive(PartialEq)
 ParticulateLook impl Serialize	derive(Serialize)
 ParticulateLook::ASH	pub const ASH: Self
 ParticulateLook::DUST	pub const DUST: Self
+PersistentFireBand	pub enum PersistentFireBand { Near, Mid, Far, Culled }
+PersistentFireBand impl Clone	derive(Clone)
+PersistentFireBand impl Copy	derive(Copy)
+PersistentFireBand impl Debug	derive(Debug)
+PersistentFireBand impl Eq	derive(Eq)
+PersistentFireBand impl PartialEq	derive(PartialEq)
+PersistentFireBand::name	pub fn name(self) -> &'static str
+PersistentFireLod	pub struct PersistentFireLod { pub near_m: f32, pub mid_m: f32, pub far_m: f32, pub cull_m: f32 }
+PersistentFireLod impl Clone	derive(Clone)
+PersistentFireLod impl Copy	derive(Copy)
+PersistentFireLod impl Debug	derive(Debug)
+PersistentFireLod impl Default	impl Default for PersistentFireLod
+PersistentFireLod impl PartialEq	derive(PartialEq)
+PersistentFireLod::classify	pub fn classify(self, _: f32) -> PersistentFireBand
+PersistentFireLod::sanitized	pub fn sanitized(self) -> Self
+PersistentFireSite	pub struct PersistentFireSite { pub spec: PersistentFireSiteSpec }
+PersistentFireSite impl Clone	derive(Clone)
+PersistentFireSite impl Component	derive(Component)
+PersistentFireSite impl Copy	derive(Copy)
+PersistentFireSite impl Debug	derive(Debug)
+PersistentFireSite impl PartialEq	derive(PartialEq)
+PersistentFireSiteReport	pub struct PersistentFireSiteReport { pub id: u64, pub center: Vec3, pub distance_m: f32, pub lod_band: PersistentFireBand, pub live_particles: u32, pub particle_budget: u32, pub haze_active: bool, pub active_lights: usize, pub seat_count: usize }
+PersistentFireSiteReport impl Clone	derive(Clone)
+PersistentFireSiteReport impl Debug	derive(Debug)
+PersistentFireSiteReport impl PartialEq	derive(PartialEq)
+PersistentFireSiteSpec	pub struct PersistentFireSiteSpec { pub center: Vec3, pub normal: Vec3, pub scatter_radius_m: f32, pub fire_count: u32, pub scale: f32, pub particle_budget: u32, pub light_budget: u32, pub heat_haze: bool, pub haze_strength_px: f32, pub haze_cull_distance_m: f32, pub light_cull_distance_m: f32, pub lod: PersistentFireLod, pub seed: u64 }
+PersistentFireSiteSpec impl Clone	derive(Clone)
+PersistentFireSiteSpec impl Copy	derive(Copy)
+PersistentFireSiteSpec impl Debug	derive(Debug)
+PersistentFireSiteSpec impl Default	impl Default for PersistentFireSiteSpec
+PersistentFireSiteSpec impl PartialEq	derive(PartialEq)
+PersistentFireSites	pub struct PersistentFireSites { .. }
+PersistentFireSites impl Debug	derive(Debug)
+PersistentFireSites impl Default	derive(Default)
+PersistentFireSites impl Resource	derive(Resource)
+PersistentFireSites::active_light_candidates	pub fn active_light_candidates(&self, _: u64, _: &FireLights, _: Vec3) -> Vec<ParticleLight>
+PersistentFireSites::is_empty	pub fn is_empty(&self) -> bool
+PersistentFireSites::len	pub fn len(&self) -> usize
+PersistentFireSites::remove	pub fn remove(&mut self, _: &mut VfxScene, _: u64) -> bool
+PersistentFireSites::reports	pub fn reports(&self, _: &VfxScene, _: &FireLights, _: Vec3) -> Vec<PersistentFireSiteReport>
+PersistentFireSites::shift_origin	pub fn shift_origin(&mut self, _: Vec3)
+PersistentFireSites::site_report	pub fn site_report(&self, _: u64, _: &VfxScene, _: &FireLights, _: Vec3) -> Option<PersistentFireSiteReport>
+PersistentFireSites::spawn	pub fn spawn(&mut self, _: &mut VfxScene, _: &mut FireLights, _: PersistentFireSiteSpec) -> u64
+PersistentFireSites::step	pub fn step(&mut self, _: &mut VfxScene, _: &mut FireLights, _: Vec3, _: f32)
 PlaceDecal	pub struct PlaceDecal { pub position: Vec3, pub normal: Vec3, pub yaw: f32, pub prefab: String, pub lifetime: Option<f32> }
 PlaceDecal impl Clone	derive(Clone)
 PlaceDecal impl Debug	derive(Debug)
@@ -696,6 +843,7 @@ PrecipitationKind impl Deserialize	derive(Deserialize)
 PrecipitationKind impl Eq	derive(Eq)
 PrecipitationKind impl Hash	derive(Hash)
 PrecipitationKind impl PartialEq	derive(PartialEq)
+PrecipitationKind impl Reflect	derive(Reflect)
 PrecipitationKind impl Serialize	derive(Serialize)
 PrecipitationKind::from_name	pub fn from_name(_: &str) -> Option<Self>
 PrecipitationKind::is_particulate	pub fn is_particulate(self) -> bool
@@ -737,6 +885,33 @@ Season::index	pub fn index(self) -> u32
 Season::name	pub fn name(self) -> &'static str
 Season::of_time	pub fn of_time(_: &TimeOfDay) -> Self
 Season::parse	pub fn parse(_: &str) -> Option<Self>
+ShockFrontRingSpec	pub struct ShockFrontRingSpec { pub center: Vec3, pub normal: Vec3, pub initial_radius_m: f32, pub speed_mps: f32, pub max_radius_m: f32, pub ring_thickness_m: f32, pub distortion_px: f32, pub condensation: f32, pub dust: f32, pub ring_segments: u32, pub seed: u64 }
+ShockFrontRingSpec impl Clone	derive(Clone)
+ShockFrontRingSpec impl Copy	derive(Copy)
+ShockFrontRingSpec impl Debug	derive(Debug)
+ShockFrontRingSpec impl Default	impl Default for ShockFrontRingSpec
+ShockFrontRingSpec impl PartialEq	derive(PartialEq)
+ShockFrontRingSpec::duration_s	pub fn duration_s(&self) -> f32
+ShockFrontRingState	pub struct ShockFrontRingState { .. }
+ShockFrontRingState impl Clone	derive(Clone)
+ShockFrontRingState impl Debug	derive(Debug)
+ShockFrontRingState::current_distortion_px	pub fn current_distortion_px(&self) -> f32
+ShockFrontRingState::elapsed_s	pub fn elapsed_s(&self) -> f32
+ShockFrontRingState::id	pub fn id(&self) -> u64
+ShockFrontRingState::progress	pub fn progress(&self) -> f32
+ShockFrontRingState::radius_m	pub fn radius_m(&self) -> f32
+ShockFrontRingState::spec	pub fn spec(&self) -> &ShockFrontRingSpec
+ShockFrontRings	pub struct ShockFrontRings { .. }
+ShockFrontRings impl Debug	derive(Debug)
+ShockFrontRings impl Default	derive(Default)
+ShockFrontRings impl Resource	derive(Resource)
+ShockFrontRings::get	pub fn get(&self, _: u64) -> Option<&ShockFrontRingState>
+ShockFrontRings::is_empty	pub fn is_empty(&self) -> bool
+ShockFrontRings::len	pub fn len(&self) -> usize
+ShockFrontRings::rings	pub fn rings(&self) -> &[ShockFrontRingState]
+ShockFrontRings::shift_origin	pub fn shift_origin(&mut self, _: Vec3)
+ShockFrontRings::spawn	pub fn spawn(&mut self, _: ShockFrontRingSpec) -> u64
+ShockFrontRings::step	pub fn step(&mut self, _: &mut VfxScene, _: f32)
 SpawnDecal	pub struct SpawnDecal { pub position: Vec3, pub rotation: Quat, pub half_size: Vec3, pub color: [f32; 4], pub lifetime: Option<f32> }
 SpawnDecal impl Clone	derive(Clone)
 SpawnDecal impl Copy	derive(Copy)
@@ -805,7 +980,7 @@ VfxAtmosphere impl Hash	derive(Hash)
 VfxAtmosphere impl PartialEq	derive(PartialEq)
 VfxAtmosphere::from_preset	pub fn from_preset(_: AtmospherePreset) -> Self
 VfxAtmosphere::name	pub fn name(self) -> &'static str
-VfxCamera	pub struct VfxCamera { pub eye: Vec3, pub target: Vec3, pub fov_y: f32, pub near: f32, pub far: f32 }
+VfxCamera	pub struct VfxCamera { pub eye: Vec3, pub target: Vec3, pub up: Vec3, pub fov_y: f32, pub near: f32, pub far: f32 }
 VfxCamera impl Clone	derive(Clone)
 VfxCamera impl Copy	derive(Copy)
 VfxCamera impl Debug	derive(Debug)
@@ -939,6 +1114,7 @@ VfxHandle impl Deserialize	derive(Deserialize)
 VfxHandle impl Eq	derive(Eq)
 VfxHandle impl Hash	derive(Hash)
 VfxHandle impl PartialEq	derive(PartialEq)
+VfxHandle impl Reflect	derive(Reflect)
 VfxHandle impl Serialize	derive(Serialize)
 VfxLook	pub struct VfxLook { pub heat_haze: bool, pub haze_scale: f32, pub fire_light: bool, pub fire_light_scale: f32, pub soft_particle_res: Option<crate::gpu::SoftParticleRes> }
 VfxLook impl Clone	derive(Clone)
@@ -1016,6 +1192,7 @@ VfxScene::live_instances	pub fn live_instances(&self) -> usize
 VfxScene::medium	pub fn medium(&self) -> crate::medium::VfxMedium
 VfxScene::new	pub fn new(_: VfxLibrary) -> Self
 VfxScene::note_lights_ms	pub fn note_lights_ms(&mut self, _: f32)
+VfxScene::push_direct_jobs	pub fn push_direct_jobs(&mut self, _: u64, _: usize, _: &[SpawnJob]) -> u32
 VfxScene::remove	pub fn remove(&mut self, _: u64) -> bool
 VfxScene::render_mesh_issues	pub fn render_mesh_issues(&self) -> &std::collections::BTreeMap<String, (&'static str, String)>
 VfxScene::resolve	pub fn resolve(&self, _: &str) -> String
@@ -1161,6 +1338,7 @@ WeatherState impl Copy	derive(Copy)
 WeatherState impl Debug	derive(Debug)
 WeatherState impl Default	impl Default for WeatherState
 WeatherState impl PartialEq	derive(PartialEq)
+WeatherState impl Reflect	derive(Reflect)
 WeatherState::BLIZZARD	pub const BLIZZARD: Self
 WeatherState::CLEAR	pub const CLEAR: Self
 WeatherState::CLOUDY	pub const CLOUDY: Self
@@ -1383,6 +1561,7 @@ art::flags::NORMAL_MAP	pub const NORMAL_MAP: u32
 art::flags::NO_MIPS	pub const NO_MIPS: u32
 art::flags::PREMULTIPLIED	pub const PREMULTIPLIED: u32
 art::flags::RECTS	pub const RECTS: u32
+art::flags::SHOCK_FRONT	pub const SHOCK_FRONT: u32
 art::flags::TEXTURED	pub const TEXTURED: u32
 assert_effect_plausible	pub fn assert_effect_plausible(_: &str, _: &EffectMetrics)
 atlas	pub mod atlas
@@ -1412,6 +1591,7 @@ atmos_presets::ensure_builtin	pub fn ensure_builtin(_: &mut crate::scene::VfxSce
 atmos_presets::explosion_in	pub use showcase::explosion_in
 atmos_presets::smoke_in	pub use showcase::smoke_in
 atmos_presets::variants_in	pub use showcase::variants_in
+attached_heat_haze_def	pub fn attached_heat_haze_def(_: &str, _: &AttachedHeatHaze) -> VfxSystemDef
 bin_decals	pub fn bin_decals(_: &[Decal], _: &[DecalSurface], _: Mat4, _: Vec3, _: u32, _: u32, _: u32) -> DecalBin
 blast	pub fn blast() -> VfxSystemDef
 blast_effects	pub fn blast_effects() -> Vec<VfxSystemDef>
@@ -2053,6 +2233,7 @@ evidence::shot_line	pub fn shot_line(_: &str, _: &ShotResult) -> String
 fire_light	pub mod fire_light
 fire_light::CrashFires	pub use CrashFires
 fire_light::FIRE_LIGHT_FRAME_HZ	pub const FIRE_LIGHT_FRAME_HZ: f64
+fire_light::FIRE_LIGHT_PERSISTENT	pub use FIRE_LIGHT_PERSISTENT
 fire_light::FireLight	pub use FireLight
 fire_light::FireLightInstance	pub use FireLightInstance
 fire_light::FireLightSample	pub use FireLightSample
@@ -2463,7 +2644,7 @@ gpu::SortAlgorithm impl Debug	derive(Debug)
 gpu::SortAlgorithm impl Default	derive(Default)
 gpu::SortAlgorithm impl Eq	derive(Eq)
 gpu::SortAlgorithm impl PartialEq	derive(PartialEq)
-gpu::SpawnJobGpu	pub struct SpawnJobGpu { pub pos_life: [f32; 4], pub vel_size: [f32; 4], pub rot_spin: [f32; 4], pub color: [f32; 4] }
+gpu::SpawnJobGpu	pub struct SpawnJobGpu { pub pos_life: [f32; 4], pub vel_size: [f32; 4], pub rot_spin: [f32; 4], pub color: [f32; 4], pub age_pad: [f32; 4] }
 gpu::SpawnJobGpu impl Clone	derive(Clone)
 gpu::SpawnJobGpu impl Copy	derive(Copy)
 gpu::SpawnJobGpu impl Debug	derive(Debug)
@@ -2641,6 +2822,7 @@ gpu::shaders::WATER_SURFACE_BINDINGS	pub const WATER_SURFACE_BINDINGS: &str
 gpu::vfx_warm_job	pub use vfx_warm_job
 gpu::warm_shared	pub fn warm_shared(_: &Mutex<VfxGpu>, _: &[wgpu::TextureFormat]) -> Result<VfxWarmReport, VfxError>
 ground_ring	pub fn ground_ring() -> VfxSystemDef
+high_speed_trail_def	pub fn high_speed_trail_def(_: &str, _: &HighSpeedTrailSpec) -> VfxSystemDef
 hover	pub mod hover
 hover::HOVER_REFERENCE_RADIUS	pub const HOVER_REFERENCE_RADIUS: f32
 hover::HoverSurface	pub use HoverSurface
@@ -2650,6 +2832,39 @@ hover::hover_intensity	pub use hover_intensity
 hover::hover_wash	pub fn hover_wash(_: HoverSurface) -> VfxSystemDef
 hover::hover_wash_in	pub fn hover_wash_in(_: HoverSurface, _: &VfxMedium) -> VfxSystemDef
 hover_intensity	pub fn hover_intensity(_: f32, _: f32) -> f32
+impact_fx	pub mod impact_fx
+impact_fx::AttachedEmitter	pub use AttachedEmitter
+impact_fx::AttachedEmitterLinks	pub use AttachedEmitterLinks
+impact_fx::AttachedEmitterStatus	pub use AttachedEmitterStatus
+impact_fx::AttachedHeatHaze	pub use AttachedHeatHaze
+impact_fx::FarFlashExposure	pub use FarFlashExposure
+impact_fx::FarFlashSnapshot	pub use FarFlashSnapshot
+impact_fx::FarFlashSpec	pub use FarFlashSpec
+impact_fx::FarFlashes	pub use FarFlashes
+impact_fx::HighSpeedTrailSpec	pub use HighSpeedTrailSpec
+impact_fx::ImpactDebrisSpec	pub use ImpactDebrisSpec
+impact_fx::ImpactEffectHandle	pub use ImpactEffectHandle
+impact_fx::ImpactEffectSetSpec	pub use ImpactEffectSetSpec
+impact_fx::ImpactEjectaSpec	pub use ImpactEjectaSpec
+impact_fx::ImpactFxPlugin	pub use ImpactFxPlugin
+impact_fx::MAX_FAR_FLASH_RADIANCE	pub use MAX_FAR_FLASH_RADIANCE
+impact_fx::MAX_PERSISTENT_FIRE_SEATS	pub use MAX_PERSISTENT_FIRE_SEATS
+impact_fx::PersistentFireBand	pub use PersistentFireBand
+impact_fx::PersistentFireLod	pub use PersistentFireLod
+impact_fx::PersistentFireSite	pub use PersistentFireSite
+impact_fx::PersistentFireSiteReport	pub use PersistentFireSiteReport
+impact_fx::PersistentFireSiteSpec	pub use PersistentFireSiteSpec
+impact_fx::PersistentFireSites	pub use PersistentFireSites
+impact_fx::ShockFrontRingSpec	pub use ShockFrontRingSpec
+impact_fx::ShockFrontRingState	pub use ShockFrontRingState
+impact_fx::ShockFrontRings	pub use ShockFrontRings
+impact_fx::attached_heat_haze_def	pub use attached_heat_haze_def
+impact_fx::drive_attached_emitters	pub fn drive_attached_emitters(_: Res<Time>, _: Res<VfxView>, _: ResMut<VfxScene>, _: ResMut<AttachedEmitterLinks>, _: Query<(Entity, &Transform, &AttachedEmitter)>, _: Query<(Entity, &Transform, &AttachedHeatHaze), Without<AttachedEmitter>>)
+impact_fx::drive_far_flashes	pub fn drive_far_flashes(_: Res<Time>, _: Res<VfxView>, _: ResMut<VfxScene>, _: ResMut<FarFlashes>, _: ResMut<FarFlashExposure>)
+impact_fx::drive_persistent_fires	pub fn drive_persistent_fires(_: Res<VfxView>, _: ResMut<VfxScene>, _: ResMut<PersistentFireSites>, _: ResMut<FireLights>, _: Query<(Entity, &PersistentFireSite, Option<&Transform>)>)
+impact_fx::drive_shock_front_rings	pub fn drive_shock_front_rings(_: Res<Time>, _: ResMut<VfxScene>, _: ResMut<ShockFrontRings>)
+impact_fx::high_speed_trail_def	pub use high_speed_trail_def
+impact_fx::spawn_impact_effect_set	pub use spawn_impact_effect_set
 impact_site	pub mod impact_site
 impact_site::DEFAULT_PUFF_LEAD_FRAMES	pub const DEFAULT_PUFF_LEAD_FRAMES: u64
 impact_site::DamageSwap	pub use DamageSwap
@@ -3147,7 +3362,7 @@ scene::VfxLibrary::upsert	pub fn upsert(&mut self, _: VfxSystemDef) -> Result<u3
 scene::VfxScene	pub use VfxScene
 scene::VfxSceneCapture	pub struct VfxSceneCapture { .. }
 scene::VfxSceneCapture impl Clone	derive(Clone)
-scene::VfxSceneSizes	pub struct VfxSceneSizes { pub instance_slots: usize, pub free_slots: usize, pub gpu_slots: usize, pub death_records: usize, pub max_death_records: usize, pub pending_jobs: usize }
+scene::VfxSceneSizes	pub struct VfxSceneSizes { pub instance_slots: usize, pub free_slots: usize, pub gpu_slots: usize, pub death_records: usize, pub max_death_records: usize, pub death_nodes_capacity: usize, pub pending_jobs: usize }
 scene::VfxSceneSizes impl Clone	derive(Clone)
 scene::VfxSceneSizes impl Copy	derive(Copy)
 scene::VfxSceneSizes impl Debug	derive(Debug)
@@ -3270,13 +3485,14 @@ significance::YOUTH_WINDOW_S	pub const YOUTH_WINDOW_S: f32
 significance::significance_score	pub fn significance_score(_: &ScoreInput) -> f32
 significance::system_radius	pub fn system_radius(_: &VfxSystemDef) -> f32
 sim	pub mod sim
+sim::DistortionMode	pub use DistortionMode
 sim::LOD_SIZE_CAP	pub const LOD_SIZE_CAP: f32
 sim::LodInput	pub struct LodInput { pub camera_pos: Vec3 }
 sim::LodInput impl Clone	derive(Clone)
 sim::LodInput impl Copy	derive(Copy)
 sim::LodInput impl Debug	derive(Debug)
 sim::MAX_INSTANCE_INTENSITY	pub const MAX_INSTANCE_INTENSITY: f32
-sim::SpawnJob	pub struct SpawnJob { pub position: [f32; 3], pub velocity: [f32; 3], pub lifetime: f32, pub size: f32, pub rotation: f32, pub spin: f32, pub color: [f32; 4], pub phase: f32 }
+sim::SpawnJob	pub struct SpawnJob { pub position: [f32; 3], pub velocity: [f32; 3], pub lifetime: f32, pub size: f32, pub rotation: f32, pub spin: f32, pub color: [f32; 4], pub phase: f32, pub initial_age: f32 }
 sim::SpawnJob impl Clone	derive(Clone)
 sim::SpawnJob impl Copy	derive(Copy)
 sim::SpawnJob impl Debug	derive(Debug)
@@ -3287,8 +3503,10 @@ sim::VfxInstance::age	pub fn age(&self) -> f32
 sim::VfxInstance::axes	pub fn axes(&self) -> (Vec3, Vec3, Vec3)
 sim::VfxInstance::bind_mesh	pub fn bind_mesh(&mut self, _: usize, _: Option<Arc<VfxMesh>>)
 sim::VfxInstance::def_index	pub fn def_index(&self) -> u32
+sim::VfxInstance::distortion_mode	pub fn distortion_mode(&self, _: usize) -> DistortionMode
 sim::VfxInstance::drain_emitter_jobs	pub fn drain_emitter_jobs(&mut self, _: usize, _: &mut Vec<SpawnJob>)
 sim::VfxInstance::drain_jobs	pub fn drain_jobs(&mut self, _: &mut Vec<SpawnJob>)
+sim::VfxInstance::emitter_heat_haze	pub fn emitter_heat_haze(&self, _: usize) -> Option<f32>
 sim::VfxInstance::id	pub fn id(&self) -> u64
 sim::VfxInstance::intensity	pub fn intensity(&self) -> f32
 sim::VfxInstance::is_active	pub fn is_active(&self) -> bool
@@ -3301,22 +3519,29 @@ sim::VfxInstance::mesh_misses	pub fn mesh_misses(&self, _: usize) -> u32
 sim::VfxInstance::new	pub fn new(_: u32, _: u64, _: Vec3, _: Vec3) -> Self
 sim::VfxInstance::origin	pub fn origin(&self) -> Vec3
 sim::VfxInstance::pending_jobs	pub fn pending_jobs(&self) -> u32
+sim::VfxInstance::push_direct_jobs	pub fn push_direct_jobs(&mut self, _: usize, _: &VfxSystemDef, _: &[SpawnJob]) -> u32
 sim::VfxInstance::scale	pub fn scale(&self) -> f32
 sim::VfxInstance::schedule	pub fn schedule(&mut self, _: &VfxSystemDef, _: f32, _: &LodInput, _: u32) -> u32
 sim::VfxInstance::schedule_budgeted	pub fn schedule_budgeted(&mut self, _: &VfxSystemDef, _: f32, _: &LodInput, _: u32, _: u32) -> u32
 sim::VfxInstance::seed	pub fn seed(&self) -> u64
+sim::VfxInstance::set_distortion_mode	pub fn set_distortion_mode(&mut self, _: usize, _: DistortionMode)
+sim::VfxInstance::set_emitter_heat_haze	pub fn set_emitter_heat_haze(&mut self, _: usize, _: Option<f32>)
 sim::VfxInstance::set_externally_driven	pub fn set_externally_driven(&mut self, _: bool)
 sim::VfxInstance::set_intensity	pub fn set_intensity(&mut self, _: f32)
 sim::VfxInstance::set_oriented_transform	pub fn set_oriented_transform(&mut self, _: Vec3, _: Vec3, _: Vec3, _: f32)
 sim::VfxInstance::set_scale	pub fn set_scale(&mut self, _: f32)
 sim::VfxInstance::set_skin_palette	pub fn set_skin_palette(&mut self, _: &[Mat4])
+sim::VfxInstance::set_subframe_spawning	pub fn set_subframe_spawning(&mut self, _: bool)
 sim::VfxInstance::set_transform	pub fn set_transform(&mut self, _: Vec3, _: Vec3, _: f32)
+sim::VfxInstance::set_velocity	pub fn set_velocity(&mut self, _: Vec3)
 sim::VfxInstance::shift_origin	pub fn shift_origin(&mut self, _: Vec3)
 sim::VfxInstance::skin_palette_len	pub fn skin_palette_len(&self) -> usize
 sim::VfxInstance::stop	pub fn stop(&mut self)
+sim::VfxInstance::subframe_spawning	pub fn subframe_spawning(&self) -> bool
 sim::VfxInstance::velocity	pub fn velocity(&self) -> Vec3
 sim::VfxInstance::with_id	pub fn with_id(_: u64, _: u32, _: u64, _: Vec3, _: Vec3) -> Self
 sim::lod_size_compensation	pub fn lod_size_compensation(_: f32) -> f32
+spawn_impact_effect_set	pub fn spawn_impact_effect_set(_: &mut World, _: &ImpactEffectSetSpec) -> ImpactEffectHandle
 timing	pub mod timing
 timing::GpuTimer	pub use GpuTimer
 trails	pub mod trails
@@ -3530,6 +3755,7 @@ weather::WeatherVolume impl Copy	derive(Copy)
 weather::WeatherVolume impl Debug	derive(Debug)
 weather::WeatherVolume impl Default	impl Default for WeatherVolume
 weather::WeatherVolume impl PartialEq	derive(PartialEq)
+weather::WeatherVolume impl Reflect	derive(Reflect)
 weather::WeatherVolume::signed_distance	pub fn signed_distance(&self, _: &GlobalTransform, _: [f32; 3]) -> f32
 weather::WeatherVolume::weight_at	pub fn weight_at(&self, _: &GlobalTransform, _: [f32; 3]) -> f32
 weather::WeatherVolumeProbe	pub struct WeatherVolumeProbe { pub eye: Option<[f32; 3]>, pub sampled_eye: Option<[f32; 3]>, pub reached: Vec<(Entity, f32)>, pub volume_count: usize }
@@ -3544,6 +3770,7 @@ weather::WeatherVolumeShape impl Copy	derive(Copy)
 weather::WeatherVolumeShape impl Debug	derive(Debug)
 weather::WeatherVolumeShape impl Default	impl Default for WeatherVolumeShape
 weather::WeatherVolumeShape impl PartialEq	derive(PartialEq)
+weather::WeatherVolumeShape impl Reflect	derive(Reflect)
 weather::WeatherVolumeShape::is_empty	pub fn is_empty(&self) -> bool
 weather::WeatherVolumeShape::name	pub fn name(&self) -> &'static str
 weather::WeatherVolumeShare	pub struct WeatherVolumeShare { pub state: WeatherState, pub weight: f32, pub priority: i32 }

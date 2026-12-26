@@ -159,6 +159,56 @@ fn with_compensation(lobes: BrdfLobes, f0: vec3<f32>, diffuse_color: vec3<f32>, 
     return BrdfLobes(diff, lobes.specular + ms, lobes.fresnel, lobes.coat_att);
 }
 
+// One channel of a thin-film directional albedo (ADR-15816). `film_f` is the Airy Fresnel at
+// cover 1. The base single-scatter share is mixed with `clamp(F · E, 0, 1)` by `cover`, then the
+// multiple-scattering addition is applied. Cover 0 is the base share.
+fn film_channel_albedo(base_f0: f32, film_f: f32, sample: vec4<f32>, energy: f32, f_add: f32, cover: f32) -> f32 {
+    let split = sample.x + sample.y;
+    var base_share = 0.0;
+    if (split > 1e-4) {
+        base_share = clamp((base_f0 * sample.x + sample.y) / split * sample.z, 0.0, 1.0);
+    }
+    let film_share = clamp(film_f * energy, 0.0, 1.0);
+    let mixed = base_share + (film_share - base_share) * cover;
+    return min(mixed + f_add * (1.0 - energy), 1.0);
+}
+
+// `with_compensation` for a thin-film material (ADR-15816). The multiple-scattering lobe is the
+// same formula, evaluated at `base_f0`. The diffuse coupling evaluates the film Fresnel at cover 1
+// for both cosines, then mixes that share by `cover`, so swapping the directions does not change
+// the result and cover 0 matches `with_compensation`.
+fn with_film_compensation(lobes: BrdfLobes, base_f0: vec3<f32>, diffuse_color: vec3<f32>, perceptual: f32, so: vec4<f32>, si: vec4<f32>, multi_scatter: bool, mu_o: f32, mu_i: f32, cover: f32, ior: f32, thickness: f32) -> BrdfLobes {
+    let view_mu = clamp(mu_o, 0.0, 1.0);
+    let light_mu = clamp(mu_i, 0.0, 1.0);
+    let film_cover = clamp(cover, 0.0, 1.0);
+    let film_o = regia::pbr::thin_film::fresnel(view_mu, base_f0, 1.0, ior, thickness);
+    let film_i = regia::pbr::thin_film::fresnel(light_mu, base_f0, 1.0, ior, thickness);
+    let ea = clamp(so.w, 0.0, 1.0);
+    var f_add = vec3<f32>(0.0);
+    if (multi_scatter) {
+        f_add = multi_scatter_fresnel(base_f0, ea);
+    }
+    let e_o = clamp(so.z, 0.0, 1.0);
+    let e_i = clamp(si.z, 0.0, 1.0);
+    let inv_pi = 1.0 / regia::pbr::lighting::PI;
+    let ms = f_add * ((1.0 - e_o) * (1.0 - e_i) * inv_pi / (1.0 - ea + 1.0 / 255.0));
+    let spec_o = vec3<f32>(
+        film_channel_albedo(base_f0.x, film_o.x, so, e_o, f_add.x, film_cover),
+        film_channel_albedo(base_f0.y, film_o.y, so, e_o, f_add.y, film_cover),
+        film_channel_albedo(base_f0.z, film_o.z, so, e_o, f_add.z, film_cover),
+    );
+    let spec_i = vec3<f32>(
+        film_channel_albedo(base_f0.x, film_i.x, si, e_i, f_add.x, film_cover),
+        film_channel_albedo(base_f0.y, film_i.y, si, e_i, f_add.y, film_cover),
+        film_channel_albedo(base_f0.z, film_i.z, si, e_i, f_add.z, film_cover),
+    );
+    let bias = fresnel_bias_average(perceptual);
+    let spec_avg = min(base_f0 * max(ea - bias, 0.0) + vec3<f32>(bias) + f_add * (1.0 - ea), vec3<f32>(1.0));
+    let diff = diffuse_color * (vec3<f32>(1.0) - spec_o) * (vec3<f32>(1.0) - spec_i) * inv_pi
+        / max(vec3<f32>(1.0) - spec_avg, vec3<f32>(1e-4));
+    return BrdfLobes(diff, lobes.specular + ms, lobes.fresnel, lobes.coat_att);
+}
+
 // The share of the diffuse environment light the specular layer leaves: 1 − (F0·scale + bias)
 // − ms, where ms is the split sum's multiple scattering (`multi_scatter_ems`, with
 // `multi_scatter`). `dfg` is the DFG sample's (scale, bias) at n·v.

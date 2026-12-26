@@ -512,6 +512,7 @@ fn the_precipitation_prepare_adds_nothing_to_its_upload() {
         camera: regia_vfx::VfxCamera {
             eye: regia_core::math::Vec3::new(0.0, 1.6, 8.0 - 0.01 * frame as f32),
             target: regia_core::math::Vec3::new(0.0, 1.0, 0.0),
+            up: regia_core::math::Vec3::Y,
             fov_y: 1.0,
             near: 0.1,
             far: 120.0,

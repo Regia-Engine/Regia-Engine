@@ -73,6 +73,7 @@ pub mod volume_mesh;
 pub mod water;
 pub mod water_body;
 // Grounded placement of authored points on a heightfield (ADR-8036).
+pub mod live_revision;
 pub mod placement;
 
 use regia_app::prelude::*;
@@ -169,7 +170,7 @@ pub use scatter::caster::{CasterPart, ScatterCasterHint, caster_coverage, reduce
 pub use scatter::clump::{ClumpSettings, clump_asset, coarse_lod, with_coarse_lod};
 pub use scatter::colliders::{
     BlockedBody, ColliderSphere, MeshExtent, SceneryCollider, SceneryColliderSettings, SphereBlockerSettings,
-    SphereBlockers, bake_scenery_colliders, bake_scenery_colliders_with_painted,
+    SphereBlockers, bake_scenery, bake_scenery_colliders, bake_scenery_colliders_with_painted,
 };
 pub use scatter::contact::{ContactMap, ContactRaster};
 pub use scatter::control::{ScatterClassReport, ScatterControl, ScatterReport};
@@ -191,10 +192,15 @@ pub use scatter::painted::{
     paintable_scatter_set, reseat_painted_scatter, reseat_terrain_scatter, scatter_paint_migration_sources,
     scatter_paint_path, scatter_paint_schema_fingerprint, scatter_stroke,
 };
-pub use scatter::placement::{DensityMap, DensityMaps, PlacedInstance, PlacementInputs, place_set};
+pub use scatter::placement::{
+    DensityMap, DensityMaps, PlacedInstance, PlacementInputs, ScatterSurface, place_set,
+    place_underside_class_cell, place_underside_class_cell_with_origin, place_underside_set,
+    place_underside_set_with_origin,
+};
 pub use scatter::placement::{
     PlacementGrid, PlacementOrigin, WorldAnchor, place_class_cell_with_origin, place_set_with_origin,
 };
+pub use scatter::proxies::{MeshSeat, SceneryBake, SceneryProxy, SceneryProxyInstance, SceneryProxyMesh};
 pub use scatter::rock::{RockPalette, RockStyle, procedural_rock, standin_library};
 pub use scatter::runtime::ScatterLodDebug;
 pub use scatter::runtime::{
@@ -208,7 +214,8 @@ pub use scatter::season::{LEAF_RANK_SCALE, ScatterSeason, leaf_present, leaf_ran
 pub use scatter::{
     COOKED_SCATTER_VERSION, SCATTER_FORMAT_VERSION, SCATTER_RULE_V1_VERSION, SCATTER_SET_VERSION,
     SCATTER_TYPE_PATH, ScatterClass, ScatterError, ScatterExclusion, ScatterInstance, ScatterMeshRef,
-    ScatterRule, ScatterSet, place, place_cell, scatter_migration_sources, scatter_schema_fingerprint,
+    ScatterRule, ScatterSet, place, place_cell, place_underside, place_underside_cell,
+    scatter_migration_sources, scatter_schema_fingerprint,
 };
 // The stored placement origin of a `.scatter.ron` set (v3, ADR-10530).
 pub use scatter::{SCATTER_SET_V2_VERSION, ScatterPlacementOrigin};
@@ -286,7 +293,7 @@ pub use grass_density::{
     GRASS_DENSITY_FORMAT_VERSION, GrassDensityError, GrassDensityFileRefused, GrassDensityPaint,
     GrassDensityStroke, GrassDensityUndo, grass_density_path,
 };
-pub use level_terrain::{LevelGround, load_level_ground, meshlayers_source_path};
+pub use level_terrain::{LevelGround, SOURCE_VALID_MASK_HOLE_ID, load_level_ground, meshlayers_source_path};
 pub use level_terrain::{
     LevelTerrainError, LevelTerrainFiles, LevelTerrainLoad, LevelTerrainPlugin, LevelTerrainRoots,
     LevelTerrainSource, LevelTerrainSpawn, LevelTerrainStatus, UNTITLED_LEVEL_KEY, despawn_other_levels,
@@ -669,6 +676,7 @@ pub use gpu::warm::prepare_terrain_formats;
 pub use gpu::warm::{TerrainPreparation, prepare_terrain};
 // Offscreen (lab) pipeline counters of runtime terrains (ADR-11035).
 pub use gpu::{TerrainOffscreenCounters, terrain_offscreen_counters};
+pub use live_revision::{TerrainCpuQuery, TerrainQueryAnswer, TerrainTierMesh};
 
 #[cfg(test)]
 mod selection_tests {
@@ -873,8 +881,9 @@ pub use transaction::{
 };
 // Shallow-water swash run-up solver, surf pass and wetness mask (ADR-16505).
 pub use water_body::{
-    AnalyticBed, DeformedBed, SwashBedSource, SwashConfig, SwashCost, SwashError, SwashGpu, SwashReadback,
-    SwashSettings, SwashSim, SwashStats, SwashWetnessMask, SwashWetnessSample, swash_strip_overlaps,
+    AnalyticBed, DeformedBed, SwashBed, SwashBedFunction, SwashBedGrid, SwashBedSource, SwashConfig,
+    SwashCost, SwashError, SwashGpu, SwashReadback, SwashSettings, SwashSim, SwashStats, SwashWetnessMask,
+    SwashWetnessSample, swash_strip_overlaps,
 };
 
 /// Far-field panorama past the last streaming ring (ADR-16492).
@@ -903,4 +912,10 @@ pub use sand_slump::{
     SandSlumpStats, SandWetnessMask, bond, bounding_cover, cohesion, crit_drop_mm, culmann,
     expanded_radius_mm, max_live_axis_drop, moisture_to_milli, pour_slope, rate_to_q16, relax_height_grid,
     repose_tan_q16, sand_law_from_settings, smoothstep, tan_to_q16,
+};
+// Off-screen water reflections across every tier (ADR-15932).
+pub use water_body::plugin::sync_water_reflections;
+pub use water_body::{
+    MIN_REFLECTION_PLANE_NORMAL_Y, WaterOffscreenReflection, WaterReflector, water_reflection_plane,
+    water_reflection_request, water_shape_name,
 };

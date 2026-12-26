@@ -493,10 +493,12 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                 .num_columns(2)
                 .show(ui, |ui| {
                     let label = ui.label(tr!("ed-rename-many-search", "Search"));
-                    ui.text_edit_singleline(&mut spec.search).labelled_by(label.id);
+                    ui.add(crate::controls::floor_text_line(ui, &mut spec.search))
+                        .labelled_by(label.id);
                     ui.end_row();
                     let label = ui.label(tr!("ed-rename-many-replace", "Replace with"));
-                    ui.text_edit_singleline(&mut spec.replace).labelled_by(label.id);
+                    ui.add(crate::controls::floor_text_line(ui, &mut spec.replace))
+                        .labelled_by(label.id);
                     ui.end_row();
                 });
             ui.weak(tr!(

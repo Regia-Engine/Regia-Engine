@@ -59,6 +59,7 @@ fn view() -> ExtractedView {
         camera: ExtractedCamera {
             eye: [0.0, 2.0, 8.0],
             target: [0.0, 1.0, 0.0],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 200.0,

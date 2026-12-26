@@ -1407,12 +1407,14 @@ impl Worker {
         cmd.args(self.app_arguments());
         // The game's own agent directory: the editor's remote Outliner and Inspector reach it there
         // (ADR-7833), apart from the editor's endpoint.
-        cmd.env("REGIA_AGENT_DIR", agent_dir_in(&self.project, self.log.id));
         // The game advertises its agent endpoint in the launch's own directory, never over the
         // editor's (`<project>/.regia/agent`); the asset pusher connects there (ADR-7836).
-        if let Some(dir) = &self.agent_dir {
-            cmd.env("REGIA_AGENT_DIR", dir);
-        }
+        let agent = self
+            .agent_dir
+            .clone()
+            .unwrap_or_else(|| agent_dir_in(&self.project, self.log.id));
+        cmd.env("REGIA_AGENT_DIR", &agent);
+        crate::launch_grant::issue(&mut cmd, &agent);
         if let Some(level) = &self.level {
             cmd.env("REGIA_START_LEVEL", level);
         } else {
@@ -1482,6 +1484,7 @@ impl Worker {
             .clone()
             .unwrap_or_else(|| agent_dir_in(&self.project, self.log.id));
         cmd.env("REGIA_AGENT_DIR", &agent);
+        crate::launch_grant::issue(&mut cmd, &agent);
         let label = program.to_owned();
         let spawned = self.spawn_publishing("game", cmd, Sink::Log, |inner, pid| {
             inner.pid = Some(pid);
@@ -2368,6 +2371,12 @@ fn validate_profile_launch(profile: &crate::launch_profiles::LaunchProfile) -> R
             "Package-off Android launches require build_profile dev and an installed --no-content dev APK",
         ));
     }
+    if matches!(profile.target.as_str(), "ios-simulator" | "ios-device") && !profile.package {
+        return Err(LaunchError::new(
+            codes::PROFILE_UNSUPPORTED,
+            "iOS launches always package: turn Package on",
+        ));
+    }
     Ok(())
 }
 
@@ -2619,6 +2628,8 @@ pub struct Launcher {
     /// How an Android launch's pusher cooks for the device before a push (default: an incremental
     /// `android` cook of the project). Tests replace it.
     pub push_cooker: Option<PushCooker>,
+    /// The machine iOS launches run from.
+    host: ios::HostFacts,
 }
 
 /// Owned teardown work for one launch Stop, runnable inline (`Launcher::stop`) or on a worker
@@ -2825,7 +2836,7 @@ impl Launcher {
                 (Some(adb), Some(device), Some(app_id))
             }
             LaunchTarget::IosSimulator | LaunchTarget::IosDevice => {
-                ios::require_macos(std::env::consts::OS)?;
+                ios::require_macos(self.host.os)?;
                 if app_id(&request.project).is_none() {
                     return Err(LaunchError::new(
                         codes::NO_APP_ID,
@@ -2833,7 +2844,7 @@ impl Launcher {
                     ));
                 }
                 let simulator = request.target == LaunchTarget::IosSimulator;
-                let devices = self.tools.list_ios_devices(simulator)?;
+                let devices = self.tools.list_ios_targets(simulator)?;
                 let device = if simulator {
                     ios::choose_simulator(&devices, request.device.as_deref())?
                 } else {
@@ -2861,11 +2872,13 @@ impl Launcher {
                 token: crate::device_transport::new_launch_token(),
                 host: None,
             }),
-            LaunchTarget::IosDevice => ios::lan_address().map(|host| regia_framework::dev_launch::DevAgent {
-                port: crate::device_transport::device_port(id),
-                token: crate::device_transport::new_launch_token(),
-                host: Some(host),
-            }),
+            LaunchTarget::IosDevice => {
+                (self.host.lan_address)().map(|host| regia_framework::dev_launch::DevAgent {
+                    port: crate::device_transport::device_port(id),
+                    token: crate::device_transport::new_launch_token(),
+                    host: Some(host),
+                })
+            }
         };
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
@@ -2941,17 +2954,18 @@ impl Launcher {
             adb,
             level_copy: if keeps_level { None } else { request.level },
             shared,
-            // No asset push into an iOS launch yet: its pusher would need an `ios` cook (ADR-10926).
-            push: agent_dir.as_ref().filter(|_| !target.is_ios()).map(|dir| {
+            push: agent_dir.as_ref().map(|dir| {
                 PushLink::spawn(
                     id,
                     dir.clone(),
                     request.project.clone(),
                     self.push_connector.clone(),
-                    // A device game reads Android-cooked assets: they are cooked for it before the
-                    // push (ADR-8472).
-                    (target == LaunchTarget::Android)
-                        .then(|| self.push_cooker.clone().unwrap_or_else(default_push_cooker)),
+                    // A device game reads assets cooked for its platform: they are cooked for it
+                    // before the push (ADR-8472).
+                    device_platform(target).map(|platform| {
+                        let cook = self.push_cooker.clone().unwrap_or_else(default_push_cooker);
+                        (platform, cook)
+                    }),
                 )
             }),
             agent_dir,
@@ -3721,10 +3735,8 @@ pub fn launch_bar(ui: &mut egui::Ui, world: &mut World) {
                 crate::brand_motion::working(ui, ("launch", &status.id), None);
                 ui.label(text);
             } else if let Some(error) = &status.error {
-                ui.colored_label(
-                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-                    format!("{text}: {}", error.code),
-                )
+                let kib_status_color_1 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
+                ui.colored_label(kib_status_color_1, crate::controls::status_line(crate::theme::Tone::Error, format!("{text}: {}", error.code),))
                 .on_hover_text(&error.message);
             } else {
                 ui.weak(text);
@@ -3850,7 +3862,7 @@ fn editor_launch(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let device = match params.get("device") {
         None | Some(Value::Null) => None,
         Some(Value::String(serial)) if !serial.is_empty() => Some(serial.clone()),
-        Some(_) => return Err(RpcError::wrong_type("device", "an adb serial string")),
+        Some(_) => return Err(RpcError::wrong_type("device", "an adb serial or iOS UDID string")),
     };
     let wait = params.get("wait").and_then(Value::as_bool).unwrap_or(false);
     let mirror = match params.get("mirror") {
@@ -4034,7 +4046,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "profile",
                         kind: "string",
                         required: false,
-                        description: "Saved launch profile name (editor.launch_profiles); omit target and device when supplied. On Android the start level and extra arguments reach the game in the launch intent; a dev package-off profile serves cooked ids from the editor to an installed --no-content APK (ADR-11360).",
+                        description: "Saved launch profile name (editor.launch_profiles); omit target and device when supplied. On Android and iOS the start level and extra arguments reach the game in its dev launch options; an Android dev package-off profile serves cooked ids from the editor to an installed --no-content APK (ADR-11360).",
                     },
                     ParamSchema {
                         name: "target",
@@ -4200,6 +4212,24 @@ pub fn launch_agent_dir(world: &World) -> Option<(u32, PathBuf)> {
         .then(|| (status.id, agent_dir_in(&project, status.id)))
 }
 
+/// The running iOS launch whose agent directory names the app's address and token: its id and that
+/// directory. `None` without a project, an iOS launch, while it builds or has ended, or before the
+/// app's agent address is known.
+#[must_use]
+pub fn ios_agent_dir(world: &World) -> Option<(u32, PathBuf)> {
+    let project = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .and_then(|p| p.root.clone())?;
+    let launcher = world.get_resource::<Launcher>()?;
+    let run = launcher.current.as_ref()?;
+    let (status, open) = {
+        let inner = run.shared.lock();
+        (run.snapshot(&inner), inner.ios.transport)
+    };
+    (status.target.is_ios() && status.state == LaunchState::Running && open)
+        .then(|| (status.id, agent_dir_in(&project, status.id)))
+}
+
 /// The running Android launch whose agent transport is open (ADR-8472): its id, the device serial
 /// and the launch agent directory holding the forwarded endpoint. `None` without a project, an
 /// Android launch, while it builds or has ended, or when the forward did not open.
@@ -4291,9 +4321,18 @@ pub type PushCooker = Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Syn
 /// The cooked-cache platform of an Android launch.
 const ANDROID_PLATFORM: &str = "android";
 
+/// The cooked-cache platform of a launch whose game does not read the editor host's cooked cache.
+fn device_platform(target: LaunchTarget) -> Option<&'static str> {
+    match target {
+        LaunchTarget::Standalone | LaunchTarget::External => None,
+        LaunchTarget::Android => Some(ANDROID_PLATFORM),
+        LaunchTarget::IosSimulator | LaunchTarget::IosDevice => Some(ios::IOS_PLATFORM),
+    }
+}
+
 /// Non-cookable raw files under `assets/` (levels, prefabs, notes) report this error in
 /// `CookReport::errors` and ship raw rather than in the pak, matching `regia cook`.
-fn is_benign_cook_error(error: &str) -> bool {
+pub(crate) fn is_benign_cook_error(error: &str) -> bool {
     error.starts_with("unsupported source extension")
 }
 
@@ -4396,16 +4435,22 @@ pub(crate) fn default_push_connector() -> PushConnector {
     Arc::new(connect_agent_dir)
 }
 
-/// The default connector: the endpoint and token the game wrote in `dir`, over the WebSocket.
+/// The default connector: the endpoint the game wrote in `dir`, over the WebSocket.
+/// An iOS device app's LAN address comes from the file its launch wrote there, and only that file
+/// leads to a connection outside this machine.
 fn connect_agent_dir(dir: &Path) -> Result<Box<dyn PushTransport>, String> {
-    let (endpoint, token) = regia_agent::endpoint::read(dir).map_err(|e| {
+    let lan = crate::device_transport::read_lan_endpoint(dir).map_err(|e| {
         format!(
             "the game's agent endpoint in {} is not readable yet: {e}",
             dir.display()
         )
     })?;
-    let mut client =
-        regia_agent::client::Client::connect(&endpoint.url, &token).map_err(|e| e.to_string())?;
+    let mut client = match lan {
+        Some((addr, token)) => {
+            regia_agent::client::Client::connect_remote(addr, &token).map_err(|e| e.to_string())?
+        }
+        None => crate::launch_grant::connect(dir)?,
+    };
     client
         .set_read_timeout(Some(PUSH_CALL_TIMEOUT))
         .map_err(|e| e.to_string())?;
@@ -4432,25 +4477,26 @@ struct PushLink {
 }
 
 impl PushLink {
-    /// `device_cook`: the game runs on an Android device, so cooked assets come from the project's
-    /// `android` cooked cache, which this cooks (once per batch of pushes) before reading it.
+    /// `device_cook`: the game reads assets cooked for another platform than the editor's, so they
+    /// come from the project's cooked cache of that platform, which this cooks (once per batch of
+    /// pushes) before reading it.
     fn spawn(
         id: u32,
         agent_dir: PathBuf,
         project: PathBuf,
         connector: Option<PushConnector>,
-        device_cook: Option<PushCooker>,
+        device_cook: Option<(&'static str, PushCooker)>,
     ) -> Self {
         let (tx, rx) = channel::<PushItem>();
         let counts = Arc::new(Mutex::new(PushCounts::default()));
         let sent = Arc::new((Mutex::new(0u64), Condvar::new()));
         let worker_counts = Arc::clone(&counts);
         let worker_sent = Arc::clone(&sent);
-        let platform = if device_cook.is_some() {
-            ANDROID_PLATFORM.to_owned()
-        } else {
-            regia_asset::current_platform()
-        };
+        let platform = device_cook
+            .as_ref()
+            .map_or_else(regia_asset::current_platform, |(platform, _)| {
+                (*platform).to_owned()
+            });
         let cache = regia_asset::cooked_cache_dir(&project, &platform);
         let spawned = std::thread::Builder::new()
             .name(format!("launch-{id}-push"))
@@ -4462,7 +4508,7 @@ impl PushLink {
                     let batch: Vec<PushItem> = std::iter::once(first).chain(rx.try_iter()).collect();
                     let _span = tracing::info_span!(target: LOG_TARGET, "launch_push", items = batch.len()).entered();
                     let cooked = match &device_cook {
-                        Some(cook) if batch.iter().any(|item| matches!(item, PushItem::Cooked(_))) => {
+                        Some((_, cook)) if batch.iter().any(|item| matches!(item, PushItem::Cooked(_))) => {
                             let _cook = tracing::info_span!(target: LOG_TARGET, "launch_push_device_cook").entered();
                             (**cook)(&project, &platform)
                         }

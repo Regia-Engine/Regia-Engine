@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/player_8dir_attack.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 205,
+        params_hash: "b3:20af824b48507f67af403f13b20ef9b4765c901f20e19f58d69d60d15ff25ed6",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:0a46614dbd9c1541df4b96e84323fb095174f50181ee6bbf637b7d6611b94d00",
+)

@@ -41,6 +41,9 @@ Limits: `max_file_bytes` 1 GiB, `max_vertices` 16 Mi, `max_faces` 16 Mi, `max_tr
 `max_header_items` 64 (elements, and properties in one element), `max_header_bytes` 64 KiB. Counts are checked against the
 limits before anything is allocated, so a header that claims four billion vertices is `ply_limit`, not an allocation.
 
+A PLY file with 3DGS splat fields is a capture, not a mesh: see [Gaussian splats](gaussian-splats.md) and its
+`editor.splat_inspect`.
+
 ## STL
 
 The 3D Systems format: a list of triangles, as text (`solid ... endsolid`) or binary (80-byte header, `u32` count, 50

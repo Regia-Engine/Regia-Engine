@@ -1088,6 +1088,7 @@ fn selected(queue: &ReviewQueue, params: &Value) -> Result<Vec<u64>, RpcError> {
 /// # Errors
 /// `F0002` when the selection is malformed.
 pub fn decide_selected(world: &mut World, params: &Value, accept: bool, by: &str) -> Result<Value, RpcError> {
+    crate::seat::current(world);
     let note = crate::params::opt_str(params, "note")?.map(str::to_string);
     let mut queue = queue(world);
     let ids = selected(&queue, params)?;

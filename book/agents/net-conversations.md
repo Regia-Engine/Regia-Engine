@@ -34,9 +34,13 @@ not add it keeps its hash. The host of a listen server (or an offline game) pres
 A line starts `lead_ticks` (default 6) after the server reaches it, so the message is there first. Each line lasts
 the server's planned length (its clip in the server's locale, else the authored or estimated length), and every
 peer shows it for that long, whatever its own locale. A peer later than the start tick (a slow link, a late
-joiner) starts the caption that far in the past and the voice from that offset; a `ConversationVoice` override
-player starts the clip from its beginning (its trait has no offset) and is told the remaining length. A line that
-ended before a peer could show it is counted in `lines_missed`.
+joiner) starts the caption that far in the past and seeks the voice through the `VoicePlayer` capability contract
+(`VoicePlayer::supports_seek` and `VoicePlayer::play_from`, ADR-16590): both the engine audio path
+(`AudioVoicePlayer`) and any seek-capable `ConversationVoice` override seek to `offset_us` (returning
+`VoiceSeekResult::PastEnd` without starting when `offset_us` is at or past the clip's end), while a non-seeking
+`ConversationVoice` override returns `VoiceSeekResult::Unsupported` without restarting the clip from 0 (recorded on
+`NetConversationClient::last_voice_seek` and `voice_seek_unsupported`). A line that ended before a peer could show it
+is counted in `lines_missed`.
 
 ## Choices
 
@@ -76,7 +80,10 @@ The answer: `mode`; `server` (on a server, else null): `config.lead_ticks`, `run
 `seq`, `line`, `speaker`, `start_tick`, `end_tick`, `planned_us`, and `choice` with `options` (`index`, `text`,
 `enabled`, `votes`), `start_tick`, `deadline_tick`, `voters`, `eligible`) and `stats`; `client`: `est_tick` (this
 peer's estimate of the server tick), `runs`, `history` (`run`, `seq`, `line`, `speaker`, `start_tick`,
-`presented_tick`, `offset_us`), `last_refusal` and `stats`.
+`presented_tick`, `offset_us`), `last_refusal`, `last_voice_seek`, `voice_seeks` and `stats`.
+`last_voice_seek` is null until playback is attempted. It then contains `run`, `clip`, `offset_us`,
+and `outcome` (`started`, `unsupported`, `past_end`, or `failed`). The `voice_seeks` counters
+track the three outcomes that skip playback.
 
 Verify a shared conversation by calling it on two processes: their `history` entries have the same `line` and
 `start_tick`, and `presented_tick` equals `start_tick` unless the peer joined late (then `offset_us` =

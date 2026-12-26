@@ -202,7 +202,7 @@ fn pak_payload(
 }
 
 /// The GPU-ready cooked file for a compact mesh file, keeping the submesh ranges (layout v2,
-/// ADR-2788) and the skin and morph block (layout v3, ADR-10080):
+/// ADR-2788) and the skin, morph and deform weight block (layout v3, ADR-10080; v4, ADR-15400):
 /// [`regia_render::cooked_model::gpu_mesh_file_from_cooked`] builds the vertices, LODs
 /// and indices, then the compact mesh's submesh table is carried over in index units, so a pak mesh
 /// splits by material exactly as the loose file does. `None` for a payload that is not a compact
@@ -244,7 +244,8 @@ fn gpu_mesh_file_with_submeshes(file: &[u8]) -> Result<Option<Vec<u8>>, String> 
         .iter()
         .map(|c| u32::from_le_bytes(*c))
         .collect();
-    // The trailing block (skin and morph targets, GPU mesh v3, ADR-10080) is carried over too.
+    // The trailing block (skin, morph targets and deform weights, GPU mesh v3/v4, ADR-10080,
+    // ADR-15400) is carried over too.
     regia_asset::encode_gpu_mesh_file_parts(
         header.asset_id,
         header.importer_version,
@@ -1086,6 +1087,59 @@ mod tests {
         regia_asset::encode_cooked_file(&header, &payload).expect("file")
     }
 
+    /// ADR-15400: a mesh with a `_DEFORM` channel keeps its weights in a pak, both as a GPU-ready
+    /// entry (the v4 trailing block) and as a compact entry (`CookedMesh::deform_weights`).
+    #[test]
+    fn a_pak_mesh_keeps_its_deform_weights() {
+        let id = AssetId::new_random();
+        let cpu = regia_asset::CpuMesh {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.3]],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            tangents: Vec::new(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            ..Default::default()
+        };
+        let mesh =
+            crate::mesh_cook::pack_cooked_mesh_with_deform(&cpu, None, &[0.0, 0.25, 1.0, 1.0]).expect("pack");
+        let want = mesh.deform_weights(0).expect("weights").to_vec();
+        assert_eq!(want, vec![0, 64, 255, 255]);
+        let payload = mesh.to_postcard().expect("postcard");
+        let header = regia_asset::CookedHeader {
+            format_version: regia_asset::COOKED_FORMAT_VERSION,
+            type_tag: regia_asset::AssetTypeTag::mesh().0,
+            asset_id: id,
+            importer_version: 1,
+            dependencies: Vec::new(),
+            payload_len: payload.len() as u64,
+        };
+        let loose = regia_asset::encode_cooked_file(&header, &payload).expect("file");
+
+        let (gpu, tag) = pak_payload(loose.clone(), regia_asset::AssetTypeTag::mesh().0, true, id);
+        assert_eq!(tag, regia_asset::AssetTypeTag::gpu_mesh().0);
+        let (_, gp) = regia_asset::decode_cooked_file(&gpu).expect("gpu entry");
+        let view = regia_asset::GpuMeshView::parse(gp).expect("view");
+        assert_eq!(view.deform_weights(), Some(want.as_slice()));
+        assert_eq!(
+            regia_asset::load_mesh_bytes(&gpu)
+                .expect("load gpu")
+                .deform_weights,
+            want
+        );
+
+        let (compact, tag) = pak_payload(loose, regia_asset::AssetTypeTag::mesh().0, false, id);
+        assert_eq!(tag, regia_asset::AssetTypeTag::mesh().0);
+        let (_, cp) = regia_asset::decode_cooked_file(&compact).expect("compact entry");
+        let back = regia_asset::CookedMesh::from_postcard(cp).expect("mesh");
+        assert_eq!(back.deform_weights(0), Some(want.as_slice()));
+        assert_eq!(
+            regia_asset::load_mesh_bytes(&compact)
+                .expect("load compact")
+                .deform_weights,
+            want
+        );
+    }
+
     /// A GPU-ready pak mesh keeps its submesh ranges (layout v2, ADR-2788): the ranges read back from the pak equal
     /// the loose file's, in index units, with the same material slots.
     #[test]
@@ -1140,6 +1194,32 @@ mod tests {
         let (kept, tag) = pak_payload(bad.clone(), regia_asset::AssetTypeTag::mesh().0, true, id);
         assert_eq!(tag, regia_asset::AssetTypeTag::mesh().0);
         assert_eq!(kept, bad);
+    }
+
+    /// A desktop pak opted in to GPU-ready meshes stores a mesh with a `CURVATURE` stream
+    /// unchanged in the compact form, and `load_mesh_bytes` of the entry returns the stream.
+    #[test]
+    fn a_curved_mesh_stays_compact_in_a_gpu_ready_pak_and_keeps_its_curvature() {
+        let id = AssetId::new_random();
+        let curvatures = [[2.0f32, 0.5], [1.0, 0.0], [0.0, -3.0], [0.25, 0.25]];
+        let file = compact_mesh_file(id);
+        let (mut header, payload) = regia_asset::decode_cooked_file(&file).expect("file");
+        let mut mesh = regia_asset::CookedMesh::from_postcard(payload).expect("mesh");
+        mesh.stream_curvature = curvatures
+            .iter()
+            .flatten()
+            .flat_map(|c| c.to_le_bytes())
+            .collect();
+        let payload = mesh.to_postcard().expect("postcard");
+        header.payload_len = payload.len() as u64;
+        let loose = regia_asset::encode_cooked_file(&header, &payload).expect("file");
+
+        let (packed, tag) = pak_payload(loose.clone(), regia_asset::AssetTypeTag::mesh().0, true, id);
+        assert_eq!(tag, regia_asset::AssetTypeTag::mesh().0);
+        assert_eq!(packed, loose);
+        let (_, kept) = regia_asset::decode_cooked_file(&packed).expect("packed");
+        let kept = regia_asset::CookedMesh::from_postcard(kept).expect("mesh");
+        assert_eq!(kept.to_cpu_mesh().expect("cpu").curvatures, curvatures);
     }
 
     /// ADR-7919: a desktop pak opted in to GPU-ready meshes stores a `COLOR_0` mesh GPU-ready,

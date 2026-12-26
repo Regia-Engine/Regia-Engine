@@ -2130,7 +2130,7 @@ fn draw_grid(ui: &mut egui::Ui, world: &mut World, panel: &mut BulkEdit, grid: &
             }
         }
         let filter = ui.add(
-            egui::TextEdit::singleline(&mut grid.filter)
+            crate::controls::floor_singleline(ui, &mut grid.filter)
                 .hint_text(tr!("ed-bulk-edit-panel-filter-rows", "Filter rows"))
                 .desired_width(160.0),
         );
@@ -2367,8 +2367,10 @@ fn draw_grid(ui: &mut egui::Ui, world: &mut World, panel: &mut BulkEdit, grid: &
                             .as_mut()
                             .filter(|e| e.row == view_row && e.column == index)
                         {
-                            let response = cell_ui
-                                .add(egui::TextEdit::singleline(&mut edit.text).desired_width(rect.width()));
+                            let response = cell_ui.add(
+                                crate::controls::floor_singleline(&cell_ui, &mut edit.text)
+                                    .desired_width(rect.width()),
+                            );
                             let response = crate::a11y_audit::name(
                                 response,
                                 egui::WidgetType::TextEdit,
@@ -2576,7 +2578,7 @@ fn draw_column_picker(ui: &mut egui::Ui, panel: &mut BulkEdit, grid: &mut Grid) 
     .id_salt("bulk_edit_columns")
     .show(ui, |ui| {
         let search = ui.add(
-            egui::TextEdit::singleline(&mut panel.picker_search)
+            crate::controls::floor_singleline(ui, &mut panel.picker_search)
                 .hint_text(tr!("ed-bulk-edit-panel-search-fields", "Search fields")),
         );
         crate::a11y_audit::name(

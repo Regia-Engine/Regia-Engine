@@ -65,7 +65,8 @@ struct LensParams {
     ghost_scale: array<vec4<f32>, 8>,
     /// Per ghost: traced energy at red, green, blue; unused.
     ghost_energy: array<vec4<f32>, 8>,
-    /// Starburst intensity; the bright mip the spikes gather from; unused; unused.
+    /// Starburst intensity; the bright mip the spikes gather from; veiling glare intensity;
+    /// veiling glare tail falloff (0 = tight, 1 = wide).
     extra: vec4<f32>,
 }
 
@@ -343,18 +344,55 @@ fn starburst_at(uv: vec2<f32>) -> vec3<f32> {
     return params.extra.x * STARBURST_SCALE * sum / f32(STARBURST_TAPS);
 }
 
-/// Flare plus starburst plus dirt at the viewport uv.
+/// Scale of optical veiling glare relative to the normalized multi-scale bright pyramid
+/// (`VEILING_GLARE_SCALE` in `lens_effects/gpu.rs`).
+const VEILING_GLARE_SCALE: f32 = 0.25;
+
+/// Multi-scale long-tail optical veiling glare at viewport `uv`, evaluated across bright mips
+/// `1..=top_mip` with Sigg-Hadwiger cubic B-spline reconstruction (Spencer et al., SIGGRAPH 1995).
+/// Normalized by total mip weight so a uniform bright field returns 1.0 while `falloff` shifts
+/// energy between the tight inner halo (mip 1) and the wide screen-spanning veil (mip 4).
+fn veiling_glare_at(uv: vec2<f32>) -> vec3<f32> {
+    let top_mip = u32(params.info.y);
+    if top_mip == 0u {
+        return glare_at(uv, 0u);
+    }
+    let ratio = 1.0 + 2.5 * clamp(params.extra.w, 0.0, 1.0);
+    var sum = vec3<f32>(0.0);
+    var weight_sum = 0.0;
+    var w = 1.0;
+    for (var mip = 1u; mip <= 4u; mip = mip + 1u) {
+        if mip > top_mip {
+            break;
+        }
+        sum = sum + w * glare_at(uv, mip);
+        weight_sum = weight_sum + w;
+        w = w * ratio;
+    }
+    return sum / max(weight_sum, 1.0e-4);
+}
+
+/// Flare plus starburst plus optical veiling glare plus dirt at the viewport uv.
 fn lens_light(uv: vec2<f32>) -> vec3<f32> {
     var ghosts = textureSampleLevel(flare, linear_clamp, uv, 0.0).rgb;
     if params.extra.x > 0.0 {
         ghosts = ghosts + starburst_at(uv);
     }
+    var veil_raw = vec3<f32>(0.0);
+    var veil = vec3<f32>(0.0);
+    if params.extra.z > 0.0 {
+        veil_raw = veiling_glare_at(uv);
+        veil = params.extra.z * VEILING_GLARE_SCALE * veil_raw;
+    }
+    let base = ghosts + veil;
     if params.strengths.z <= 0.0 {
-        return min(ghosts, vec3<f32>(MAX_LENS_LIGHT));
+        return min(base, vec3<f32>(MAX_LENS_LIGHT));
     }
     let glare = glare_at(uv, u32(params.info.w));
     let mask = textureSampleLevel(dirt, linear_clamp, uv, 0.0).r;
-    return min(ghosts + params.strengths.z * DIRT_SCATTER * mask * (ghosts + glare), vec3<f32>(MAX_LENS_LIGHT));
+    // Wide veiling glare also illuminates front-element dust beyond the single-mip local glare.
+    let dirt_source = ghosts + glare + params.extra.z * veil_raw;
+    return min(base + params.strengths.z * DIRT_SCATTER * mask * dirt_source, vec3<f32>(MAX_LENS_LIGHT));
 }
 
 @fragment

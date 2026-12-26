@@ -1169,10 +1169,12 @@ fn draw_asset(ui: &mut egui::Ui, panel: &mut AbilitiesPanel, actions: &mut Asset
     .default_open(panel.asset.is_some())
     .show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut panel.asset_input).hint_text(tr!(
-                "ed-abilities-panel-effects-burn-effect-ron",
-                "effects/burn.effect.ron"
-            )));
+            ui.add(
+                crate::controls::floor_singleline(ui, &mut panel.asset_input).hint_text(tr!(
+                    "ed-abilities-panel-effects-burn-effect-ron",
+                    "effects/burn.effect.ron"
+                )),
+            );
             if ui.button(tr!("ed-abilities-panel-open", "Open")).clicked() {
                 actions.open = Some(panel.asset_input.trim().to_owned());
             }
@@ -1413,7 +1415,7 @@ fn form_widget(
         }
         Value::String(text) => {
             let mut text = text.clone();
-            let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(220.0));
+            let response = ui.add(crate::controls::floor_singleline(ui, &mut text).desired_width(220.0));
             if crate::a11y_audit::name(response, egui::WidgetType::TextEdit, path).changed() {
                 edit = Some(FormEdit::Set(path.to_owned(), Value::String(text)));
             }
@@ -1441,7 +1443,10 @@ fn form_widget(
                                     edit = Some(e);
                                 }
                                 if ui
-                                    .small_button(tr!("ed-abilities-panel-remove-entry", "Remove entry"))
+                                    .add(crate::controls::floor_button(
+                                        ui,
+                                        tr!("ed-abilities-panel-remove-entry", "Remove entry"),
+                                    ))
                                     .on_hover_text(tr!(
                                         "ed-abilities-panel-remove",
                                         "Remove { $child }",
@@ -1456,7 +1461,10 @@ fn form_widget(
                     });
                 }
                 if ui
-                    .small_button(tr!("ed-abilities-panel-add-entry", "Add entry"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-abilities-panel-add-entry", "Add entry"),
+                    ))
                     .on_hover_text(tr!(
                         "ed-abilities-panel-append-a-default-filled-entry",
                         "Append a default-filled entry to { $path }",
@@ -1578,7 +1586,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut AbilitiesPanel) {
     // Spec 53 § 6 parity with `abilities.add_attributes`: one undo step in the edit world.
     ui.horizontal(|ui| {
         let response = ui.add(
-            egui::TextEdit::singleline(&mut panel.attrs_input)
+            crate::controls::floor_singleline(ui, &mut panel.attrs_input)
                 .hint_text(tr!(
                     "ed-abilities-panel-attrs-hero-attrs-ron",
                     "attrs/hero.attrs.ron"
@@ -1619,7 +1627,10 @@ fn draw(ui: &mut egui::Ui, panel: &mut AbilitiesPanel) {
                 n = if e.suspended { " · suspended" } else { "" }
             ));
             if ui
-                .small_button(tr!("ed-abilities-panel-remove-2", "Remove"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-abilities-panel-remove-2", "Remove"),
+                ))
                 .clicked()
             {
                 ops.push(json!({ "op": "remove_effect", "id": e.id }));
@@ -1675,7 +1686,10 @@ fn draw(ui: &mut egui::Ui, panel: &mut AbilitiesPanel) {
                 ops.push(json!({ "op": "activate", "grant": g.id }));
             }
             if ui
-                .small_button(tr!("ed-abilities-panel-revoke", "Revoke"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-abilities-panel-revoke", "Revoke"),
+                ))
                 .clicked()
             {
                 ops.push(json!({ "op": "revoke", "grant": g.id }));

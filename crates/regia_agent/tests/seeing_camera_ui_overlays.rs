@@ -153,7 +153,7 @@ fn camera_ui_targets_and_collider_light_overlays_render() {
     ));
     let side = Transform {
         translation: Vec3::new(3.0, 0.5, 0.0),
-        rotation: Quat::from_rotation_arc(-Vec3::Z, (Vec3::ZERO - Vec3::new(3.0, 0.5, 0.0)).normalize()),
+        rotation: regia_render::view_math::level_look_rotation(-Vec3::new(3.0, 0.5, 0.0)),
         scale: Vec3::ONE,
     };
     app.world_mut().spawn((

@@ -544,6 +544,7 @@ pub fn install(app: &mut App) {
     // Order ties between cameras by spawn arrival, not entity id (ADR-1347,
     // framework3 determinism audit).
     regia_ecs::spawn_order::track_spawn_order::<Camera>(app.world_mut());
+    crate::camera::roll::install(app);
     app.init_resource::<ShotPlayer>().add_systems(
         PostUpdate,
         drive_fade

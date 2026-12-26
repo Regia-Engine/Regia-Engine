@@ -60,6 +60,7 @@ pub(crate) const LENS_FIELDS: &[&str] = &[
     "depth_of_field",
     "shutter_angle",
     "motion_blur_samples",
+    "max_blur_fraction",
 ];
 
 /// The exposure mode names.
@@ -986,11 +987,17 @@ pub(crate) fn get_physical_camera(world: &mut World, params: &Value) -> Result<V
     let entity = lens_target(world, map)?;
     let lens = world.get::<PhysicalCamera>(entity).copied();
     let shown = lens.unwrap_or_default();
+    let max_blur_fraction = world
+        .get::<regia_render::MotionBlurSettings>(entity)
+        .map_or(regia_render::MotionBlur::MAX_BLUR_FRACTION, |m| {
+            m.sanitized_max_blur_fraction()
+        });
     Ok(json!({
         "entity": entity.to_bits(),
         "has_lens": lens.is_some(),
         "lens": lens_json(&shown),
         "derived": derived_json(&shown),
+        "max_blur_fraction": max_blur_fraction,
         "exposure_modes": EXPOSURE_MODES,
         "depth_of_field_modes": DOF_MODES,
     }))
@@ -1081,6 +1088,13 @@ pub(crate) fn set_physical_camera(world: &mut World, params: &Value) -> Result<V
         ),
     };
 
+    let max_blur_fraction = number(
+        map,
+        "max_blur_fraction",
+        f64::from(regia_render::MotionBlur::MAX_BLUR_FRACTION_RANGE.0),
+        f64::from(regia_render::MotionBlur::MAX_BLUR_FRACTION_RANGE.1),
+    )?;
+
     let before = existing.map(|l| lens_json(&l));
     if let Some(v) = mode {
         lens.exposure = v;
@@ -1116,12 +1130,23 @@ pub(crate) fn set_physical_camera(world: &mut World, params: &Value) -> Result<V
         lens.motion_blur_samples = v;
     }
     world.entity_mut(entity).insert(lens);
+    if let Some(frac) = max_blur_fraction {
+        world.entity_mut(entity).insert(regia_render::MotionBlurSettings {
+            max_blur_fraction: frac,
+        });
+    }
+    let resolved_blur_fraction = world
+        .get::<regia_render::MotionBlurSettings>(entity)
+        .map_or(regia_render::MotionBlur::MAX_BLUR_FRACTION, |m| {
+            m.sanitized_max_blur_fraction()
+        });
     Ok(json!({
         "entity": entity.to_bits(),
         "created": existing.is_none(),
         "before": before,
         "after": lens_json(&lens),
         "derived": derived_json(&lens),
+        "max_blur_fraction": resolved_blur_fraction,
     }))
 }
 

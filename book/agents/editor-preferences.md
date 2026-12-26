@@ -103,6 +103,12 @@ composes with either reading. The editor binary reads the files on its first fra
 | `ui.floating_windows` | choice `os`, `in_window` | `os` on Linux and Windows, `in_window` elsewhere | where a floated panel goes: its own OS window, or a window inside the main editor window (single-window mode; [Floated panels and OS windows](editor-os-windows.md), ADR-7821) |
 | `vcs.lock_on_edit` | choice `ask`, `always`, `never` | `ask` | what the first edit of a lockable file (git LFS) does: ask whether to lock it, lock it, or nothing ([Revision control](revision-control.md#file-locks-git-lfs)) |
 | `vcs.lockable_read_only` | bool | false | show lockable files you do not lock with a read-only badge in the Content Browser |
+| `play.window_placement` | choice `remembered`, `centered`, `system` | `remembered` | where the play window opens: where it was last closed (centered when that spot is on no monitor now), centered on `play.window_monitor`, or wherever the window system puts it ([Window placement and always on top](pie-modes.md#window-placement-and-always-on-top)) |
+| `play.window_monitor` | int -1 to 31 | -1 | monitor a centered play window opens on, from 0; -1 (or a number past the last monitor) uses the editor window's |
+| `play.window_on_top` | bool | false | keep the play window above other windows while it is open; also applies to an open window |
+| `play.tab_on_play` | choice `none`, `viewport`, `output_log`, `outliner`, `inspector`, `content`, `net`, `problems` | `none` | dock tab brought forward when a play session starts ([The dock on play and stop](pie-modes.md#the-dock-on-play-and-stop)) |
+| `play.tab_on_stop` | choice as `play.tab_on_play` | `none` | dock tab brought forward when a play session ends |
+| `play.clear_log_on_play` | bool | false | empty the Output Log when a play session starts (the engine's log ring and file are untouched) |
 | `search.meaning.enabled` | bool | false | rank assets by a description in words: universal search's meaning group (`d:`) and `editor.meaning_search` ([Meaning search](meaning-search.md), ADR-13135); the local provider sends nothing anywhere |
 | `search.meaning.provider` | choice `local`, `command` | `local` | what turns descriptions and asset names into meaning: `local` runs on this machine; `command` runs the program in `search.meaning.command` ([The command provider](meaning-search.md#the-command-provider), ADR-13623). The owner's only: `editor.prefs_set` refuses it with `pref_owner_only` |
 | `search.meaning.command` | text | empty | the program the `command` provider runs, with its arguments; it reads a JSON request of texts and writes one vector per text. The owner's only: `editor.prefs_set` refuses it with `pref_owner_only` |
@@ -217,13 +223,22 @@ splits or more than 512 tabs is refused (`layout_invalid`).
 definition id (`starter/rename_with_prefix`). Restoring loads the definition into the tab where the file put it; a
 definition the project no longer has is dropped and listed in `dropped` (`editor.layout_get`), with a warning in the log.
 
+**Layout version 5** (ADR-15815). The same file also keeps, across a restart, the slot of each manually closed tab
+(`closed_tabs`; reopening puts the tab back in that leaf), the perspective grid plane and major interval (`grid`;
+absent restores XZ and 10), the motion-database editor window (`motion_db`, also the tab `utility:motion_db` beside
+Motion Matching while the window is open) and each pinned Inspector's rectangle, OS-window flag and open flag
+(`pinned_inspectors`). A rectangle that sat on a monitor this session does not have is moved onto the main window's
+monitor. A version 1 to 4 file still reads: no closed tabs, the built-in grid, the database window closed, and no
+pinned places. `regia upgrade-project` rewrites only `format_version`. A newer file is refused (`layout_newer`) and
+left untouched.
+
 **Floating windows** (ADR-2771). Windows torn off the dock are saved and restored: each is saved as one flat tab group
 (a window holding a split keeps all its panels as tabs) with its rectangle once it has been drawn (`rect`: x, y, width,
 height in points). Restoring applies the same normalization as the main surface (a panel is in one place only; a window
 left with no panel is dropped; at most 32 windows). A window that no longer fits the screen (a smaller monitor) is moved
 back on it and shrunk to fit, never below 160 by 100 points. `editor.layout_get` lists them under `layout.floating`.
 
-`editor.layout_get` returns `{ layout: { format_version, root, known_panels } | null, panels, source, dropped, added,
+`editor.layout_get` returns `{ layout: { format_version, root, known_panels, floating, instances, closed_tabs, grid, motion_db, pinned_inspectors } | null, panels, source, dropped, added,
 pending_requests, format_version, panel_regions, pixels_per_point, focused_widget }`; `source` is `default`, `project`, `user` or `session`; `layout` is `null` before the
 editor window drew its first frame. Read-only.
 

@@ -2540,3 +2540,84 @@ fn connect_codex_step_is_done_when_the_project_file_matches() {
     let after = plan_doc(&fake, &["--answer", "mode=copilot", "--answer", "client=codex"]);
     assert_eq!(row(&after, "connect")["state"], "done", "{after}");
 }
+
+#[test]
+fn setup_connect_maps_seat_and_refuses_off() {
+    let fake = Fake::ready_linux("seat_connect");
+    fake.engine();
+    let project = fake.root.join("seat_game");
+    std::fs::create_dir_all(&project).expect("project");
+    std::fs::write(project.join("Regia.toml"), "[project]\n").expect("manifest");
+    let path = project.display().to_string();
+    for (mode, seat) in [
+        ("copilot", "assist"),
+        ("orchestrate", "drive"),
+        ("local", "assist"),
+    ] {
+        let (code, out) = setup(
+            &fake,
+            &[
+                "connect",
+                "--project",
+                &path,
+                "--mode",
+                mode,
+                "--client",
+                "generic-stdio",
+                "--yes",
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "{out}");
+        let text = std::fs::read_to_string(project.join("Regia.toml")).expect("manifest");
+        let doc: toml::Value = toml::from_str(&text).expect("TOML");
+        assert_eq!(doc["agent"]["seat"].as_str(), Some(seat));
+    }
+    let (code, out) = setup(&fake, &["connect", "--project", &path, "--mode", "local"]);
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(!project.join(".mcp.json").exists());
+    std::fs::write(project.join("Regia.toml"), "[agent]\nseat = \"off\"\n").expect("manifest");
+    let (code, out) = setup(
+        &fake,
+        &[
+            "connect",
+            "--project",
+            &path,
+            "--mode",
+            "orchestrate",
+            "--client",
+            "generic-stdio",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_ne!(code, EXIT_OK, "{out}");
+    assert!(out.contains("seat_off"), "{out}");
+    let refusal: Value = serde_json::from_str(&out).expect("structured refusal");
+    assert_eq!(refusal["code"], "seat_off", "{out}");
+    assert_eq!(refusal["ok"], false, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(project.join("Regia.toml")).expect("manifest"),
+        "[agent]\nseat = \"off\"\n"
+    );
+}
+
+#[test]
+fn setup_remove_preserves_seat_unless_off_is_requested() {
+    let fake = Fake::ready_linux("seat_remove");
+    fake.engine();
+    let project = fake.root.join("seat_game");
+    std::fs::create_dir_all(&project).expect("project");
+    std::fs::write(project.join("Regia.toml"), "[project]\n[agent]\nseat=\"drive\"\n").expect("manifest");
+    let path = project.display().to_string();
+    for (extra, expected) in [(false, "drive"), (true, "off")] {
+        let mut args = vec!["connect", "--project", &path, "--remove", "--yes"];
+        if extra {
+            args.extend(["--seat", "off"]);
+        }
+        let (code, out) = setup(&fake, &args);
+        assert_eq!(code, EXIT_OK, "{out}");
+        let text = std::fs::read_to_string(project.join("Regia.toml")).expect("manifest");
+        let doc: toml::Value = toml::from_str(&text).expect("TOML");
+        assert_eq!(doc["agent"]["seat"].as_str(), Some(expected));
+    }
+}

@@ -224,6 +224,7 @@ fn tagged_jobs(first_tag: u32, n: u32) -> Vec<SpawnJob> {
             spin: 0.0,
             color: [1.0; 4],
             phase: 0.0,
+            initial_age: 0.0,
         })
         .collect()
 }
@@ -910,6 +911,7 @@ fn rest_job_at(position: [f32; 3]) -> SpawnJob {
         spin: 0.0,
         color: [1.0; 4],
         phase: 0.0,
+        initial_age: 0.0,
     }
 }
 

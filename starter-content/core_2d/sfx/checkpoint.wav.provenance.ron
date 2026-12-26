@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sfx/checkpoint.wav",
+    origin: Generated(
+        generator: "regia_templates:audiogen",
+        seed: 907,
+        params_hash: "b3:5419c27019e533b4e6b13ca7865bf808ce328c796a522b375ec6a8cc45c70c1e",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:9102be33ba4cd7ed05cbd219391ae74c54a4cc0ec4c955949009bab67a113ebc",
+)

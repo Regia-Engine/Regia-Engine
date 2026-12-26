@@ -72,8 +72,15 @@ Preview has a private evaluator and captured target/spline data, with a separate
 render world. It uses fixed 1/60-second steps and an explicit seed. Run advances
 one step per visible editor update. Paused/hidden Preview and Live driver mode
 do no automatic evaluation. Reset clears overrides and tick without evaluating.
-Refresh captures scene data and retains overrides. No physics snapshot is
-available yet; the diagnostic explains the runtime's no-physics behavior.
+Refresh captures scene data and retains overrides. Reset copies each named
+target and the selected drive target from the entity's physics body pose when
+it has a body, otherwise from its transform, and copies solid colliders into
+the same private snapshot. A collider is captured on the entity that holds it;
+the snapshot does not walk from a child collider up to a parent body. A sphere cast matches that snapshot; any other
+shape is tested as a bounding sphere. An empty collision-layer list hits every
+captured solid, and a listed name hits solids on that layer. A world with
+neither a physics world nor a solid collider keeps the no-physics diagnostic.
+Preview steps stay fixed at 1/60 second.
 Unresolved Hook directors cannot run in Preview. Invalid working copies retain
 the last good pose and become stale. Trace data belongs to `evaluated_revision`;
 `source_revision` is the current document revision. Preview operations never

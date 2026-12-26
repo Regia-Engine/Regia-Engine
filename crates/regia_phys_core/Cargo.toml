@@ -41,3 +41,10 @@ required-features = ["tools"]
 [[test]]
 name = "oracle_partner_cave_carve"
 required-features = ["tools"]
+
+# Step time of the core world on the rapier-audit grids. Built only with `parallel`
+# so a 16-worker run cannot silently fall back to the serial executor.
+[[bench]]
+name = "core_step"
+harness = false
+required-features = ["parallel"]

@@ -1925,7 +1925,7 @@ pub fn cloth_panel(ui: &mut egui::Ui, world: &mut World) {
     let mut do_save = false;
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut panel.path_input)
+            crate::controls::floor_singleline(ui, &mut panel.path_input)
                 .hint_text(tr!("ed-cloth-panel-cloth-cape-cloth-ron", "cloth/cape.cloth.ron")),
         );
         if ui.button(tr!("ed-cloth-panel-open", "Open")).clicked() {

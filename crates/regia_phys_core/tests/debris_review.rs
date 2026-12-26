@@ -61,7 +61,7 @@ fn ridge() -> HeightGrid {
             origin: [0.0, 0.0],
             spacing: 1.0,
             mirror_x: false,
-            height_scale: 1.0,
+            height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
             convention: GridConvention::SpanNMinus1,
         },
         HeightInterp::two_triangle(Diagonal::Rising),

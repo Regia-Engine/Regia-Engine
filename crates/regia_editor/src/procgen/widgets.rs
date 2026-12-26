@@ -549,7 +549,7 @@ pub(crate) fn setting_ui(
             let mut out = None;
             ui.vertical(|ui| {
                 if ui
-                    .add(egui::TextEdit::singleline(&mut text).desired_width(160.0))
+                    .add(crate::controls::floor_singleline(ui, &mut text).desired_width(160.0))
                     .lost_focus()
                     && Some(text.as_str()) != current.as_text()
                 {
@@ -560,7 +560,8 @@ pub(crate) fn setting_ui(
                     .selected_text(tr!("ed-procgen-pick", "Pick…"))
                     .show_ui(ui, |ui| {
                         ui.add(
-                            egui::TextEdit::singleline(search).hint_text(tr!("ed-procgen-search", "search")),
+                            crate::controls::floor_singleline(ui, search)
+                                .hint_text(tr!("ed-procgen-search", "search")),
                         );
                         // Listed only while the list is open (a project walk).
                         for path in asset_choices(world, search) {
@@ -574,7 +575,7 @@ pub(crate) fn setting_ui(
         }
         WidgetKind::Name => {
             let mut text = current.as_text().unwrap_or("").to_string();
-            let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(140.0));
+            let r = ui.add(crate::controls::floor_singleline(ui, &mut text).desired_width(140.0));
             (r.lost_focus() && Some(text.as_str()) != current.as_text()).then_some(SettingValue::Str(text))
         }
         WidgetKind::NameList => {
@@ -585,9 +586,9 @@ pub(crate) fn setting_ui(
                 for (i, n) in names.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         changed |= ui
-                            .add(egui::TextEdit::singleline(n).desired_width(120.0))
+                            .add(crate::controls::floor_singleline(ui, n).desired_width(120.0))
                             .lost_focus();
-                        if ui.small_button("×").clicked() {
+                        if ui.add(crate::controls::floor_button(ui, "×")).clicked() {
                             remove = Some(i);
                         }
                     });
@@ -599,11 +600,11 @@ pub(crate) fn setting_ui(
                 ui.horizontal(|ui| {
                     let draft = drafts.new_name.entry(key.clone()).or_default();
                     ui.add(
-                        egui::TextEdit::singleline(draft)
+                        crate::controls::floor_singleline(ui, draft)
                             .hint_text(tr!("ed-procgen-add-2", "add"))
                             .desired_width(120.0),
                     );
-                    if ui.small_button("+").clicked() && !draft.is_empty() {
+                    if ui.add(crate::controls::floor_button(ui, "+")).clicked() && !draft.is_empty() {
                         names.push(std::mem::take(draft));
                         changed = true;
                     }
@@ -620,7 +621,7 @@ pub(crate) fn setting_ui(
                 egui::Color32::from_rgb(230, 80, 70)
             };
             let r = crate::a11y_audit::name(
-                ui.add(egui::TextEdit::singleline(text_draft).text_color(color)),
+                ui.add(crate::controls::floor_singleline(ui, text_draft).text_color(color)),
                 egui::WidgetType::TextEdit,
                 desc.name,
             );

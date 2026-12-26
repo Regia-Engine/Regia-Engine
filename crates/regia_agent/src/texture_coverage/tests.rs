@@ -271,6 +271,86 @@ fn coverage_reports_every_level_and_sees_the_setting() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A triangle per material, each reading `leaves.png` as its base color, as a `.gltf` with its
+/// buffer in the JSON.
+fn masked_gltf(materials: &Value) -> String {
+    let count = materials.as_array().expect("materials").len();
+    let primitives: Vec<Value> = (0..count)
+        .map(|i| json!({ "attributes": { "POSITION": 0 }, "material": i }))
+        .collect();
+    json!({
+        "asset": { "version": "2.0" }, "scene": 0, "scenes": [{ "nodes": [0] }],
+        "nodes": [{ "mesh": 0 }], "meshes": [{ "primitives": primitives }],
+        "materials": materials, "textures": [{ "source": 0 }], "images": [{ "uri": "leaves.png" }],
+        // (0,0,0), (1,0,0), (0,1,0) as little-endian f32.
+        "buffers": [{ "byteLength": 36, "uri": "data:application/octet-stream;base64,\
+    AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA" }],
+        "bufferViews": [{ "buffer": 0, "byteLength": 36 }],
+        "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                        "min": [0, 0, 0], "max": [1, 1, 0] }]
+    })
+    .to_string()
+}
+
+/// With no `.meta` cutoff the method tests at the lowest cutoff of the `MASK` materials that read
+/// the texture: the one the glTF cook derived, so its mips read as preserved. A `.meta` cutoff of 0
+/// keeps the plain chain, and the same test then shows it thinning.
+#[test]
+fn coverage_reports_the_cutoff_a_mask_material_gives() {
+    let root = regia_test_utils::unique_temp_dir("agent-texture-coverage-material");
+    let assets = root.join("assets");
+    std::fs::create_dir_all(&assets).expect("assets");
+    let image = assets.join("leaves.png");
+    write_png(&image, 128, 128, &canopy());
+    let base = json!({ "baseColorTexture": { "index": 0 } });
+    let materials = json!([
+        { "name": "far", "alphaMode": "MASK", "alphaCutoff": 0.75, "pbrMetallicRoughness": base },
+        { "name": "near", "alphaMode": "MASK", "alphaCutoff": 0.5, "pbrMetallicRoughness": base },
+        { "name": "solid", "alphaCutoff": 0.25, "pbrMetallicRoughness": base },
+    ]);
+    std::fs::write(assets.join("tree.gltf"), masked_gltf(&materials)).expect("model");
+    for (settings, preserved) in [(None, true), (Some("(alpha_cutoff: Some(0.0))"), false)] {
+        if let Some(settings) = settings {
+            let path = regia_asset::meta_path_for(&image);
+            let mut meta =
+                regia_asset::MetaSidecar::from_ron(&std::fs::read(&path).expect("meta")).expect("parse");
+            meta.settings = Some(settings.into());
+            std::fs::write(&path, meta.to_ron_string().expect("ron")).expect("meta");
+        }
+        let report = regia_asset_pipeline::cook_project(regia_asset_pipeline::CookOptions {
+            project_root: root.clone(),
+            platform: "linux".into(),
+            incremental: true,
+        })
+        .expect("cook");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        app.add_plugins(AssetPlugin {
+            settings: AssetServerSettings {
+                project_root: root.clone(),
+                platform: "linux".into(),
+                content_dir: None,
+            },
+        });
+        let world = app.world_mut();
+        let rows: Vec<String> = world
+            .resource::<AssetServer>()
+            .manifest_snapshot()
+            .entries
+            .into_iter()
+            .map(|row| row.path)
+            .filter(|path| path.starts_with("assets/leaves.png"))
+            .collect();
+        assert_eq!(rows.len(), 1, "one cook of the image: {rows:?}");
+        let answer = texture_coverage(world, &json!({ "asset": rows[0] })).expect("coverage");
+        assert_eq!(answer["cutoff_source"], json!("material"), "{answer}");
+        assert_eq!(answer["cutoff"], json!(0.5), "{answer}");
+        assert_eq!(answer["preserved"], json!(preserved), "{answer}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn coverage_without_an_asset_server_is_f0016() {
     let root = regia_test_utils::unique_temp_dir("agent-texture-coverage-bare");

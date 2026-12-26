@@ -501,8 +501,10 @@ pub enum TextOverflow {
     Visible,
     /// Hard clip at the box.
     Clip,
-    /// On unwrapped text ([`WrapMode::None`]) wider than the box, replace the end of the
-    /// line with `…`. Wrapped text ([`WrapMode::Word`] or [`WrapMode::Glyph`]) keeps every line.
+    /// On unwrapped text ([`WrapMode::None`]) wider than the box, replace the end of
+    /// each line with `…`. A line break still starts the next paragraph, and a
+    /// right-to-left paragraph that opens with a number keeps that number. Wrapped text
+    /// ([`WrapMode::Word`] or [`WrapMode::Glyph`]) keeps every line.
     Ellipsis,
     /// Scale the font down until the text fits the width (a few passes; height is not considered).
     ScaleToFit,
@@ -742,6 +744,8 @@ pub struct TextSystem {
     /// on Android so the glyph atlas caches one integer-snapped bitmap per glyph instead of up to
     /// four horizontal sub-pixel variants; desktop defaults to `true`.
     subpixel_positioning: bool,
+    /// Family names loaded from the optional CJK/Indic script font pack (ADR-15348).
+    loaded_script_packs: Vec<String>,
 }
 
 impl Default for TextSystem {
@@ -796,6 +800,19 @@ impl TextSystem {
             min_font_px: 0.0,
             text_scale: 1.0,
             subpixel_positioning: !cfg!(target_os = "android"),
+            loaded_script_packs: Vec::new(),
+        }
+    }
+
+    fn rebuild_font_system_with_db(
+        locale: String,
+        db: ct::fontdb::Database,
+        pack_loaded: bool,
+    ) -> ct::FontSystem {
+        if pack_loaded {
+            ct::FontSystem::new_with_locale_and_db_and_fallback(locale, db, ScriptPackFallback)
+        } else {
+            ct::FontSystem::new_with_locale_and_db_and_fallback(locale, db, BundledFallback)
         }
     }
 
@@ -823,6 +840,90 @@ impl TextSystem {
     pub fn load_font(&mut self, data: Arc<[u8]>) {
         self.font_system.db_mut().load_font_data(data.to_vec());
         self.fonts_changed = true;
+    }
+
+    /// Loads one font face from the optional CJK/Indic script font pack (ADR-15348).
+    ///
+    /// Replaces any previously loaded embedded subset face sharing `family` so the full
+    /// optional pack face wins, switches fallback ordering to pack-first regional chains,
+    /// and marks fonts dirty for the next shaping pass.
+    pub fn load_script_pack_font(&mut self, family: &str, data: Arc<[u8]>) {
+        let placeholder = ct::FontSystem::new_with_locale_and_db_and_fallback(
+            String::new(),
+            ct::fontdb::Database::new(),
+            BundledFallback,
+        );
+        let (_, mut db) = std::mem::replace(&mut self.font_system, placeholder).into_locale_and_db();
+        let existing_ids: Vec<ct::fontdb::ID> = db
+            .faces()
+            .filter(|face| {
+                face.families
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(family))
+            })
+            .map(|face| face.id)
+            .collect();
+        for id in existing_ids {
+            db.remove_face(id);
+        }
+        db.load_font_data(data.to_vec());
+        if !self
+            .loaded_script_packs
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(family))
+        {
+            self.loaded_script_packs.push(family.to_owned());
+        }
+        self.font_system =
+            Self::rebuild_font_system_with_db(self.locale.clone(), db, !self.loaded_script_packs.is_empty());
+        self.fonts_changed = true;
+    }
+
+    /// Loads all fonts from an optional script font pack directory (`pack.ron`) into this
+    /// text system and returns the loaded family names (ADR-15348).
+    ///
+    /// # Errors
+    /// Returns [`crate::script_pack::ScriptPackError`] when `pack.ron` or a font file is invalid.
+    pub fn load_script_pack_dir(
+        &mut self,
+        pack_dir: &std::path::Path,
+    ) -> Result<Vec<String>, crate::script_pack::ScriptPackError> {
+        crate::script_pack::load_pack_into_text_system(self, pack_dir)
+    }
+
+    /// Font family names currently loaded from the optional CJK/Indic script font pack.
+    #[must_use]
+    pub fn loaded_script_pack_families(&self) -> &[String] {
+        &self.loaded_script_packs
+    }
+
+    /// Whether at least one optional script pack font is loaded in this text system.
+    #[must_use]
+    pub fn has_script_pack(&self) -> bool {
+        !self.loaded_script_packs.is_empty()
+    }
+
+    /// Ordered font fallback families that this text system tries for `locale`'s primary script(s).
+    #[must_use]
+    pub fn fallback_families_for_locale(&self, locale: &str) -> Vec<&'static str> {
+        let scripts = crate::script_pack::scripts_for_locale(locale);
+        let mut out: Vec<&'static str> = Vec::new();
+        for (script, _) in scripts {
+            let list = if self.has_script_pack() {
+                ct::Fallback::script_fallback(&ScriptPackFallback, script, locale)
+            } else {
+                ct::Fallback::script_fallback(&BundledFallback, script, locale)
+            };
+            for fam in list {
+                if !out.contains(fam) {
+                    out.push(fam);
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push("Inter");
+        }
+        out
     }
 
     /// The family used for spans without an explicit family (initially `Inter`). Script
@@ -857,7 +958,7 @@ impl TextSystem {
         let (_, mut db) = std::mem::replace(&mut self.font_system, placeholder).into_locale_and_db();
         db.set_sans_serif_family(&canonical);
         self.font_system =
-            ct::FontSystem::new_with_locale_and_db_and_fallback(self.locale.clone(), db, BundledFallback);
+            Self::rebuild_font_system_with_db(self.locale.clone(), db, !self.loaded_script_packs.is_empty());
         self.default_family = canonical;
         self.fonts_changed = true;
         Ok(true)
@@ -884,7 +985,7 @@ impl TextSystem {
         );
         let (_, db) = std::mem::replace(&mut self.font_system, placeholder).into_locale_and_db();
         self.font_system =
-            ct::FontSystem::new_with_locale_and_db_and_fallback(locale.to_owned(), db, BundledFallback);
+            Self::rebuild_font_system_with_db(locale.to_owned(), db, !self.loaded_script_packs.is_empty());
         self.locale = locale.to_owned();
         true
     }
@@ -1192,6 +1293,25 @@ impl TextSystem {
         }
     }
 
+    /// Ellipsized no-wrap text with more than one paragraph, shaped per paragraph so a leading
+    /// opposing run on any paragraph does not discard the rest.
+    fn shape_ellipsis_paragraphs(
+        &mut self,
+        text: &Text,
+        scale: f32,
+        max_width: Option<f32>,
+        loc: &Localization,
+        paras: Vec<ParagraphSlice>,
+    ) -> ShapedText {
+        let first_px = (text.spans.first().map_or(18.0, |s| s.style.font_px) * scale).max(self.min_font_px);
+        let line_h = first_px * text.line_height.max(0.1);
+        let mut parts = Vec::with_capacity(paras.len());
+        for para in &paras {
+            parts.push(self.shape_once_inner(&para.text, scale, max_width, loc, ShapePass::paragraph()));
+        }
+        stitch_shaped_paragraphs(text, max_width, line_h, parts, &paras)
+    }
+
     fn shape_once(
         &mut self,
         text: &Text,
@@ -1200,20 +1320,42 @@ impl TextSystem {
         loc: &Localization,
         ellipsize: bool,
     ) -> ShapedText {
-        self.shape_once_inner(text, scale, max_width, loc, ellipsize, 0)
+        self.shape_once_inner(text, scale, max_width, loc, ShapePass::outer(ellipsize))
     }
 
+    /// Shapes one text. `split_paragraphs` is set on the outer call: an ellipsized
+    /// no-wrap text whose bidi analysis drops a leading opposing run is shaped one paragraph at a
+    /// time, so a later paragraph and its leading number stay. Inner calls leave it clear (a
+    /// paragraph, or the prefix the single-paragraph workaround already cut).
     fn shape_once_inner(
         &mut self,
         text: &Text,
         scale: f32,
         max_width: Option<f32>,
         loc: &Localization,
-        ellipsize: bool,
-        skip_leading_bytes: usize,
+        pass: ShapePass,
     ) -> ShapedText {
+        let ShapePass {
+            ellipsize,
+            skip_leading_bytes,
+            split_paragraphs,
+        } = pass;
         let (buffer, _, map, par_starts, overflow_excess) =
             self.layout_buffer(text, scale, max_width, loc, ellipsize);
+        if split_paragraphs
+            && ellipsize
+            && text.wrap == WrapMode::None
+            && max_width.is_some()
+            && no_wrap_drops_a_leading_run(&buffer)
+        {
+            let paras = paragraph_slices(text, loc);
+            if paras.len() > 1 {
+                // cosmic-text 0.19 drops a leading run that opposes the paragraph, and the
+                // single-paragraph ellipsis workaround used to keep only paragraph 0. Each
+                // paragraph is shaped on its own, so every paragraph and its leading number stay.
+                return self.shape_ellipsis_paragraphs(text, scale, max_width, loc, paras);
+            }
+        }
         if ellipsize
             && text.wrap == WrapMode::None
             && let Some(box_w) = max_width
@@ -1228,13 +1370,16 @@ impl TextSystem {
                 .and_then(|l| l.shape_opt())
                 .is_some_and(|s| s.rtl);
             return match self.leading_run_ellipsis(text, scale, box_w, loc, para_rtl) {
-                LeadingRunEllipsis::Fits => self.shape_once_inner(text, scale, max_width, loc, false, 0),
+                LeadingRunEllipsis::Fits => {
+                    self.shape_once_inner(text, scale, max_width, loc, ShapePass::inner(0))
+                }
                 LeadingRunEllipsis::Cut {
                     text: cut,
                     kept,
                     mark_len,
                 } => {
-                    let mut shaped = self.shape_once_inner(&cut, scale, max_width, loc, false, mark_len);
+                    let mut shaped =
+                        self.shape_once_inner(&cut, scale, max_width, loc, ShapePass::inner(mark_len));
                     shaped.truncated = true;
                     shaped.size[0] = shaped.size[0].min(box_w);
                     if let Some(line) = shaped.lines.first_mut() {
@@ -2144,6 +2289,46 @@ impl TextSystem {
     }
 }
 
+/// Knobs for one `shape_once_inner` pass.
+struct ShapePass {
+    /// Ask cosmic-text for an end ellipsis on unwrapped text.
+    ellipsize: bool,
+    /// Bytes of a synthetic directional mark at the start of the first line. Ranges and glyphs
+    /// for that mark are dropped so they stay in the original paragraph's coordinates.
+    skip_leading_bytes: usize,
+    /// Set on the outer call only. Inner calls shape one paragraph or an already-cut prefix.
+    split_paragraphs: bool,
+}
+
+impl ShapePass {
+    /// The call from `shape_once`: may split a multi-paragraph ellipsis.
+    fn outer(ellipsize: bool) -> Self {
+        Self {
+            ellipsize,
+            skip_leading_bytes: 0,
+            split_paragraphs: true,
+        }
+    }
+
+    /// One paragraph of a split ellipsis. It may ellipsize, and it must not split again.
+    fn paragraph() -> Self {
+        Self {
+            ellipsize: true,
+            skip_leading_bytes: 0,
+            split_paragraphs: false,
+        }
+    }
+
+    /// The single-paragraph workaround, after it has decided to shape without an ellipsis.
+    fn inner(skip_leading_bytes: usize) -> Self {
+        Self {
+            ellipsize: false,
+            skip_leading_bytes,
+            split_paragraphs: false,
+        }
+    }
+}
+
 /// What [`TextSystem::shape`] does with an ellipsized text that cosmic-text 0.19's no-wrap layout
 /// would lay out without its leading run (ADR-10238, ADR-14479).
 enum LeadingRunEllipsis {
@@ -2195,6 +2380,137 @@ fn overflow_shift_x(align: TextAlign, rtl: bool, excess: f32) -> f32 {
         }
         TextAlign::Center => -0.5 * excess,
     }
+}
+
+/// One paragraph of a multi-paragraph ellipsis, as its own [`Text`], plus the map from that
+/// text's span index back to the source text. Resolved literals, so markup is not read again.
+struct ParagraphSlice {
+    text: Text,
+    spans_from: Vec<u16>,
+}
+
+/// Splits `text` where [`normalize_line_breaks`] would, keeping each piece's style.
+fn paragraph_slices(text: &Text, loc: &Localization) -> Vec<ParagraphSlice> {
+    let fresh = || ParagraphSlice {
+        text: Text {
+            spans: Vec::new(),
+            align: text.align,
+            wrap: text.wrap,
+            overflow: text.overflow,
+            line_height: text.line_height,
+            markup: false,
+        },
+        spans_from: Vec::new(),
+    };
+    let mut paras = vec![fresh()];
+    let mut after_cr = false;
+    for (index, span) in text.spans.iter().enumerate() {
+        let raw = span.content.resolve(loc);
+        let normalized = normalize_line_breaks(&raw, after_cr);
+        after_cr = raw.ends_with('\r');
+        let mut first = true;
+        for part in normalized.split('\n') {
+            if !first {
+                paras.push(fresh());
+            }
+            first = false;
+            if part.is_empty() {
+                continue;
+            }
+            if paras.is_empty() {
+                paras.push(fresh());
+            }
+            let last = paras.len() - 1;
+            let para = &mut paras[last];
+            para.text
+                .spans
+                .push(TextSpan::lit(part).with_style(span.style.clone()));
+            para.spans_from.push(u16::try_from(index).unwrap_or(u16::MAX));
+        }
+    }
+    paras
+}
+
+/// Stacks per-paragraph shapes into one block. Each paragraph's coordinates start at its own
+/// origin; `line_h` is the buffer line step, so paragraph `i` moves down by `i` steps.
+fn stitch_shaped_paragraphs(
+    text: &Text,
+    max_width: Option<f32>,
+    line_h: f32,
+    parts: Vec<ShapedText>,
+    paras: &[ParagraphSlice],
+) -> ShapedText {
+    let mut out = ShapedText {
+        shaped_width: max_width.unwrap_or(0.0),
+        shaped_scale: parts.first().map(|p| p.shaped_scale).unwrap_or(1.0),
+        colors_digest: colors_digest(text),
+        ..ShapedText::default()
+    };
+    let mut y_off = 0.0f32;
+    let mut glyph_base = 0u32;
+    let mut first_size_y = 0.0f32;
+    for (index, (part, para)) in parts.into_iter().zip(paras.iter()).enumerate() {
+        let dy = y_off.round();
+        let dy_i = dy as i32;
+        let ellipsized = part.truncated || part.lines.iter().any(|line| line.ellipsized);
+        let nlines = part.lines.len().max(1);
+        let empty = part.lines.is_empty();
+        for glyph in part.glyphs {
+            let mut glyph = glyph;
+            glyph.pen[1] = glyph.pen[1].saturating_add(dy_i);
+            out.glyphs.push(glyph);
+        }
+        for span in part.glyph_spans {
+            out.glyph_spans
+                .push(para.spans_from.get(span as usize).copied().unwrap_or(0));
+        }
+        if empty {
+            out.lines.push(ShapedLine {
+                paragraph: u32::try_from(index).unwrap_or(u32::MAX),
+                range: [0, 0],
+                first_glyph: glyph_base,
+                glyph_count: 0,
+                width: 0.0,
+                baseline: dy + part.first_baseline,
+                rtl: false,
+                ellipsized: false,
+            });
+        }
+        for mut line in part.lines {
+            line.paragraph = line.paragraph.saturating_add(u32::try_from(index).unwrap_or(0));
+            if line.first_glyph != u32::MAX {
+                line.first_glyph = line.first_glyph.saturating_add(glyph_base);
+            }
+            line.baseline += dy;
+            out.lines.push(line);
+        }
+        for mut deco in part.decorations {
+            deco.rect[1] += dy;
+            deco.span = para.spans_from.get(deco.span as usize).copied().unwrap_or(0);
+            out.decorations.push(deco);
+        }
+        out.size[0] = out.size[0].max(part.size[0]);
+        out.truncated |= ellipsized;
+        out.missing_glyphs = out.missing_glyphs.saturating_add(part.missing_glyphs);
+        if index == 0 {
+            out.first_baseline = part.first_baseline;
+            first_size_y = part.size[1];
+        }
+        glyph_base = u32::try_from(out.glyphs.len()).unwrap_or(u32::MAX);
+        y_off += nlines as f32 * line_h;
+    }
+    let extra = (y_off - line_h).max(0.0);
+    out.size[1] = if first_size_y > 0.0 {
+        first_size_y + extra
+    } else {
+        y_off
+    };
+    if out.truncated
+        && let Some(box_w) = max_width
+    {
+        out.size[0] = out.size[0].min(box_w);
+    }
+    out
 }
 
 /// Bundled-first per-script font fallback.
@@ -2411,11 +2727,64 @@ const HANGUL: &[&str] = &["Noto Sans KR", "Apple SD Gothic Neo"];
 #[cfg(target_os = "android")]
 const HANGUL: &[&str] = &["Noto Sans KR"];
 
-/// Hebrew, Devanagari and Thai: the bundled Noto Sans subsets (ADR-1842, L06). They carry the
-/// whole script block and all layout tables, so every target shapes these scripts without a system font.
+/// Hebrew, Devanagari, Thai, and optional-pack Indic scripts (ADR-1842, ADR-15348).
+/// Putting each Noto Sans Indic family first ensures every target (including Android and
+/// Web, where platform fallback tables are empty) resolves installed or exported pack faces.
 const HEBREW: &[&str] = &["Noto Sans Hebrew"];
 const DEVANAGARI: &[&str] = &["Noto Sans Devanagari"];
+const BENGALI: &[&str] = &["Noto Sans Bengali"];
+const TAMIL: &[&str] = &["Noto Sans Tamil"];
+const TELUGU: &[&str] = &["Noto Sans Telugu"];
+const KANNADA: &[&str] = &["Noto Sans Kannada"];
+const MALAYALAM: &[&str] = &["Noto Sans Malayalam"];
+const GUJARATI: &[&str] = &["Noto Sans Gujarati"];
+const GURMUKHI: &[&str] = &["Noto Sans Gurmukhi"];
 const THAI: &[&str] = &["Noto Sans Thai"];
+
+/// Pack-first CJK fallback tables used when the optional script font pack is loaded (ADR-15348).
+/// Identical across Linux, Windows, macOS, Android, and Web so a loaded pack font always wins
+/// for its matching locale regardless of OS font availability.
+mod han_pack {
+    pub(super) const SIMPLIFIED: &[&str] = &[
+        "Noto Sans CJK SC",
+        "Noto Sans SC",
+        "Noto Sans CJK TC",
+        "Noto Sans CJK JP",
+        "Noto Sans CJK KR",
+    ];
+    pub(super) const JAPANESE: &[&str] = &[
+        "Noto Sans CJK JP",
+        "Noto Sans SC",
+        "Noto Sans CJK SC",
+        "Noto Sans CJK TC",
+        "Noto Sans CJK KR",
+    ];
+    pub(super) const KOREAN: &[&str] = &[
+        "Noto Sans CJK KR",
+        "Noto Sans KR",
+        "Noto Sans CJK JP",
+        "Noto Sans SC",
+        "Noto Sans CJK SC",
+    ];
+    pub(super) const TRADITIONAL: &[&str] = &[
+        "Noto Sans CJK TC",
+        "Noto Sans CJK SC",
+        "Noto Sans SC",
+        "Noto Sans CJK JP",
+        "Noto Sans CJK KR",
+    ];
+    pub(super) const HONG_KONG: &[&str] = &[
+        "Noto Sans CJK HK",
+        "Noto Sans CJK TC",
+        "Noto Sans CJK SC",
+        "Noto Sans SC",
+        "Noto Sans CJK JP",
+        "Noto Sans CJK KR",
+    ];
+}
+
+const HANGUL_PACK: &[&str] = &["Noto Sans CJK KR", "Noto Sans KR"];
+const BOPOMOFO_PACK: &[&str] = &["Noto Sans CJK TC", "Noto Sans CJK SC", "Noto Sans SC"];
 
 /// Arabic: the bundled Naskh face (joining GSUB forms) first, then the platform's.
 #[cfg(any(
@@ -2474,11 +2843,49 @@ impl ct::Fallback for BundledFallback {
         match script {
             Script::Han | Script::Hiragana | Script::Katakana => HanVariant::of_locale(locale).families(),
             Script::Hangul => HANGUL,
+            Script::Bopomofo => BOPOMOFO_PACK,
             Script::Arabic => ARABIC,
             Script::Hebrew => HEBREW,
             Script::Devanagari => DEVANAGARI,
+            Script::Bengali => BENGALI,
+            Script::Tamil => TAMIL,
+            Script::Telugu => TELUGU,
+            Script::Kannada => KANNADA,
+            Script::Malayalam => MALAYALAM,
+            Script::Gujarati => GUJARATI,
+            Script::Gurmukhi => GURMUKHI,
             Script::Thai => THAI,
             _ => ct::PlatformFallback.script_fallback(script, locale),
+        }
+    }
+}
+
+/// Fallback policy active once optional script pack fonts are loaded (ADR-15348).
+/// Prefers the regional CJK pack face (`Noto Sans CJK JP/SC/TC/KR`) for the active locale on
+/// every platform, and delegates Indic and all other scripts to [`BundledFallback`].
+struct ScriptPackFallback;
+
+impl ct::Fallback for ScriptPackFallback {
+    fn common_fallback(&self) -> &'static [&'static str] {
+        COMMON
+    }
+
+    fn forbidden_fallback(&self) -> &'static [&'static str] {
+        ct::PlatformFallback.forbidden_fallback()
+    }
+
+    fn script_fallback(&self, script: Script, locale: &str) -> &'static [&'static str] {
+        match script {
+            Script::Han | Script::Hiragana | Script::Katakana => match HanVariant::of_locale(locale) {
+                HanVariant::Simplified => han_pack::SIMPLIFIED,
+                HanVariant::Japanese => han_pack::JAPANESE,
+                HanVariant::Korean => han_pack::KOREAN,
+                HanVariant::Traditional => han_pack::TRADITIONAL,
+                HanVariant::HongKong => han_pack::HONG_KONG,
+            },
+            Script::Hangul => HANGUL_PACK,
+            Script::Bopomofo => BOPOMOFO_PACK,
+            other => BundledFallback.script_fallback(other, locale),
         }
     }
 }
@@ -3665,6 +4072,244 @@ mod tests {
         app.update();
         let after = app.world().resource::<Localization>().generation.0;
         assert_eq!(after, before.wrapping_add(1));
+    }
+
+    /// KIF-0432 / KI-AU-004: an unwrapped ellipsized right-to-left label keeps every paragraph,
+    /// and a paragraph that opens with a number keeps that number. Wrapping still keeps the
+    /// number on the first line of each paragraph.
+    #[test]
+    fn kib_rtl_preview_layout_keeps_paragraphs_and_numeric_prefixes() {
+        let mut fonts = TextSystem::embedded_only();
+        let loc = Localization::default();
+        // Glyph ids are not an oracle: a digit on its own can use a different face than the
+        // same digit inside an Arabic paragraph. An unlimited no-wrap shape also drops that
+        // leading run, so the comparison uses the same wrap, overflow, and width. A line that
+        // fits must match that glyph count. An ellipsized line must still be wider than a lone
+        // ellipsis. `range[0] == 0` means a kept cluster covers byte 0.
+        let ellipsis_w = fonts
+            .shape(&Text::new("\u{2026}").with_wrap(WrapMode::None), 1.0, None, &loc)
+            .size[0];
+        let keeps_prefix = |row: &ShapedLine, alone: &ShapedText| {
+            assert_eq!(row.range[0], 0, "leading run kept: {row:?}");
+            if row.ellipsized {
+                assert!(row.glyph_count > 1, "ellipsis plus the leading run: {row:?}");
+                assert!(
+                    row.width > ellipsis_w,
+                    "wider than a lone ellipsis: {} vs {ellipsis_w}",
+                    row.width
+                );
+            } else {
+                assert_eq!(alone.lines.len(), 1, "{:?}", alone.lines);
+                assert_eq!(
+                    row.glyph_count, alone.lines[0].glyph_count,
+                    "same glyphs as the paragraph alone: {row:?} vs {:?}",
+                    alone.lines
+                );
+            }
+        };
+
+        // First paragraph overflows and opens with a number; the second paragraph must remain.
+        let overflowing = "123 مرحبا بالعالم الكبير جدا\n456 سطر ثاني";
+        let first_only = fonts.shape(&Text::new("123 مرحبا بالعالم الكبير جدا"), 1.0, None, &loc);
+        let box_w = first_only.size[0] * 0.6;
+        let first_boxed = fonts.shape(
+            &Text::new("123 مرحبا بالعالم الكبير جدا")
+                .with_wrap(WrapMode::None)
+                .with_overflow(TextOverflow::Ellipsis),
+            1.0,
+            Some(box_w),
+            &loc,
+        );
+        let second_boxed = fonts.shape(
+            &Text::new("456 سطر ثاني")
+                .with_wrap(WrapMode::None)
+                .with_overflow(TextOverflow::Ellipsis),
+            1.0,
+            Some(box_w),
+            &loc,
+        );
+        let cut = fonts.shape(
+            &Text::new(overflowing)
+                .with_wrap(WrapMode::None)
+                .with_overflow(TextOverflow::Ellipsis),
+            1.0,
+            Some(box_w),
+            &loc,
+        );
+        assert_eq!(
+            cut.lines.len(),
+            2,
+            "both paragraphs stay when the box is only narrow, not short: {:?}",
+            cut.lines
+        );
+        assert_eq!(cut.lines[0].paragraph, 0);
+        assert_eq!(cut.lines[1].paragraph, 1);
+        assert!(cut.lines[0].rtl && cut.lines[1].rtl, "{:?}", cut.lines);
+        assert!(
+            cut.lines[0].ellipsized,
+            "the wide first paragraph ellipsizes: {:?}",
+            cut.lines
+        );
+        assert_eq!(
+            cut.lines[0].range[0], 0,
+            "leading number of paragraph 0: {:?}",
+            cut.lines
+        );
+        assert_eq!(
+            cut.lines[1].range[0], 0,
+            "leading number of paragraph 1: {:?}",
+            cut.lines
+        );
+        assert!(cut.lines[1].baseline > cut.lines[0].baseline, "{:?}", cut.lines);
+        assert!(cut.size[0] <= box_w + 0.5, "{} vs {box_w}", cut.size[0]);
+        keeps_prefix(&cut.lines[0], &first_boxed);
+        keeps_prefix(&cut.lines[1], &second_boxed);
+        assert_eq!(cut.missing_glyphs, 0);
+
+        // Each paragraph fits the width. A second paragraph must not collapse into an ellipsis.
+        let fitting = "123 مرحبا\n456 سطر";
+        let short_natural = fonts.shape(&Text::new("123 مرحبا"), 1.0, None, &loc);
+        let wide = short_natural.size[0] + 80.0;
+        let short_first = fonts.shape(
+            &Text::new("123 مرحبا")
+                .with_wrap(WrapMode::None)
+                .with_overflow(TextOverflow::Ellipsis),
+            1.0,
+            Some(wide),
+            &loc,
+        );
+        let short_second = fonts.shape(
+            &Text::new("456 سطر")
+                .with_wrap(WrapMode::None)
+                .with_overflow(TextOverflow::Ellipsis),
+            1.0,
+            Some(wide),
+            &loc,
+        );
+        let both = fonts.shape(
+            &Text::new(fitting)
+                .with_wrap(WrapMode::None)
+                .with_overflow(TextOverflow::Ellipsis),
+            1.0,
+            Some(wide),
+            &loc,
+        );
+        assert_eq!(both.lines.len(), 2, "{:?}", both.lines);
+        assert!(
+            both.lines.iter().all(|line| !line.ellipsized),
+            "paragraphs that fit are not cut: {:?}",
+            both.lines
+        );
+        assert_eq!(both.lines[0].range[0], 0, "{:?}", both.lines);
+        assert_eq!(both.lines[1].range[0], 0, "{:?}", both.lines);
+        keeps_prefix(&both.lines[0], &short_first);
+        keeps_prefix(&both.lines[1], &short_second);
+        assert_eq!(both.missing_glyphs, 0);
+        assert!(both.lines[1].baseline > both.lines[0].baseline);
+
+        // The first paragraph is plain RTL, so only the later paragraph opens with a number.
+        let later = "مرحبا بالعالم\n456 سطر ثاني";
+        let plain = fonts.shape(&Text::new("مرحبا بالعالم"), 1.0, None, &loc);
+        let later_box = plain.size[0].max(40.0);
+        let later_second = fonts.shape(
+            &Text::new("456 سطر ثاني")
+                .with_wrap(WrapMode::None)
+                .with_overflow(TextOverflow::Ellipsis),
+            1.0,
+            Some(later_box),
+            &loc,
+        );
+        let later_cut = fonts.shape(
+            &Text::new(later)
+                .with_wrap(WrapMode::None)
+                .with_overflow(TextOverflow::Ellipsis),
+            1.0,
+            Some(later_box),
+            &loc,
+        );
+        assert!(
+            later_cut.lines.len() >= 2,
+            "a later paragraph stays: {:?}",
+            later_cut.lines
+        );
+        let second = later_cut
+            .lines
+            .iter()
+            .position(|line| line.paragraph == 1)
+            .expect("paragraph 1");
+        assert_eq!(
+            later_cut.lines[second].range[0], 0,
+            "a later paragraph that opens with a number keeps it: {:?}",
+            later_cut.lines
+        );
+        keeps_prefix(&later_cut.lines[second], &later_second);
+        assert_eq!(later_cut.missing_glyphs, 0);
+        assert!(later_cut.lines[second].rtl, "{:?}", later_cut.lines);
+
+        // Wrapping keeps the leading number on the first line of each paragraph.
+        let wrap_left = "123 مرحبا بالعالم الكبير جدا";
+        let wrap_right = "456 سطر ثاني طويل";
+        let wrapped = fonts.shape(
+            &Text::new(format!("{wrap_left}\n{wrap_right}"))
+                .with_wrap(WrapMode::Word)
+                .with_overflow(TextOverflow::Ellipsis),
+            1.0,
+            Some(box_w),
+            &loc,
+        );
+        let wrap_left_alone = fonts.shape(
+            &Text::new(wrap_left)
+                .with_wrap(WrapMode::Word)
+                .with_overflow(TextOverflow::Ellipsis),
+            1.0,
+            Some(box_w),
+            &loc,
+        );
+        let wrap_right_alone = fonts.shape(
+            &Text::new(wrap_right)
+                .with_wrap(WrapMode::Word)
+                .with_overflow(TextOverflow::Ellipsis),
+            1.0,
+            Some(box_w),
+            &loc,
+        );
+        assert!(wrapped.lines.len() >= 2, "{:?}", wrapped.lines);
+        assert!(wrapped.lines.iter().all(|line| !line.ellipsized));
+        let wrap_p0 = wrapped
+            .lines
+            .iter()
+            .position(|line| line.paragraph == 0)
+            .expect("wrapped paragraph 0");
+        let wrap_p1 = wrapped
+            .lines
+            .iter()
+            .position(|line| line.paragraph == 1)
+            .expect("wrapped paragraph 1");
+        assert_eq!(wrapped.lines[wrap_p0].range[0], 0, "{:?}", wrapped.lines);
+        assert_eq!(wrapped.lines[wrap_p1].range[0], 0, "{:?}", wrapped.lines);
+        assert!(!wrap_left_alone.lines.is_empty(), "{:?}", wrap_left_alone.lines);
+        assert!(!wrap_right_alone.lines.is_empty(), "{:?}", wrap_right_alone.lines);
+        assert_eq!(
+            wrapped.lines[wrap_p0].glyph_count, wrap_left_alone.lines[0].glyph_count,
+            "wrapped paragraph 0 matches that paragraph alone"
+        );
+        assert_eq!(
+            wrapped.lines[wrap_p1].glyph_count, wrap_right_alone.lines[0].glyph_count,
+            "wrapped paragraph 1 matches that paragraph alone"
+        );
+        let paragraph_glyphs = |shaped: &ShapedText, paragraph: u32| -> u32 {
+            shaped
+                .lines
+                .iter()
+                .filter(|line| line.paragraph == paragraph)
+                .map(|line| line.glyph_count)
+                .sum()
+        };
+        let alone_glyphs =
+            |shaped: &ShapedText| -> u32 { shaped.lines.iter().map(|line| line.glyph_count).sum() };
+        assert_eq!(paragraph_glyphs(&wrapped, 0), alone_glyphs(&wrap_left_alone));
+        assert_eq!(paragraph_glyphs(&wrapped, 1), alone_glyphs(&wrap_right_alone));
+        assert_eq!(wrapped.missing_glyphs, 0);
     }
 
     /// A `<color>` run in bound or localized markup keeps its color across a base-color edit

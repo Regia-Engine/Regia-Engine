@@ -223,3 +223,41 @@ fn modeling_document_corpus_round_trips_and_refuses_the_future() {
     );
     assert!(problems.is_empty(), "{problems:#?}");
 }
+
+/// `.meshbake.ron` (`meshbake` v1, ADR-15461): every fixture loads, writes the canonical
+/// text, and a copy whose version word is 2 is refused.
+#[test]
+fn meshbake_corpus_round_trips_and_refuses_the_future() {
+    use regia_asset_pipeline::mesh_map_bake::{MESHBAKE_FORMAT_VERSION, encode_link, parse_link_text};
+    let problems = format_corpus_support::check_format("meshbake", MESHBAKE_FORMAT_VERSION, &|bytes| {
+        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        let link = parse_link_text(text).map_err(|e| e.to_string())?;
+        Ok(encode_link(&link).into_bytes())
+    });
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// `MBK1` (`mbk1` v1, ADR-15461): every fixture loads and writes the same bytes. The file
+/// has no version word, so the future-version patch does not apply.
+#[test]
+fn mbk1_corpus_round_trips() {
+    use regia_asset_pipeline::mesh_map_bake::{MBK1_FORMAT_VERSION, encode_mbk, parse_mbk};
+    let problems = format_corpus_support::check_format("mbk1", MBK1_FORMAT_VERSION, &|bytes| {
+        let image = parse_mbk(bytes).map_err(|e| e.to_string())?;
+        encode_mbk(&image).map_err(|e| e.to_string())
+    });
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The mesh-map batch manifest (`meshbakebatch` v1, ADR-16813): every fixture loads, writes the
+/// same content, and a copy at version 2 is refused.
+#[test]
+fn meshbakebatch_corpus_round_trips_and_refuses_the_future() {
+    use regia_asset_pipeline::mesh_map_bake::{BATCH_FORMAT_VERSION, parse_batch_manifest};
+    let problems = format_corpus_support::check_format("meshbakebatch", BATCH_FORMAT_VERSION, &|bytes| {
+        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        let manifest = parse_batch_manifest(text).map_err(|e| e.to_string())?;
+        serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())
+    });
+    assert!(problems.is_empty(), "{problems:#?}");
+}

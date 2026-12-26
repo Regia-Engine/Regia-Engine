@@ -497,11 +497,7 @@ fn connect(target: &RemoteTarget) -> Result<Client, String> {
                 Client::connect_remote(*addr, token).map_err(|e| e.to_string())?
             }
         }
-        RemoteTarget::AgentDir(dir) => {
-            let (endpoint, token) = regia_agent::endpoint::read(dir)
-                .map_err(|e| format!("no endpoint in {} yet: {e}", dir.display()))?;
-            Client::connect(&endpoint.url, &token).map_err(|e| e.to_string())?
-        }
+        RemoteTarget::AgentDir(dir) => crate::launch_grant::connect(dir)?,
     };
     client
         .set_read_timeout(Some(CALL_TIMEOUT))

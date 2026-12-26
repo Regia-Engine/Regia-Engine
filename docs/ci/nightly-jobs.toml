@@ -197,7 +197,7 @@ refs = ["ADR-296", "book/user-guide/windows.md"]
 
 [[job]]
 id = "fuzz"
-what = "Coverage-guided fuzzing of the fuzz registry under libFuzzer and ASan (ADR-2723, spec 97 section 10): every target, among them the pak reader, cooked headers, RON scene loader and save loader (docs/06 section 1), then the regia_media cargo-fuzz targets decode and opus_packet (ADR-11215). A finding is minimized into fuzz/findings/<target>/<hash>; the job fails and uploads it. Committed findings replay on stable in regia_agent/tests/fuzz_findings.rs."
+what = "Coverage-guided fuzzing of the fuzz registry under libFuzzer and ASan (ADR-2723, spec 97 section 10): every target, among them the pak reader, cooked headers, RON scene loader and save loader (docs/06 section 1), then the regia_media cargo-fuzz targets decode and opus_packet (ADR-11215) and the regia_mesh_bool targets adapter and cutters. A finding is minimized into fuzz/findings/<target>/<hash>; the job fails and uploads it. Committed findings replay on stable in regia_agent/tests/fuzz_findings.rs."
 command = "cargo xtask fuzz run-all --seconds-per-target 60 --parallel 4"
 wrapper = ".github/workflows/nightly.yml"
 host = "GitHub Actions ubuntu-24.04 with a nightly toolchain (no GPU)"
@@ -533,3 +533,15 @@ needs = []
 results = "target/army-nightly/record.jsonl plus target/army-nightly/<UTC time>/ (run-N.json, run-N.log)"
 owner = "the maintainers"
 refs = ["ADR-16087", "docs/perf/army-bench.md", "book/agents/army-bench.md"]
+
+[[job]]
+id = "export-roundtrip"
+what = "Export a sample triangle to glTF, OBJ and USDA, re-import each file through the engine importers, and run gltf-validator, f3d and usdchecker as separate processes when they are installed. A missing program is a skip with the note tool missing. Not part of the merge gate."
+command = "cargo xtask export-roundtrip --out target/export-roundtrip/report.json"
+host = "the build server CPU (no GPU card)"
+schedule = "daily 04:40"
+status = "manual"
+blocking = false
+results = "target/export-roundtrip/report.json (per-format pass, skip or fail)"
+owner = "the maintainers"
+refs = ["ADR-15571", "book/how-to/export-roundtrip.md"]

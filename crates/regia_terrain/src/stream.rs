@@ -719,10 +719,10 @@ impl TerrainIndex {
         self
     }
 
-    /// Why a consumer that builds the run-time map from `source_mapping` alone cannot use this
-    /// index yet, or `None`: a Z spacing other than X (`terrain_mapping_unrepresentable`, the
-    /// run-time map has one cell size) or samples without data (`terrain_raster_missing_data`,
-    /// no run-time hole policy reads the mask yet). ADR-8871.
+    /// Why a consumer that builds a square, unmasked grid from `source_mapping` alone (such as
+    /// the mesh-layer cook's canonical ground lattice) cannot use this index, or `None`: a Z
+    /// spacing other than X (`terrain_mapping_unrepresentable`) or samples without data
+    /// (`terrain_raster_missing_data`). ADR-8871, ADR-16594.
     #[must_use]
     pub fn source_grid_unsupported(&self) -> Option<String> {
         if let Some(z) = self.source_spacing_z_m {

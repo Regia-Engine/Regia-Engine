@@ -99,7 +99,7 @@ fn the_saved_map_is_a_current_setup_that_builds_the_panels_retargeter() {
     panel.save(&path).expect("save");
     let text = std::fs::read_to_string(&path).expect("read back");
     assert!(
-        text.contains("format_version: 2") && text.contains("Explicit"),
+        text.contains("format_version: 3") && text.contains("Explicit"),
         "{text}"
     );
     let setup = RetargetSetup::from_ron_str(&text).expect("the existing loader reads it");
@@ -662,4 +662,95 @@ fn retarget_goal_set_edits_goals_through_the_agent() {
     )
     .expect_err("not open");
     assert_eq!(reason(&err).as_deref(), Some("retarget_not_open"));
+}
+
+#[test]
+fn the_solver_settings_are_saved_previewed_and_compared_through_the_agent() {
+    let mut world = World::new();
+    call(
+        &mut world,
+        "editor.retarget_open",
+        json!({ "source": "fixture:source", "target": "fixture:target" }),
+    )
+    .expect("open");
+    let mapped = call(&mut world, "editor.retarget_auto_map", json!({})).expect("auto");
+    assert_eq!(
+        (&mapped["solver"], &mapped["foot_plant"]),
+        (&json!("Transfer"), &json!(false))
+    );
+    for (params, code) in [
+        (
+            json!({ "solver": "Magic", "foot_plant": true }),
+            "retarget_bad_solver",
+        ),
+        (
+            json!({ "solver": "WholeBody", "foot_plant": 1 }),
+            "retarget_bad_foot_plant",
+        ),
+    ] {
+        let err = call(&mut world, "editor.retarget_map_set", params).expect_err(code);
+        assert_eq!(reason(&err).as_deref(), Some(code));
+        let setup = &world.resource::<RetargetPanel>().setup;
+        assert_eq!(
+            (setup.solver, setup.foot_plant),
+            (regia_animation::RetargetSolver::Transfer, false),
+            "a refused edit changes nothing"
+        );
+    }
+    let set = call(
+        &mut world,
+        "editor.retarget_map_set",
+        json!({ "solver": "WholeBody", "foot_plant": true }),
+    )
+    .expect("set");
+    assert_eq!(set["changed"], json!(["solver", "foot_plant"]));
+    let preview = call(
+        &mut world,
+        "editor.retarget_preview",
+        json!({ "clip": "Stride", "time": 0.3, "compare": true }),
+    )
+    .expect("preview");
+    for solver in ["transfer", "whole_body"] {
+        let quality = &preview["comparison"][solver];
+        assert!(quality["foot_slide"].is_number(), "{preview}");
+        assert!(quality["joint_limit_hits"].is_u64(), "{preview}");
+        assert!(quality["hand_reach_error_max"].is_number(), "{preview}");
+    }
+    let mut panel = world.resource_mut::<RetargetPanel>();
+    assert!(
+        panel.comparison().is_some(),
+        "the comparison is kept for the panel"
+    );
+    assert!(panel.set_foot_plant(false));
+    assert!(panel.comparison().is_none(), "an edit retires it");
+}
+
+#[test]
+fn the_solver_settings_are_operable_from_the_keyboard() {
+    use crate::canvas_keys::test_input::{frame, key, tab_to};
+    let mut world = World::new();
+    let mut panel = fixture_panel();
+    panel.auto_map().expect("auto-map");
+    panel.clip = Some("Stride".into());
+    world.insert_resource(panel);
+    let ctx = egui::Context::default();
+    let size = [1200.0, 900.0];
+    let mut draw = |ui: &mut egui::Ui| {
+        egui::CentralPanel::default().show(ui, |ui| retarget_panel(ui, &mut world));
+    };
+    frame(&ctx, size, vec![], &mut draw);
+    for control in ["Hold planted feet", "Compare solvers"] {
+        tab_to(&ctx, size, control, false, 200, &mut draw);
+        frame(
+            &ctx,
+            size,
+            vec![key(egui::Key::Space, egui::Modifiers::NONE)],
+            &mut draw,
+        );
+        frame(&ctx, size, vec![], &mut draw);
+    }
+    drop(draw);
+    let panel = world.resource::<RetargetPanel>();
+    assert!(panel.setup.foot_plant, "Space on the checkbox turns planting on");
+    assert!(panel.comparison().is_some(), "Space on the button compares");
 }

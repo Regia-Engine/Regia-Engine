@@ -605,3 +605,77 @@ fn a_known_task_missing_from_a_nonempty_registry_is_not_an_error() {
     // `validate` with the same registry still reports the unregistered path.
     assert_eq!(validate(&doc, Some(&registry)).len(), 2);
 }
+
+/// `set_action_param` writes a typed literal into the rule's n-th action, checked against the
+/// task's doc; a wrong type, an undocumented key, an unknown rule or action are refused and leave
+/// the document unchanged.
+#[test]
+fn set_action_param_writes_a_typed_literal() {
+    let def = LogicGraphDef::from_ron(
+        r#"LogicGraphDef(
+  format_version: 3,
+  rules: [
+    ( name: "collect", event: EntityEvent("trigger_enter"),
+      actions: [
+        ( task: "rules::AddScore", set: { "points": Literal(Int(1)) } ),
+        ( task: "game::Custom" ),
+      ]),
+  ],
+)"#,
+    )
+    .expect("parses");
+    let mut doc = LogicGraphDoc::from_def(&def, &BTreeMap::new());
+    ops(
+        &mut doc,
+        &[LogicOp::SetActionParam {
+            rule: "collect".into(),
+            action: 0,
+            key: "points".into(),
+            value: Literal::Int(5),
+        }],
+    );
+    let lowered = doc.to_def();
+    assert_eq!(
+        lowered.rules[0].actions[0].set.get("points"),
+        Some(&Binding::Literal(Literal::Int(5)))
+    );
+    // A task without a doc takes any key.
+    ops(
+        &mut doc,
+        &[LogicOp::SetActionParam {
+            rule: "collect".into(),
+            action: 1,
+            key: "anything".into(),
+            value: Literal::Bool(true),
+        }],
+    );
+    let before = doc.clone();
+    let refuse = |doc: &mut LogicGraphDoc, rule: &str, action: usize, key: &str, value: Literal| {
+        op_err(
+            doc,
+            LogicOp::SetActionParam {
+                rule: rule.into(),
+                action,
+                key: key.into(),
+                value,
+            },
+        )
+    };
+    assert_eq!(
+        refuse(&mut doc, "collect", 0, "points", Literal::String("five".into())),
+        "param_type"
+    );
+    assert_eq!(
+        refuse(&mut doc, "collect", 0, "amount", Literal::Int(5)),
+        "unknown_param"
+    );
+    assert_eq!(
+        refuse(&mut doc, "nope", 0, "points", Literal::Int(5)),
+        "unknown_rule"
+    );
+    assert_eq!(
+        refuse(&mut doc, "collect", 7, "points", Literal::Int(5)),
+        "unknown_action"
+    );
+    assert_eq!(doc, before, "a refused op leaves the document unchanged");
+}

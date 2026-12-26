@@ -59,8 +59,8 @@ pub(super) struct FilmPipes {
     /// The layout and a process-unique id: a binding built against another layout rebuilds.
     bgl: Option<(wgpu::BindGroupLayout, u64)>,
     layout: Option<wgpu::PipelineLayout>,
-    /// `(encode, sun_rt, per-frame blocks)` → the module, composed by the first variant built.
-    modules: HashMap<(bool, bool, crate::ForwardExtras), Arc<OnceLock<wgpu::ShaderModule>>>,
+    /// `(encode, sun_rt, per-frame blocks, BRDF model tag)` → the module.
+    modules: HashMap<(bool, bool, crate::ForwardExtras, u8), Arc<OnceLock<wgpu::ShaderModule>>>,
     sets: HashMap<PipelineKey, FilmSet>,
 }
 
@@ -162,7 +162,12 @@ impl FilmPipes {
             .clone();
         let module = self
             .modules
-            .entry((key.encode, key.sun_rt, key.extras))
+            .entry((
+                key.encode,
+                key.sun_rt,
+                key.extras,
+                crate::brdf_energy::module_cache_tag(key.brdf),
+            ))
             .or_default()
             .clone();
         let multisample = wgpu::MultisampleState {
@@ -173,7 +178,8 @@ impl FilmPipes {
         let variant = |label: &'static str, blend: Option<wgpu::BlendState>, depth_write: bool| {
             let (device, layout, module) = (wgpu::Device::clone(d), layout.clone(), module.clone());
             DeferredPipeline::new(label, move || {
-                let module = module.get_or_init(|| compile(&device, key.encode, key.sun_rt, key.extras));
+                let module =
+                    module.get_or_init(|| compile(&device, key.encode, key.sun_rt, key.extras, key.brdf));
                 lab_color_pipeline_entry(
                     &device,
                     &layout,
@@ -221,25 +227,33 @@ impl FilmPipes {
 
 /// The `THIN_FILM` forward module (alpha test compiled in, like the CPU-path forward module) with
 /// the per-frame blocks `extras` (ADR-10861).
-fn compile(d: &wgpu::Device, encode: bool, sun_rt: bool, extras: crate::ForwardExtras) -> wgpu::ShaderModule {
-    let mut defs = HashMap::new();
-    defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
-    defs.insert("THIN_FILM".to_string(), ShaderDefValue::Bool(true));
-    if !encode {
-        defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
-    }
-    super::add_sun_rt_def(&mut defs, sun_rt);
-    crate::forward_variants::add_extras_defs(&mut defs, extras);
-    // The engine's own shader with a fixed define set: `shader_check` validates this combination,
-    // so a failure here is a build defect, as for the other forward variants.
-    shader_module(
-        d,
-        "lab_forward_thin_film",
-        include_str!("../../shaders/lab_forward.wgsl"),
-        "lab_forward.wgsl",
-        defs,
-    )
-    .expect("THIN_FILM forward variant")
+fn compile(
+    d: &wgpu::Device,
+    encode: bool,
+    sun_rt: bool,
+    extras: crate::ForwardExtras,
+    brdf: crate::BrdfEnergy,
+) -> wgpu::ShaderModule {
+    crate::brdf_energy::compose_with_model(brdf, || {
+        let mut defs = HashMap::new();
+        defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
+        defs.insert("THIN_FILM".to_string(), ShaderDefValue::Bool(true));
+        if !encode {
+            defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
+        }
+        super::add_sun_rt_def(&mut defs, sun_rt);
+        crate::forward_variants::add_extras_defs(&mut defs, extras);
+        // The engine's own shader with a fixed define set: `shader_check` validates this combination,
+        // so a failure here is a build defect, as for the other forward variants.
+        shader_module(
+            d,
+            "lab_forward_thin_film",
+            include_str!("../../shaders/lab_forward.wgsl"),
+            "lab_forward.wgsl",
+            defs,
+        )
+        .expect("THIN_FILM forward variant")
+    })
 }
 
 /// A filmed material's group 3. Held by its [`super::MaterialEntry`], so it goes with the entry;
@@ -483,6 +497,7 @@ impl FrameRenderer {
                 studio_off: false,
                 restir_di: false,
                 extras,
+                brdf: crate::brdf_energy::stamp_brdf(),
             };
             let groups = [&pipes.view_bgl, &pipes.object_bgl, &pipes.mat_bgl];
             let set = pipes.film.set(d, groups, key);

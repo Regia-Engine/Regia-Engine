@@ -196,7 +196,7 @@ pub(crate) fn frame_aov(world: &mut World, params: &Value) -> Result<Value, RpcE
             ) else {
                 return Err(no_frame());
             };
-            if !extracted.is_renderable() {
+            if !extracted.is_renderable_by(&runtime.0) {
                 return Err(no_frame());
             }
             let view = extracted.window_views().first().map_or(0, |(i, _)| *i);

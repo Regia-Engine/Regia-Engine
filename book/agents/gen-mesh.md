@@ -43,7 +43,10 @@ solid's normals flip); tangents and skins are dropped. The result is flat-split 
 triangle). Each operand takes at most `MAX_CSG_TRIANGLES` (12 000) triangles and internal arrangement
 budgets are bounded (`gen_too_large` on exhaustion). An open or inward-facing operand is
 `gen_invalid_input`; a larger one is `gen_too_large`. Adding the `Union` and `Difference` operations
-breaks an exhaustive `match` on `regia_gen::Op`. Triangulation uses O(n log n) sweep-line monotone
+breaks an exhaustive `match` on `regia_gen::Op`. For larger solids (up to `MAX_BOOLEAN_TRIANGLES`,
+1 000 000 triangles per operand) or to know which source triangle each result triangle came from, use
+`boolean_with_provenance`; its bytes do not depend on the thread count, but they are not promised equal
+across platforms. See [Closed mesh booleans](mesh-boolean.md). Triangulation uses O(n log n) sweep-line monotone
 decomposition for large rings up to `MAX_RING_POINTS` (65 536 points; 16 384 per ring in `gen.mesh`).
 The crate's texture synthesis helpers (noise, masks, wear) and heightfield tools are on
 [Procedural textures and heightfields](gen-textures.md) (ADR-7280).

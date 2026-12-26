@@ -268,6 +268,8 @@ editor metadata, and never insert event bindings into an old graph. Canonical se
 Lane 6 updates the loader, migration-source list, corpus, format guide, fingerprint and `upgrade-project`
 dry-run/write paths together. A v3 reader rejects v4 as `unsupported_version`. The batch-3 deadline and the
 one-step rule of spec 12 § 4a apply (§ 8); batch 4 cannot authorize this existing-family change.
+The runtime currently reads the `event/` scope from v3 files with an unchanged file shape (ADR-15292); the
+v4 step above is a separate, still open format-window decision.
 
 1. **Node docs.** `BtTaskRegistry::register_doc(path, TaskDoc { category, label, summary, params: [ParamDoc { key,
    kind, default, help, asset_kind? }], presentation })`. The canvas palette groups by `category` and shows `label`;
@@ -476,8 +478,8 @@ A new classified list `crates/regia_editor/agent-ui-paths.ron`, one row per agen
 ```
 
 Classes: `panel` (read data a named panel shows), `menu`, `shortcut`, `gesture`, `cli` (a `regia` command does the
-same), `protocol_only` (session plumbing that reads or changes no project state; needs a `note`), `gap` (needs a
-follow-up). `cargo xtask seat-parity [--json]`, also run by `book-check`:
+same), `protocol_only` (session plumbing that reads or changes no project state, or a method an ADR keeps agent-only
+with that ADR named in its note, ADR-15328; needs a `note`), `gap` (needs a follow-up). `cargo xtask seat-parity [--json]`, also run by `book-check`:
 
 The rule in § 5.3 includes an explicitly documented CLI path; a `cli` row must name a real command invoking
 the same operation, not a generic "use Rust" escape. `protocol_only` cannot classify a project mutation.
@@ -776,3 +778,26 @@ logic graph (`specs/102`), the action registry and parity scan (ADR-7307, ADR-74
 and staged review (`specs/23` § 5), and assistant onboarding (`specs/125`). No outside engine's source or design
 documents were used. Logic-to-code generation is ordinary compiler practice (each rule lowered to a function, each
 multi-tick chain to an explicit state machine); `docs/provenance.md` gets one row when the generator lands.
+
+### 5.1 implementation clarification: connection class and cooperative control (ADR-15390)
+
+The seat is cooperative control, not a sandbox or a security feature. An assistant with shell access
+can invoke `regia project seat drive` or edit `Regia.toml`. Setup connect mints an assistant credential
+separate from the project automation token. The authenticated token determines the client class;
+request names and role labels never raise it. Each outside assistant connection has an implicit
+session in the existing Propose queue, so hosted and outside clients share approval behavior.
+
+Assist applies Read and Play directly and stages editor EditScene/Assets calls. History and disk
+operations (`editor.undo`, `editor.redo`, `editor.save`/`editor.save_level`) and world replacement
+cannot join a proposal transaction and return `session_propose_live_unsupported`. Mutations outside
+`editor.*` return the same code, except proposal creation/rejection, notification posting and seat
+lowering. Build/Tools are above the assist ceiling. Review approval and session controls belong to
+the maker in every seat. Drive/Act otherwise uses the profile. Allow-for-this-session grants assist
+behavior to that connection without modifying the manifest. The table and examples are in
+`book/agents/agent-seat.md`.
+
+Implementation correction (ADR-15390, following ADR-15391): the ordinary project token is an assistant
+credential, not an automation exemption. Maker-launched runs use separate in-memory grants scoped to
+methods, permissions and project lifetime. Lowering cancels proposals and session allowances and revokes
+run grants. Unsupported Assist transactions return `seat_staging_unsupported`; the earlier clarification's
+`session_propose_live_unsupported` spelling and project-token exemption are superseded.

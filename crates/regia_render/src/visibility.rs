@@ -335,7 +335,7 @@ pub(crate) fn view_frustum(view: &ExtractedView, window: [u32; 2], texture: Opti
     let aspect = (width / height).max(1.0e-3);
     let eye = Vec3::from_array(view.camera.eye);
     let target = Vec3::from_array(view.camera.target);
-    let view_m = crate::view_math::look_at_view(eye, target, Vec3::Y);
+    let view_m = crate::view_math::look_at_view(eye, target, Vec3::from_array(view.camera.up));
     let fov_y = crate::output::horizontal_plus_fov_y(view.camera.fov_y, aspect);
     let (fov, near, far) = crate::view_math::usable_projection(fov_y, view.camera.near, view.camera.far);
     let proj = regia_core::glam::camera::rh::proj::directx::perspective(fov, aspect, near, far);
@@ -653,7 +653,13 @@ pub fn visible_to_camera(world: &World, camera: Entity, limit: usize) -> Option<
         crate::RenderTarget::Window => ExtractedTarget::Window,
         crate::RenderTarget::Texture { asset_id } => ExtractedTarget::Texture { asset_id: *asset_id },
     };
-    let view = crate::runtime::extract_view(cam, transform, target, crate::PostSettings::default())?;
+    let view = crate::runtime::extract_view(
+        cam,
+        transform,
+        crate::camera_draws_roll(entity),
+        target,
+        crate::PostSettings::default(),
+    )?;
     let window = world
         .get_resource::<LodViewport>()
         .map_or([1920, 1080], |v| [v.width, v.height]);
@@ -678,6 +684,7 @@ pub fn visible_to_camera(world: &World, camera: Entity, limit: usize) -> Option<
                     && drawn.target == view.target
                     && drawn.camera.eye == view.camera.eye
                     && drawn.camera.target == view.camera.target
+                    && drawn.camera.up == view.camera.up
                     && drawn.viewport == view.viewport
                     && drawn.layer_mask == view.layer_mask
             })

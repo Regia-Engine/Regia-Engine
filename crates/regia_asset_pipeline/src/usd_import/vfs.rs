@@ -488,7 +488,8 @@ impl<'a> Walker<'a> {
             let archive = usdz::Archive::from_bytes(AssetBuffer::Shared(SharedBuffer::new(package.clone())))
                 .map_err(|e| UsdError::Parse(format!("{}: {e}", display(id))))?;
             let first = archive
-                .first_layer_name()
+                .root_entry()
+                .map_err(|e| UsdError::Parse(format!("{}: {e}", display(id))))?
                 .ok_or_else(|| UsdError::Parse(format!("{}: the package has no layer", display(id))))?;
             let layer = package_entry(&package, &first)
                 .map_err(|e| UsdError::Parse(format!("{}: {e}", display(id))))?;
@@ -523,11 +524,19 @@ impl<'a> Walker<'a> {
                 self.limits.max_layers
             )));
         }
-        let mut layer = sdf::Layer::from_bytes(display(&anchor), layer_bytes)
+        let layer = sdf::Layer::from_bytes(display(&anchor), layer_bytes)
+            .map_err(|e| UsdError::Parse(format!("{}: {e}", display(&anchor))))?;
+        // The path walk takes a registry handle. The callback records each authored path and
+        // writes it back unchanged, so the layer content is not rewritten.
+        let registry = sdf::LayerRegistry::new(Box::new(VfsResolver {
+            files: Arc::new(self.files.clone()),
+        }));
+        let handle = registry
+            .adopt(layer)
             .map_err(|e| UsdError::Parse(format!("{}: {e}", display(&anchor))))?;
         let mut authored: Vec<String> = Vec::new();
         usd_utils::modify_asset_paths(
-            &mut layer,
+            &handle,
             |path| {
                 if authored.len() < 1 << 16 {
                     authored.push(path.to_string());

@@ -14,6 +14,7 @@
 //! - [`flash`]: photosensitivity check (WCAG 2.2 success criterion 2.3.1) over sRGB frames.
 //! - [`ron_fmt`]: [`ron_pretty()`], the one pretty RON config (`\n` line ending on every host).
 //! - [`load_switch`]: [`load_switch::LoadSwitch`], one map loaded at a time with cancel (a level switch).
+//! - [`windows_tz`]: Windows zone rules at an instant, including a prior year's daylight-saving table.
 //!
 //! # Getting started
 //!
@@ -60,6 +61,7 @@ pub mod telemetry;
 // The per-user configuration folder the editor and `regia setup` share (spec 125 § 6.3, ADR-10187).
 pub mod user_config;
 pub mod version;
+pub mod windows_tz;
 
 /// Speed of sound in dry air at 20 °C, m/s: the blast-front speed the crash effects and the
 /// ground-shock airblast share (ADR-1497's one front speed, one constant). Defined here so both

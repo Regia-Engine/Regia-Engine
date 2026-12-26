@@ -143,7 +143,8 @@ on the thread that gathers, never per frame. A disabled or reloaded extension's 
 The Extensions panel's **New extension…** button opens a form with **Id**, **Display name**, **Kind** (code or content)
 and **Folder**. Each field is checked as it is typed and its problem is shown under it; **Create** stays disabled until
 there is none. Create writes the files `regia plugin new` writes (the same scaffold code): `<folder>/<id>/regia_extension.toml`
-plus `Cargo.toml` and `src/lib.rs` for code, or an empty `content/` for content. The new extension is discovered at
+plus `Cargo.toml` (its own workspace, with the project's engine and [patch table](../user-guide/project-structure.md#root-patch-table)),
+the project's `Cargo.lock` and `src/lib.rs` for code, or an empty `content/` for content. The new extension is discovered at
 once and selected in the panel, listed as `available`; **Enable** (or `plugin.enable`) loads it. A content extension
 is active straight away; a code extension still needs its library built (`regia plugin build`).
 

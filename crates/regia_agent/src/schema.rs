@@ -772,9 +772,11 @@ pub const METHODS: &[MethodSchema] = &[
     MethodSchema {
         name: "assets.load",
         tool: "load_asset",
-        description: "Load an asset into the running app (mesh, texture or image; tried in that order).",
+        description: "Load an asset into the running app (mesh, texture or image; tried in that order). A mesh \
+                      answer adds `mesh`: vertex and triangle counts, the skin, `COLOR_0`, morph target names and \
+                      the `_DEFORM` dent weights per LOD (`present` false when the mesh has no channel).",
         params: &[p("asset", "string", true, "Project-relative path or asset id.")],
-        result: "{ path, id, kind, state }",
+        result: "{ path, id, kind, state, mesh?: { vertices, triangles, skin, colors, morph_targets, deform_weights: [{ lod, present, rigid, partial, free }] } }",
         mutating: true,
         permission: Permission::Assets,
     },
@@ -6167,7 +6169,7 @@ pub const METHODS: &[MethodSchema] = &[
     MethodSchema {
         name: "render.out_job",
         tool: "render_out_job",
-        description: "Starts a render-out described by a .render_job.ron job file (ADR-1616): takes given by frames, seconds, .seq.ron markers or .shots.ron shots, each written to its own folder and file stem from path tokens; one pass over the timeline from sequence time 0, so a take's frames equal the same frames of a full render; the shot list drives the camera, and its shot boundaries plus the job's cuts are the cut list. dry_run answers the resolved plan without rendering. Progress and cancel are render.out_progress and render.out_cancel. A job with a `product` block (v3, ADR-2757) draws a product package with the viewer's raster renderer instead of the world, and needs no game renderer.",
+        description: "Starts a render-out described by a .render_job.ron job file (ADR-1616): takes given by frames, seconds, .seq.ron markers or .shots.ron shots, each written to its own folder and file stem from path tokens; one pass over the timeline from sequence time 0, so a take's frames equal the same frames of a full render; the shot list drives the camera, and its shot boundaries plus the job's cuts are the cut list. dry_run answers the resolved plan without rendering. Progress and cancel are render.out_progress and render.out_cancel. A job with a `product` block (v3, ADR-2757) draws a product package with the viewer's raster renderer instead of the world, and needs no game renderer. A job can also name the level camera to render from (`camera`), a fixed exposure (`exposure_ev`) and protocol calls to make before it starts (`setup`; v5, ADR-17263).",
         params: &[
             p(
                 "file",
@@ -6194,7 +6196,7 @@ pub const METHODS: &[MethodSchema] = &[
                 "Resolve and answer the plan (takes, frames, cuts, cut list, paths, pre-roll cost) without rendering.",
             ),
         ],
-        result: "{ job, status, request, render_size, hud, ffmpeg, audio, plan: { job, frames, fps, fps_den, preroll_frames, written_frames, cuts, warnings, takes: [{ name, start_frame, end_frame, frames, start_s, end_s, dir, stem, first_shot, cut_frames, cuts, cut_list }] } } or, with dry_run, { dry_run, plan, request }",
+        result: "{ job, status, request, render_size, hud, ffmpeg, audio, plan: { job, frames, fps, fps_den, preroll_frames, written_frames, cuts, warnings, camera, exposure_ev, setup_calls, takes: [{ name, start_frame, end_frame, frames, start_s, end_s, dir, stem, first_shot, cut_frames, cuts, cut_list }] } } or, with dry_run, { dry_run, plan, request }",
         mutating: true,
         permission: Permission::EditScene,
     },
@@ -7753,6 +7755,20 @@ pub const METHODS: &[MethodSchema] = &[
         mutating: true,
         permission: Permission::Play,
     },
+    MethodSchema {
+        name: "anim.spring_bake_report",
+        tool: "anim_spring_bake_report",
+        description: "Seek-deterministic spring checkpoint cache report for one rig (or every rig with SpringBones when entity is omitted): step rate, checkpoint interval, byte usage vs budget, timeline and checkpoint counts, evictions, last restored checkpoint, last resimulated substeps, hit/miss counters and deterministic state digest.",
+        params: &[p(
+            "entity",
+            "integer",
+            false,
+            "Rig entity id (from anim.spring_list); omit to list every rig with SpringBones.",
+        )],
+        result: "{ entity, enabled, step_hz, checkpoint_interval, max_cache_bytes, cached_bytes, timeline_count, checkpoint_count, evictions, active_timeline, current_step, current_sim_time, last_restored_step, last_resim_steps, total_evaluations, cache_hits, cache_misses, state_digest } (or { count, rigs } without entity)",
+        mutating: false,
+        permission: Permission::Read,
+    },
     // -- Character rig: twist, drivers, correctives, skeleton profiles --
     MethodSchema {
         name: "anim.rig_attach",
@@ -8035,15 +8051,21 @@ pub const METHODS: &[MethodSchema] = &[
                 false,
                 "{ require?: [tag], forbid?: [tag] } for the probe and the candidate statuses (default: the matcher's filter).",
             ),
+            p(
+                "custom_features",
+                "array",
+                false,
+                "Probe custom feature channels: [{ name, value: number | [number, ...], weight?: number }] (default weight: channel build weight; weight 0 matches the v2 baseline). Errors carry [bad_custom_feature].",
+            ),
         ],
-        result: "{ entity, database: { frames, dimensions, sample_rate, trajectory_times, root_joint, feet, groups: { name: { start, len, weight } }, clips: [{ name, duration, looping, start, frames }], kd: { nodes, leaves, depth }, history_times?, pose_joints?, contacts?: { height_on, height_off, speed_on, speed_off, phase } }, settings: { search_interval, min_jump_interval, transition_cost, exclude_window, method, stay_bias, loop_clip_bias, lockout_window, urgent_threshold, min_search_gap, stagger, play_rate, live_pose_blend }, tags: { names, annotated, require, forbid }, trajectory: [{ position, direction }], playback: null | { clip, clip_name, time, frame, contacts?: [bool], phases?: [number | null] }, searches, jumps, deferrals, weights_overlay, last_search: null | { best: null | { frame, clip, clip_name, time, cost }, continuation_cost, jumped, held, reason, urgent, method_used, nodes_visited, frames_scanned }, last_error, warnings, probe: null | { best, continuation_cost, method_used }, candidates?: [{ frame, clip, clip_name, time, mirrored, total, distance, groups: { name: cost }, bias, extra_bias, transition, status }], scope?: { require, forbid }, montage_scope?: { rules: [{ montage, section, filter }], active }, foot_locks?: [{ planted, target, weight }], predictor? }",
+        result: "{ entity, database: { frames, dimensions, sample_rate, trajectory_times, root_joint, feet, groups: { name: { start, len, weight } }, clips: [{ name, duration, looping, start, frames }], kd: { nodes, leaves, depth }, history_times?, pose_joints?, contacts?: { height_on, height_off, speed_on, speed_off, phase }, custom_channels?: [{ name, kind, dims, start, weight }] }, settings: { search_interval, min_jump_interval, transition_cost, exclude_window, method, stay_bias, loop_clip_bias, lockout_window, urgent_threshold, min_search_gap, stagger, play_rate, live_pose_blend }, tags: { names, annotated, require, forbid }, trajectory: [{ position, direction }], custom_features?: [{ name, value, weight }], playback: null | { clip, clip_name, time, frame, contacts?: [bool], phases?: [number | null], custom_features?: { name: number | [number] } }, searches, jumps, deferrals, weights_overlay, last_search: null | { best: null | { frame, clip, clip_name, time, cost }, continuation_cost, jumped, held, reason, urgent, method_used, nodes_visited, frames_scanned }, last_error, warnings, probe: null | { best, continuation_cost, method_used }, candidates?: [{ frame, clip, clip_name, time, mirrored, total, distance, groups: { name: cost }, custom_channels?: { name: cost }, bias, extra_bias, transition, status }], scope?: { require, forbid }, montage_scope?: { rules: [{ montage, section, filter }], active }, foot_locks?: [{ planted, target, weight }], predictor? }",
         mutating: false,
         permission: Permission::Read,
     },
     MethodSchema {
         name: "anim.motion_match_set",
         tool: "anim_motion_match_set",
-        description: "Change one entity's motion-matching settings and tag filter: the search interval, minimum time between jumps, transition cost, exclusion window, stay and loop-clip biases, lock-out window, search method, and the `require` / `forbid` tag names a search must satisfy. Also the desired path, a `filter` object, newer settings (`settings` object), a runtime weight overlay, a search request and a reset; a montage-section `scope` filter and the trajectory predictor's inputs (`predict`, ADR-2858). Everything is validated before anything changes. Errors carry a bracketed code: motion_bad_number, motion_bad_method, motion_bad_tags, motion_tag_unknown, bad_setting, bad_weight, unknown_tag, bad_trajectory, bad_predict, no_predictor.",
+        description: "Change one entity's motion-matching settings and tag filter: the search interval, minimum time between jumps, transition cost, exclusion window, stay and loop-clip biases, lock-out window, search method, and the `require` / `forbid` tag names a search must satisfy. Also the desired path, custom feature query targets (`custom_features`, ADR-15976), a `filter` object, newer settings (`settings` object), a runtime weight overlay, a search request and a reset; a montage-section `scope` filter and the trajectory predictor's inputs (`predict`, ADR-2858). Everything is validated before anything changes. Errors carry a bracketed code: motion_bad_number, motion_bad_method, motion_bad_tags, motion_tag_unknown, bad_setting, bad_weight, unknown_tag, bad_trajectory, bad_predict, no_predictor, bad_custom_feature.",
         params: &[
             p(
                 "entity",
@@ -8144,8 +8166,14 @@ pub const METHODS: &[MethodSchema] = &[
                 false,
                 "Trajectory predictor inputs { velocity?: [x, z] m/s world, facing?: \"velocity\" | \"aim\", aim_yaw?: radians, turn_rate?: rad/s the desired velocity turns at }; needs a TrajectoryPredictor ([no_predictor]).",
             ),
+            p(
+                "custom_features",
+                "array",
+                false,
+                "Runtime custom feature query targets [{ name, value: number | [number, ...], weight?: number }] (null or [] clears to v2 baseline); errors carry [bad_custom_feature].",
+            ),
         ],
-        result: "{ entity, applied: [name], settings: { search_interval, min_jump_interval, transition_cost, exclude_window, method, stay_bias, loop_clip_bias, lockout_window, urgent_threshold, min_search_gap, stagger, play_rate, live_pose_blend }, filter: { require, forbid }, require, forbid, weights_overlay, method_used, scope? }",
+        result: "{ entity, applied: [name], settings: { search_interval, min_jump_interval, transition_cost, exclude_window, method, stay_bias, loop_clip_bias, lockout_window, urgent_threshold, min_search_gap, stagger, play_rate, live_pose_blend }, filter: { require, forbid }, require, forbid, weights_overlay, method_used, scope?, custom_features? }",
         mutating: true,
         permission: Permission::Play,
     },
@@ -8167,7 +8195,7 @@ pub const METHODS: &[MethodSchema] = &[
                 "An asset path (string, e.g. \"anim/hero.motiondb.ron\") or an entity (integer, same as entity).",
             ),
         ],
-        result: "{ entity, asset, id?, generation?, playable?, frames, dimensions, padded, groups: { name: { start, len, weight } }, clips: [{ name, duration, looping, start, frames, distance_matched }], tags: { name: frames }, spans: { pass_through_frames, unindexed_frames, biased_frames }, targets, normalization, mean_scale_hash, content_hash, kd: { nodes, leaves, depth, leaf_size }, median_jump_cost, warnings, cooked_arrays: { clip_speed, arc_length_clips: [name] } }",
+        result: "{ entity, asset, id?, generation?, playable?, frames, dimensions, padded, groups: { name: { start, len, weight } }, clips: [{ name, duration, looping, start, frames, distance_matched }], tags: { name: frames }, spans: { pass_through_frames, unindexed_frames, biased_frames }, targets, normalization, mean_scale_hash, content_hash, kd: { nodes, leaves, depth, leaf_size }, median_jump_cost, warnings, cooked_arrays: { clip_speed, arc_length_clips: [name] }, custom_channels: [{ name, kind, dims, start, weight }] }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -11315,7 +11343,7 @@ pub const METHODS: &[MethodSchema] = &[
             false,
             "Most sprites to return (default 500).",
         )],
-        result: "{ total, sprites: [{ entity, atlas, loaded, source, region, position, size, color, flip, visible, animation }] }",
+        result: "{ total, sprites: [{ entity, atlas, loaded, source, region, position, size, color, flip, visible, animation, sort_layer, order, filter }] }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -11324,7 +11352,7 @@ pub const METHODS: &[MethodSchema] = &[
         tool: "sprite_get",
         description: "One 2D sprite by entity (same fields as sprite.list).",
         params: &[p("entity", "number", true, "The sprite's entity id.")],
-        result: "{ entity, atlas, loaded, source, region, position, size, color, flip, visible, animation }",
+        result: "{ entity, atlas, loaded, source, region, position, size, color, flip, visible, animation, sort_layer, order, filter }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -11712,8 +11740,14 @@ pub const METHODS: &[MethodSchema] = &[
                 false,
                 "Static switch overrides { name: bool } (the permutation to compile).",
             ),
+            p(
+                "tier",
+                "string",
+                false,
+                "Render tier (MobileLow, MobileHigh, DesktopLow, DesktopHigh, DesktopUltra, Deck, Cinematic). Switches without an override take that tier's value. Unknown names are invalid_params.",
+            ),
         ],
-        result: "{ name, ok, key, graph_hash, cache_hit, switches, vertex_stage, uses_uv1, uses_time, params: [{ name, slot, type }], textures: [{ name, slot, binding, color_space }], node_types, wgsl_lines, wgsl?, vertex_wgsl?, errors: [{ node, message }], cache }",
+        result: "{ name, ok, tier, key, graph_hash, cache_hit, switches, vertex_stage, uses_uv1, uses_time, params: [{ name, slot, type }], textures: [{ name, slot, binding, color_space }], node_types, wgsl_lines, wgsl?, vertex_wgsl?, errors: [{ node, message }], cache }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -12064,6 +12098,32 @@ pub const METHODS: &[MethodSchema] = &[
             ),
         ],
         result: "{ entity, before: { roughness, active, unsupported, ior, spread_radians, forward_taps }, after: { ... } }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "material.real_size",
+        tool: "material_real_size",
+        description: "Read a mesh entity's physical UV tile size in millimetres (real_size_mm), its derived world-space UV scale in tiles per metre (world_uv_scale), and its height-map bit depth (16 or 8).",
+        params: &[p("entity", "integer", true, "Mesh entity id.")],
+        result: "{ entity, real_size_mm, world_uv_scale, height_map: { present, bit_depth, width, height } }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "material.set_real_size",
+        tool: "material_set_real_size",
+        description: "Set or clear a mesh entity's physical UV tile size in millimetres (real_size_mm). Pass [width_mm, height_mm] of finite positive numbers or null to clear. The entity gets its own copy of the material.",
+        params: &[
+            p("entity", "integer", true, "Mesh entity id."),
+            p(
+                "real_size_mm",
+                "array",
+                true,
+                "Physical tile size [width_mm, height_mm] in millimetres (finite positive numbers), or null to clear.",
+            ),
+        ],
+        result: "{ entity, before: { real_size_mm, world_uv_scale, height_map }, after: { ... } }",
         mutating: true,
         permission: Permission::EditScene,
     },
@@ -12459,7 +12519,7 @@ pub const METHODS: &[MethodSchema] = &[
     MethodSchema {
         name: "render.set_debug_view",
         tool: "render_set_debug_view",
-        description: "Set the runtime's render debug view: lit, wireframe, uv_checker, texel_density, material_id, cloud_shadow_map, image_light (the image light alone), image_light_occlusion (its occlusion terms), lightmap_density (a checker per lightmap texel, colored by the entry's density scale), lightmap_only (the lightmap's light on a white surface), lightmap_invalid (the texels the bake filled, magenta), unlit, normals, base_color, roughness, metallic, ambient_occlusion, overdraw, light_complexity (lights per froxel), shadow_cascades, lod_color, motion_vectors, mip_level, crowd_lod (lit shading plus the crowd agents colored by LOD tier and promotion state and each player's promotion radii, ADR-10992) or scatter_lod (lit shading plus each scatter instance colored by mesh LOD, fade or impostor, ADR-16494).",
+        description: "Set the runtime's render debug view: lit, wireframe, uv_checker, texel_density, material_id, cloud_shadow_map, image_light (the image light alone), image_light_occlusion (its occlusion terms), lightmap_density (a checker per lightmap texel, colored by the entry's density scale), lightmap_only (the lightmap's light on a white surface), lightmap_invalid (the texels the bake filled, magenta), unlit, normals, base_color, roughness, metallic, ambient_occlusion, overdraw, light_complexity (lights per froxel), shadow_cascades, lod_color, motion_vectors, mip_level, matcap (view-space normal material capture, ADR-15975), crowd_lod (lit shading plus the crowd agents colored by LOD tier and promotion state and each player's promotion radii, ADR-10992) or scatter_lod (lit shading plus each scatter instance colored by mesh LOD, fade or impostor, ADR-16494).",
         params: &[
             p("mode", "string", true, "A name from render.get_debug_view."),
             p("tile_m", "number", false, "uv_checker: meters per checker cell."),
@@ -12491,6 +12551,55 @@ pub const METHODS: &[MethodSchema] = &[
             "A name from render.get_debug_view. Omit to read the current view.",
         )],
         result: "{ mode, modes } when mode is omitted; { mode } when mode is set",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "render.get_matcap",
+        tool: "render_get_matcap",
+        description: "The runtime's matcap viewport mode state, active matcap source (built-in preset or session-custom image) and available presets (ADR-15975).",
+        params: &[],
+        result: "{ active, mode, matcap: { kind, preset, label, width, height }, presets }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "render.set_matcap",
+        tool: "render_set_matcap",
+        description: "Select matcap viewport mode and/or the active matcap texture (built-in preset or session-custom PNG; ADR-15975). Bypasses scene lights, exposure and post-processing.",
+        params: &[
+            p(
+                "enabled",
+                "boolean",
+                false,
+                "true activates matcap mode; false returns to lit.",
+            ),
+            p(
+                "preset",
+                "string",
+                false,
+                "Built-in matcap preset: clay, grey_clay, ceramic, chrome or normal.",
+            ),
+            p(
+                "path",
+                "string",
+                false,
+                "Path to a PNG matcap image for the session.",
+            ),
+            p(
+                "png_base64",
+                "string",
+                false,
+                "Standard base64-encoded PNG matcap image for the session.",
+            ),
+            p(
+                "label",
+                "string",
+                false,
+                "Optional display label for a custom session matcap.",
+            ),
+        ],
+        result: "{ active, mode, matcap: { kind, preset, label, width, height }, presets }",
         mutating: true,
         permission: Permission::EditScene,
     },
@@ -12682,19 +12791,37 @@ pub const METHODS: &[MethodSchema] = &[
     MethodSchema {
         name: "world.pick",
         tool: "world_pick",
-        description: "Render-side ray over terrain (passing through holes; only a crossing from above) and mesh layers: the nearest surface and the MapLayer it belongs to, or the nearest hit of each layer. Origin and point are local coordinates (the GlobalTransform frame). The terrain march adds OriginOffset internally.",
+        description: "Render-side ray over terrain (passing through holes; only a crossing from above) and mesh layers: the nearest surface and the MapLayer it belongs to, or the nearest hit of each layer. Origin and point are local coordinates (the GlobalTransform frame). The terrain march adds OriginOffset internally. With view \"2d\" (in the editor) it answers the entity a click in the 2D scene view selects instead.",
         params: &[
             p(
                 "origin",
                 "array",
-                true,
+                false,
                 "Ray origin [x, y, z] in local coordinates (metres, the GlobalTransform frame). The terrain march adds OriginOffset. A zero offset is world space.",
             ),
             p(
                 "direction",
                 "array",
-                true,
-                "Ray direction [x, y, z]; normalized by the call.",
+                false,
+                "Ray direction [x, y, z]; normalized by the call. Required with origin unless view is \"2d\".",
+            ),
+            p(
+                "view",
+                "string",
+                false,
+                "\"3d\" (default: the ray) or \"2d\": the editor's 2D scene view picks like a click, front-most in draw order whose texel alpha is at least 0.5, skipping locked entities (mode2d_not_2d_view without an editor).",
+            ),
+            p(
+                "point",
+                "array",
+                false,
+                "With view 2d: the world point [x, y] to pick at.",
+            ),
+            p(
+                "screen",
+                "array",
+                false,
+                "With view 2d: the pane pixel [x, y] (origin top-left) to pick at.",
             ),
             p(
                 "max_distance",
@@ -12735,7 +12862,7 @@ pub const METHODS: &[MethodSchema] = &[
             ),
             p("skip", "array", false, "Entity ids to ignore."),
         ],
-        result: "{ hit: { entity, name, layer, surface: \"terrain\"|\"mesh\", point, normal, distance, triangle } | null, count } or, with all_layers, { hits: [...], count }",
+        result: "{ hit: { entity, name, layer, surface: \"terrain\"|\"mesh\", point, normal, distance, triangle } | null, count } or, with all_layers, { hits: [...], count }; with view 2d { entity | null, name, point, candidates }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -13116,9 +13243,9 @@ pub const METHODS: &[MethodSchema] = &[
     MethodSchema {
         name: "save.inspect",
         tool: "inspect_save",
-        description: "A save slot's entities with their stable save ids and the entity references their components hold (ADR-3239), plus the notes of the last save or load.",
+        description: "A save slot's entities with their stable save ids (including monotonic runtime parent ids, ADR-16582) and the entity references their components hold (ADR-3239), plus the notes of the last save or load.",
         params: &[p("slot", "string", true, "Slot name to inspect.")],
-        result: "{ slot, version, current_version, legacy_refs, entities: [{ id, key, components, refs: [{ component, field, target, target_key }] }], externals: [{ id, key }], last_report: { op, notes: [{ code, entity, component, field }] } | null }",
+        result: "{ slot, version, current_version, legacy_refs, next_runtime_id, entities: [{ id, key, components, refs: [{ component, field, target, target_key }] }], externals: [{ id, key }], last_report: { op, notes: [{ code, entity, component, field }] } | null }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -14611,7 +14738,7 @@ pub const METHODS: &[MethodSchema] = &[
                 "preset",
                 "string",
                 false,
-                "bump | impact | rumble | explosion (default) | blast | ground.",
+                "bump | impact | rumble | explosion (default) | blast | ground | shock_wave | sonic_boom.",
             ),
             p(
                 "amplitude",
@@ -17442,9 +17569,9 @@ pub const METHODS: &[MethodSchema] = &[
     MethodSchema {
         name: "lifecycle.get",
         tool: "lifecycle_get",
-        description: "Lifecycle state, resume count, the queued suspend/resume drill and the surface audit (surfaces dropped on every suspend, one per window after every resume, created - dropped = live); audio.live_output_streams counts device output streams still alive (1 after a drill with an output device, 0 without).",
+        description: "Lifecycle state, resume count, the queued suspend/resume drill and the surface audit (surfaces dropped on every suspend, one per window after every resume, created - dropped = live); audio.live_output_streams counts device output streams still alive (1 after a drill with an output device, 0 without). audit.submits_while_suspended counts every GPU queue submit while suspended. bonjour is the LAN agent listener's advertisement on an iOS device, null without one.",
         params: &[],
-        result: "{ state, resume_count, drill: { pending, completed }, audit: { clean, suspends, resumes, live, windows, created_total, dropped_total, violation_count, violations: [{ code, event, resumes, live, windows, created_total, dropped_total }], submits_while_suspended }, platform_caps: { can_quit, fixed_window }, surfaces: { live, created_total, dropped_total, lost_streak } | null, audio: { live_output_streams } }",
+        result: "{ state, resume_count, drill: { pending, completed }, audit: { clean, suspends, resumes, live, windows, created_total, dropped_total, violation_count, violations: [{ code, event, resumes, live, windows, created_total, dropped_total }], submits_while_suspended }, platform_caps: { can_quit, fixed_window }, surfaces: { live, created_total, dropped_total, lost_streak } | null, bonjour: { service, name, port, advertised, error: bonjour_unsupported|bonjour_invalid|bonjour_refused|null } | null, audio: { live_output_streams } }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -17672,7 +17799,7 @@ pub const METHODS: &[MethodSchema] = &[
         tool: "executor_get",
         description: "Which bevy_ecs executor the app's schedules run on (multi_threaded; single_threaded: one system after another on the main thread; or deterministic_parallel: conflict-free systems in parallel with the single-threaded result, ADR-16078), the request waiting for the next frame, the platform default (single_threaded on Android, ADR-4933), and the deterministic executor's thread count, per-schedule plans and refused schedules.",
         params: &[],
-        result: "{ executor, requested, pending, platform_default, switched_schedules, switches, deterministic_parallel: { threads, applied_threads, schedules: [{ schedule, mode, systems, waves, widest_wave, pool_systems, work_us, wait_us, commit_us, parallel_jobs }], jobs: [{ schedule, name, work_us, wait_us, pooled }], rejected: [{ schedule, reason, pairs }] } }",
+        result: "{ executor, requested, pending, platform_default, switched_schedules, switches, deterministic_parallel: { threads, applied_threads, schedules: [{ schedule, mode, systems, waves, widest_wave, pool_systems, work_us, wait_us, commit_us, parallel_jobs }], jobs: [{ schedule, name, work_us, wait_us, pooled }], rejected: [{ schedule, reason, pairs: [{ a, b, conflicts, exclusive }] }] } }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -18871,8 +18998,14 @@ pub const METHODS: &[MethodSchema] = &[
                 false,
                 "Motion blur samples per direction, 0..16.",
             ),
+            p(
+                "max_blur_fraction",
+                "number",
+                false,
+                "Maximum motion blur length as a fraction of frame height, 0.005..0.25 (default 0.125).",
+            ),
         ],
-        result: "{ entity, created, before, after, derived }",
+        result: "{ entity, created, before, after, derived, max_blur_fraction }",
         mutating: true,
         permission: Permission::EditScene,
     },
@@ -19029,13 +19162,25 @@ pub const METHODS: &[MethodSchema] = &[
                 "true runs the pass after depth of field and motion blur instead of before them (default false).",
             ),
             p(
+                "glare_intensity",
+                "number",
+                false,
+                "Multi-scale optical veiling glare intensity, 0..4 (0 = off).",
+            ),
+            p(
+                "glare_falloff",
+                "number",
+                false,
+                "Optical veiling glare tail breadth across bright mips, 0..1 (default 0.65).",
+            ),
+            p(
                 "remove",
                 "boolean",
                 false,
                 "true removes the component (the camera uses the project's lens effects again).",
             ),
         ],
-        result: "{ entity, created, removed, before, after }",
+        result: "{ entity, created, removed, before, after, glare }",
         mutating: true,
         permission: Permission::EditScene,
     },
@@ -21882,7 +22027,7 @@ pub const METHODS: &[MethodSchema] = &[
             false,
             "Lockstep label (the game's publish_host / publish_seat label); all when omitted.",
         )],
-        result: "{ endpoints: [{ label, role, tick, delay_ticks, delay_from, delay_target_ticks, delay_raises, delay_lowers, calm_windows, gap_ticks, datagrams_sent, datagram_bytes_sent, stream_bytes_sent, checkpoints_agreed, last_agreed_tick, desyncs, resyncs, host_resyncs, ties, fp_env_corrections, late_stamp_suspects, seats: [{ seat, frame_lag_ticks, frame_lag_max_ticks, inputs_missing, inputs_late, inputs_too_far_ahead, lateness_p99_us, loss_run_p99, delay_need_ticks, extra_lead_ticks, resyncs, self_heals, resyncing, stream_frames, hole_repairs, lagging, member, silent_ms, interrupted, catching_up, inputs_late_merged, inputs_held, late_stamp_suspect, late_stamp_flags, input_hold_p10_us, input_margin_p50_us, hold_released }], frames_repaired, repair_ticks_max, datagrams_lost, single_losses, single_loss_repair_ticks_max, desync_reports, last_desync: { checkpoint, voter, reference, first_diverged_tick, last_agreed_tick, subsystem, subsystems }, match_end_tick, seats_timed_out, seats_left, catchups, member, catching_up, rollback_window_ticks, rollbacks, rollback_ticks_max, rollback_ticks_replayed, ticks_predicted, predictions_confirmed, window_stalls, ahead_ticks, local_input_lag_ticks, clock_lead_ticks, migration: { phase, epoch, current_host, candidate, ranking, migrations, last_resume_tick, refused, last_refusal, matrix_version, roster }, pause?: { phase, step, ledger_digest } }] }",
+        result: "{ endpoints: [{ label, role, tick, delay_ticks, delay_from, delay_target_ticks, delay_raises, delay_lowers, calm_windows, gap_ticks, datagrams_sent, datagram_bytes_sent, stream_bytes_sent, checkpoints_agreed, last_agreed_tick, desyncs, resyncs, host_resyncs, ties, fp_env_corrections, late_stamp_suspects, seats: [{ seat, frame_lag_ticks, frame_lag_max_ticks, inputs_missing, inputs_late, inputs_too_far_ahead, lateness_p99_us, loss_run_p99, delay_need_ticks, extra_lead_ticks, resyncs, self_heals, resyncing, stream_frames, hole_repairs, lagging, member, silent_ms, interrupted, catching_up, inputs_late_merged, inputs_held, late_stamp_suspect, late_stamp_flags, input_hold_p10_us, input_margin_p50_us, hold_released }], frames_repaired, repair_ticks_max, datagrams_lost, single_losses, single_loss_repair_ticks_max, desync_reports, last_desync: { checkpoint, voter, reference, first_diverged_tick, last_agreed_tick, subsystem, subsystems }, match_end_tick, seats_timed_out, seats_left, catchups, member, catching_up, rollback_window_ticks, rollbacks, rollback_ticks_max, rollback_ticks_replayed, ticks_predicted, predictions_confirmed, window_stalls, ahead_ticks, local_input_lag_ticks, clock_lead_ticks, frame_bytes, frame_budget_bytes, frame_budget_refusals, migration: { phase, epoch, current_host, candidate, ranking, migrations, last_resume_tick, refused, last_refusal, matrix_version, roster }, pause?: { phase, step, ledger_digest } }] }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -24604,6 +24749,42 @@ pub const METHODS: &[MethodSchema] = &[
                 false,
                 "Backtrack budget (default 10000; 0 disables backtracking).",
             ),
+            p(
+                "tile_tags",
+                "object",
+                false,
+                "Optional { tag: [tile_name | tile_id] } map for border, count and path selectors.",
+            ),
+            p(
+                "border",
+                "array",
+                false,
+                "Global border rules: [{ tiles?, tags?, sockets?, sides?, exclude_sides?, invert_area?, ban? }].",
+            ),
+            p(
+                "count",
+                "array",
+                false,
+                "Global count rules: [{ tiles?, tags?, sockets?, min?, max?, eager? }].",
+            ),
+            p(
+                "path",
+                "array",
+                false,
+                "Global path rules: [{ tiles?, tags?, sockets?, endpoints?, single_component?, edged?, use_pick_heuristic? }].",
+            ),
+            p(
+                "max_restarts",
+                "integer",
+                false,
+                "Maximum deterministic restarts for global constraints (default 16, max 1000).",
+            ),
+            p(
+                "block_repair_attempts",
+                "integer",
+                false,
+                "Maximum localized sub-block repair attempts for global constraints (default 8, max 64).",
+            ),
         ],
         result: "{ model, size: [w, h, d], tile_count, seed, tiles: [id], values: [symbol], variants? }",
         mutating: false,
@@ -25185,7 +25366,7 @@ pub const METHODS: &[MethodSchema] = &[
     MethodSchema {
         name: "anim.retarget_check",
         tool: "anim_retarget_check",
-        description: "How well one rig's animation retargets onto another: the role mapping (mapped roles with their rest corrections, unmatched and missing humanoid roles), translation and root-motion scales, the facing turn, and with `clip` the bake's worst and mean bone-direction error, root speeds and planted-foot skate on both rigs, plus coded issues. Roles are guessed from joint names unless `setup` (.retarget.ron text) says otherwise. Read-only.",
+        description: "How well one rig's animation retargets onto another: the role mapping (mapped roles with their rest corrections, unmatched and missing humanoid roles), translation and root-motion scales, the facing turn, and with `clip` the bake's worst and mean bone-direction error, root speeds and planted-foot skate on both rigs, plus coded issues. Roles are guessed from joint names unless `setup` (.retarget.ron text) says otherwise. `solver` and `foot_plant` override the setup's; with either, or with `compare`, both solvers' foot slide, joint limit hits and hand reach error on the clip come back in `comparison`. Read-only.",
         params: &[
             p(
                 "source",
@@ -25211,8 +25392,26 @@ pub const METHODS: &[MethodSchema] = &[
                 false,
                 "A .retarget.ron document (roles, per-role settings, scale rules, facing).",
             ),
+            p(
+                "solver",
+                "string",
+                false,
+                "Transfer (copy rotations) or WholeBody (fit feet, hands and joint limits).",
+            ),
+            p(
+                "foot_plant",
+                "boolean",
+                false,
+                "Hold each foot where it lands until it lifts.",
+            ),
+            p(
+                "compare",
+                "boolean",
+                false,
+                "Compare both solvers on `clip` (default: when `solver` or `foot_plant` is given).",
+            ),
         ],
-        result: "{ ok, mapped_joints, mapped: [{ role, source_joint, target_joint, rest_correction_deg }], unmatched_source_roles, unmatched_target_roles, missing_humanoid_roles, scale, root_motion_scale, leg_ratio, facing_yaw_deg, clip: null | { name, frames, max_direction_error_deg, mean_direction_error_deg, worst_role, worst_time, source_root_speed, target_root_speed, speed_ratio, source_stance_speed, target_stance_speed, source_foot_skate, target_foot_skate }, issues: [{ code, detail }] }",
+        result: "{ ok, solver, foot_plant, comparison: null | { transfer, whole_body: { foot_slide, joint_limit_hits, hand_reach_error_max, hand_reach_error_mean, planted_frames } }, mapped_joints, mapped: [{ role, source_joint, target_joint, rest_correction_deg }], unmatched_source_roles, unmatched_target_roles, missing_humanoid_roles, scale, root_motion_scale, leg_ratio, facing_yaw_deg, clip: null | { name, frames, max_direction_error_deg, mean_direction_error_deg, worst_role, worst_time, source_root_speed, target_root_speed, speed_ratio, source_stance_speed, target_stance_speed, source_foot_skate, target_foot_skate }, issues: [{ code, detail }] }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -25224,6 +25423,97 @@ pub const METHODS: &[MethodSchema] = &[
         result: "{ agents, archetypes: [{ name, joints, hip_height, has_legs, gaits: [{ clip, speed, cycle, planted }] }], step, evaluated_poses, shared_hits, updated, skipped, per_tier, locked_feet, digest, agent: null | { id, archetype, tier, gait, weight, phase, rate, speed, yaw, position, hip_ratio, feet_locked, feet_planted, evaluated } }",
         mutating: false,
         permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "anim.retarget_live_start",
+        tool: "anim_retarget_live_start",
+        description: "Open a live retarget session from one rig onto another: poses pushed one at a time come back retargeted. Roles are guessed from joint names unless `setup` (.retarget.ron text) says otherwise. With `foot_plant` the answer is one frame late (`latency_frames` 1), because a foot's speed needs the frame after it. At most 4 sessions are open at once.",
+        params: &[
+            p(
+                "source",
+                "integer",
+                true,
+                "Rig entity (SkinnedMesh) the poses are on.",
+            ),
+            p(
+                "target",
+                "integer",
+                true,
+                "Rig entity (SkinnedMesh) to retarget onto. Without an Animator it is posed by every push.",
+            ),
+            p("setup", "string", false, "A .retarget.ron document."),
+            p(
+                "solver",
+                "string",
+                false,
+                "Transfer or WholeBody (default: the setup's).",
+            ),
+            p(
+                "foot_plant",
+                "boolean",
+                false,
+                "Hold each foot where it lands until it lifts (default: the setup's).",
+            ),
+            p(
+                "look_back",
+                "number",
+                false,
+                "Seconds of past frames that say where the ground is, 0 to 30 (default 2).",
+            ),
+        ],
+        result: "{ session, source_joints, target_joints, mapped_joints, solver, foot_plant, latency_frames }",
+        mutating: true,
+        permission: Permission::Play,
+    },
+    MethodSchema {
+        name: "anim.retarget_live_push",
+        tool: "anim_retarget_live_push",
+        description: "Push poses into a live retarget session, in order, and get the newest retargeted pose. Give `poses` (local rotations per source joint; null marks a lost joint, which holds its last good value), or `clip` to play a clip of the source rig through the session. `frame` is the pushed frame the pose belongs to (null while the first one waits for its successor).",
+        params: &[
+            p("session", "integer", true, "The session id."),
+            p(
+                "poses",
+                "array",
+                false,
+                "Up to 240 of { dt (seconds since the previous pose, default 1/60), rotations: [[x, y, z, w] or null per source joint], translations?: [[x, y, z] or null per source joint] }.",
+            ),
+            p(
+                "clip",
+                "string",
+                false,
+                "Clip name in the source rig's animator, instead of `poses`.",
+            ),
+            p(
+                "time",
+                "number",
+                false,
+                "With `clip`: seconds of the pushed frame that comes earliest (default 0).",
+            ),
+            p(
+                "frames",
+                "integer",
+                false,
+                "With `clip`: how many frames to push, 1 to 240 (default 1).",
+            ),
+            p(
+                "dt",
+                "number",
+                false,
+                "With `clip`: seconds between frames (default 1/60).",
+            ),
+        ],
+        result: "{ session, pushed, frame, missing, latency_s, applied, pose: { rotations, translations } }",
+        mutating: true,
+        permission: Permission::Play,
+    },
+    MethodSchema {
+        name: "anim.retarget_live_stop",
+        tool: "anim_retarget_live_stop",
+        description: "End a live retarget session. With foot planting the last pushed frame is still waiting; it comes back here.",
+        params: &[p("session", "integer", true, "The session id.")],
+        result: "{ session, pushed, frame, applied, pose: null | { rotations, translations } }",
+        mutating: true,
+        permission: Permission::Play,
     },
     MethodSchema {
         name: "video.codecs",
@@ -25818,6 +26108,73 @@ pub const METHODS: &[MethodSchema] = &[
         mutating: true,
         permission: Permission::Build,
     },
+    MethodSchema {
+        name: "plugin.install",
+        tool: "plugin_install",
+        description: "Check an out-of-process add-on directory and copy it into the user extensions folder, recording its id, version, publisher and package hash. Archives are refused; use `regia plugin install` for a .tar.gz, .tgz or .zip.",
+        params: &[
+            p(
+                "path",
+                "string",
+                true,
+                "Package directory (the folder that holds regia-plugin.toml).",
+            ),
+            p(
+                "user_dir",
+                "string",
+                false,
+                "User directory that receives the package. Default: the engine user directory.",
+            ),
+        ],
+        result: "{ id, version, publisher, package_hash, path, warnings }",
+        mutating: true,
+        permission: Permission::Build,
+    },
+    MethodSchema {
+        name: "plugin.uninstall",
+        tool: "plugin_uninstall",
+        description: "Remove an installed out-of-process add-on from the user extensions folder and from the installed-add-ons record.",
+        params: &[
+            p("id", "string", true, "The installed extension id."),
+            p(
+                "user_dir",
+                "string",
+                false,
+                "User directory the package was installed into. Default: the engine user directory.",
+            ),
+        ],
+        result: "{ id, removed: true }",
+        mutating: true,
+        permission: Permission::Build,
+    },
+    MethodSchema {
+        name: "plugin.update",
+        tool: "plugin_update",
+        description: "Replace an installed out-of-process add-on with another directory of the same id. Warns when the publisher or the package hash changes, and still installs. Archives are refused.",
+        params: &[
+            p(
+                "id",
+                "string",
+                true,
+                "The installed extension id. The package's id must match.",
+            ),
+            p(
+                "path",
+                "string",
+                true,
+                "Package directory (the folder that holds regia-plugin.toml).",
+            ),
+            p(
+                "user_dir",
+                "string",
+                false,
+                "User directory the package was installed into. Default: the engine user directory.",
+            ),
+        ],
+        result: "{ id, version, publisher, package_hash, path, warnings }",
+        mutating: true,
+        permission: Permission::Build,
+    },
     // -- Loudness at import (ADR-1855) ---------------------------------------------
     MethodSchema {
         name: "audio.loudness",
@@ -25931,9 +26288,9 @@ pub const METHODS: &[MethodSchema] = &[
     MethodSchema {
         name: "audio.listener_info",
         tool: "audio_listener_info",
-        description: "Where the ears are and why: an AudioListener component, the active camera or the origin, with each listener's position and axes.",
+        description: "Where the ears are and why: an AudioListener component, the active camera or the origin, with each listener's position and axes. mode is camera2d when a [game2d] project's ears follow the active Camera2d (pan from the horizontal offset over view_half_width, gain silent at audio_range, z ignored), else 3d.",
         params: &[],
-        result: "{ source: component | camera | origin, follow: active_camera | off, camera: { entity, position } | null, listeners: [{ entity, position, forward, right, up, velocity, hrtf }] }",
+        result: "{ source: component | camera | origin, mode: 3d | camera2d, view_half_width: number | null, audio_range: number | null, follow: active_camera | off | exterior_camera, camera: { entity, position } | null, listeners: [{ entity, position, forward, right, up, velocity, hrtf }] }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -26242,14 +26599,14 @@ pub const METHODS: &[MethodSchema] = &[
                 "Pause stepping while keeping the current swash state visible.",
             ),
         ],
-        result: "{ before, enabled, paused, generation, reset_requested, config }",
+        result: "{ before, enabled, paused, generation, reset_requested, bed, bed_revision, config }",
         mutating: true,
         permission: Permission::EditScene,
     },
     MethodSchema {
         name: "water.swash_set_strip",
         tool: "water_swash_set_strip",
-        description: "Configures the swash shore strip geometry, cell spacing, wave forcing, surf foam, breaking index, and wetness drying timescale (ADR-16505). Validated before applying; bumps generation so the GPU strip rebuilds. F0002 on invalid values or oversized grid; F0003 without WaterPlugin.",
+        description: "Configures the swash shore strip geometry, bed source, cell spacing, wave forcing, surf foam, breaking index, and wetness drying timescale (ADR-16505). Validated before applying; bumps generation so the GPU strip rebuilds. F0002 on invalid values or oversized grid; F0003 without WaterPlugin.",
         params: &[
             p(
                 "origin",
@@ -26367,6 +26724,12 @@ pub const METHODS: &[MethodSchema] = &[
                 "Orient yaw and wave_dir along the first WaterShore ShoreField at origin.",
             ),
             p(
+                "bed",
+                "object",
+                false,
+                "Bed source: { source: \"terrain\" } (default; the first Terrain, else an 8 % beach), { source: \"slope\", slope } or { source: \"grid\", origin: [x, z], spacing: [dx, dz], size: [nx, nz], heights } with row-major world heights in meters (2..=4096 samples per side). Setting it restarts the water from still sea level.",
+            ),
+            p(
                 "enabled",
                 "boolean",
                 false,
@@ -26379,21 +26742,21 @@ pub const METHODS: &[MethodSchema] = &[
                 "Schedule a reset to still sea level after reconfiguring.",
             ),
         ],
-        result: "{ before, enabled, generation, grid_size, config }",
+        result: "{ before, enabled, generation, grid_size, bed, bed_revision, config }",
         mutating: true,
         permission: Permission::EditScene,
     },
     MethodSchema {
         name: "water.swash_stats",
         tool: "water_swash_stats",
-        description: "Reports swash shore strip configuration, exported wetness mask format and metadata (Rg32Float: wetness_01 and last_wet_time_s), and GPU solver statistics (ADR-16505). Pass readback: true to read back live volume, max depth, flow speed, foam, and wet/damp cell counts from the GPU.",
+        description: "Reports swash shore strip configuration, bed source, exported wetness mask format and metadata (Rg32Float: wetness_01 and last_wet_time_s), and GPU solver statistics (ADR-16505). Pass readback: true to read back live volume, max depth, flow speed, foam, and wet/damp cell counts from the GPU.",
         params: &[p(
             "readback",
             "boolean",
             false,
             "Read back live volume, depth, foam, and wetness counts from the GPU (default false).",
         )],
-        result: "{ plugin, renderer, enabled, paused, generation, deterministic_sim_path, config, wetness_mask, stats }",
+        result: "{ plugin, renderer, enabled, paused, generation, deterministic_sim_path, bed, bed_revision, config, wetness_mask, stats }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -31207,9 +31570,9 @@ pub const METHODS: &[MethodSchema] = &[
     MethodSchema {
         name: "window.get",
         tool: "window_get",
-        description: "The primary window: title, logical width/height, mode, monitor (the selector a fullscreen window uses, null when unset), fullscreen_monitor / fullscreen_monitor_name (the monitor the window layer last made it fullscreen on, null when windowed), present_mode, resizable, decorations, cursor_visible, cursor_grab, effective cursor-grab state (cursor_grab_effective, cursor_grab_backend, cursor_grab_fallback, cursor_grab_error, cursor_grab_held), the custom cursor image's size and hotspot (cursor_image, null for the default arrow), ime_enabled, app_id, the current physical size and scale factor, and occluded (the OS last reported it hidden from view: minimized, on another desktop, covered; macOS, iOS, X11 and the web report it, Windows, Wayland and Android send none so it stays false there), render_frames_skipped (frames that skipped acquire and present while the window was occluded or minimized, ADR-16437), plus extra_windows: every other Window entity with whether it has an OS window and the typed refusal (window_extra_fixed_platform on Android and iOS, window_extra_create_failed when the OS refused). window_none in a headless or server run. Guide page: window-and-vfs.",
+        description: "The primary window: title, logical width/height, mode, monitor (the selector a fullscreen window uses, null when unset), fullscreen_monitor / fullscreen_monitor_name (the monitor the window layer last made it fullscreen on, null when windowed), present_mode, resizable, decorations, cursor_visible, cursor_grab, effective cursor-grab state (cursor_grab_effective, cursor_grab_backend, cursor_grab_fallback, cursor_grab_error, cursor_grab_held), the custom cursor image's size and hotspot (cursor_image, null for the default arrow), ime_enabled, app_id, the current physical size and scale factor, and occluded (the OS last reported it hidden from view: minimized, on another desktop, covered; macOS, iOS, X11 and the web report it, Windows, Wayland and Android send none so it stays false there), render_frames_skipped (frames that skipped acquire and present while the window was occluded or minimized, ADR-16437), plus extra_windows: every other Window entity with whether it has an OS window and the typed refusal (window_extra_fixed_platform on Android and iOS, window_extra_create_failed when the OS refused). mobile_screen is the requested full-screen setting of an iOS window and mobile_screen_applied what the open window has (null on other platforms). window_none in a headless or server run. Guide page: window-and-vfs.",
         params: &[],
-        result: "{ title, width, height, mode: windowed|borderless_fullscreen|exclusive_fullscreen, monitor: { kind: current|primary|name|index, name?, index? }|null, fullscreen_monitor: integer|null, fullscreen_monitor_name: string|null, present_mode: vsync|vsync_relaxed|immediate, resizable, decorations, cursor_visible, cursor_grab: none|confined|locked, cursor_grab_effective: none|confined|locked|null, cursor_grab_backend: windows|x11|wayland|macos|android|other|null, cursor_grab_fallback: string|null, cursor_grab_error: { code, requested, attempted, backend, message }|null, cursor_grab_held: boolean, cursor_image: { width, height, hotspot_x, hotspot_y }|null, ime_enabled, app_id, physical_width, physical_height, scale_factor, occluded: boolean, render_frames_skipped: integer, extra_windows: [{ entity, title, os_window: boolean, refused: window_extra_fixed_platform|window_extra_create_failed|null }] }",
+        result: "{ title, width, height, mode: windowed|borderless_fullscreen|exclusive_fullscreen, monitor: { kind: current|primary|name|index, name?, index? }|null, fullscreen_monitor: integer|null, fullscreen_monitor_name: string|null, present_mode: vsync|vsync_relaxed|immediate, resizable, decorations, cursor_visible, cursor_grab: none|confined|locked, cursor_grab_effective: none|confined|locked|null, cursor_grab_backend: windows|x11|wayland|macos|android|other|null, cursor_grab_fallback: string|null, cursor_grab_error: { code, requested, attempted, backend, message }|null, cursor_grab_held: boolean, cursor_image: { width, height, hotspot_x, hotspot_y }|null, ime_enabled, app_id, physical_width, physical_height, scale_factor, occluded: boolean, render_frames_skipped: integer, mobile_screen: { orientation: landscape|portrait|all, defer_system_edge_gestures: boolean, hide_home_indicator: boolean }, mobile_screen_applied: { orientation, defer_system_edge_gestures, hide_home_indicator }|null, extra_windows: [{ entity, title, os_window: boolean, refused: window_extra_fixed_platform|window_extra_create_failed|null }] }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -31244,6 +31607,12 @@ pub const METHODS: &[MethodSchema] = &[
             ),
             p("cursor_grab", "string", false, "none, confined or locked."),
             p("ime_enabled", "boolean", false, "IME text input."),
+            p(
+                "mobile_screen",
+                "object",
+                false,
+                "Full-screen settings of an iOS window, any of { orientation: landscape|portrait|all, defer_system_edge_gestures: boolean, hide_home_indicator: boolean }. The open window follows at the end of the frame (mobile_screen_applied); other platforms ignore them.",
+            ),
         ],
         result: "the window, as window.get",
         mutating: true,
@@ -31908,17 +32277,29 @@ pub const METHODS: &[MethodSchema] = &[
         tool: "audio_impacts",
         description: "The contact-sound bank (null until audio.impacts_set): material and pair sets with their missing sounds, the destruction tag map, the level curves and the budget, impacts and breaks that started a voice and the latest ones; and the live state of PhysicsAudioPlugin (null without it): fixed steps, contacts read, impacts played, candidates dropped by the per-step cap (total and last step), cooldown skips, loops started, stopped and over budget, breaks, and every live scrape or roll pair with its level, gain and voice. Guide page: physics-audio.",
         params: &[],
-        result: "{ bank: { format_version, materials, pairs, default_material, destruction_materials, curves, budget, bus, max_distance_m, played, breaks_played, recent } | null, state: { step, contacts, unsampled, impacts, dropped_by_budget, dropped_last_step, max_impacts_in_a_step, cooled_down, loops_started, loops_stopped, loops_over_budget, breaks, pairs: [{ a, b, kind, level_db, gain, pitch, last_active_step, position, sound, voice, voiced }] } | null }",
+        result: "{ bank: { format_version, materials, pairs, default_material, destruction_materials, curves, budget, bus, max_distance_m, played, breaks_played, recent } | null, state: { step, contacts, unsampled, impacts, dropped_by_budget, dropped_last_step, max_impacts_in_a_step, cooled_down, loops_started, loops_stopped, loops_over_budget, breaks, pairs: [{ a, b, kind, source, set, asset_role, level_db, gain, pitch, last_active_step, position, sound, voice, voiced }] } | null }",
         mutating: false,
         permission: Permission::Read,
     },
     MethodSchema {
         name: "audio.impact_probe",
         tool: "audio_impact_probe",
-        description: "What the contact-sound bank (or the given .impactbank.ron text) does with one contact, offline on a copy (nothing plays, the live history does not move): the set the material pair resolves to (pair, first, second or default), the impact level and pitch from the impulse and approach speed with the variant it would pick, and whether the contact rolls or scrapes and how loud.",
+        description: "What the contact-sound bank (or the given .impactbank.ron text) does with one contact, offline on a copy (nothing plays, the live history does not move): the selected set (asset, pair, first, second or default), the impact level and pitch from the impulse and approach speed with the variant it would pick, and whether the contact rolls or scrapes and how loud.",
         params: &[
             p("a", "string", false, "The faster body's physics material."),
             p("b", "string", false, "The other body's physics material."),
+            p(
+                "struck_set",
+                "string",
+                false,
+                "Named impact set on the struck body.",
+            ),
+            p(
+                "other_set",
+                "string",
+                false,
+                "Named impact set on the other body.",
+            ),
             p("impulse_ns", "number", false, "Contact impulse, N*s (default 0)."),
             p(
                 "normal_speed_m_s",
@@ -31952,7 +32333,7 @@ pub const METHODS: &[MethodSchema] = &[
                 "Probe this .impactbank.ron text instead of the app's bank.",
             ),
         ],
-        result: "{ source, impact_db, impact_pitch, impact: { kind, body, materials, source, variant, sound, curve_db, volume_db, pitch, impulse_ns, normal_speed_m_s, position, started } | null, loop: { kind, level_db, pitch, sound } | null }",
+        result: "{ source, impact_db, impact_pitch, impact: { kind, body, materials, source, set, asset_role, variant, sound, curve_db, volume_db, pitch, impulse_ns, normal_speed_m_s, position, started } | null, loop: { kind, level_db, pitch, sound, set, source, asset_role } | null }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -33245,7 +33626,9 @@ pub const METHODS: &[MethodSchema] = &[
                       decoders (BCn, ASTC, ETC2 / EAC) and the fraction of texels at or above the cutoff (alpha, or red \
                       for a mask texture), with mip 0's coverage, the largest drop of any level of 64 texels or more, and \
                       preserved (drop within 2 %). The cutoff is the request's, else the source .meta's alpha_cutoff (a \
-                      sidecar over 1 MiB counts as setting none; the read is capped), else 0.5. A far canopy that thins \
+                      sidecar over 1 MiB counts as setting none; the read is capped), else the lowest cutoff of the MASK \
+                      materials that read the texture as their base color (the one a glTF cook derives, ADR-17182), \
+                      else 0.5; cutoff_source says which (param, meta, material or default). A far canopy that thins \
                       out shows as a falling coverage; set alpha_cutoff in the texture's .meta and recook. Read-only.",
         params: &[
             p(
@@ -33258,7 +33641,7 @@ pub const METHODS: &[MethodSchema] = &[
                 "cutoff",
                 "number",
                 false,
-                "Alpha-test cutoff in (0, 1]; default the .meta's alpha_cutoff (a sidecar over 1 MiB counts as setting none), else 0.5.",
+                "Alpha-test cutoff in (0, 1]; default the .meta's alpha_cutoff (a sidecar over 1 MiB counts as setting none), else the lowest cutoff of the MASK materials that read it, else 0.5.",
             ),
             p(
                 "channel",
@@ -33466,9 +33849,9 @@ pub const METHODS: &[MethodSchema] = &[
     MethodSchema {
         name: "audio.patch_state",
         tool: "audio_patch_state",
-        description: "Every spawned parametric audio patch (.audiopatch.ron): its parameters (smoothed value, target, reflected-field binding) and layers (kind loop/keys/one_shot/granular, volume, pitch, one-shots fired and skipped, grains started and dropped).",
+        description: "Every spawned parametric audio patch (.audiopatch.ron): its parameters (smoothed value, target, reflected-field binding, derivative source), attached hover drive and propagation controls, and layers (kind loop/keys/one_shot/granular, volume, pitch, one-shots fired and skipped, grains started and dropped).",
         params: &[],
-        result: "{ patches: [{ id, name, bus, parameters: [{ name, value, target, binding }], layers: [{ name, kind, volume_db, pitch, fired, skipped, grains, grains_dropped }] }] }",
+        result: "{ patches: [{ id, name, bus, entity, drive, hearing, parameters: [{ name, value, target, binding, derivative }], layers: [{ name, kind, volume_db, pitch, fired, fired_this_tick, skipped, grains, grains_dropped }] }] }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -33658,7 +34041,7 @@ pub const METHODS: &[MethodSchema] = &[
     MethodSchema {
         name: "gen.mesh",
         tool: "gen_mesh",
-        description: "Builds a procedural mesh recipe (regia_gen: extrude with bevel, lathe, box, rounded box, chamfered or knurled cylinder, annulus, or a tube or rounded-rectangle sweep, then clip, intersect, uv_planar, uv_box, translate, scale, merge) and reports its counts, watertightness, bounds, UV range, volume and byte hash; `mesh: true` adds the arrays. Pure and deterministic: the same recipe gives the same hash on every platform.",
+        description: "Builds a procedural mesh recipe (regia_gen: extrude with bevel, lathe, box, rounded box, chamfered or knurled cylinder, annulus, or a tube or rounded-rectangle sweep, then clip, intersect, uv_planar, uv_box, translate, scale, merge) and reports its counts, watertightness, bounds, UV range, volume and byte hash; `mesh: true` adds the arrays. Construction is deterministic; solid booleans retain the cross-platform transcendental limitation documented by regia_mesh_bool.",
         params: &[
             p(
                 "recipe",
@@ -35791,7 +36174,9 @@ pub const METHODS: &[MethodSchema] = &[
                       anchor the placement grid is world-anchored (rocks inside the map do not move when the map \
                       grows); without it, edge-anchored as every earlier release. The instances painted by hand on \
                       the terrain (terrain.scatter_stroke) are baked with the seeded ones unless painted is false; \
-                      painted in the result counts them. Read-only.",
+                      painted in the result counts them. An instance of a mesh whose cooked glTF has collision_* \
+                      proxies gives no sphere: authored lists its pose and the mesh's shape count, unless \
+                      authored is false. Read-only.",
         params: &[
             p("path", "string", true, "A .scatter.ron under the project root."),
             p(
@@ -35855,6 +36240,12 @@ pub const METHODS: &[MethodSchema] = &[
                 "Bake the terrain's painted instances with the seeded ones (default true).",
             ),
             p(
+                "authored",
+                "boolean",
+                false,
+                "Use the collision_* proxies of meshes that have them (default true); false fits a sphere to every mesh.",
+            ),
+            p(
                 "limit",
                 "integer",
                 false,
@@ -35862,7 +36253,8 @@ pub const METHODS: &[MethodSchema] = &[
             ),
         ],
         result: "{ path, entity, origin, anchor, aligned, altitude_range, threshold_m, painted, count, digest, \
-                 colliders: [[x_mm, z_mm, y_mm, r_mm]], truncated }",
+                 colliders: [[x_mm, z_mm, y_mm, r_mm]], truncated, authored: { count, shapes, digest, \
+                 meshes: [{ mesh, shapes }], instances: [{ mesh, translation, rotation, scale }], truncated } }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -35885,7 +36277,7 @@ pub const METHODS: &[MethodSchema] = &[
                 "params",
                 "object",
                 false,
-                "The projectile's numbers (ProjectileParams fields; missing fields take the default): gravity_scale, drag_per_m, linear_drag_per_s, wind_response, radius_m, lifetime_s, max_range_m, fuse_s, restitution, friction, max_bounces, stop_speed_m_s.",
+                "The projectile's numbers (ProjectileParams fields; missing fields take the default): gravity_scale, drag_per_m, linear_drag_per_s, wind_response, radius_m, lifetime_s, max_range_m, fuse_s, restitution, friction, max_bounces, stop_speed_m_s, contact (\"stop_at_contact\" | \"snap_at_tick_end\" | \"carry_remainder\").",
             ),
             p(
                 "world",
@@ -38000,6 +38392,35 @@ pub const METHODS: &[MethodSchema] = &[
         mutating: false,
         permission: Permission::Read,
     },
+    // Crowd files (book/agents/crowd-files.md, ADR-16641).
+    MethodSchema {
+        name: "crowd.validate",
+        tool: "crowd_validate",
+        description: "Check a crowd file (.crowdbrain.ron, .motiontree.ron, .crowdplace.ron, .crowdarchetype.ron or .crowdbake.bin) with the engine's own loader, without loading it into the game. Pass `path`, or `text` with `format`. A file that does not load answers ok false with the first problem (code, field path, message), not an RPC error. `canonical` tells whether the bytes are what the engine's writer produces; a file that is not canonical still loads.",
+        params: &[
+            p(
+                "path",
+                "string",
+                false,
+                "Project-relative path of the crowd file.",
+            ),
+            p(
+                "text",
+                "string",
+                false,
+                "The file's contents instead of `path`; needs `format`.",
+            ),
+            p(
+                "format",
+                "string",
+                false,
+                "crowd-brain, crowd-motion-tree, crowd-place, crowd-archetype or crowd-bake; by default the path's suffix decides.",
+            ),
+        ],
+        result: "{ path, ok, format, format_version, name, canonical, errors: [{ code, path, message }] }",
+        mutating: false,
+        permission: Permission::Read,
+    },
     // The wind field (spec 141 § 12, ADR-11450, book/agents/wind-field.md).
     MethodSchema {
         name: "wind.field",
@@ -38974,7 +39395,7 @@ pub const METHODS: &[MethodSchema] = &[
         description: "Conversations over the network on this process (ADR-3243): on a server, each run's state, audience \
                       members, showing line, open choice with its votes, the lead and the counters (refused picks by code); on \
                       every presenting peer, its runs, the last shown lines with their start tick and offset, its server-tick \
-                      estimate, the last refusal and its counters. Read-only.",
+                      estimate, the last refusal, and voice seek outcomes and counters. Read-only.",
         params: &[p(
             "history",
             "integer",
@@ -38983,7 +39404,8 @@ pub const METHODS: &[MethodSchema] = &[
         )],
         result: "{ mode, server: { config: { lead_ticks }, runs: [{ run, conversation, state, policy, tie, initiator, audience, \
                  members, line, choice }], stats } | null, client: { est_tick, runs, history: [{ run, seq, line, speaker, \
-                 start_tick, presented_tick, offset_us }], last_refusal, stats } | null }",
+                 start_tick, presented_tick, offset_us }], last_refusal, last_voice_seek: { run, clip, offset_us, \
+                 outcome } | null, voice_seeks: { unsupported, past_end, failed }, stats } | null }",
         mutating: false,
         permission: Permission::Read,
     },
@@ -39440,6 +39862,266 @@ pub const METHODS: &[MethodSchema] = &[
         result: "{ resolution, platform, budget_bytes, estimate_bytes, over_budget, steps: [{ id, peak_bytes }] }",
         mutating: false,
         permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "mesh.bake_maps",
+        tool: "mesh_bake_maps",
+        description: "Bake tangent-space maps from a high mesh onto a low mesh. Runs on a worker. wait true joins it. device cpu or gpu. See book/agents/mesh-map-bake.md.",
+        params: &[
+            p(
+                "low",
+                "object",
+                false,
+                "Inline low mesh: positions (required), optional normals, uvs, indices, colors, material_ids, parts (names) with triangle_parts (one part index per triangle). Required when low_path is absent.",
+            ),
+            p(
+                "low_path",
+                "string",
+                false,
+                "OBJ file for the low mesh when low is omitted. When both are set, low is baked and this path is not read. No empty path, NUL or .. .",
+            ),
+            p(
+                "high",
+                "object",
+                false,
+                "Inline high mesh, same shape as low. Required when high_path is absent.",
+            ),
+            p(
+                "high_path",
+                "string",
+                false,
+                "OBJ file for the high mesh when high is omitted. When both are set, high is baked and this string is only the sidecar label.",
+            ),
+            p(
+                "maps",
+                "array",
+                true,
+                "Map names: normal, ambient_occlusion (or ao), curvature, thickness, world_position, object_position, material_id, vertex_color, bent_normal, height. Each name once. At most 16.",
+            ),
+            p(
+                "resolution",
+                "integer",
+                false,
+                "Width and height in texels, 1..=4096. Omitted uses 64. mesh.bake_batch goes to 8192.",
+            ),
+            p(
+                "format",
+                "string",
+                false,
+                "unorm8, unorm16 or float. Omitted uses float.",
+            ),
+            p(
+                "device",
+                "string",
+                false,
+                "cpu or gpu. Omitted uses cpu. gpu opens a headless device and runs every ray of the bake there; it never falls back to the CPU.",
+            ),
+            p(
+                "wait",
+                "boolean",
+                false,
+                "true joins the worker and returns the finished bake. Omitted returns { job, state: running }.",
+            ),
+            p(
+                "cage",
+                "any",
+                false,
+                "\"auto\" or a mesh object with the same vertex count as the low mesh. Omitted is auto.",
+            ),
+            p(
+                "cage_path",
+                "string",
+                false,
+                "OBJ file of a user cage, vertex for vertex with the low mesh. Not together with a cage object.",
+            ),
+            p(
+                "height_range",
+                "array",
+                false,
+                "[low, high] distances the height map stores as 0 and 1 in unorm8 and unorm16. Omitted uses [-rear, front].",
+            ),
+            p(
+                "match_by_name",
+                "boolean",
+                false,
+                "true pairs low and high parts by name: <base>_low only hits <base>_high. Needs named parts on both meshes. Omitted is false.",
+            ),
+            p(
+                "low_suffix",
+                "string",
+                false,
+                "Suffix of a low part name. Needs match_by_name. Omitted uses _low.",
+            ),
+            p(
+                "high_suffix",
+                "string",
+                false,
+                "Suffix of a high part name. Needs match_by_name. Omitted uses _high.",
+            ),
+            p(
+                "ray_direction",
+                "string",
+                false,
+                "Auto-cage ray direction: shading (the low normals) or averaged (one normal per position, no gaps at hard edges). Omitted uses shading.",
+            ),
+            p(
+                "skew",
+                "object",
+                false,
+                "Straightens averaged rays: { base: mesh or triangle, edge_protection, edge_distance, edge_contrast, map_path }. Needs ray_direction averaged. Omitted leaves the rays averaged.",
+            ),
+            p(
+                "front",
+                "number",
+                false,
+                "Auto-cage offset along the low normal, before the surface. >= 0. Omitted uses 0.05.",
+            ),
+            p(
+                "rear",
+                "number",
+                false,
+                "Extra distance past the low surface or the cage segment. >= 0. Omitted uses 0.5.",
+            ),
+            p(
+                "max_ray_distance",
+                "number",
+                false,
+                "Caps the ray when > 0. <= 0 leaves the cage segment uncapped. Omitted uses 0.",
+            ),
+            p(
+                "padding",
+                "integer",
+                false,
+                "Texels of dilation into missed and gutter texels. 0..=512. Omitted uses 4.",
+            ),
+            p(
+                "ao_rays",
+                "integer",
+                false,
+                "Cosine-weighted samples for occlusion and bent normals. 0..=4096. Omitted uses 64.",
+            ),
+            p(
+                "ao_distance",
+                "number",
+                false,
+                "Occlusion ray length. >= 0. Omitted uses 10.",
+            ),
+            p(
+                "curvature_radius",
+                "number",
+                false,
+                "Tangent-plane step for curvature. >= 0. Omitted uses 0.1. 0 stores flat.",
+            ),
+            p(
+                "thickness_distance",
+                "number",
+                false,
+                "Thickness is stored as distance / thickness_distance. >= 0. Omitted uses 4.",
+            ),
+            p(
+                "world_from_object",
+                "array",
+                false,
+                "Column-major 4x4 object-to-world matrix, 16 finite numbers. Omitted is identity.",
+            ),
+            p(
+                "out_dir",
+                "string",
+                false,
+                "Directory for the texture files and the .meshbake.ron sidecar. Omitted keeps the images in the result only.",
+            ),
+            p(
+                "mesh_path",
+                "string",
+                false,
+                "Low-mesh path recorded in the sidecar. Omitted uses low.",
+            ),
+        ],
+        result: "{ job, state, running, done, total, device, resolution, covered_texels, missed_texels, missed, maps: [{ kind, width, height, channels, format }], height: { range, measured }, parts: { matched, unmatched_low, unmatched_high }, stale, outputs: [{ kind, path }], reason, message }",
+        mutating: true,
+        permission: Permission::Assets,
+    },
+    MethodSchema {
+        name: "mesh.bake_batch",
+        tool: "mesh_bake_batch",
+        description: "Run every mesh-map bake of a manifest, one after the other, and return the report. A failed item is a report entry; the other items still bake. Same job as mesh.bake_maps for bake_status and bake_cancel. See book/agents/mesh-map-bake.md.",
+        params: &[
+            p(
+                "manifest",
+                "object",
+                false,
+                "Inline meshbakebatch v1 manifest: { format, version, out_dir, defaults, items: [{ name, low_path, high_path, settings }] }. Relative paths start at the project directory. Required when manifest_path is absent.",
+            ),
+            p(
+                "manifest_path",
+                "string",
+                false,
+                "Manifest file (JSON). Relative paths in it start at its directory. Not together with manifest.",
+            ),
+            p(
+                "report_path",
+                "string",
+                false,
+                "File for the JSON report. Omitted returns the report in the result only.",
+            ),
+            p(
+                "wait",
+                "boolean",
+                false,
+                "true joins the worker and returns the finished report. Omitted returns { job, state: running }.",
+            ),
+        ],
+        result: "{ job, state, running, done, total, baked, failed, report: { format, version, baked, failed, items: [{ name, status, code, message, device, covered_texels, missed_texels, height, parts, link, outputs: [{ kind, path, blake3 }] }] }, report_path, reason }",
+        mutating: true,
+        permission: Permission::Assets,
+    },
+    MethodSchema {
+        name: "mesh.bake_status",
+        tool: "mesh_bake_status",
+        description: "Progress of the mesh-map bake, or whether a .meshbake.ron sidecar is stale. No running bake answers state idle. See book/agents/mesh-map-bake.md.",
+        params: &[
+            p(
+                "job",
+                "integer",
+                false,
+                "Numeric suffix of mesh_bake:<n>. Omitted reads the live bake. A string mesh_bake:<n> is also accepted.",
+            ),
+            p(
+                "link",
+                "string",
+                false,
+                "Path of a .meshbake.ron sidecar. With high_hash or high_path, stale compares the recorded high mesh.",
+            ),
+            p(
+                "high_hash",
+                "string",
+                false,
+                "Decimal u64 FNV-1a of the high-mesh positions. Compared with the sidecar when link is set.",
+            ),
+            p(
+                "high_path",
+                "string",
+                false,
+                "OBJ whose positions are hashed and compared with the sidecar when link is set and high_hash is absent.",
+            ),
+        ],
+        result: "{ job, state, running, done, total, baked, failed, report, report_path, device, resolution, covered_texels, missed_texels, missed, maps: [{ kind, width, height, channels, format }], height: { range, measured }, parts: { matched, unmatched_low, unmatched_high }, stale, outputs: [{ kind, path }], reason, message }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "mesh.bake_cancel",
+        tool: "mesh_bake_cancel",
+        description: "Ask the running mesh-map bake to stop. See book/agents/mesh-map-bake.md.",
+        params: &[p(
+            "job",
+            "integer",
+            false,
+            "Numeric suffix of mesh_bake:<n>. Omitted cancels the live bake.",
+        )],
+        result: "{ job, state, running, done, total, baked, failed, report, report_path, device, resolution, covered_texels, missed_texels, missed, maps: [{ kind, width, height, channels, format }], height: { range, measured }, parts: { matched, unmatched_low, unmatched_high }, stale, outputs: [{ kind, path }], reason, message }",
+        mutating: true,
+        permission: Permission::Assets,
     },
     MethodSchema {
         name: "physics.debris_replay",
@@ -40249,7 +40931,7 @@ pub const METHODS: &[MethodSchema] = &[
                 "Optional HullSatParams overrides (cell, edge_axes, solver_passes, restitution, friction, keep, \
                  rest_speed, slop, max_push, vertical_normal, min_horizontal, fixed_body_mass, \
                  collided_speed2, sphere_face_slack, sweep_enabled, rule, hover_landing_damage, \
-                 friendly_fire_moving, score_floor_clamp).",
+                 friendly_fire_moving, score_floor_clamp, damage_mass, damage_mass_source).",
             ),
             p(
                 "statics",
@@ -40281,7 +40963,7 @@ pub const METHODS: &[MethodSchema] = &[
                 "array",
                 false,
                 "Optional ground impacts [{ body_id, kind: \"terrain_hit\"|\"hard_landing\", speed, \
-                 min_unhurt_speed? }] scored against the active ImpactDamageParams.",
+                 min_unhurt_speed?, mass? }] scored against the active ImpactDamageParams.",
             ),
         ],
         result: "{ steps, state_hash, bodies, contacts, damages, impacts, hull_fingerprints, stats }",
@@ -40667,6 +41349,74 @@ pub const METHODS: &[MethodSchema] = &[
         result: "{ steps, mode, state_hash, seam_hash, tow_hash, hulls, links, cargo, dead, events }",
         mutating: false,
         permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "material.silhouette_pom",
+        tool: "material_silhouette_pom",
+        description: "A mesh entity's flat or curved silhouette-clipped parallax occlusion: height scale, step counts, distance fade, mobile and web opt-in, height-map clip mask, and CURVATURE vertex stream status. active is true when the scale is set, the material is not hair or a graph, and either opt_in or the current profile (Desktop Medium and up) asks for it. curved_active is true when active and the entity carries a per-vertex CURVATURE stream matching its mesh. profile_enabled is null when the world has no render settings.",
+        params: &[p("entity", "integer", true, "Mesh entity id.")],
+        result: "{ entity, scale, min_steps, max_steps, fade_start, fade_end, opt_in, clip_mask, active, has_curvature, curvature_vertices, curved_active, profile_enabled, unsupported }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "material.set_silhouette_pom",
+        tool: "material_set_silhouette_pom",
+        description: "Edit a mesh entity's silhouette POM factors and optional per-vertex CURVATURE stream. Omitted fields keep their value. scale 0 leaves the geometric surface. compute_curvature true fits CURVATURE from the mesh normals over the one-ring and attaches MeshCurvature; false clears it so the mesh runs the exact flat Part A path. The entity gets its own copy of the material. The height map is unchanged.",
+        params: &[
+            p("entity", "integer", true, "Mesh entity id."),
+            p(
+                "scale",
+                "number",
+                false,
+                "UV amplitude and maximum inset in metres, at least 0. 0 is off.",
+            ),
+            p(
+                "min_steps",
+                "number",
+                false,
+                "Step count on a facing view, 1..=16, at most max_steps.",
+            ),
+            p(
+                "max_steps",
+                "number",
+                false,
+                "Step count on a grazing view, 1..=16.",
+            ),
+            p(
+                "fade_start",
+                "number",
+                false,
+                "Distance in metres where the relief is still fully on. 0 with fade_end 0 selects 12 m.",
+            ),
+            p(
+                "fade_end",
+                "number",
+                false,
+                "Distance in metres where the relief is off. Below 0 skips the distance fade. 0 with fade_start 0 selects 24 m.",
+            ),
+            p(
+                "opt_in",
+                "boolean",
+                false,
+                "Displace on mobile and web, whose profiles leave the feature off.",
+            ),
+            p(
+                "clip_mask",
+                "boolean",
+                false,
+                "Also reject a hit whose height-map green channel is below one half.",
+            ),
+            p(
+                "compute_curvature",
+                "boolean",
+                false,
+                "true fits per-vertex CURVATURE [k_t, k_b] (1/m) from mesh normals and attaches MeshCurvature; false clears it (flat Part A).",
+            ),
+        ],
+        result: "{ entity, before: { scale, min_steps, max_steps, fade_start, fade_end, opt_in, clip_mask, active, has_curvature, curvature_vertices, curved_active, profile_enabled, unsupported }, after: { ... } }",
+        mutating: true,
+        permission: Permission::EditScene,
     },
     // -- Contact queries (book/agents/physics-contact-queries.md, ADR-16082) --------
     MethodSchema {
@@ -43758,6 +44508,2682 @@ pub const METHODS: &[MethodSchema] = &[
         mutating: false,
         permission: Permission::Read,
     },
+    MethodSchema {
+        name: "physics.decompose",
+        tool: "physics_decompose",
+        description: "Read-only collision-aware convex decomposition of a cooked mesh asset or inline mesh. Fixed-seed MCTS; returns hull geometry and sampled concavity stats. Check threshold_met.",
+        params: &[
+            p(
+                "asset",
+                "string",
+                false,
+                "Cooked mesh asset path or id; exactly one of asset or mesh.",
+            ),
+            p(
+                "mesh",
+                "object",
+                false,
+                "Inline vertices: [[x,y,z]], triangles: [[i,j,k]]; closed, consistently wound.",
+            ),
+            p(
+                "params",
+                "object",
+                false,
+                "threshold, max_hulls, resolution, seed, mcts_iterations, mcts_nodes, mcts_depth, max_depth, merge; see collision-aware-decomposition guide.",
+            ),
+        ],
+        result: "{ hulls: [{ vertices, triangles, volume }], stats: { hull_count, max_concavity, threshold_met, cuts, merges, candidate_evaluations, rollouts }, params }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "asset.decompose",
+        tool: "asset_decompose",
+        description: "Fit an in-memory vertex cache to rigid bones and sparse convex weights in a background desktop-pipeline job. Poll agent.job_status for the skeleton, poses, weights and reconstruction error. No files or scene state are changed.",
+        params: &[
+            p(
+                "clip",
+                "object",
+                true,
+                "{ rest_positions: [[x,y,z],...], frames: [[[x,y,z],...],...] }; absolute object-space positions with stable vertex order.",
+            ),
+            p("bone_count", "integer", true, "1..=min(64, vertices/3)."),
+            p("iterations", "integer", false, "1..=1000; default 30."),
+            p(
+                "max_influences",
+                "integer",
+                false,
+                "1..=8; default 4, capped at bone_count.",
+            ),
+        ],
+        result: "{ job: decompose:<n> }; agent.job_status result: { skeleton, poses, weights, stats: { rmse, max_error, mesh_extent, normalized_rmse, iterations } }",
+        mutating: false,
+        permission: Permission::Assets,
+    },
+    MethodSchema {
+        name: "sculpt.begin",
+        tool: "sculpt_begin",
+        description: "Initialize or continue a sculpt stroke with fixed brush parameters. New mesh initialization returns an agent job.",
+        params: &[
+            p(
+                "brush",
+                "object",
+                true,
+                "Brush kind, radius, strength, falloff, symmetry, spacing and optional detail; book/agents/sculpt.md.",
+            ),
+            p(
+                "mesh",
+                "object",
+                false,
+                "Indexed mesh with positions and triangles. Mutually exclusive with sphere.",
+            ),
+            p(
+                "sphere",
+                "object",
+                false,
+                "{longitude, latitude, radius}; 500 and 501 produce 500000 triangles.",
+            ),
+        ],
+        result: "{ job? , active? }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "sculpt.stroke",
+        tool: "sculpt_stroke",
+        description: "Apply exactly one explicit sample; spacing inserts stamps in input order. Adaptive or spaced strokes return a job.",
+        params: &[
+            p(
+                "sample",
+                "object",
+                true,
+                "{center:[x,y,z], normal:[x,y,z], pressure:0..1, delta:[x,y,z], world_per_pixel:number}.",
+            ),
+            p(
+                "background",
+                "boolean",
+                false,
+                "Force a background job for an otherwise immediate stroke. Adaptive topology and spacing always use jobs.",
+            ),
+        ],
+        result: "{ job } | { stroke: { stamps, changed_vertices, split_edges, collapsed_edges, unresolved_edges } }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "sculpt.end",
+        tool: "sculpt_end",
+        description: "End a stroke and retain one undo entry, or cancel it and restore its changed nodes. Multires completion and cancellation return jobs.",
+        params: &[p(
+            "cancel",
+            "boolean",
+            false,
+            "Restore the active stroke instead of committing it. Default false.",
+        )],
+        result: "{ job } | { stats }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "sculpt.remesh",
+        tool: "sculpt_remesh",
+        description: "Start a mesh-to-SDF-to-surface-nets background job; preserves volume within two percent.",
+        params: &[p(
+            "voxel_size",
+            "number",
+            true,
+            "Object-space grid cell edge, 1e-5..1e5; at most 2000000 grid points.",
+        )],
+        result: "{ job }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "sculpt.set_level",
+        tool: "sculpt_set_level",
+        description: "Select a subdivision level or create the next finer level in a background job.",
+        params: &[
+            p(
+                "level",
+                "integer",
+                true,
+                "Zero-based existing level, or next level when create is true.",
+            ),
+            p(
+                "create",
+                "boolean",
+                false,
+                "Subdivide the selected finest level, then select the newly requested level.",
+            ),
+        ],
+        result: "{ job }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "sculpt.undo",
+        tool: "sculpt_undo",
+        description: "Restore the last sculpt stroke or structural operation in a background job.",
+        params: &[],
+        result: "{ job }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "sculpt.stats",
+        tool: "sculpt_stats",
+        description: "Inspect sculpt counts, levels, masks, hash, enclosed volume and undo memory.",
+        params: &[p(
+            "mesh",
+            "boolean",
+            false,
+            "Return positions, triangles and masks too; at most 65536 vertices.",
+        )],
+        result: "{ stats, mesh?, masks? }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "gen.remesh_uniform",
+        tool: "gen_remesh_uniform",
+        description: "Uniform isotropic remeshing with a target edge length, fixed attribute boundaries, reference projection and edge-band statistics. Pure and deterministic. See agents/geometry-processing.",
+        params: &[
+            p(
+                "mesh",
+                "object",
+                true,
+                "EditMesh: positions, uvs, triangles and materials; at most 32768 vertices",
+            ),
+            p(
+                "options",
+                "object",
+                false,
+                "Operation parameters; see book/agents/geometry-processing.md. Defaults to an empty object.",
+            ),
+        ],
+        result: "{ mesh, stats, hash }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "gen.remesh_adaptive",
+        tool: "gen_remesh_adaptive",
+        description: "Curvature-dependent isotropic remeshing with minimum/maximum target lengths and an approximation error. Pure and deterministic. See agents/geometry-processing.",
+        params: &[
+            p(
+                "mesh",
+                "object",
+                true,
+                "EditMesh: positions, uvs, triangles and materials; at most 32768 vertices",
+            ),
+            p(
+                "options",
+                "object",
+                false,
+                "Operation parameters; see book/agents/geometry-processing.md. Defaults to an empty object.",
+            ),
+        ],
+        result: "{ mesh, stats, hash }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "gen.fair",
+        tool: "gen_fair",
+        description: "Constrained harmonic area or biharmonic curvature minimization. Boundaries are fixed; curvature also fixes their one-ring. Pure and deterministic. See agents/geometry-processing.",
+        params: &[
+            p(
+                "mesh",
+                "object",
+                true,
+                "EditMesh: positions, uvs, triangles and materials; at most 32768 vertices",
+            ),
+            p(
+                "options",
+                "object",
+                false,
+                "Operation parameters; see book/agents/geometry-processing.md. Defaults to an empty object.",
+            ),
+        ],
+        result: "{ mesh, stats, hash }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "gen.fill_holes",
+        tool: "gen_fill_holes",
+        description: "Liepa dynamic-programming triangulation, optional patch remeshing and curvature fairing, with existing surface geometry fixed. Pure and deterministic. See agents/geometry-processing.",
+        params: &[
+            p(
+                "mesh",
+                "object",
+                true,
+                "EditMesh: positions, uvs, triangles and materials; at most 32768 vertices",
+            ),
+            p(
+                "options",
+                "object",
+                false,
+                "Operation parameters; see book/agents/geometry-processing.md. Defaults to an empty object.",
+            ),
+        ],
+        result: "{ mesh, stats, hash }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "gen.curvature",
+        tool: "gen_curvature",
+        description: "Discrete mean, Gaussian and principal curvature in original vertex order; null for isolated or unsupported boundary vertices. Pure and deterministic. See agents/geometry-processing.",
+        params: &[
+            p(
+                "mesh",
+                "object",
+                true,
+                "EditMesh: positions, uvs, triangles and materials; at most 32768 vertices",
+            ),
+            p(
+                "options",
+                "object",
+                false,
+                "Operation parameters; see book/agents/geometry-processing.md. Defaults to an empty object.",
+            ),
+        ],
+        result: "{ values, stats }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "gen.geodesic",
+        tool: "gen_geodesic",
+        description: "Multi-source triangle fast marching distances in mesh units; null for unreachable vertices or those beyond max_distance. Pure and deterministic. See agents/geometry-processing.",
+        params: &[
+            p(
+                "mesh",
+                "object",
+                true,
+                "EditMesh: positions, uvs, triangles and materials; at most 32768 vertices",
+            ),
+            p(
+                "options",
+                "object",
+                false,
+                "Operation parameters; see book/agents/geometry-processing.md. Defaults to an empty object.",
+            ),
+        ],
+        result: "{ distances, reached, stats }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "gen.decimate",
+        tool: "gen_decimate",
+        description: "Endpoint quadric-error decimation with topology, orientation and attribute-boundary constraints. Stats report target_reached. Pure and deterministic. See agents/geometry-processing.",
+        params: &[
+            p(
+                "mesh",
+                "object",
+                true,
+                "EditMesh: positions, uvs, triangles and materials; at most 32768 vertices",
+            ),
+            p(
+                "options",
+                "object",
+                false,
+                "Operation parameters; see book/agents/geometry-processing.md. Defaults to an empty object.",
+            ),
+        ],
+        result: "{ mesh, stats, hash }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "splat.load",
+        tool: "splat_load",
+        description: "Load a project-relative cooked Gaussian capture asynchronously. Poll agent.job_status; the capture replaces the resident splats only after complete validation.",
+        params: &[p(
+            "path",
+            "string",
+            true,
+            "Project-relative .gsplat payload or typed .fckd file written by the asset cooker.",
+        )],
+        result: "{ job }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "splat.inspect",
+        tool: "splat_inspect",
+        description: "Inspect resident splat count, SH degree, runtime budget and last completed GPU sort/raster timings. Null timings mean unavailable or pending.",
+        params: &[],
+        result: "{ count, degree, enabled, max_splats, rendered_count, sort_ms, raster_ms, loading }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "splat.set",
+        tool: "splat_set",
+        description: "Set the Gaussian render override and record budget atomically. Null enabled restores the profile default: off on Mobile, on on desktop.",
+        params: &[
+            p(
+                "enabled",
+                "boolean|null",
+                false,
+                "Explicit toggle or null for profile default.",
+            ),
+            p(
+                "max_splats",
+                "integer",
+                false,
+                "0..1000000; zero disables rendering, default 100000.",
+            ),
+        ],
+        result: "{ count, degree, enabled, max_splats, rendered_count, sort_ms, raster_ms, loading }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "procgen.wfc_generate",
+        tool: "procgen_wfc_generate",
+        description: "Solves a versioned socket tile set (wfc-tileset v1) in memory and answers the grid, \
+                      one tile name per cell, and the run counters. At most 65536 cells and 2048 tiles. \
+                      A contradiction or a spent backtrack budget is an error and carries no partial grid.",
+        params: &[
+            p(
+                "rules",
+                "object",
+                true,
+                "Tile set: format_version 1, dimensions 2 or 3, match_mode same|edge, tiles [{ name, weight?, sockets: { east, south, west, north, up?, down? } }], connections? [{ a, b }].",
+            ),
+            p(
+                "size",
+                "array",
+                true,
+                "[width, height] or [width, height, depth]. A 2D tile set refuses a depth other than 1.",
+            ),
+            p(
+                "seed",
+                "integer",
+                false,
+                "Seed (default 0). The same rules, size, pins and seed give the same grid.",
+            ),
+            p(
+                "fixed",
+                "array",
+                false,
+                "[{ x, y, z?, tile }] cells pinned to a named tile. z defaults to 0. A later entry replaces an earlier one on the same cell.",
+            ),
+            p(
+                "periodic",
+                "boolean",
+                false,
+                "Wrap the output grid on every axis (default false).",
+            ),
+            p(
+                "max_backtracks",
+                "integer",
+                false,
+                "Backtrack budget (default 10000; 0 disables backtracking).",
+            ),
+            p(
+                "occupancy",
+                "object",
+                false,
+                "{ cells: [[x, y] or [x, y, z]], solid_tile } pins cells already filled by level geometry. fixed wins on the same cell.",
+            ),
+            p(
+                "tile_tags",
+                "object",
+                false,
+                "Optional { tag: [tile_name | tile_id] } map for border, count and path selectors.",
+            ),
+            p(
+                "border",
+                "array",
+                false,
+                "Global border rules: [{ tiles?, tags?, sockets?, sides?, exclude_sides?, invert_area?, ban? }].",
+            ),
+            p(
+                "count",
+                "array",
+                false,
+                "Global count rules: [{ tiles?, tags?, sockets?, min?, max?, eager? }].",
+            ),
+            p(
+                "path",
+                "array",
+                false,
+                "Global path rules: [{ tiles?, tags?, sockets?, endpoints?, single_component?, edged?, use_pick_heuristic? }].",
+            ),
+            p(
+                "max_restarts",
+                "integer",
+                false,
+                "Maximum deterministic restarts for global constraints (default 16, max 1000).",
+            ),
+            p(
+                "block_repair_attempts",
+                "integer",
+                false,
+                "Maximum localized sub-block repair attempts for global constraints (default 8, max 64).",
+            ),
+        ],
+        result: "{ size: [w, h, d], seed, tiles: [id], names: [string], stats: { seed, cells, backtracks, constrained_cells, distinct_tiles, rules_ok } }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "fps_kit.state",
+        tool: "fps_kit_state",
+        description: "Read live first-person weapon feel kit state and parameters (ADR-16614): weapon sway \
+                      offsets, deterministic aim recoil accumulator and seed, visual kick, ADS alpha, active \
+                      FOVs, sensitivity scale, local weapon transform, montage trigger history, and current \
+                      sway/ADS/recoil parameters. Omit entity to inspect the first FpsWeaponRig in the world. \
+                      Guide page: fps-kit.",
+        params: FPS_KIT_STATE_PARAMS,
+        result: "{ entity, enabled, sway: { translation, rotation_euler }, recoil: { aim_pitch, aim_yaw, shot_index, total_shots, seed, visual_translation, visual_rotation_euler }, ads: { aiming, raw_alpha, alpha, sensitivity_scale, world_fov_y, view_model_fov_y }, weapon_local: { translation, rotation }, montage: { last_action, trigger_count }, params }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "fps_kit.set_params",
+        tool: "fps_kit_set_params",
+        description: "Validate and atomically update first-person weapon kit parameters on an FpsWeaponRig \
+                      (ADR-16614): enabled, eye_relief_m, partial sway and ads objects, aiming toggle, \
+                      recoil_seed (reseeds deterministic RNG and resets recoil accumulator), \
+                      recoil_recovery_delay_ticks, recoil_recovery_rate, and recoil_pattern_ron (.recoil.ron \
+                      v1). Rejects invalid fields before writing any field. Guide page: fps-kit.",
+        params: FPS_KIT_SET_PARAMS,
+        result: "{ entity, before, after }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "fps_kit.action",
+        tool: "fps_kit_action",
+        description: "Drive first-person weapon actions on an FpsWeaponRig (ADR-16614): toggle aiming (ADS), \
+                      queue fire_shots for deterministic fixed-tick recoil, reset_recoil and/or reseed, \
+                      inject look_delta [yaw, pitch] or move_local [strafe, forward], or trigger a fire, \
+                      reload, or equip montage on the linked MontagePlayer. Guide page: fps-kit.",
+        params: FPS_KIT_ACTION_PARAMS,
+        result: "{ entity, queued_shots, aiming, recoil_aim_pitch, recoil_aim_yaw, ads_alpha, montage_triggered }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    // -- Lava heat haze (book/agents/lava-haze.md, ADR-16606) --
+    MethodSchema {
+        name: "render.lava_heat_haze",
+        tool: "render_lava_heat_haze",
+        description: "Heat-haze strength above lava. strength is the render profile's lava_heat_haze field (0 records no pass, 1 is the desktop High and Ultra default, 4 is the maximum). records_pass is true when strength is above 0. preset is the preset the settings still match. Low, mobile and Deck presets are 0.",
+        params: &[],
+        result: "{ strength, preset, records_pass }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "render.set_lava_heat_haze",
+        tool: "render_set_lava_heat_haze",
+        description: "Set the lava heat-haze strength (0..=4). 0 records no pass. The next frame that publishes a hot column uses it. The preset is still reported. Answers the new render.lava_heat_haze state. Error: lava_haze_bad_strength.",
+        params: &[p(
+            "strength",
+            "number",
+            true,
+            "Finite strength from 0 to 4. 0 records no pass. 1 is the desktop default.",
+        )],
+        result: "the render.lava_heat_haze state",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    // -- Tier-1 GPU physics (docs/specs/146-gpu-physics.md, book/agents/gpu-physics.md, ADR-15690, ADR-15780) --
+    MethodSchema {
+        name: "gpu_physics.status",
+        tool: "gpu_physics_status",
+        description: "Report tier-1 GPU physics execution mode (\"gpu\", \"cpu\", or \"off\"), selection \
+                      reason (including \"lockstep_refused\" on Strict, regia_detsim, or partner-game \
+                      authoritative worlds), body cap, solver name, classified platform, shader pipeline \
+                      variant (\"baseline\" or \"subgroups\"), occupied slot count, and zero-readback \
+                      copy/dispatch counters. Never errors on a lockstep world. Guide page: gpu-physics.",
+        params: &[],
+        result: "{ mode, reason, body_cap, solver, platform, pipeline, occupied_slots, staging_copies, buffer_creations, gpu_dispatches, cpu_steps, double_stepped, lockstep_refused, draw_staging_copies?, draw_last_instances? }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "gpu_physics.set_mode",
+        tool: "gpu_physics_set_mode",
+        description: "Switch tier-1 GPU physics execution mode between \"auto\", \"gpu\", and \"cpu\". \
+                      Mode switches take effect on the next frame boundary with GPU<->CPU pose handoff \
+                      and zero double-stepping. Lockstep worlds refuse with lockstep_refused; forcing \
+                      \"gpu\" without compute fails with compute_unavailable. Guide page: gpu-physics.",
+        params: &[p(
+            "mode",
+            "string",
+            true,
+            "Target tier-1 mode: \"auto\" (platform picker), \"gpu\" (force GPU compute), or \"cpu\" (force Mode::Fast CPU fallback).",
+        )],
+        result: "{ mode, reason, body_cap, solver, platform, pipeline, occupied_slots, staging_copies, buffer_creations, gpu_dispatches, cpu_steps, double_stepped, lockstep_refused, draw_staging_copies?, draw_last_instances? }",
+        mutating: true,
+        permission: Permission::Play,
+    },
+    MethodSchema {
+        name: "gpu_physics.tag_body",
+        tool: "gpu_physics_tag_body",
+        description: "Tag a dynamic or kinematic body in the core physics World into the dense tier-1 \
+                      GPU physics SoA buffers. Refused on lockstep worlds (lockstep_refused), static \
+                      bodies (bad_params), unsupported shapes (shape_unsupported), stale ids \
+                      (unknown_body), or when the body cap is full (body_cap). Guide page: gpu-physics.",
+        params: &[
+            p("body", "integer", true, "Core physics World body index (u32)."),
+            p(
+                "generation",
+                "integer",
+                true,
+                "Body generation matching core World::body_generation (u32).",
+            ),
+        ],
+        result: "{ slot }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "gpu_physics.untag_body",
+        tool: "gpu_physics_untag_body",
+        description: "Remove a tagged body from the tier-1 GPU physics SoA buffers and restore CPU \
+                      ownership in Mode::Fast. Refused on lockstep worlds (lockstep_refused) or unknown \
+                      body ids (unknown_body). Guide page: gpu-physics.",
+        params: &[
+            p("body", "integer", true, "Core physics World body index (u32)."),
+            p(
+                "generation",
+                "integer",
+                true,
+                "Body generation matching core World::body_generation (u32).",
+            ),
+        ],
+        result: "{ ok }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    // -- High-speed camera zoom, stabilized gimbal and shock-wave shake (book/agents/camera-highspeed.md, ADR-15937) --
+    MethodSchema {
+        name: "camera.zoom",
+        tool: "camera_zoom",
+        description: "Start or update a smooth multi-second optical zoom on a camera (LensZoom; ADR-15937) with logarithmic or linear focal-length curves, exposure consistency (preserve, compensate_iso, lock_manual_ev), optional aperture ramp, and depth-of-field focus coupling (parfocal, rack, track_target, hyperfocal). Guide page: camera-highspeed.",
+        params: &[
+            p(
+                "entity",
+                "number",
+                false,
+                "Camera entity id; default the active window camera.",
+            ),
+            p(
+                "from_mm",
+                "number",
+                false,
+                "Start focal length, mm (4..2000; default current focal length).",
+            ),
+            p("to_mm", "number", false, "Target focal length, mm (4..2000)."),
+            p(
+                "duration_s",
+                "number",
+                false,
+                "Zoom transition duration in seconds (0..600).",
+            ),
+            p(
+                "curve",
+                "string",
+                false,
+                "optical (default, constant magnification rate) | linear.",
+            ),
+            p(
+                "easing",
+                "string",
+                false,
+                "smoothstep (default) | smootherstep | linear | ease_out.",
+            ),
+            p(
+                "focus_mode",
+                "string",
+                false,
+                "parfocal (default) | rack | track_target | hyperfocal.",
+            ),
+            p(
+                "focus_start_m",
+                "number",
+                false,
+                "Starting focus distance in metres (rack mode).",
+            ),
+            p(
+                "focus_target_m",
+                "number",
+                false,
+                "Ending focus distance in metres (rack mode).",
+            ),
+            p(
+                "focus_entity",
+                "number",
+                false,
+                "Entity id to focus on (track_target mode).",
+            ),
+            p(
+                "focus_offset",
+                "array",
+                false,
+                "[x, y, z] world offset on focus_entity in metres.",
+            ),
+            p(
+                "hyperfocal_coc_mm",
+                "number",
+                false,
+                "Permissible circle of confusion in mm (hyperfocal mode; default 0.018).",
+            ),
+            p(
+                "exposure_policy",
+                "string",
+                false,
+                "preserve (default) | compensate_iso | lock_manual_ev.",
+            ),
+            p(
+                "target_ev100",
+                "number",
+                false,
+                "Target EV100 (-20..30) for compensate_iso or lock_manual_ev.",
+            ),
+            p(
+                "aperture_ramp",
+                "array",
+                false,
+                "[start_f_stop, end_f_stop] variable-aperture ramp across the zoom (null clears).",
+            ),
+            p("dof_mode", "string", false, "off | gaussian | bokeh."),
+            p(
+                "min_focus_margin",
+                "number",
+                false,
+                "Minimum focal_distance / focal_length safety ratio (1.05..10, default 1.2).",
+            ),
+            p(
+                "hold_tracking",
+                "boolean",
+                false,
+                "Keep updating track_target / hyperfocal focus after the zoom ramp completes.",
+            ),
+            p(
+                "stop",
+                "boolean",
+                false,
+                "true stops an active zoom transition at the current focal length.",
+            ),
+        ],
+        result: "{ entity, created, zoom }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "camera.zoom_state",
+        tool: "camera_zoom_state",
+        description: "Read a camera's LensZoom state, active focal length, focus distance, EV100 and high-speed motion blur clamp (ADR-15937). Guide page: camera-highspeed.",
+        params: &[p(
+            "entity",
+            "number",
+            false,
+            "Camera entity id; default the active window camera.",
+        )],
+        result: "{ entity, has_zoom, zoom, focal_length_mm, focal_distance_m, ev100, max_blur_fraction }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "camera.gimbal",
+        tool: "camera_gimbal",
+        description: "Read a camera's CameraGimbal configuration (aim mode, horizon lock, mechanical angular limits, slew rate) and live telemetry (ADR-15937). Guide page: camera-highspeed.",
+        params: &[p(
+            "entity",
+            "number",
+            false,
+            "Camera entity id; default the active window camera.",
+        )],
+        result: "{ entity, has_gimbal, gimbal }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "camera.set_gimbal",
+        tool: "camera_set_gimbal",
+        description: "Attach, update or remove a stabilized CameraGimbal with horizon lock and carrier-local mechanical limits on a camera (ADR-15937). Automatically attaches CameraFullOrientation so roll renders accurately. Guide page: camera-highspeed.",
+        params: &[
+            p(
+                "entity",
+                "number",
+                false,
+                "Camera entity id; default the active window camera.",
+            ),
+            p(
+                "carrier",
+                "number",
+                false,
+                "Carrier body entity id (drone/vehicle); null detaches carrier.",
+            ),
+            p(
+                "mount_offset",
+                "array",
+                false,
+                "[x, y, z] mount offset in carrier-local metres.",
+            ),
+            p(
+                "aim_mode",
+                "string",
+                false,
+                "world_angles | track_point | track_entity | carrier_forward.",
+            ),
+            p(
+                "yaw_deg",
+                "number",
+                false,
+                "Yaw angle or local offset in degrees.",
+            ),
+            p(
+                "pitch_deg",
+                "number",
+                false,
+                "Pitch angle or local offset in degrees (-90..90).",
+            ),
+            p(
+                "track_point",
+                "array",
+                false,
+                "[x, y, z] world point for track_point aim mode.",
+            ),
+            p(
+                "track_entity",
+                "number",
+                false,
+                "Target entity id for track_entity aim mode.",
+            ),
+            p(
+                "track_offset",
+                "array",
+                false,
+                "[x, y, z] world offset on track_entity in metres.",
+            ),
+            p(
+                "horizon_mode",
+                "string",
+                false,
+                "locked (default) | locked_with_bank | free.",
+            ),
+            p(
+                "bank_follow",
+                "number",
+                false,
+                "Fraction of carrier bank followed in locked_with_bank mode (0..1).",
+            ),
+            p(
+                "max_bank_deg",
+                "number",
+                false,
+                "Maximum roll in degrees for locked_with_bank mode (0..180).",
+            ),
+            p(
+                "yaw_limit_deg",
+                "array",
+                false,
+                "[min_deg, max_deg] carrier-local pan stops, or null for 360° slip-ring.",
+            ),
+            p(
+                "pitch_limit_deg",
+                "array",
+                false,
+                "[min_deg, max_deg] carrier-local tilt stops (-90..90).",
+            ),
+            p(
+                "roll_limit_deg",
+                "array",
+                false,
+                "[min_deg, max_deg] carrier-local roll stops (-180..180).",
+            ),
+            p(
+                "soft_stop_deg",
+                "number",
+                false,
+                "Soft-stop asymptotic cushion width in degrees (0..45).",
+            ),
+            p(
+                "stabilization_speed",
+                "number",
+                false,
+                "Exponential stabilization stiffness in 1/s (0 = instant).",
+            ),
+            p(
+                "max_slew_rate_deg_s",
+                "number",
+                false,
+                "Maximum gimbal motor slew rate in deg/s (0 or null = unlimited).",
+            ),
+            p("enabled", "boolean", false, "Enable or disable gimbal updates."),
+            p(
+                "reset_smoothing",
+                "boolean",
+                false,
+                "true snaps smoothing state on the next update.",
+            ),
+            p(
+                "remove",
+                "boolean",
+                false,
+                "true removes CameraGimbal from the camera.",
+            ),
+        ],
+        result: "{ entity, created, removed, gimbal }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "camera.shock_wave",
+        tool: "camera_shock_wave",
+        description: "Emit a deterministic shock-wave camera tumble event (ShockWaveEvent; ADR-15937) with sharp blast onset, decaying multi-axis tumble, high-frequency structural rattle, and fixed-step acoustic arrival delay. Guide page: camera-highspeed.",
+        params: &[
+            p("preset", "string", false, "crater_blast (default) | sonic_boom."),
+            p(
+                "origin",
+                "array",
+                false,
+                "[x, y, z] world blast origin; omitted delivers immediately at full amplitude.",
+            ),
+            p(
+                "tumble_deg",
+                "array",
+                false,
+                "[pitch_deg, yaw_deg, roll_deg] peak tumble amplitudes (0..720).",
+            ),
+            p(
+                "tumble_freq_hz",
+                "array",
+                false,
+                "[pitch_hz, yaw_hz, roll_hz] multi-axis tumble frequencies (0.05..60).",
+            ),
+            p(
+                "translation_m",
+                "number",
+                false,
+                "Peak translational jolt in metres (0..50).",
+            ),
+            p(
+                "onset_s",
+                "number",
+                false,
+                "Blast-front rise time constant in seconds (0.002..2).",
+            ),
+            p(
+                "tumble_decay_s",
+                "number",
+                false,
+                "Exponential tumble decay constant in seconds (0.05..10).",
+            ),
+            p(
+                "rattle_deg",
+                "number",
+                false,
+                "High-frequency structural rattle amplitude in degrees (0..90).",
+            ),
+            p(
+                "rattle_freq_hz",
+                "number",
+                false,
+                "Structural rattle frequency in Hz (1..60).",
+            ),
+            p(
+                "rattle_decay_s",
+                "number",
+                false,
+                "Structural rattle decay constant in seconds (0.02..10).",
+            ),
+            p(
+                "directional_kick",
+                "number",
+                false,
+                "Weight of initial blast-direction kick bias (0..1).",
+            ),
+            p(
+                "reference_distance_m",
+                "number",
+                false,
+                "Full-amplitude reference distance in metres (0.1..100000).",
+            ),
+            p(
+                "speed_m_s",
+                "number",
+                false,
+                "Shock-front propagation speed in m/s (default 343).",
+            ),
+            p(
+                "channels",
+                "integer",
+                false,
+                "Channel bitmask (default 1; 0 refused).",
+            ),
+            p(
+                "falloff_radius_m",
+                "number",
+                false,
+                "Outer falloff radius in metres (default unbounded).",
+            ),
+            p(
+                "seed",
+                "integer",
+                false,
+                "Explicit deterministic seed (omitted draws from ShakeField).",
+            ),
+        ],
+        result: "{ emitted, preset, origin, channels, seed, fixed_hz, listening, listeners: [{ entity, distance_m, gain, delay_s, delay_steps, peak, duration_s }] }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "drone.spawn",
+        tool: "drone_spawn",
+        description: "Spawn a playable quad/hex multirotor drone with per-rotor thrust, reaction torque, \
+                      motor lag, aerodynamic drag, rear boost thruster, stabilized/acro SO(3) flight \
+                      controller, flip-and-burn, automatic tumble recovery and optional first-person \
+                      gimbal / third-person chase camera and visible procedural 3D model (ADR-15927). \
+                      Guide page: drone-flight.",
+        params: &[
+            p(
+                "layout",
+                "string",
+                false,
+                "Airframe preset: quad_x (default) or hex_x.",
+            ),
+            p(
+                "position",
+                "array",
+                false,
+                "World spawn position [x, y, z] in meters (default [0, 10, 0]).",
+            ),
+            p(
+                "rotation",
+                "array",
+                false,
+                "World orientation quaternion [x, y, z, w] (default [0, 0, 0, 1]).",
+            ),
+            p(
+                "velocity",
+                "array",
+                false,
+                "Initial linear velocity [x, y, z] in m/s (default [0, 0, 0]).",
+            ),
+            p(
+                "mass",
+                "number",
+                false,
+                "Optional airframe mass override in kg (> 0).",
+            ),
+            p(
+                "boost_thrust",
+                "number",
+                false,
+                "Optional rear boost thruster maximum thrust override in newtons (>= 0).",
+            ),
+            p(
+                "with_camera",
+                "boolean",
+                false,
+                "Spawn a DroneCameraController and visible procedural 3D model (default true).",
+            ),
+            p(
+                "view_mode",
+                "string",
+                false,
+                "Initial camera view when with_camera is true: first_person (default) or third_person.",
+            ),
+            p(
+                "bind_input",
+                "boolean",
+                false,
+                "Enable player keyboard/mouse and gamepad DroneBindings immediately (default false).",
+            ),
+        ],
+        result: "{ entity, camera_entity, model_entity, layout, rotors, mass, hover_collective, view_mode, model_visible }",
+        mutating: true,
+        permission: Permission::Play,
+    },
+    MethodSchema {
+        name: "drone.command",
+        tool: "drone_command",
+        description: "Set flight mode (stabilized or acro), attitude/rate/altitude/velocity setpoints, \
+                      rear boost throttle, flip-and-burn trigger, automatic tumble recovery, camera view \
+                      toggle (first_person, third_person, toggle), gimbal angles or wind on a multirotor \
+                      drone (ADR-15927). Guide page: drone-flight.",
+        params: &[
+            p(
+                "entity",
+                "integer",
+                true,
+                "Drone entity id from drone.spawn or drone.state.",
+            ),
+            p("mode", "string", false, "Flight mode: stabilized or acro."),
+            p("pitch", "number", false, "Pitch command in -1..=1 (+1 nose up)."),
+            p(
+                "roll",
+                "number",
+                false,
+                "Roll command in -1..=1 (+1 right wing down).",
+            ),
+            p(
+                "yaw",
+                "number",
+                false,
+                "Yaw rate command in -1..=1 (+1 nose right).",
+            ),
+            p(
+                "climb",
+                "number",
+                false,
+                "Vertical climb command in -1..=1 (stabilized mode).",
+            ),
+            p(
+                "collective",
+                "number",
+                false,
+                "Direct collective thrust fraction in 0..=1 (acro mode or altitude_hold false).",
+            ),
+            p(
+                "boost",
+                "number",
+                false,
+                "Rear jet boost thruster throttle in 0..=1.",
+            ),
+            p(
+                "altitude_hold",
+                "boolean",
+                false,
+                "Hold altitude automatically in stabilized mode when climb is zero.",
+            ),
+            p(
+                "target_altitude",
+                "number",
+                false,
+                "Explicit altitude target in meters above sea_level_y.",
+            ),
+            p(
+                "clear_target_altitude",
+                "boolean",
+                false,
+                "Clear an explicit target_altitude.",
+            ),
+            p(
+                "target_heading_deg",
+                "number",
+                false,
+                "Explicit heading target in degrees (0 facing -Z, positive clockwise toward +X).",
+            ),
+            p(
+                "clear_target_heading",
+                "boolean",
+                false,
+                "Clear an explicit target_heading_deg.",
+            ),
+            p(
+                "target_velocity",
+                "array",
+                false,
+                "World velocity setpoint [x, y, z] in m/s.",
+            ),
+            p(
+                "clear_target_velocity",
+                "boolean",
+                false,
+                "Clear an explicit target_velocity.",
+            ),
+            p(
+                "flip_and_burn",
+                "boolean",
+                false,
+                "Trigger a 180-degree pitch flip-and-burn deceleration maneuver.",
+            ),
+            p(
+                "cancel_flip",
+                "boolean",
+                false,
+                "Cancel an active flip-and-burn maneuver.",
+            ),
+            p(
+                "auto_recovery",
+                "boolean",
+                false,
+                "Enable or disable automatic tumble detection and level-flight recovery.",
+            ),
+            p(
+                "camera_view",
+                "string",
+                false,
+                "Switch linked drone camera: first_person, third_person or toggle.",
+            ),
+            p(
+                "gimbal_pitch_deg",
+                "number",
+                false,
+                "First-person stabilized gimbal pitch angle in degrees.",
+            ),
+            p(
+                "gimbal_yaw_deg",
+                "number",
+                false,
+                "First-person stabilized gimbal yaw offset in degrees.",
+            ),
+            p(
+                "wind",
+                "array",
+                false,
+                "World wind velocity [x, y, z] in m/s (AeroEnvironment.wind).",
+            ),
+        ],
+        result: "{ entity, command, view_mode, model_visible, wind }",
+        mutating: true,
+        permission: Permission::Play,
+    },
+    MethodSchema {
+        name: "drone.apply_impulse",
+        tool: "drone_apply_impulse",
+        description: "Apply a world-space linear and/or angular impulse (for example a blast or shock \
+                      wave) directly to a multirotor drone through its narrow physics seam (ADR-15927). \
+                      Guide page: drone-flight.",
+        params: &[
+            p(
+                "entity",
+                "integer",
+                true,
+                "Drone entity id from drone.spawn or drone.state.",
+            ),
+            p(
+                "impulse",
+                "array",
+                false,
+                "World linear impulse [x, y, z] in kg*m/s (default [0, 0, 0]).",
+            ),
+            p(
+                "torque_impulse",
+                "array",
+                false,
+                "World angular impulse [x, y, z] in kg*m^2/s (default [0, 0, 0]).",
+            ),
+        ],
+        result: "{ entity, applied, impulse, torque_impulse, linear_velocity, angular_velocity }",
+        mutating: true,
+        permission: Permission::Play,
+    },
+    MethodSchema {
+        name: "drone.state",
+        tool: "drone_state",
+        description: "Read live telemetry of every multirotor drone (or one entity): pose, world and \
+                      body velocity, angular rates, attitude, boost thrust, maneuver/recovery phase, \
+                      tumble rotations, flip and recovery durations, per-rotor rpm/load/thrust/torque \
+                      and linked camera view and model visibility (ADR-15927). Guide page: drone-flight.",
+        params: &[p(
+            "entity",
+            "integer",
+            false,
+            "Optional drone entity id; omit to list every drone in entity order.",
+        )],
+        result: "{ count, wind, sea_level_y, drones }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    // -- Simulation-driven sound emitters and event hooks (ADR-15931, book/agents/sim-event-audio.md) --
+    MethodSchema {
+        name: "audio.sim_events",
+        tool: "audio_sim_events",
+        description: "Inspect the simulation-event audio bank, fixed-step counters, recent deterministic \
+                      event log, and live fire emitters, cooling-metal tick emitters, and startleable \
+                      creatures (ADR-15931). Guide page: sim-event-audio.",
+        params: &[],
+        result: "{ bank, state, fires, cooling, creatures }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "audio.sim_events_set",
+        tool: "audio_sim_events_set",
+        description: "Replace or toggle the live SimEventAudioBank from validated RON text and optionally \
+                      reset counters (ADR-15931). Guide page: sim-event-audio.",
+        params: &[
+            p(
+                "ron",
+                "string",
+                false,
+                "Validated SimEventAudioBank RON document.",
+            ),
+            p(
+                "enabled",
+                "boolean",
+                false,
+                "Master enable flag for simulation event sound hooks.",
+            ),
+            p(
+                "reset_stats",
+                "boolean",
+                false,
+                "Clear recent event ring and reset counters.",
+            ),
+        ],
+        result: "{ before, after }",
+        mutating: true,
+        permission: Permission::Play,
+    },
+    MethodSchema {
+        name: "audio.fire_probe",
+        tool: "audio_fire_probe",
+        description: "Stateless offline probe of the fire sound model for a fire size and air speed across \
+                      it, optionally simulating deterministic fixed-step crackle arrivals (ADR-15931). \
+                      Guide page: sim-event-audio.",
+        params: &[
+            p("fire_size_m", "number", true, "Fire size in metres (0..=1000)."),
+            p(
+                "airspeed_m_s",
+                "number",
+                false,
+                "Air speed across the fire in m/s (0..=2000, default 0).",
+            ),
+            p(
+                "steps",
+                "integer",
+                false,
+                "Fixed steps to simulate for crackles (0..=10000, default 0).",
+            ),
+            p(
+                "dt_s",
+                "number",
+                false,
+                "Fixed step duration in seconds (1e-4..=1, default 1/60).",
+            ),
+            p("seed", "integer", false, "Deterministic RNG seed (default 1)."),
+        ],
+        result: "{ active, fire_size_m, airspeed_m_s, roar_db, roar_pitch, crackle_hz, steps, crackles_fired, crackle_steps }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "audio.cooling_probe",
+        tool: "audio_cooling_probe",
+        description: "Stateless offline probe of the cooling-metal tick model: exponential cooling with a \
+                      time constant and deterministic random tick timing whose rate and pitch fall with \
+                      temperature and stop when cool (ADR-15931). Guide page: sim-event-audio.",
+        params: &[
+            p(
+                "initial_temp_c",
+                "number",
+                true,
+                "Starting temperature in degrees Celsius (-273.15..=10000).",
+            ),
+            p(
+                "steps",
+                "integer",
+                false,
+                "Fixed steps to simulate (1..=10000, default 60).",
+            ),
+            p(
+                "dt_s",
+                "number",
+                false,
+                "Fixed step duration in seconds (1e-4..=1, default 1/60).",
+            ),
+            p("seed", "integer", false, "Deterministic RNG seed (default 1)."),
+            p(
+                "ambient_temp_c",
+                "number",
+                false,
+                "Ambient temperature in Celsius (default 20).",
+            ),
+            p(
+                "stop_temp_c",
+                "number",
+                false,
+                "Cutoff temperature below which ticks stop (default 55).",
+            ),
+            p(
+                "reference_temp_c",
+                "number",
+                false,
+                "Hot reference temperature in Celsius (default 500).",
+            ),
+            p(
+                "time_constant_s",
+                "number",
+                false,
+                "Exponential cooling time constant in seconds (default 45).",
+            ),
+        ],
+        result: "{ initial_temp_c, final_temp_c, active, initial_rate_hz, final_rate_hz, initial_pitch, final_pitch, steps, ticks_fired, tick_steps }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "audio.trigger_sim_event",
+        tool: "audio_trigger_sim_event",
+        description: "Queue a simulation sound event (air_wake, startle, shock_shake, or limb_creak) into \
+                      the live world for playtest verification (ADR-15931). Guide page: sim-event-audio.",
+        params: &[
+            p(
+                "kind",
+                "string",
+                true,
+                "Event kind: `air_wake`, `startle`, `shock_shake`, or `limb_creak`.",
+            ),
+            p(
+                "position",
+                "array",
+                false,
+                "World position [x, y, z] (default [0, 0, 0]).",
+            ),
+            p(
+                "velocity",
+                "array",
+                false,
+                "World velocity [vx, vy, vz] for startle stimuli.",
+            ),
+            p(
+                "speed_m_s",
+                "number",
+                false,
+                "Body speed in m/s for `air_wake` (0..=5000).",
+            ),
+            p(
+                "gust_m_s",
+                "number",
+                false,
+                "Wake gust in m/s for `air_wake` (0..=500).",
+            ),
+            p(
+                "loudness_db",
+                "number",
+                false,
+                "Source loudness at 1 m in dB for `startle` (-120..=60).",
+            ),
+            p(
+                "energy",
+                "number",
+                false,
+                "Shock energy override for `shock_shake` (0.01..=1000).",
+            ),
+            p(
+                "bone",
+                "integer",
+                false,
+                "Bone index for `limb_creak` (0..=65535).",
+            ),
+            p(
+                "bend_rad",
+                "number",
+                false,
+                "Bend angle in radians for `limb_creak` (0..=3.2).",
+            ),
+            p(
+                "bend_rate_rad_s",
+                "number",
+                false,
+                "Bend angular rate in rad/s for `limb_creak` (0..=100).",
+            ),
+            p(
+                "stress_ratio",
+                "number",
+                false,
+                "Bending stress ratio for `limb_creak` (0..=10).",
+            ),
+            p(
+                "radius_m",
+                "number",
+                false,
+                "Limb radius in metres for `limb_creak` (0.002..=2).",
+            ),
+            p(
+                "source_id",
+                "integer",
+                false,
+                "Deterministic source id (default 1).",
+            ),
+        ],
+        result: "{ queued, source_id, position, bone }",
+        mutating: true,
+        permission: Permission::Play,
+    },
+    // -- External foliage force sources and blowdown state (book/agents/foliage-blowdown.md, ADR-15928) --
+    MethodSchema {
+        name: "foliage.add_force_source",
+        tool: "foliage_add_force_source",
+        description: "Add an external force source (downwash_cone or shock_front) that feeds the foliage \
+                      dynamics solver alongside wind, optionally following a moving entity. Guide page: \
+                      foliage-blowdown.",
+        params: &[
+            p(
+                "kind",
+                "string",
+                true,
+                "Source kind: \"downwash_cone\" or \"shock_front\".",
+            ),
+            p(
+                "position",
+                "array",
+                false,
+                "World-space origin [x, y, z] in meters (required unless follow_entity is a live entity).",
+            ),
+            p(
+                "follow_entity",
+                "integer",
+                false,
+                "Optional entity id whose GlobalTransform updates the source each tick.",
+            ),
+            p(
+                "orient_with_entity",
+                "boolean",
+                false,
+                "Rotate a downwash cone axis with follow_entity orientation (default true when following).",
+            ),
+            p(
+                "thrust_n",
+                "number",
+                false,
+                "downwash_cone only (required): rotor thrust in newtons (> 0); derives radius and wash speed.",
+            ),
+            p(
+                "rotor_radius_m",
+                "number",
+                false,
+                "downwash_cone only: explicit rotor disk radius in meters (0 = auto-derived from thrust_n).",
+            ),
+            p(
+                "cone_half_angle_rad",
+                "number",
+                false,
+                "downwash_cone only: cone expansion half-angle in radians, 0.01..=1.2 (default 0.24).",
+            ),
+            p(
+                "axis",
+                "array",
+                false,
+                "downwash_cone only: jet direction vector [x, y, z] (default [0, -1, 0]).",
+            ),
+            p(
+                "max_range_m",
+                "number",
+                false,
+                "downwash_cone only: axial cutoff distance in meters (0 = auto-derived).",
+            ),
+            p(
+                "ground_y",
+                "number",
+                false,
+                "downwash_cone only: ground elevation in meters for the radial wall jet (default 0).",
+            ),
+            p(
+                "front_speed_m_per_s",
+                "number",
+                false,
+                "shock_front only (required): radial shock front expansion speed in m/s (1..=10000).",
+            ),
+            p(
+                "peak_overpressure_pa",
+                "number",
+                false,
+                "shock_front only (required): incident peak overpressure at reference_distance_m in Pa.",
+            ),
+            p(
+                "reference_distance_m",
+                "number",
+                false,
+                "shock_front only: reference radius in meters for peak_overpressure_pa (default 100).",
+            ),
+            p(
+                "falloff_exponent",
+                "number",
+                false,
+                "shock_front only: radial distance attenuation exponent (default 1.25).",
+            ),
+            p(
+                "duration_s",
+                "number",
+                false,
+                "shock_front only: positive-phase pulse duration in seconds (default 0.8).",
+            ),
+            p(
+                "decay_shape",
+                "number",
+                false,
+                "shock_front only: Friedlander waveform decay constant (default 1.0).",
+            ),
+            p(
+                "max_radius_m",
+                "number",
+                false,
+                "shock_front only: hard radial cutoff in meters (0 = auto-derived from attenuation).",
+            ),
+            p(
+                "start_tick",
+                "integer",
+                false,
+                "shock_front only: simulation tick when the ring begins expanding (default current foliage tick).",
+            ),
+        ],
+        result: "{ id, active_count, source: { id, kind, position, follow_entity, orient_with_entity, enabled, from_component, params, derived } }",
+        mutating: true,
+        permission: Permission::Play,
+    },
+    MethodSchema {
+        name: "foliage.remove_force_source",
+        tool: "foliage_remove_force_source",
+        description: "Remove an active external foliage force source by its id. Guide page: foliage-blowdown.",
+        params: &[p(
+            "id",
+            "integer",
+            true,
+            "Source id returned by foliage.add_force_source or listed by foliage.force_sources.",
+        )],
+        result: "{ id, removed, active_count }",
+        mutating: true,
+        permission: Permission::Play,
+    },
+    MethodSchema {
+        name: "foliage.force_sources",
+        tool: "foliage_force_sources",
+        description: "List active external foliage force sources with live positions, parameters, and \
+                      derived radius, velocity, or expanding shock front metrics. Guide page: foliage-blowdown.",
+        params: &[],
+        result: "{ count, max_sources, tick, hz, sources: [{ id, kind, position, follow_entity, orient_with_entity, enabled, from_component, params, derived }] }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "foliage.blowdown_state",
+        tool: "foliage_blowdown_state",
+        description: "Read current bend, permanent lean, flattening, felling, and fracture state for \
+                      skeletal ECS foliage plants and the BlowdownForest solver. Guide page: foliage-blowdown.",
+        params: &[
+            p(
+                "entity",
+                "integer",
+                false,
+                "Optional plant entity id to inspect individually (foliage_not_a_plant if absent).",
+            ),
+            p(
+                "center",
+                "array",
+                false,
+                "Optional horizontal filter center [x, z] or [x, y, z] in meters.",
+            ),
+            p(
+                "radius_m",
+                "number",
+                false,
+                "Optional horizontal filter radius in meters around center.",
+            ),
+            p(
+                "damaged_only",
+                "boolean",
+                false,
+                "Return only leaned, flattened, felled, or fractured entries (default false).",
+            ),
+            p(
+                "limit",
+                "integer",
+                false,
+                "Maximum entries returned in plants and forest.instances, 1..=512 (default 64).",
+            ),
+        ],
+        result: "{ tick, active_force_sources, plant_count, plants: [{ entity, key, species, position, current_bend_rad, lean_xz, lean_angle_rad, lean_direction_xz, flatten, felled, trunk_fractured, fracture_joints, fractured_bones, peak_stress_ratio, damaged }], forest: { instance_count, ticks, total_fractures, state_digest, summary, instances }, totals }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    // -- Multirotor audio (ADR-15930, book/agents/rotor-audio.md) --------------------------------
+    MethodSchema {
+        name: "audio.rotor_audio",
+        tool: "audio_rotor_audio",
+        description: "Read every live multirotor entity's synthesized parameters (per-rotor shaft/blade-pass/electrical frequencies, amplitude, brightness, rolloff, low-pass cutoff, motor whine, jet-boost rumble/hiss/turbine, air-wake broadband level and band, beat frequencies, parameter digest) and per-voice CPU cost telemetry.",
+        params: &[p(
+            "entity",
+            "integer",
+            false,
+            "Optional entity id to filter the report to one multirotor entity.",
+        )],
+        result: "{ plugin, budget: { max_voices, max_distance } | null, counts: { active, silent }, digest, drones: [{ entity, name, active, distance, voice_live, steps, voices_started, voices_stopped, problem, digest, inputs, params: { active_rotors, rpm_spread, beat_hz_min, beat_hz_max, total_level_db, rotors, jet_boost, air_wake }, cpu: { blocks_rendered, frames_rendered, sample_rate, avg_ns_per_sample, avg_us_per_frame_16ms, last_us_per_frame_16ms, peak_us_per_frame_16ms, cpu_load_percent } }], rejected: [{ entity, error }] }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "audio.rotor_audio_set",
+        tool: "audio_rotor_audio_set",
+        description: "Attach, configure, drive, or remove a multirotor sound synthesizer on an entity (quadcopter, hexacopter, or boosted_drone preset with optional blades/pole_count/rotor_count overrides and per-rotor rpm/load, jet_boost, and airspeed_mps drives), or update the multirotor voice budget.",
+        params: &[
+            p("entity", "integer", false, "Target entity id."),
+            p(
+                "preset",
+                "string",
+                false,
+                "Built-in preset: quadcopter, hexacopter, or boosted_drone.",
+            ),
+            p("blades", "integer", false, "Blades per rotor (1..=12)."),
+            p(
+                "pole_count",
+                "integer",
+                false,
+                "Motor magnetic pole count (even integer 2..=64).",
+            ),
+            p("rotor_count", "integer", false, "Number of rotors (1..=8)."),
+            p(
+                "rotors",
+                "array",
+                false,
+                "Per-rotor drive list [{ rpm, load? }] (1..=8 entries).",
+            ),
+            p(
+                "jet_boost",
+                "number",
+                false,
+                "Normalized jet-boost level (0..=1).",
+            ),
+            p("airspeed_mps", "number", false, "Airspeed in m/s (0..=2000)."),
+            p(
+                "remove",
+                "boolean",
+                false,
+                "true removes the RotorAudio component from entity.",
+            ),
+            p("budget", "object", false, "{ max_voices?, max_distance? }."),
+        ],
+        result: "{ entity, changed, budget: { max_voices, max_distance } }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "audio.rotor_audio_probe",
+        tool: "audio_rotor_audio_probe",
+        description: "Offline multirotor synthesis probe: evaluates settled per-rotor blade-pass and electrical whine parameters, beating range, jet-boost and air-wake parameters, and optionally renders short PCM to report RMS/peak dB, spectral centroid, and per-voice CPU cost without a world or audio device.",
+        params: &[
+            p(
+                "preset",
+                "string",
+                false,
+                "Built-in preset: quadcopter (default), hexacopter, or boosted_drone.",
+            ),
+            p("blades", "integer", false, "Blades per rotor (1..=12)."),
+            p(
+                "pole_count",
+                "integer",
+                false,
+                "Motor magnetic pole count (even integer 2..=64).",
+            ),
+            p("rotor_count", "integer", false, "Number of rotors (1..=8)."),
+            p(
+                "rpm",
+                "number",
+                false,
+                "Uniform RPM when rotors array is omitted (default 6000).",
+            ),
+            p(
+                "load",
+                "number",
+                false,
+                "Uniform load 0..=1 when rotors array is omitted (default 0.7).",
+            ),
+            p(
+                "rotors",
+                "array",
+                false,
+                "Explicit per-rotor drives [{ rpm, load? }] (1..=8 entries).",
+            ),
+            p(
+                "jet_boost",
+                "number",
+                false,
+                "Normalized jet-boost level (0..=1).",
+            ),
+            p("airspeed_mps", "number", false, "Airspeed in m/s (0..=2000)."),
+            p(
+                "render_ms",
+                "number",
+                false,
+                "Optional offline PCM render duration in ms (0..=500) to report acoustic metrics and CPU cost.",
+            ),
+        ],
+        result: "{ name, config: { rotor_count, blades, pole_count, ref_rpm }, params, render: { frames, sample_rate, rms_db, peak_db, spectral_centroid_hz, cpu } | null, digest }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "audio.supersonic_state",
+        tool: "audio_supersonic_state",
+        description: "Mach-cone state, active forward and time-reversed retarded-time acoustic arrivals, predicted boom arrival timing, shock gap and recent SonicBoomEvent records for one entity or every tracked supersonic source (ADR-15929).",
+        params: &[p(
+            "entity",
+            "number",
+            false,
+            "Entity id carrying AudioSupersonic; omit to list all tracked sources and recent sonic booms.",
+        )],
+        result: "{ now_secs, speed_of_sound, airborne, sources, recent_booms } or { entity, name, now_secs, cone_state, speed_mps, mach_number, mach_angle_deg, heard_now, arrival_time_secs, time_until_arrival_secs, boom_arrival_time_secs, shock_gap_secs, arrivals, last_boom, config }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "audio.arrival_time",
+        tool: "audio_arrival_time",
+        description: "Query acoustic retarded-time arrival and Mach-cone state for a tracked entity or an analytic hypothetical source (supersonic flyby, far silent flash, moving listener) with ISO 9613-1 kilometer-scale air absorption (ADR-15929).",
+        params: &[
+            p(
+                "entity",
+                "number",
+                false,
+                "Tracked entity id (takes precedence over position).",
+            ),
+            p(
+                "position",
+                "array",
+                false,
+                "Source position [x, y, z] in meters (required when entity is omitted).",
+            ),
+            p(
+                "velocity",
+                "array",
+                false,
+                "Source velocity [vx, vy, vz] in m/s (default [0, 0, 0]).",
+            ),
+            p(
+                "body_length_m",
+                "number",
+                false,
+                "Body length in meters for double-boom shock gap length/speed (0..=1000, default 15).",
+            ),
+            p(
+                "emission_time_secs",
+                "number",
+                false,
+                "Emission timestamp on the audio clock in seconds for an impulsive source or flash.",
+            ),
+            p(
+                "listener_position",
+                "array",
+                false,
+                "Optional listener position override [x, y, z] in meters.",
+            ),
+            p(
+                "listener_velocity",
+                "array",
+                false,
+                "Optional listener velocity override [vx, vy, vz] in m/s.",
+            ),
+            p(
+                "temperature_c",
+                "number",
+                false,
+                "Ambient temperature in degrees Celsius (-60..=60, default 20).",
+            ),
+            p(
+                "relative_humidity_pct",
+                "number",
+                false,
+                "Relative humidity in percent (0..=100, default 50).",
+            ),
+            p(
+                "pressure_kpa",
+                "number",
+                false,
+                "Static atmospheric pressure in kPa (1..=200, default 101.325).",
+            ),
+        ],
+        result: "{ entity, name, now_secs, cone_state, speed_mps, mach_number, mach_angle_deg, heard_now, arrival_time_secs, time_until_arrival_secs, boom_arrival_time_secs, shock_gap_secs, arrivals, last_boom }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "audio.set_supersonic",
+        tool: "audio_set_supersonic",
+        description: "Attach, configure or remove AudioSupersonic on an entity (retarded-time propagation, Mach-cone N-wave double sonic booms, kilometer-scale air absorption; ADR-15929). Validated atomically before mutation.",
+        params: &[
+            p("entity", "number", true, "Target entity id."),
+            p(
+                "enabled",
+                "boolean",
+                false,
+                "Enable or disable supersonic/retarded-time propagation (default true).",
+            ),
+            p(
+                "body_length_m",
+                "number",
+                false,
+                "Body length in meters setting nose-to-tail shock gap length/speed (0..=1000, default 15).",
+            ),
+            p(
+                "boom_gain",
+                "number",
+                false,
+                "Linear N-wave sonic boom gain multiplier (0..=10, default 1).",
+            ),
+            p(
+                "boom_max_distance_m",
+                "number",
+                false,
+                "Maximum audible sonic boom distance in meters (0..=200000, default 25000).",
+            ),
+            p(
+                "velocity_override",
+                "array|null",
+                false,
+                "Explicit velocity [vx, vy, vz] in m/s, or null to derive from transforms.",
+            ),
+            p(
+                "max_history_secs",
+                "number",
+                false,
+                "Trajectory history retention window in seconds (1..=300, default 60).",
+            ),
+            p(
+                "temperature_c",
+                "number",
+                false,
+                "Atmosphere temperature override in degrees Celsius (-60..=60).",
+            ),
+            p(
+                "relative_humidity_pct",
+                "number",
+                false,
+                "Atmosphere relative humidity override in percent (0..=100).",
+            ),
+            p(
+                "pressure_kpa",
+                "number",
+                false,
+                "Atmosphere pressure override in kPa (1..=200).",
+            ),
+            p(
+                "remove",
+                "boolean",
+                false,
+                "Remove the AudioSupersonic component from the entity.",
+            ),
+        ],
+        result: "{ entity, created, removed, config }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    // -- High-speed and impact VFX (regia_vfx::impact_fx, ADR-15935, book/agents/impact-vfx.md) ----
+    MethodSchema {
+        name: "vfx.far_flash",
+        tool: "vfx_far_flash",
+        description: "Trigger a distant very bright HDR flash range-fitted inside the camera far plane with bloom excitation and fast-attack / slow-recovery camera exposure stop-down (ADR-15935). Guide page: impact-vfx.",
+        params: &[
+            p(
+                "position",
+                "array",
+                true,
+                "[x, y, z] world-space flash position (may exceed camera.far).",
+            ),
+            p(
+                "physical_radius_m",
+                "number",
+                false,
+                "Physical core radius in metres (0.25..=50000).",
+            ),
+            p(
+                "peak_radiance",
+                "number",
+                false,
+                "Peak display-referred HDR radiance (1..=12000).",
+            ),
+            p(
+                "angular_veil_deg",
+                "number",
+                false,
+                "Atmospheric forward-scatter halo half-angle in degrees (1..=68).",
+            ),
+            p(
+                "veil_strength",
+                "number",
+                false,
+                "Veil-to-core radiance ratio (0..=0.25).",
+            ),
+            p(
+                "rise_s",
+                "number",
+                false,
+                "Rise time to peak in seconds (0..=10).",
+            ),
+            p(
+                "hold_s",
+                "number",
+                false,
+                "Hold time at peak in seconds (0..=10).",
+            ),
+            p(
+                "decay_s",
+                "number",
+                false,
+                "Decay duration in seconds (0.01..=30).",
+            ),
+            p("color", "array", false, "[r, g, b] linear chromaticity."),
+            p(
+                "max_stop_down_ev",
+                "number",
+                false,
+                "Maximum exposure stop-down in EV (0..=8).",
+            ),
+            p(
+                "attack_s",
+                "number",
+                false,
+                "Exposure stop-down attack time constant in seconds (0.005..=2).",
+            ),
+            p(
+                "release_s",
+                "number",
+                false,
+                "Exposure recovery time constant in seconds (0.02..=10).",
+            ),
+            p("seed", "integer", false, "Deterministic seed."),
+        ],
+        result: "{ id, position, peak_radiance, duration_s }",
+        mutating: true,
+        permission: Permission::Play,
+    },
+    MethodSchema {
+        name: "vfx.attached_trail",
+        tool: "vfx_attached_trail",
+        description: "Spawn an entity with an AttachedEmitter for high-speed velocity-inheriting trails with sub-frame spawning and optional attached heat haze (ADR-15935). Guide page: impact-vfx.",
+        params: &[
+            p("position", "array", true, "[x, y, z] initial world position."),
+            p(
+                "velocity",
+                "array",
+                false,
+                "[vx, vy, vz] explicit body velocity in m/s.",
+            ),
+            p(
+                "effect",
+                "string",
+                false,
+                "Loaded VfxLibrary effect name (omitted builds a high-speed burning trail).",
+            ),
+            p(
+                "subframe_spawning",
+                "boolean",
+                false,
+                "Enable sub-frame spawn interpolation (default true).",
+            ),
+            p("scale", "number", false, "Spatial scale multiplier (0.05..=20)."),
+            p(
+                "intensity",
+                "number",
+                false,
+                "Emission intensity multiplier (0..=4).",
+            ),
+            p(
+                "smoke_spacing_m",
+                "number",
+                false,
+                "Distance spacing between smoke puffs in metres (0.05..=10).",
+            ),
+            p(
+                "fire_rate_hz",
+                "number",
+                false,
+                "Fire core spawn rate in Hz (1..=2000).",
+            ),
+            p(
+                "fire_velocity_inherit",
+                "number",
+                false,
+                "Fire velocity inheritance fraction (0..=1).",
+            ),
+            p(
+                "smoke_velocity_inherit",
+                "number",
+                false,
+                "Smoke velocity inheritance fraction (0..=1).",
+            ),
+            p("budget", "integer", false, "Live particle budget (64..=32768)."),
+            p(
+                "heat_haze",
+                "boolean",
+                false,
+                "Attach screen-space heat haze to this emitter (default true).",
+            ),
+            p(
+                "haze_strength_px",
+                "number",
+                false,
+                "Heat-haze pixel distortion amplitude (0.5..=64).",
+            ),
+            p(
+                "haze_max_distance_m",
+                "number",
+                false,
+                "Heat-haze distance LOD cutoff in metres (1..=5000).",
+            ),
+            p(
+                "max_distance_m",
+                "number",
+                false,
+                "Optional emitter distance cutoff in metres (1..=50000).",
+            ),
+            p("seed", "integer", false, "Deterministic seed."),
+        ],
+        result: "{ entity, effect, subframe_spawning, speed_mps, heat_haze }",
+        mutating: true,
+        permission: Permission::Play,
+    },
+    MethodSchema {
+        name: "vfx.shock_ring",
+        tool: "vfx_shock_ring",
+        description: "Spawn an expanding shock-front ring at a set speed with dust/condensation rim particles and a radial screen-space distortion edge (ADR-15935). Guide page: impact-vfx.",
+        params: &[
+            p("center", "array", true, "[x, y, z] world-space ring center."),
+            p(
+                "normal",
+                "array",
+                false,
+                "[x, y, z] expansion plane normal (default up).",
+            ),
+            p(
+                "initial_radius_m",
+                "number",
+                false,
+                "Starting radius in metres (0..=10000).",
+            ),
+            p(
+                "speed_mps",
+                "number",
+                false,
+                "Radial expansion speed in m/s (0.1..=10000).",
+            ),
+            p(
+                "max_radius_m",
+                "number",
+                false,
+                "Maximum radius in metres (> initial_radius_m, up to 50000).",
+            ),
+            p(
+                "ring_thickness_m",
+                "number",
+                false,
+                "Ring thickness in metres (0.25..=200).",
+            ),
+            p(
+                "distortion_px",
+                "number",
+                false,
+                "Shock-edge screen distortion in pixels (0..=96).",
+            ),
+            p(
+                "condensation",
+                "number",
+                false,
+                "Condensation mist rim intensity (0..=1).",
+            ),
+            p("dust", "number", false, "Ground dust ring intensity (0..=1)."),
+            p(
+                "ring_segments",
+                "integer",
+                false,
+                "Perimeter segments sampled around the ring (8..=64).",
+            ),
+            p("seed", "integer", false, "Deterministic seed."),
+        ],
+        result: "{ id, center, initial_radius_m, speed_mps, max_radius_m, duration_s, distortion_px }",
+        mutating: true,
+        permission: Permission::Play,
+    },
+    MethodSchema {
+        name: "vfx.impact_set",
+        tool: "vfx_impact_set",
+        description: "Spawn a coordinated impact effect set combining shock-front ring, ballistic ejecta, budgeted mesh debris, optional flash and optional persistent aftermath fire (ADR-15935). Guide page: impact-vfx.",
+        params: &[
+            p("center", "array", true, "[x, y, z] impact world position."),
+            p("normal", "array", false, "[x, y, z] impact surface normal."),
+            p(
+                "shock_ring",
+                "boolean",
+                false,
+                "Enable expanding shock-front ring (default true).",
+            ),
+            p(
+                "speed_mps",
+                "number",
+                false,
+                "Shock-ring expansion speed in m/s (0.1..=10000).",
+            ),
+            p(
+                "max_radius_m",
+                "number",
+                false,
+                "Shock-ring maximum radius in metres (1..=50000).",
+            ),
+            p(
+                "distortion_px",
+                "number",
+                false,
+                "Shock-ring distortion strength in pixels (0..=96).",
+            ),
+            p(
+                "ejecta",
+                "boolean",
+                false,
+                "Enable ballistic particle ejecta (default true).",
+            ),
+            p(
+                "ejecta_count",
+                "integer",
+                false,
+                "Ejecta burst particle count (4..=2048).",
+            ),
+            p(
+                "debris",
+                "boolean",
+                false,
+                "Enable budgeted ballistic mesh debris (default true).",
+            ),
+            p(
+                "debris_count",
+                "integer",
+                false,
+                "Requested debris fragment count (1..=512).",
+            ),
+            p(
+                "debris_budget",
+                "integer",
+                false,
+                "Hard fragment budget cap (1..=512).",
+            ),
+            p(
+                "flash",
+                "boolean",
+                false,
+                "Trigger bright impact flash (default false).",
+            ),
+            p(
+                "persistent_fire",
+                "boolean",
+                false,
+                "Spawn persistent aftermath fire site (default false).",
+            ),
+            p(
+                "fire_count",
+                "integer",
+                false,
+                "Persistent fire seat count (1..=16).",
+            ),
+            p(
+                "fire_budget",
+                "integer",
+                false,
+                "Persistent fire live particle budget.",
+            ),
+            p("seed", "integer", false, "Deterministic seed."),
+        ],
+        result: "{ shock_ring_id, ejecta_instance_id, debris_burst_id, flash_id, fire_site_id }",
+        mutating: true,
+        permission: Permission::Play,
+    },
+    MethodSchema {
+        name: "vfx.persistent_fire",
+        tool: "vfx_persistent_fire",
+        description: "Spawn a long-running aftermath fire and smoke site with distance LOD, indefinite flickering fire lights, heat-haze cutoff and strict particle/light budgets (ADR-15935). Guide page: impact-vfx.",
+        params: &[
+            p("center", "array", true, "[x, y, z] site center."),
+            p("normal", "array", false, "[x, y, z] surface normal."),
+            p(
+                "scatter_radius_m",
+                "number",
+                false,
+                "Scatter radius for fire seats in metres (0..=500).",
+            ),
+            p("fire_count", "integer", false, "Number of fire seats (1..=16)."),
+            p("scale", "number", false, "Spatial scale (0.2..=10)."),
+            p(
+                "particle_budget",
+                "integer",
+                false,
+                "Strict total live particle budget across all seats.",
+            ),
+            p(
+                "light_budget",
+                "integer",
+                false,
+                "Maximum active flickering point lights.",
+            ),
+            p(
+                "heat_haze",
+                "boolean",
+                false,
+                "Enable near-field heat haze (default true).",
+            ),
+            p(
+                "haze_strength_px",
+                "number",
+                false,
+                "Heat-haze strength in pixels (0..=48).",
+            ),
+            p(
+                "haze_cull_distance_m",
+                "number",
+                false,
+                "Distance cutoff for heat haze in metres (5..=2000).",
+            ),
+            p(
+                "light_cull_distance_m",
+                "number",
+                false,
+                "Distance cutoff for fire point lights in metres (5..=4000).",
+            ),
+            p("near_m", "number", false, "Near LOD threshold in metres."),
+            p("mid_m", "number", false, "Mid LOD threshold in metres."),
+            p("far_m", "number", false, "Far LOD threshold in metres."),
+            p("cull_m", "number", false, "Cull LOD threshold in metres."),
+            p("seed", "integer", false, "Deterministic seed."),
+        ],
+        result: "{ id, center, fire_count, particle_budget, light_budget, lod_band }",
+        mutating: true,
+        permission: Permission::Play,
+    },
+    MethodSchema {
+        name: "vfx.impact_state",
+        tool: "vfx_impact_state",
+        description: "Inspect active far flashes, exposure stop-down EV, expanding shock-front rings, attached high-speed emitters, persistent fire sites and bounded VFX container sizes (ADR-15935). Guide page: impact-vfx.",
+        params: &[],
+        result: "{ exposure_stop_down_ev, exposure_target_ev, far_flashes, shock_rings, attached_emitters, persistent_fires, scene_sizes }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    // -- Off-screen water reflections (book/agents/water-offscreen-reflections.md, ADR-15932) --
+    MethodSchema {
+        name: "water.reflections",
+        tool: "water_reflections",
+        description: "Reports the off-screen water reflection state, whether WaterPlugin is installed, \
+                      rt_reflections_cover_water (false: hardware RT reflections run before translucent water), \
+                      the active tier's WaterReflectionPolicy after overrides, every preset's budgeted policy \
+                      (including Android and Steam Deck), per-body WaterReflector entities, and the newest frame's \
+                      WaterReflectionStats (bodies, drawn, texels, cpu_ms, gpu_ms, seq and per-body rows). \
+                      Guide page: water-offscreen-reflections.",
+        params: &[],
+        result: "{ plugin, enabled, rt_reflections_cover_water, active_tier, policy, overrides, body_reflectors, tiers, last_frame: { bodies, drawn, texels, cpu_ms, gpu_ms, seq, rows } }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "water.set_reflections",
+        tool: "water_set_reflections",
+        description: "Enables or configures off-screen planar reflections for water bodies across every tier \
+                      (ADR-15932): toggles scene-wide reflections (enabled), overrides mode (auto, off, \
+                      budgeted_planar, planar_with_ssr), resolution_scale (0.0625..=1), max_distance (0..=10000), \
+                      clip_plane_bias (0..=2), max_draw_distance (1..=10000), ssr_blend (true/false), or attaches \
+                      or removes per-body WaterReflector (entity + body_reflector). Pass null (or auto for mode) \
+                      to restore a tier default. Validated before mutating state. Errors: water_reflection_invalid_mode, \
+                      water_reflection_out_of_range, F0002, F0003. Guide page: water-offscreen-reflections.",
+        params: &[
+            p(
+                "enabled",
+                "boolean",
+                false,
+                "Enable or disable scene-wide off-screen water reflections.",
+            ),
+            p(
+                "mode",
+                "string",
+                false,
+                "Reflection mode override: \"auto\", \"off\", \"budgeted_planar\", or \"planar_with_ssr\" (or null).",
+            ),
+            p(
+                "resolution_scale",
+                "number",
+                false,
+                "Reflection texture scale override in 0.0625..=1.0 (or null).",
+            ),
+            p(
+                "max_distance",
+                "number",
+                false,
+                "Maximum reflector distance in meters, 0..=10000 (or null).",
+            ),
+            p(
+                "clip_plane_bias",
+                "number",
+                false,
+                "Oblique clip-plane bias in meters, 0..=2 (or null).",
+            ),
+            p(
+                "max_draw_distance",
+                "number",
+                false,
+                "Mirrored camera far-plane cull distance in meters, 1..=10000 (or null).",
+            ),
+            p(
+                "ssr_blend",
+                "boolean",
+                false,
+                "Blend valid SSR hits over planar reflection (or null for tier default).",
+            ),
+            p(
+                "entity",
+                "integer",
+                false,
+                "Target WaterBody entity id for body_reflector (defaults to first body).",
+            ),
+            p(
+                "body_reflector",
+                "boolean",
+                false,
+                "Attach (true) or remove (false) per-body WaterReflector.",
+            ),
+        ],
+        result: "{ before, after }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
+    MethodSchema {
+        name: "text.font_coverage",
+        tool: "text_font_coverage",
+        description: "Per-locale script font coverage, active fallback chain, Indic conjunct shaping check, and optional CJK/Indic script font pack status (ADR-15348). Returns a clear install message when required optional pack fonts are missing.",
+        params: &[
+            p(
+                "locale",
+                "string",
+                true,
+                "BCP 47 locale tag to evaluate (e.g. \"ja\", \"zh-Hans\", \"zh-Hant\", \"ko\", \"hi\", \"bn\", \"ta\", \"en\").",
+            ),
+            p(
+                "text",
+                "string",
+                false,
+                "Optional probe string (at most 4096 characters); defaults to the locale's built-in probe text.",
+            ),
+        ],
+        result: "{ locale, scripts, fallback_chain, pack_id, pack_required, pack_installed, required_pack_fonts, loaded_pack_fonts, missing_pack_fonts, probe_text, covered, glyph_count, missing_glyphs, missing_codepoints, fonts_used, indic_conjunct_shaped, message }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "game2d.get",
+        tool: "game2d_get",
+        description: "The project's 2D settings (the [game2d] table of Regia.toml, docs/formats/regia-toml-game2d.md) \
+                      with every key resolved: virtual_resolution, pixels_per_unit, pixel_art, filter, scale_mode, \
+                      smooth_scroll, snap_sprites, clear_color, sort_layers, grid (the active tile map's tile size \
+                      when unset), gravity, audio_range, lighting, light_bands, ui_resolution. source says where \
+                      they came from: regia_toml, default (no table) or code (the game replaced the resource).",
+        params: &[],
+        result: "{ config: { virtual_resolution, pixels_per_unit, pixel_art, filter, scale_mode, smooth_scroll, snap_sprites, clear_color, sort_layers, grid, gravity, audio_range, lighting, light_bands, ui_resolution }, source: regia_toml | default | code }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "atlas.pack_report",
+        tool: "atlas_pack_report",
+        description: "Pack report of a loaded sprite atlas: how many pages, how full they are, and the largest empty rectangle. A sheet that does not fit the platform page cap spills onto more pages and is never scaled down.",
+        params: &[p(
+            "atlas",
+            "string",
+            true,
+            "Atlas name or asset path, as sprite.list reports it.",
+        )],
+        result: "{ pages, occupancy, largest_free_rect }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "light2d.list",
+        tool: "light2d_list",
+        description: "Point and spot lights in the scene, the winning ambient light, and how many visible lights the last frame dropped for the platform cap. A point and a spot on the same entity are reported as the spot. visible is true when the light is inside the view and survived the cap.",
+        params: &[p(
+            "limit",
+            "integer",
+            false,
+            "Maximum lights to return. Absent means 500. Zero returns an empty page and the full total.",
+        )],
+        result: "{ total, lights: [{ entity, kind, position, color, intensity, radius, shadows, visible }], ambient: { color, intensity }, dropped }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "light2d.get",
+        tool: "light2d_get",
+        description: "One point or spot light, including falloff, height, layers and, for a spot, direction and cone angles. A point and a spot on the same entity are reported as the spot.",
+        params: &[p("entity", "integer", true, "Entity id from light2d.list.")],
+        result: "{ entity, kind, position, color, intensity, radius, falloff, height, shadows, layers, visible, direction, inner_angle, outer_angle }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "light2d.occluders",
+        tool: "light2d_occluders",
+        description: "World-space 2D light occluder segments from Occluder2d components and cached 16x16 tilemap occlusion chunks, optionally filtered to one entity and/or a world rectangle.",
+        params: &[
+            p(
+                "entity",
+                "integer",
+                false,
+                "Optional Occluder2d or TileMap entity id to inspect.",
+            ),
+            p(
+                "rect",
+                "array",
+                false,
+                "Optional world-space filter rectangle [min_x, min_y, max_x, max_y].",
+            ),
+        ],
+        result: "{ segments: [{ a, b, self_lit, layers }], chunks: [{ map, chunk, segments }] }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "project.seat",
+        tool: "project_seat",
+        description: "Read the project's assistant seat.",
+        params: &[],
+        result: "{seat}",
+        permission: Permission::Read,
+        mutating: false,
+    },
+    MethodSchema {
+        name: "project.seat_set",
+        tool: "project_seat_set",
+        description: "Lower the assistant seat; raising requires the maker's settings or terminal.",
+        params: &[ParamSchema {
+            name: "seat",
+            kind: "string",
+            required: true,
+            description: "drive, assist or off",
+        }],
+        result: "{seat}",
+        permission: Permission::EditScene,
+        mutating: true,
+    },
+    // -- Hair grooms (.groom.ron v1, book/agents/hair-groom.md, ADR-15803) ----------
+    MethodSchema {
+        name: "hair.groom_import",
+        tool: "hair_groom_import",
+        description: "Heavy. Imports guide curves from a project-relative .glb or .gltf file (glTF line primitives \
+                      or guides_*/guide_*/groom_* line-strip nodes, binding roots to any triangle mesh in the file) \
+                      and writes a validated .groom.ron v1 file atomically (or validates in memory with dry_run). \
+                      Needs the desktop asset pipeline hook (installed in the editor).",
+        params: &[
+            p(
+                "source",
+                "string",
+                true,
+                "Project-relative path of the source .glb or .gltf file.",
+            ),
+            p(
+                "output",
+                "string",
+                false,
+                "Project-relative .groom.ron output path (default: <source_stem>.groom.ron beside source).",
+            ),
+            p(
+                "binding_mesh",
+                "string",
+                false,
+                "Optional project-relative path to the skinned binding mesh stored in the groom.",
+            ),
+            p("name", "string", false, "Optional groom display name."),
+            p(
+                "group",
+                "string",
+                false,
+                "Optional exact guide group filter (for example \"hair\" or \"bangs\").",
+            ),
+            p(
+                "forward",
+                "string",
+                false,
+                "Axis conversion: \"convert\" (default, glTF +Z to Regia -Z) or \"keep\".",
+            ),
+            p(
+                "scale",
+                "number",
+                false,
+                "Uniform positive import scale (default 1.0).",
+            ),
+            p(
+                "root_width_m",
+                "number",
+                false,
+                "Fallback root diameter in meters when _WIDTH/_RADIUS is absent (default 0.001).",
+            ),
+            p(
+                "tip_width_m",
+                "number",
+                false,
+                "Fallback tip diameter in meters when _WIDTH/_RADIUS is absent (default 0.0002).",
+            ),
+            p(
+                "strands_per_guide",
+                "integer",
+                false,
+                "Interpolated render strands per guide, 1..=256 (default 16).",
+            ),
+            p(
+                "clumping",
+                "number",
+                false,
+                "Tip clumping factor, 0..=1 (default 0.35).",
+            ),
+            p(
+                "seed",
+                "integer",
+                false,
+                "Deterministic PRNG seed for strand interpolation and variation (default 1).",
+            ),
+            p(
+                "root_radius_m",
+                "number",
+                false,
+                "Root scatter radius around each guide root in meters, 0..=1 (default 0.005).",
+            ),
+            p(
+                "melanin",
+                "number",
+                false,
+                "Eumelanin concentration, 0..=1 (default 0.5).",
+            ),
+            p(
+                "red_melanin",
+                "number",
+                false,
+                "Pheomelanin redness, 0..=1 (default 0.15).",
+            ),
+            p(
+                "roughness",
+                "number",
+                false,
+                "Longitudinal fiber roughness, 0.01..=1 (default 0.3).",
+            ),
+            p(
+                "azimuthal_roughness",
+                "number",
+                false,
+                "Azimuthal fiber roughness, 0.01..=1 (default 0.3).",
+            ),
+            p(
+                "cuticle_tilt",
+                "number",
+                false,
+                "Cuticle scale tilt in radians, -0.5..=0.5 (default 0.05).",
+            ),
+            p(
+                "per_strand_variation",
+                "number",
+                false,
+                "Seeded per-strand shading variation, 0..=1 (default 0.15).",
+            ),
+            p(
+                "root_color",
+                "array",
+                false,
+                "Linear RGB root color multiplier [r, g, b], each 0..=4 (default [1, 1, 1]).",
+            ),
+            p(
+                "tip_color",
+                "array",
+                false,
+                "Linear RGB tip color multiplier [r, g, b], each 0..=4 (default [1, 1, 1]).",
+            ),
+            p(
+                "dry_run",
+                "boolean",
+                false,
+                "Validate and summarize without writing the .groom.ron file (default false).",
+            ),
+        ],
+        result: "{ source, output, written, source_mode, format_version, name, binding_mesh, guide_count, total_points, bound_guide_count, max_bind_distance_m, total_strands, groups, bounds_min, bounds_max, interpolation, shading, warnings }",
+        mutating: true,
+        permission: Permission::Assets,
+    },
+    MethodSchema {
+        name: "hair.groom_get",
+        tool: "hair_groom_get",
+        description: "Reads and validates a project-relative .groom.ron v1 file and returns its summary metrics, \
+                      interpolation settings, shading parameters, and optional per-guide details.",
+        params: &[
+            p(
+                "path",
+                "string",
+                true,
+                "Project-relative path of the .groom.ron file.",
+            ),
+            p(
+                "include_guides",
+                "boolean",
+                false,
+                "Include per-guide summary records up to max_guides (default false).",
+            ),
+            p(
+                "max_guides",
+                "integer",
+                false,
+                "Maximum number of per-guide records when include_guides is true, 0..=4096 (default 64).",
+            ),
+        ],
+        result: "{ path, format_version, name, binding_mesh, guide_count, total_points, bound_guide_count, total_strands, min_length_m, max_length_m, mean_length_m, min_width_m, max_width_m, groups, bounds_min, bounds_max, interpolation, shading, guides?, guides_truncated? }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "mesh.boolean",
+        tool: "mesh_boolean",
+        description: "Starts a closed-solid union, difference or intersection of two loaded assets or scene meshes. Poll agent.job_status for the new result entity id, triangle count, seam edge count, hash and provenance summary. Scene transforms are baked into world space; inputs remain unchanged.",
+        params: &[
+            p(
+                "a",
+                "object",
+                true,
+                "Exactly {asset: path_or_id} or {entity: entity_id}; assets must already be loaded.",
+            ),
+            p(
+                "b",
+                "object",
+                true,
+                "Second operand; difference subtracts this solid from a.",
+            ),
+            p("op", "string", true, "union, difference or intersection."),
+        ],
+        result: "{ job }",
+        mutating: true,
+        permission: Permission::EditScene,
+    },
 ];
 
 /// Parameters of `render.view_model` (ADR-16445).
@@ -43782,12 +47208,137 @@ const VIEW_MODEL_PARAMS: &[ParamSchema] = &[
     ),
 ];
 
+/// Parameters of `fps_kit.state` (ADR-16614).
+const FPS_KIT_STATE_PARAMS: &[ParamSchema] = &[p(
+    "entity",
+    "integer",
+    false,
+    "Target FpsWeaponRig entity id. Omit to target the first FpsWeaponRig in the world.",
+)];
+
+/// Parameters of `fps_kit.set_params` (ADR-16614).
+const FPS_KIT_SET_PARAMS: &[ParamSchema] = &[
+    p(
+        "entity",
+        "integer",
+        false,
+        "Target FpsWeaponRig entity id. Omit to target the first FpsWeaponRig in the world.",
+    ),
+    p(
+        "enabled",
+        "boolean",
+        false,
+        "Enable or disable FPS weapon kit processing on this rig.",
+    ),
+    p(
+        "eye_relief_m",
+        "number",
+        false,
+        "Distance in meters from camera eye along -Z to the sight socket at full ADS (0.02..=2.0).",
+    ),
+    p(
+        "sway",
+        "object",
+        false,
+        "Partial object of WeaponSwayParams fields (look_spring_hz, look_scale_x/y, look_rot_pitch/yaw, look_max_translation/rotation, strafe_*, walk_*, breath_*).",
+    ),
+    p(
+        "ads",
+        "object",
+        false,
+        "Partial object of AdsParams fields (ads_in_secs, ads_out_secs, hip_world_fov_y, ads_world_fov_y, hip_view_model_fov_y, ads_view_model_fov_y, sway_scale, recoil_scale, sensitivity_scale).",
+    ),
+    p("aiming", "boolean", false, "Set FpsWeaponInput.aiming directly."),
+    p(
+        "recoil_seed",
+        "integer",
+        false,
+        "Reseed the deterministic recoil PCG32 RNG and reset accumulated recoil.",
+    ),
+    p(
+        "recoil_recovery_delay_ticks",
+        "integer",
+        false,
+        "Fixed simulation ticks after firing before aim recoil recovery begins (0..=600).",
+    ),
+    p(
+        "recoil_recovery_rate",
+        "number",
+        false,
+        "Aim recoil recovery rate in radians per second (0.0..=50.0).",
+    ),
+    p(
+        "recoil_pattern_ron",
+        "string",
+        false,
+        "Version 1 .recoil.ron document replacing the rig's RecoilPattern.",
+    ),
+];
+
+/// Parameters of `fps_kit.action` (ADR-16614).
+const FPS_KIT_ACTION_PARAMS: &[ParamSchema] = &[
+    p(
+        "entity",
+        "integer",
+        false,
+        "Target FpsWeaponRig entity id. Omit to target the first FpsWeaponRig in the world.",
+    ),
+    p(
+        "aiming",
+        "boolean",
+        false,
+        "Set ADS aiming state (true to aim down sights, false to return to hip).",
+    ),
+    p(
+        "fire_shots",
+        "integer",
+        false,
+        "Queue shots to fire on subsequent fixed simulation ticks (0..=1000).",
+    ),
+    p(
+        "reset_recoil",
+        "boolean",
+        false,
+        "Reset accumulated recoil and shot index before queueing actions.",
+    ),
+    p(
+        "seed",
+        "integer",
+        false,
+        "Reseed deterministic recoil RNG (implies recoil reset).",
+    ),
+    p(
+        "look_delta",
+        "array",
+        false,
+        "Angular look delta [yaw_rad, pitch_rad] injected for sway and counter-recoil.",
+    ),
+    p(
+        "move_local",
+        "array",
+        false,
+        "Normalized local move input [strafe_x, forward_y] in [-1, 1].",
+    ),
+    p(
+        "montage",
+        "string",
+        false,
+        "Montage hook to trigger on the linked MontagePlayer: fire, reload, or equip.",
+    ),
+];
+
 impl MethodSchema {
     /// The JSON Schema of the method's params (an object schema).
     pub fn params_json_schema(&self) -> Value {
         self.params_json_schema_with(&|param| {
             if self.name == "render.out_start" {
                 crate::render_out::param_shape(param)
+            } else if self.name == "physics.decompose" {
+                crate::collision_decompose::param_shape(param)
+            } else if self.name == "asset.decompose" {
+                crate::skin_decompose::param_shape(param)
+            } else if self.name == "sculpt.begin" || self.name == "sculpt.stroke" {
+                crate::sculpt::param_shape(param)
             } else {
                 None
             }
@@ -43825,6 +47376,12 @@ impl MethodSchema {
         self.to_json_with(&|param| {
             if self.name == "render.out_start" {
                 crate::render_out::param_shape(param)
+            } else if self.name == "physics.decompose" {
+                crate::collision_decompose::param_shape(param)
+            } else if self.name == "asset.decompose" {
+                crate::skin_decompose::param_shape(param)
+            } else if self.name == "sculpt.begin" || self.name == "sculpt.stroke" {
+                crate::sculpt::param_shape(param)
             } else {
                 None
             }
@@ -43847,9 +47404,139 @@ impl MethodSchema {
         {
             map.extend(fields);
         }
+        if let Some(map) = entry.as_object_mut() {
+            let life = method_lifecycle(self.name);
+            map.insert(
+                "deprecated".to_string(),
+                Value::Bool(matches!(life, Some(MethodLifecycle::Deprecated))),
+            );
+            map.insert(
+                "experimental".to_string(),
+                Value::Bool(matches!(life, Some(MethodLifecycle::Experimental))),
+            );
+        }
         entry
     }
 }
+
+/// Whether a method is experimental or deprecated. Reflected types use the same two words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MethodLifecycle {
+    /// The method may change or disappear.
+    Experimental,
+    /// The method remains callable, but new work should not use it.
+    Deprecated,
+}
+
+/// Method names that carry a lifecycle flag. A name that is absent is stable.
+///
+/// The two probe names are not protocol methods. They exist so a client can see the flags
+/// without a shipping method being marked experimental or deprecated.
+pub const METHOD_LIFECYCLE: &[(&str, MethodLifecycle)] = &[
+    ("agent.lifecycle_probe", MethodLifecycle::Experimental),
+    ("agent.lifecycle_retired", MethodLifecycle::Deprecated),
+];
+
+/// The lifecycle flag of `name`, when one is set.
+#[must_use]
+pub fn method_lifecycle(name: &str) -> Option<MethodLifecycle> {
+    METHOD_LIFECYCLE
+        .iter()
+        .find(|(entry, _)| *entry == name)
+        .map(|(_, life)| *life)
+}
+
+/// Editor release methods. They stay out of [`METHODS`]: the editor registers the handlers, and
+/// a runtime crate does not link the release pipeline (ADR-10356). The generated agent reference
+/// appends this table once, with [`crate::contract::RELEASE_HOST_CONTRACTS`] for examples.
+pub const RELEASE_HOST_METHODS: &[MethodSchema] = &[
+    MethodSchema {
+        name: "release.verify",
+        tool: "release_verify",
+        description: "Check a release directory against its manifests. Shallow checks sizes and SHA-256. deep also decompresses every chunk and checks members.",
+        params: &[
+            p("dir", "string", true, "Release directory."),
+            p(
+                "deep",
+                "boolean",
+                false,
+                "Decompress chunks and check members, member hashes, and content_key.",
+            ),
+            p(
+                "tiers",
+                "array",
+                false,
+                "Tier names to check. Empty checks every tier.",
+            ),
+            p(
+                "require_signature",
+                "boolean",
+                false,
+                "When true, a manifest with no detached signature is a problem.",
+            ),
+            p(
+                "trust_keys",
+                "array",
+                false,
+                "Public keys (ed25519: plus 64 hex digits) allowed to sign. Empty accepts the key in the signature.",
+            ),
+        ],
+        result: "{ ok, release_dir, deep, manifests, skipped, problems, problem_count }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "release.diff",
+        tool: "release_diff",
+        description: "Compare two release directories or manifest files: chunks added, removed and changed, files moved once, and bytes to download.",
+        params: &[
+            p("old", "string", true, "Older release directory or manifest file."),
+            p("new", "string", true, "Newer release directory or manifest file."),
+            p("platform", "string", false, "Keep manifests for this platform."),
+            p(
+                "tier",
+                "string",
+                false,
+                "Keep manifests for this tier. An empty string is a real tier.",
+            ),
+        ],
+        result: "{ pairs, tiers }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "release.sign_status",
+        tool: "release_sign_status",
+        description: "Read detached Ed25519 signatures next to the release manifests. A readable directory answers ok true only when every manifest signature verifies.",
+        params: &[p("dir", "string", true, "Release directory.")],
+        result: "{ ok, release_dir, manifests, problems, problem_count }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+    MethodSchema {
+        name: "release.upload_dry_run",
+        tool: "release_upload_dry_run",
+        description: "Plan a hosting-CLI upload of a release directory without starting anything: the command lines in run order and whether each credential variable is set (values are never returned).",
+        params: &[
+            p("dir", "string", true, "Release directory."),
+            p(
+                "config",
+                "string",
+                true,
+                "Path of the upload_cli = 1 TOML config.",
+            ),
+            p(
+                "vars",
+                "object",
+                false,
+                "Overrides of the config's vars, key to string; each key must be defined in the config.",
+            ),
+        ],
+        result: "{ ok, dir, files, commands, secret_env }",
+        mutating: false,
+        permission: Permission::Read,
+    },
+];
 
 /// Looks a method up by its JSON-RPC name.
 pub fn method(name: &str) -> Option<&'static MethodSchema> {

@@ -19,6 +19,7 @@ code and content formats an extension introduces carry their own `format_version
 | `[[code]]` | `crate`, `audience` (`game`, `editor`, `server`, `tool`), `phase` (`foundation`, `early`, `default`, `late`), `library`; unknown keys are errors |
 | `[[content]]` | `root`, relative, forward slashes, must not leave the directory |
 | `[[tool]]` | `name`, `command`, `capabilities`, `timeout_seconds` |
+| `[[editor_tool]]` | `manifest`, a relative path ending in `.tool.toml` (an out-of-process editor tool this package ships). Unknown keys are errors. A path that escapes the directory is `path_escape`. |
 
 Unknown top-level keys are warnings (`unknown_field`). A `capabilities` line written after a
 `[[code]]` table belongs to that table in TOML; the parser accepts it there and merges it.

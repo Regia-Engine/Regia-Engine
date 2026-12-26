@@ -101,8 +101,9 @@ struct Frame {
     planar_clip: mat4x4<f32>,
     // its plane in the frame's world: normal xyz, w = dot(normal, p) on the plane
     planar_plane: vec4<f32>,
-    // x 1 with a reflection bound, y texel -> radiance x out_scale factor, z ripple distortion (m),
-    // w the table slots sampling it (bit per slot)
+    // x 0 off, 1 planar blended with valid SSR (ADR-15932), 2 planar replaces SSR; y texel ->
+    // radiance x out_scale factor; z ripple distortion (m); w the table slots sampling it (bit per
+    // slot)
     planar_misc: vec4<f32>,
     // Forward height/linear fog parameters (`FogSettings::params_vec4`, ADR-15783)
     fog_params: vec4<f32>,
@@ -1406,16 +1407,24 @@ fn water_surface_fog(s: vec3<f32>, eye: vec3<f32>, uv: vec2<f32>, dist_s: f32) -
     return vec4<f32>(L, T);
 }
 
-// The planar reflection at surface point `p` (body space) with reflection normal `n` (ADR-14835):
-// `rgb` radiance x out_scale, `a` its weight (0 outside the mirrored image, fading in over the
-// image's outer 4 %). The point is put on the plane, then moved along the plane by the normal's
-// tangential part (the ripples' distortion) and projected into the mirrored view. The texel was
-// tonemapped into an sRGB target; `v / (1 - v)` scaled by `planar_misc.y` takes it back to
-// radiance (exact at mid grey, an approximation of the inverse tonemap elsewhere).
-fn planar_reflection(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
+// The planar reflection at surface point `p` (body space) with reflection normal `n` (ADR-14835,
+// ADR-15932): `rgb` radiance x out_scale, `a` its weight (0 outside the mirrored image, fading in
+// over the image's outer 4 %). The point is put on the plane, then moved along the plane by the
+// normal's tangential part (the ripples' distortion) and projected into the mirrored view. When
+// `fade_by_plane_dist` is true (ribbons and non-swell/non-ocean bodies), fragments that drift away
+// from the fitted reflection plane smoothly fade out so distant sloped stream reaches do not
+// sample a mismatched altitude. The texel was tonemapped into an sRGB target; `v / (1 - v)` scaled
+// by `planar_misc.y` takes it back to radiance (exact at mid grey, an approximation of the inverse
+// tonemap elsewhere).
+fn planar_reflection(p: vec3<f32>, n: vec3<f32>, fade_by_plane_dist: bool) -> vec4<f32> {
     let plane_n = frame.planar_plane.xyz;
     let world = p - frame.extra_origin.xyz;
-    let on_plane = world - plane_n * (dot(plane_n, world) - frame.planar_plane.w);
+    let dist_from_plane = dot(plane_n, world) - frame.planar_plane.w;
+    let plane_w = select(1.0, 1.0 - smoothstep(0.5, 1.5, abs(dist_from_plane)), fade_by_plane_dist);
+    if (plane_w <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let on_plane = world - plane_n * dist_from_plane;
     let q = on_plane + (n - plane_n * dot(n, plane_n)) * frame.planar_misc.z;
     let c = frame.planar_clip * vec4<f32>(q, 1.0);
     if (c.w <= 1.0e-5) {
@@ -1424,7 +1433,7 @@ fn planar_reflection(p: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
     let ndc = c.xy / c.w;
     let puv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let edge = min(min(puv.x, 1.0 - puv.x), min(puv.y, 1.0 - puv.y));
-    let w = smoothstep(0.0, 0.04, edge);
+    let w = smoothstep(0.0, 0.04, edge) * plane_w;
     if (w <= 0.0) {
         return vec4<f32>(0.0);
     }
@@ -2782,9 +2791,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let lateral_p = in.lateral + dot(p.xz - s.xz, in.right);
     let on_water = abs(in.lateral) <= half_w;
 
-    // ---- Lava (ADR-14606): opaque, self-lit; no wet band, underside or water optics ----
+    // ---- Lava (ADR-14606, ADR-16606): opaque, self-lit, drawn from both sides. The colour
+    // pass stays read-only; `fs_lava_depth` writes scene depth after this pass. ----
     if (body.lava_emit.w > 0.0) {
-        if (in_front || !on_water || eye.y < s.y) {
+        if (in_front || !on_water) {
             discard;
         }
         let lava_out = lava_surface(body, s, in.flow, dist_s, in.lateral, half_w);
@@ -2899,13 +2909,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         + textureSampleLevel(scene_tex, clamp_samp, hit_uv - vec2<f32>(br.x, 0.0), 0.0).rgb
         + textureSampleLevel(scene_tex, clamp_samp, hit_uv + vec2<f32>(0.0, br.y), 0.0).rgb
         + textureSampleLevel(scene_tex, clamp_samp, hit_uv - vec2<f32>(0.0, br.y), 0.0).rgb);
-    refl = mix(refl, sky_seen, sky_w);
-    refl = mix(refl, hit_seen, hit_w);
-    // Planar reflection (ADR-14835): a body on the plane the frame mirrored takes the mirrored
-    // view where it has an image; outside it the screen-space result above stays.
+    // Planar reflection (ADR-14835, ADR-15932): a body matching the mirrored plane samples the
+    // planar reflection with wave-normal perturbation. By default (`planar_misc.x <= 1.5`) valid
+    // SSR hits blend smoothly over the planar reflection while planar supplies off-screen and
+    // screen-edge reflections; `planar_misc.x > 1.5` lets planar replace SSR directly.
     if (frame.planar_misc.x > 0.5 && ((u32(frame.planar_misc.w + 0.5) >> sb) & 1u) == 1u) {
-        let planar = planar_reflection(s, n_refl);
-        refl = mix(refl, planar.rgb, planar.a);
+        let fade_by_plane = ribbon || swell.b[sb].level.y <= 0.5;
+        let planar = planar_reflection(s, n_refl, fade_by_plane);
+        if (frame.planar_misc.x > 1.5) {
+            refl = mix(refl, sky_seen, sky_w);
+            refl = mix(refl, hit_seen, hit_w);
+            refl = mix(refl, planar.rgb, planar.a);
+        } else {
+            let offscreen = mix(mix(refl, sky_seen, sky_w), planar.rgb, planar.a);
+            refl = mix(offscreen, hit_seen, hit_w);
+        }
+    } else {
+        refl = mix(refl, sky_seen, sky_w);
+        refl = mix(refl, hit_seen, hit_w);
     }
     refl = mix(refl, mix(frame.sky_horizon.rgb, frame.sky_zenith.rgb, 0.35), 0.5 * blur);
 
@@ -3177,11 +3198,8 @@ fn fs_water_surface(in: VsOut) -> @location(0) vec4<f32> {
     if (lin_p < lin_s - 0.005 || abs(in.lateral) > in.half_width) {
         discard;
     }
-    // Opaque lava blocks every particle below its surface.
+    // Opaque lava blocks every particle on either side of its surface (ADR-16606).
     if (body.lava_emit.w > 0.0) {
-        if (eye.y < s.y) {
-            discard;
-        }
         return vec4<f32>(100.0, 100.0, 100.0, 0.0);
     }
     let sigma_t = body.absorption.rgb + vec3<f32>(body.absorption.w);
@@ -3211,4 +3229,26 @@ fn fs_water_surface(in: VsOut) -> @location(0) vec4<f32> {
         ice_t = mix(1.0, clamp(body.ice.w, 0.0, 1.0), ice);
     }
     return vec4<f32>(sigma_t, clamp((1.0 - f) * ice_t, 0.0, 1.0));
+}
+
+// Scene-depth of lava only (ADR-16606). No colour output and no depth sample: the pass that
+// records this entry writes the scene depth after the colour pass, with a dummy depth texture
+// in the group so the writable attachment is not also bound. Hardware LessEqual rejects
+// fragments already behind the scene. The ribbon's nearly invisible fringe is discarded so it
+// does not occlude fog. Both sides write depth.
+@fragment
+fn fs_lava_depth(in: VsOut) {
+    let body = bodies.b[min(in.body, 15u)];
+    if (body.lava_emit.w <= 0.0) {
+        discard;
+    }
+    if (abs(in.lateral) > in.half_width) {
+        discard;
+    }
+    if (in.half_width < PLANE_HALF_WIDTH) {
+        let alpha = 1.0 - smoothstep(in.half_width - 0.18, in.half_width, abs(in.lateral));
+        if (alpha < 0.02) {
+            discard;
+        }
+    }
 }

@@ -371,11 +371,10 @@ impl CorridorProfile {
     /// Returns [`CorridorError`] if the profile is invalid or serialization fails.
     pub fn to_ron(&self) -> Result<String, CorridorError> {
         self.validate()?;
-        let cfg = ron::ser::PrettyConfig::new()
+        let cfg = regia_core::ron_pretty()
             .depth_limit(4)
             .separate_tuple_members(true)
-            .enumerate_arrays(false)
-            .new_line("\n");
+            .enumerate_arrays(false);
         let mut s = ron::ser::to_string_pretty(self, cfg).map_err(|e| CorridorError::Parse(e.to_string()))?;
         if !s.ends_with('\n') {
             s.push('\n');

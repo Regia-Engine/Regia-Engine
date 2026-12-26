@@ -34,7 +34,7 @@ fn scenario(mode: Mode, kind: u32) -> u64 {
         origin: [-16.0, -16.0],
         spacing: 2.0,
         mirror_x: false,
-        height_scale: 1.0,
+        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
         ..GridFrame::default()
     };
     let terrain =

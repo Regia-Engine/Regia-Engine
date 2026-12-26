@@ -9,7 +9,16 @@ use regia_pick::{FaceCull, LayerSet, PickFilter, PickSurface, WorldPick, world_p
 use serde_json::{Value, json};
 
 use crate::physics::vec3_param;
-use crate::protocol::RpcError;
+use crate::protocol::{INVALID_PARAMS, RpcError};
+
+/// A host's 2D pick: answers `world.pick` with `view: "2d"` (`point` in world units or `screen`
+/// in pane pixels) with the entity a click there would select.
+pub type Pick2dHandler = fn(&mut World, &Value) -> Result<Value, RpcError>;
+
+/// Installed by the editor so `world.pick {view: "2d"}` picks in its 2D scene view
+/// (`docs/specs/86-2d-toolkit.md` § 17.3). Without it a 2D pick answers `mode2d_not_2d_view`.
+#[derive(Resource, Clone, Copy)]
+pub struct Pick2dHook(pub Pick2dHandler);
 
 fn pick_json(world: &World, pick: &WorldPick) -> Value {
     let name = world
@@ -92,6 +101,26 @@ fn filter_from(params: &Value) -> Result<PickFilter, RpcError> {
 /// nearest hit of each layer), filtered by `layers`, `max_distance`, `cull`, `terrain`, `meshes`,
 /// `include_hidden` and `skip`.
 pub fn pick(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    match params.get("view").filter(|v| !v.is_null()) {
+        None => {}
+        Some(Value::String(view)) if view == "3d" => {}
+        Some(Value::String(view)) if view == "2d" => {
+            let hook = world.get_resource::<Pick2dHook>().copied().ok_or_else(|| {
+                RpcError::new(
+                    INVALID_PARAMS,
+                    "mode2d_not_2d_view",
+                    "view 2d picks in the editor's 2D scene view, and no editor is running",
+                    "pick with origin and direction, or run the editor",
+                )
+            })?;
+            return (hook.0)(world, params);
+        }
+        Some(other) => {
+            return Err(RpcError::invalid_params(format!(
+                "`view` must be \"2d\" or \"3d\", got {other}"
+            )));
+        }
+    }
     let origin = vec3_param(params, "origin")?;
     let direction = vec3_param(params, "direction")?;
     if direction.length_squared() < f32::MIN_POSITIVE {

@@ -329,24 +329,24 @@ fn invalid(message: impl Into<String>) -> WfcError {
 /// direction, the patterns allowed next to each pattern in that direction,
 /// plus the forward and reverse adjacency lists propagation walks.
 #[derive(Clone, Debug)]
-struct CompiledModel {
+pub(crate) struct CompiledModel {
     /// Number of tiles/patterns.
-    count: usize,
+    pub(crate) count: usize,
     /// Per-pattern weight, finite and `> 0`.
-    weights: Vec<f64>,
+    pub(crate) weights: Vec<f64>,
     /// `weights[i] * log2(weights[i])`, precomputed for entropy evaluation.
-    weight_log_weight: Vec<f64>,
+    pub(crate) weight_log_weight: Vec<f64>,
     /// `allowed[((dir * count) + a) * count + b]`: may `b` sit in direction
     /// `dir` from `a`?
     allowed: Vec<bool>,
     /// `allowed_list[dir * count + a]`: patterns allowed in direction `dir`
     /// from `a`, ascending.
-    allowed_list: Vec<Vec<usize>>,
+    pub(crate) allowed_list: Vec<Vec<usize>>,
     /// `reverse_list[dir * count + b]`: patterns `a`, ascending, such that `b`
     /// is allowed in direction `dir` from `a`. When `b` is removed from a
     /// cell, these are the patterns in the opposite neighbor whose support
     /// count for direction `dir` drops by one.
-    reverse_list: Vec<Vec<usize>>,
+    pub(crate) reverse_list: Vec<Vec<usize>>,
 }
 
 impl CompiledModel {
@@ -653,7 +653,7 @@ impl From<SocketTile> for TileSpec {
 
 /// The sockets of `tile` after mirroring (when `mirrored`) and `rotation`
 /// clockwise quarter turns.
-fn turn_sockets(sockets: &[String; 4], rotation: u8, mirrored: bool) -> [String; 4] {
+pub(crate) fn turn_sockets(sockets: &[String; 4], rotation: u8, mirrored: bool) -> [String; 4] {
     let rev = |t: &str| t.chars().rev().collect::<String>();
     let [e, sth, w, n] = sockets;
     let mut out = if mirrored {
@@ -1357,6 +1357,14 @@ impl WfcModel {
     ) -> Result<WfcGrid, WfcError> {
         solve(self, size, constraints, seed, opts)
     }
+
+    /// Compiled model and optional overlapping `(dimensions, origins)` for crate-internal solvers.
+    pub(crate) fn compiled_and_overlap(&self) -> (&CompiledModel, Option<(usize, &[u32])>) {
+        match self {
+            WfcModel::Tiled(m) => (&m.compiled, None),
+            WfcModel::Overlapping(m) => (&m.compiled, Some((m.dimensions, m.origins.as_slice()))),
+        }
+    }
 }
 
 impl From<TiledModel> for WfcModel {
@@ -1507,6 +1515,11 @@ pub struct WfcGrid {
 }
 
 impl WfcGrid {
+    /// Constructs a grid from solved raw buffers (crate-internal).
+    pub(crate) fn from_raw(size: GridSize, tiles: Vec<TileId>, values: Vec<u32>) -> Self {
+        Self { size, tiles, values }
+    }
+
     /// The grid dimensions.
     pub fn size(&self) -> GridSize {
         self.size
@@ -1652,6 +1665,25 @@ impl WfcSpec {
             &self.options,
         )
     }
+
+    /// Runs the solve described by this spec with global border, count and path constraints.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::wfc_constraints::solve_constrained`].
+    pub fn solve_constrained(
+        &self,
+        global: &crate::wfc_constraints::GlobalConstraints,
+    ) -> Result<WfcGrid, crate::wfc_constraints::WfcConstraintError> {
+        crate::wfc_constraints::solve_constrained(
+            &self.model,
+            self.size,
+            &self.constraints,
+            global,
+            self.seed,
+            &self.options,
+        )
+    }
 }
 
 /// Solves `model` on a grid of `size` under the per-cell `constraints`,
@@ -1683,6 +1715,49 @@ pub fn solve(
     }
 }
 
+/// Counts from one successful [`solve`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WfcRunStats {
+    /// Chronological backtracks the search used before the grid was complete.
+    pub backtracks: usize,
+}
+
+/// [`solve`] that also reports how many backtracks the search used.
+///
+/// The grid is the same value [`solve`] returns for the same arguments. A
+/// contradiction or a spent backtrack budget is still an error and carries no
+/// partial grid.
+///
+/// # Errors
+///
+/// As [`solve`].
+pub fn solve_with_stats(
+    model: &WfcModel,
+    size: GridSize,
+    constraints: &CellConstraints,
+    seed: u64,
+    opts: &WfcOptions,
+) -> Result<(WfcGrid, WfcRunStats), WfcError> {
+    let (compiled, overlap) = match model {
+        WfcModel::Tiled(m) => (&m.compiled, None),
+        WfcModel::Overlapping(m) => (&m.compiled, Some((m.dimensions, m.origins.as_slice()))),
+    };
+    let mut work = 0;
+    let (grid, backtracks) = solve_counted(
+        compiled,
+        overlap,
+        size,
+        constraints,
+        seed,
+        SolveControl {
+            opts,
+            cancelled: &|| false,
+        },
+        &mut work,
+    )?;
+    Ok((grid, WfcRunStats { backtracks }))
+}
+
 /// [`solve`] that calls `cancelled` before every decision and every backtrack and stops with
 /// [`WfcError::Cancelled`] once it answers `true` (the search scans every cell per decision, so a
 /// large grid may take very long). A check that never trips gives [`solve`]'s grid.
@@ -1712,12 +1787,52 @@ pub fn solve_cancellable(
         SolveControl { opts, cancelled },
         &mut work,
     )
+    .map(|(grid, _backtracks)| grid)
+}
+
+/// Solves `model` on `size` under both per-cell `constraints` and global border, count and path
+/// constraints. Shorthand for [`crate::wfc_constraints::solve_constrained`].
+///
+/// # Errors
+///
+/// As [`crate::wfc_constraints::solve_constrained`].
+pub fn solve_constrained(
+    model: &WfcModel,
+    size: GridSize,
+    constraints: &CellConstraints,
+    global: &crate::wfc_constraints::GlobalConstraints,
+    seed: u64,
+    opts: &WfcOptions,
+) -> Result<WfcGrid, crate::wfc_constraints::WfcConstraintError> {
+    crate::wfc_constraints::solve_constrained(model, size, constraints, global, seed, opts)
+}
+
+/// [`solve_constrained`] that also returns attempt, backtrack and block-repair counters.
+///
+/// # Errors
+///
+/// As [`crate::wfc_constraints::solve_constrained_with_stats`].
+pub fn solve_constrained_with_stats(
+    model: &WfcModel,
+    size: GridSize,
+    constraints: &CellConstraints,
+    global: &crate::wfc_constraints::GlobalConstraints,
+    seed: u64,
+    opts: &WfcOptions,
+) -> Result<(WfcGrid, crate::wfc_constraints::WfcConstrainedStats), crate::wfc_constraints::WfcConstraintError>
+{
+    crate::wfc_constraints::solve_constrained_with_stats(model, size, constraints, global, seed, opts)
 }
 
 /// The neighbor of the cell at `coord` in `dir`, as a linear index, or
 /// `None` when a fixed boundary has no cell there (or the direction is along
 /// `z` on a 2D grid).
-fn neighbor_index(size: GridSize, coord: [usize; 3], dir: Direction, boundary: Boundary) -> Option<usize> {
+pub(crate) fn neighbor_index(
+    size: GridSize,
+    coord: [usize; 3],
+    dir: Direction,
+    boundary: Boundary,
+) -> Option<usize> {
     if size.dimensions() == 2 && matches!(dir, Direction::Up | Direction::Down) {
         return None;
     }
@@ -2153,6 +2268,7 @@ fn solve_inner(
         },
         &mut work,
     )
+    .map(|(grid, _backtracks)| grid)
 }
 
 /// The options of a solve and its cancel check.
@@ -2173,7 +2289,7 @@ fn solve_counted(
     seed: u64,
     control: SolveControl<'_>,
     work: &mut u64,
-) -> Result<WfcGrid, WfcError> {
+) -> Result<(WfcGrid, usize), WfcError> {
     let SolveControl { opts, cancelled } = control;
     if size.width == 0 || size.height == 0 || size.depth == 0 {
         return Err(invalid("output grid dimensions must all be non-zero"));
@@ -2345,7 +2461,8 @@ fn solve_counted(
             .collect(),
         None => tiles.iter().map(|tile| *tile as u32).collect(),
     };
-    Ok(WfcGrid { size, tiles, values })
+    let backtracks = solver.backtracks_used;
+    Ok((WfcGrid { size, tiles, values }, backtracks))
 }
 
 #[cfg(test)]
@@ -2762,7 +2879,7 @@ mod tests {
             &mut work,
         );
         let elapsed = start.elapsed();
-        let grid = must(result);
+        let (grid, _) = must(result);
         assert_road_grid_valid(&grid, false);
         eprintln!("64x64 road solve: work {work}, wall {elapsed:?} (informational)");
         assert!(

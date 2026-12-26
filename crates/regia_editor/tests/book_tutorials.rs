@@ -42,7 +42,7 @@ impl Workspace {
         std::fs::create_dir_all(boot.join(".regia")).expect("bootstrap .regia");
         std::fs::write(
             boot.join("Regia.toml"),
-            "[project]\nname = \"Bootstrap\"\nid = \"com.example.bootstrap\"\n",
+            "[project]\nname = \"Bootstrap\"\nid = \"com.example.bootstrap\"\n[agent]\nseat = \"drive\"\n",
         )
         .expect("manifest");
         std::fs::write(
@@ -225,10 +225,15 @@ fn run_page(page: &str, tag: &str) -> (Workspace, PathBuf, Vec<Answered>) {
                     &ws,
                     *line,
                     "editor.new_project",
-                    json!({ "name": name, "template": template, "path": ws.0.display().to_string() }),
+                    json!({ "name": name, "template": template, "path": ws.0.display().to_string(), "seat": "drive" }),
                 );
                 root = PathBuf::from(made["root"].as_str().unwrap_or_default());
                 assert!(root.join("Regia.toml").is_file(), "{page}:{line}: {made}");
+                editor.client = Client::connect_project(&ws.boot()).expect("new project connection");
+                editor
+                    .client
+                    .set_read_timeout(Some(HANG_BOUND))
+                    .expect("read timeout");
             }
             // `regia package` and the other CLI steps run in regia_cli's book_tutorials test.
             TutorialStep::Cli { .. } | TutorialStep::Cd { .. } => {}

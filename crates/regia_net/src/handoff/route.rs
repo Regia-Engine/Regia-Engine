@@ -370,6 +370,35 @@ mod tests {
         assert!(matches!(roster.successors[0].route, SuccessorRoute::Relay { .. }));
     }
 
+    /// Hand-off messages come from the network: any bytes give a message or an error, and what is
+    /// accepted is written in the one canonical form.
+    #[test]
+    fn mutated_route_payloads_never_panic() {
+        for bytes in [V1_ANNOUNCE, V2_ANNOUNCE, V1_ROSTER, V2_ROSTER] {
+            let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+            for _ in 0..4000 {
+                let mut copy = bytes.to_vec();
+                for _ in 0..=state % 3 {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let at = (state % copy.len() as u64) as usize;
+                    copy[at] = (state >> 32) as u8;
+                }
+                if state.is_multiple_of(5) {
+                    copy.truncate((state >> 40) as usize % (copy.len() + 1));
+                }
+                if let Ok(canonical) = migrate_handoff_route_payload(&copy) {
+                    assert_eq!(
+                        migrate_handoff_route_payload(&canonical).as_ref(),
+                        Ok(&canonical),
+                        "{copy:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn stale_and_same_version_forged_routes_do_not_replace_the_roster() {
         let mut client = HandoffClient::new(HandoffConfig::default());

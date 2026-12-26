@@ -65,6 +65,16 @@ pub struct Pump {
 }
 
 impl Pump {
+    pub(in crate::collab) fn trust_status(&self) -> (Option<String>, Option<&'static str>) {
+        match &self.link {
+            Link::Host(host) => (Some(host.fingerprint()), None),
+            Link::Client(client) => (
+                client.fingerprint(),
+                Some(if client.pinned() { "pinned" } else { "unpinned" }),
+            ),
+        }
+    }
+
     /// Pump steps run so far.
     #[must_use]
     pub fn step(&self) -> u64 {
@@ -294,15 +304,20 @@ pub fn teardown(world: &mut World) {
     let pump = world.remove_resource::<Pump>();
     let session = world.remove_resource::<CoeditSession>();
     world.remove_resource::<LocalState>();
-    if let (
-        Some(Pump {
+    if let Some(CoeditSession::Host { mut host, .. }) = session {
+        if host.export
+            && let Some(project) = super::agent::project_root(world)
+            && let Err(error) = super::agent::write_log(&host, &project)
+        {
+            tracing::warn!(target: "regia_editor", "Session log export failed: {}", error.message);
+        }
+        if let Some(Pump {
             link: Link::Host(mut link),
             ..
-        }),
-        Some(CoeditSession::Host { mut host, .. }),
-    ) = (pump, session)
-    {
-        link.end(&mut host);
+        }) = pump
+        {
+            link.end(&mut host);
+        }
     }
 }
 
@@ -389,6 +404,21 @@ pub(in crate::collab) fn pump(world: &mut World, presence: &mut Session) {
     }
 }
 
+/// Opens the edit channel right after `editor.collab_host` when port 0 already reserved the TCP
+/// listener, so host-only co-editing methods (`editor.collab_edit_scope`, `editor.collab_export_log`)
+/// work immediately without waiting for the first presence tick.
+pub(in crate::collab) fn open_host_if_reserved(world: &mut World) {
+    let has_reserved = world
+        .get_resource::<Session>()
+        .is_some_and(|s| matches!(s.role, Role::Host(_)) && s.edit_listener.is_some());
+    if !has_reserved || world.contains_resource::<Pump>() {
+        return;
+    }
+    world.resource_scope(|world, mut presence: Mut<Session>| {
+        let _ = open(world, &mut presence);
+    });
+}
+
 /// Opens the edit channel for a presence host (at once) or an accepted participant. `false` while
 /// there is nothing to open yet, or when the session had to end.
 fn open(world: &mut World, presence: &mut Session) -> bool {
@@ -397,6 +427,9 @@ fn open(world: &mut World, presence: &mut Session) -> bool {
     };
     // Taken before the role match so the listener move does not overlap that borrow.
     let reserved = presence.edit_listener.take();
+    let project = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .and_then(|p| p.root.clone());
     match &presence.role {
         Role::Host(h) => {
             // The edit epoch follows the presence epoch (its low 64 bits; never 0, which `hello` uses
@@ -405,13 +438,18 @@ fn open(world: &mut World, presence: &mut Session) -> bool {
                 .unwrap_or(1)
                 .max(1);
             let bound = match reserved {
-                Some(listener) => HostLink::from_listener(listener),
-                None => HostLink::bind(local),
+                Some(listener) => Ok(listener),
+                None => std::net::TcpListener::bind(local),
             };
+            let bound = bound.and_then(|listener| {
+                let identity = super::noise::identity(project.as_deref())?;
+                HostLink::with_identity(listener, identity)
+            });
             match bound {
                 Ok(link) => {
                     let address = link.address().unwrap_or(local);
-                    let host = EditHost::new(epoch, HOST_PARTICIPANT, document(world));
+                    let mut host = EditHost::new(epoch, HOST_PARTICIPANT, document(world));
+                    host.assets = super::assets::AssetReplicator::for_project(project.as_deref());
                     world.insert_resource(CoeditSession::Host { host, address });
                     world.insert_resource(Pump {
                         link: Link::Host(link),
@@ -432,7 +470,7 @@ fn open(world: &mut World, presence: &mut Session) -> bool {
             }
             let host_address: SocketAddr = c.host;
             let nonce = c.nonce;
-            match ClientLink::connect(host_address) {
+            match ClientLink::connect_project(host_address, project) {
                 Ok(link) => {
                     let mut client = EditClient::new(nonce, None);
                     client.set_local_document(document(world));

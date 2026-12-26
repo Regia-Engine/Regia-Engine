@@ -294,7 +294,7 @@ pub fn add_component_picker(ui: &mut egui::Ui, world: &mut World, entities: &[En
         }
         let typed = state.query.clone();
         let search = ui.add(
-            egui::TextEdit::singleline(&mut state.query)
+            crate::controls::floor_singleline(ui, &mut state.query)
                 .id(search_id)
                 .hint_text(tr!("ed-inspector-search-components", "Search components"))
                 .desired_width(f32::INFINITY),

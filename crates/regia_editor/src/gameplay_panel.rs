@@ -142,13 +142,17 @@ impl CallRecord {
     pub fn draw(&self, ui: &mut egui::Ui) {
         if let Some(reason) = &self.reason {
             // The sentence for people; the method and reason code on hover (ADR-8586).
+            let kib_status_color_1 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Error,
+                egui::Color32::from_rgb(230, 90, 90),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
+                kib_status_color_1,
+                crate::controls::status_line(
                     crate::theme::Tone::Error,
-                    egui::Color32::from_rgb(230, 90, 90),
+                    crate::data_panels::sentence(self.message.as_deref().unwrap_or("The call failed")),
                 ),
-                crate::data_panels::sentence(self.message.as_deref().unwrap_or("The call failed")),
             )
             .on_hover_text(tr!(
                 "ed-gameplay-panel-agent-agent-error-code",

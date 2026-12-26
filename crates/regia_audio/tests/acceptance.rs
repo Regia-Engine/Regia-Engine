@@ -630,6 +630,7 @@ fn engine_patch() -> AudioPatch {
             max: 100.0,
             smoothing_secs: 0.08,
             binding: None,
+            derivative: None,
         }],
         layers: vec![PatchLayerDef {
             name: "engine_set".into(),

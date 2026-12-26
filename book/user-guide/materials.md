@@ -295,8 +295,8 @@ roughness does not set it. `docs/formats/material-v7.example.ron` is a frosted p
 
 ## Physical tile size, baked card maps and mesh blend (format version 9)
 
-Version 8 added the optional `specular` and `sheen` blocks. Version 9 adds three optional fields
-(ADR-15797, ADR-16524):
+Version 8 added the optional `specular` and `sheen` blocks. Version 9 adds four optional fields
+(ADR-15797, ADR-16524, ADR-16683):
 
 - `real_size_mm`: optional `[width_mm, height_mm]` physical dimensions of one UV tile in millimeters
   (both values finite and strictly positive). Absent on v8 files.
@@ -308,8 +308,10 @@ Version 8 added the optional `specular` and `sheen` blocks. Version 9 adds three
   - **T3** (tangent-space flow XY, linear, `encoded = direction * 0.5 + 0.5`): `card_maps.flow_map`
 - `mesh_blend_px`: optional width in pixels, 0 to 16, of the [screen-space mesh blend](../agents/mesh-blend.md).
   0 or absent does not blend.
+- `silhouette_pom`: optional block that clips the outline of a height-mapped surface, see
+  [silhouette POM](../agents/silhouette-pom.md).
 
-A v8 file loads as v9 with all three fields `None`. `docs/formats/material-v9.example.ron` sets all
+A v8 file loads as v9 with all four fields `None`. `docs/formats/material-v9.example.ron` sets all
 four slots, a physical size and a blend width:
 
 ```ron,material

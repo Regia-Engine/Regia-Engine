@@ -59,6 +59,7 @@ pub mod hrtf;
 mod id_hash;
 mod instance;
 mod limiter;
+mod listener2d;
 mod loopgen;
 mod loudness;
 mod medium;
@@ -134,8 +135,10 @@ pub use audio::{MAX_MIXDOWN_STEMS, MIXDOWN_SAMPLE_RATES, MixdownAmbience, Mixdow
 pub use audio::{PatchInfo, PatchLayerInfo, PatchParamInfo};
 // The gameplay pause of the mixer (ADR-10105).
 pub use audio::{DEFAULT_PAUSE_EXEMPT_BUSES, GAME_PAUSE_FADE, GamePauseSource};
-// The voice list for tools (`Audio::voice_list`).
-pub use audio::{VoiceInfo, voice_kind_name};
+// The voice list and lifecycle event log for tools (`Audio::voice_list`, `Audio::drain_voice_events`).
+pub use audio::{
+    VOICE_EVENT_LOG_CAP, VoiceEventBatch, VoiceInfo, VoiceLifecycleEvent, VoiceLifecycleKind, voice_kind_name,
+};
 // The per-cue start limit (`Audio::set_cue_starts_per_tick`).
 pub use audio::DEFAULT_CUE_STARTS_PER_TICK;
 pub use audio_zone::{
@@ -225,6 +228,7 @@ pub use plugin::{
     audio_sync, drain_one_shots, placed_zones,
 };
 // The audio session: category and interruptions (spec 140 § 6.4, ADR-10925).
+pub use listener2d::{AudioListener2d, Listener2dRange, camera2d_emitter, camera2d_listener};
 pub use platform::ios_session::{
     AudioInterruption, AudioSession, AudioSessionCategory, MANIFEST_IOS_AUDIO_SESSION, SessionAction,
     audio_session_update, queue_os_interruption,
@@ -294,8 +298,9 @@ pub mod prelude {
 // Contact sounds: impacts, scrapes, rolls and breaks from physics material pairs (ADR-3270).
 pub mod impacts;
 pub use impacts::{
-    ContactLoop, IMPACT_BANK_FORMAT_VERSION, ImpactBank, ImpactBankDef, ImpactBankError, ImpactBudget,
-    ImpactContact, ImpactCurves, ImpactPair, ImpactPlay, ImpactSet, ImpactSource, LoopLevel, SetKey,
+    ContactLoop, IMPACT_BANK_FORMAT_VERSION, ImpactAssetRole, ImpactBank, ImpactBankDef, ImpactBankError,
+    ImpactBudget, ImpactContact, ImpactCurves, ImpactPair, ImpactPlay, ImpactSet, ImpactSetName,
+    ImpactSetRef, ImpactSource, LoopLevel, ResolvedImpactLoop, SetKey,
 };
 
 // Output stall watchdog: a device output whose sample clock stopped is reopened (ADR-8830).
@@ -343,3 +348,40 @@ pub mod surf;
 // The underwater mix switched on the under-water camera flag (ADR-14838).
 mod underwater;
 pub use underwater::{UNDERWATER_SNAPSHOT, UnderwaterAudio, apply_underwater};
+
+pub mod hover_drive;
+mod patch_rate;
+pub use audio::PatchHearing;
+
+pub use patch_binding::attached_patch_binding_sync;
+pub use spatial::AudioCameraView;
+
+// Simulation-driven sound emitters and event sound hooks (ADR-15931).
+pub mod sim_sounds;
+pub use sim_sounds::{
+    AirWakeSoundConfig, CoolingStepOutput, CoolingTickEval, CoolingTickEvent, CoolingTickModel,
+    CoolingTickSpec, FireCrackleEvent, FireSoundEval, FireSoundModel, FireSoundSpec, FireStepInput,
+    FireStepOutput, LimbCreakConfig, PoissonTicker, SIM_EVENT_BANK_VERSION, SIM_EVENT_LOG_LEN,
+    ShockSoundConfig, ShockSoundKind, SimCueParams, SimCuePlayRequest, SimEventAudioBank, SimEventKind,
+    SimEventRecord, SimPlayOutcome, SimSoundError, StartleSoundConfig, cool_temperature, play_sim_cue,
+    start_sim_loop,
+};
+
+// Multirotor motor, blade-pass, jet-boost, and air-wake sound synthesis (spec 16 § 3h, ADR-15930).
+pub mod rotor_audio;
+pub use rotor_audio::{
+    AirWakeConfig, AirWakeSynthParams, DEFAULT_ROTOR_SAMPLE_RATE, JetBoostConfig, JetBoostSynthParams,
+    MAX_BPF_HARMONICS, MAX_MOTOR_HARMONICS, MAX_ROTORS, MotorWhineConfig, PerRotorSynthParams, RotorAudio,
+    RotorAudioBudget, RotorAudioConfig, RotorAudioError, RotorAudioInputs, RotorAudioModel, RotorAudioPlugin,
+    RotorAudioRuntime, RotorAudioState, RotorBladeConfig, RotorDriveInput, RotorSmoothingConfig,
+    RotorSynthCore, RotorSynthData, RotorSynthHandle, RotorSynthParams, RotorSynthShared, RotorVoiceCpuStats,
+    default_rotor_emitter, rotor_audio_apply, rotor_audio_step,
+};
+
+// Supersonic Doppler, retarded-time propagation, N-wave double sonic booms and ISO 9613-1 air
+// absorption over kilometers (spec 16 § 3h, ADR-15929).
+pub mod supersonic;
+pub use supersonic::{
+    AnalyticArrivalInput, AtmosphereConditions, AudioSupersonic, MachConeState, RetardedArrival,
+    SonicBoomEvent, SupersonicQuery, SupersonicUpdate, audio_supersonic_sync, send_sonic_booms,
+};

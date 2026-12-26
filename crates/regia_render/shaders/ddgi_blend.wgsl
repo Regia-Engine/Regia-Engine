@@ -487,31 +487,50 @@ fn blend_crease_sums(probe: u32, ci: u32, s: f32) {
     if (ddgi_probe_tag(probe).w > DDGI_SURFACE_MIN_UPDATES) {
         crease = crease_point(probe, axis, side);
     }
+    let base = ddgi_grad_word(probe, ci);
+    if (crease.w <= 0.0) {
+        // Reset stored sums when the crease stops being estimated (KIF-0717, ADR-15791): decaying both
+        // numerator and denominator by the same hysteresis leaves the stale ratio intact while the wall
+        // remains listed in `ddgi_surface_word` and leaks the old direction into any later estimate.
+        for (var k = 0u; k < 3u; k = k + 1u) {
+            let w = base + k * 4u;
+            ddgi_data[w] = 0u;
+            ddgi_data[w + 1u] = 0u;
+            ddgi_data[w + 2u] = 0u;
+            ddgi_data[w + 3u] = 0u;
+        }
+        return;
+    }
+    let step = DDGI_GRAD_STEP * s;
+    let open_plus = blend_moments(probe, along).x > (DDGI_GRAD_STEP + 0.1) * s;
+    let open_minus = blend_moments(probe, -along).x > (DDGI_GRAD_STEP + 0.1) * s;
     var center = vec4<f32>(0.0);
     var plus = vec4<f32>(0.0);
     var minus = vec4<f32>(0.0);
-    if (crease.w > 0.0) {
-        let step = DDGI_GRAD_STEP * s;
-        let open_plus = blend_moments(probe, along).x > (DDGI_GRAD_STEP + 0.1) * s;
-        let open_minus = blend_moments(probe, -along).x > (DDGI_GRAD_STEP + 0.1) * s;
-        for (var r = 0u; r < RAYS; r = r + 1u) {
-            if (wg_rays[r].w < 0.0) {
-                continue;
-            }
-            center = center + crease_part(r, crease.xyz, axis, side, s);
-            if (open_plus) {
-                plus = plus + crease_part(r, crease.xyz + along * step, axis, side, s);
-            }
-            if (open_minus) {
-                minus = minus + crease_part(r, crease.xyz - along * step, axis, side, s);
-            }
+    for (var r = 0u; r < RAYS; r = r + 1u) {
+        if (wg_rays[r].w < 0.0) {
+            continue;
+        }
+        center = center + crease_part(r, crease.xyz, axis, side, s);
+        if (open_plus) {
+            plus = plus + crease_part(r, crease.xyz + along * step, axis, side, s);
+        }
+        if (open_minus) {
+            minus = minus + crease_part(r, crease.xyz - along * step, axis, side, s);
         }
     }
     let h = hysteresis(probe);
-    let base = ddgi_grad_word(probe, ci);
     for (var k = 0u; k < 3u; k = k + 1u) {
-        let fresh = select(select(minus, plus, k == 1u), center, k == 0u);
         let w = base + k * 4u;
+        let open_dir = (k == 0u) || (k == 1u && open_plus) || (k == 2u && open_minus);
+        if (!open_dir) {
+            ddgi_data[w] = 0u;
+            ddgi_data[w + 1u] = 0u;
+            ddgi_data[w + 2u] = 0u;
+            ddgi_data[w + 3u] = 0u;
+            continue;
+        }
+        let fresh = select(select(minus, plus, k == 1u), center, k == 0u);
         let old = ddgi_finite_or4(
             bitcast<vec4<f32>>(vec4<u32>(ddgi_data[w], ddgi_data[w + 1u], ddgi_data[w + 2u], ddgi_data[w + 3u])),
             vec4<f32>(0.0),

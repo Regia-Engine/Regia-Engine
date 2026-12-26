@@ -43,10 +43,9 @@ fn patch_round_trips() {
 /// A newer `.audiopatch.ron` version is rejected with a clear error.
 #[test]
 fn patch_rejects_newer_version() {
-    // Version 3 is current since ADR-10469; the first unknown version is 4.
-    let newer = include_str!("fixtures/hover_engine.audiopatch.ron").replace("version: 1", "version: 4");
-    let err = AudioPatchDef::from_ron(&newer).expect_err("v4 must be rejected");
-    assert!(err.to_string().contains("version 4"), "{err}");
+    let newer = include_str!("fixtures/hover_engine.audiopatch.ron").replace("version: 1", "version: 5");
+    let err = AudioPatchDef::from_ron(&newer).expect_err("v5 must be rejected");
+    assert!(err.to_string().contains("version 5"), "{err}");
 }
 
 /// The audio schema fingerprints hash *nested* field names (not just the root struct's).

@@ -241,9 +241,69 @@ pub struct Inbound {
     pub reply: Sender<Response>,
 }
 
+struct ListenerState {
+    listener: Option<TcpListener>,
+    addr: SocketAddr,
+    only_peer: Option<IpAddr>,
+    sockets: Vec<std::sync::Weak<TcpStream>>,
+    stopped: bool,
+}
+
+/// The live binding of a project listener, retained across application stages.
+#[derive(Resource, Clone)]
+pub struct ListenerBinding(Arc<std::sync::Mutex<ListenerState>>);
+
+impl ListenerBinding {
+    /// Most recently bound address, including a later loopback rebind.
+    #[must_use]
+    pub fn address(&self) -> SocketAddr {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .addr
+    }
+
+    /// Replaces a LAN listener with a loopback listener and closes its existing connections.
+    /// A failed bind leaves the LAN listener closed.
+    pub(crate) fn restrict_to_loopback(&self) -> std::io::Result<SocketAddr> {
+        let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.stopped {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "agent listener closed after a failed rebind",
+            ));
+        }
+        if state.only_peer.is_none() && state.addr.ip().is_loopback() {
+            return Ok(state.addr);
+        }
+        state.stopped = true;
+        state.listener.take();
+        for socket in state.sockets.drain(..).filter_map(|socket| socket.upgrade()) {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+        let listener =
+            TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, state.addr.port())).or_else(|err| {
+                if err.kind() == std::io::ErrorKind::AddrInUse {
+                    TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                } else {
+                    Err(err)
+                }
+            })?;
+        listener.set_nonblocking(true)?;
+        state.addr = listener.local_addr()?;
+        state.only_peer = None;
+        state.listener = Some(listener);
+        state.stopped = false;
+        Ok(state.addr)
+    }
+}
+
 /// A running server.
 pub struct Server {
-    /// Bound address (`127.0.0.1:<random port>`; a LAN address for [`start_lan`]).
+    /// Live listener control; insert into the world to apply project seat transitions.
+    pub binding: ListenerBinding,
+    /// Initial bound address (`127.0.0.1:<random port>`; a LAN address for [`start_lan`]).
+    /// Use [`ListenerBinding::address`] after a project seat transition.
     pub addr: SocketAddr,
     /// Requests from all connections.
     pub inbox: Receiver<Inbound>,
@@ -271,7 +331,44 @@ pub(crate) fn start_at_with_policy(
     allow_fast_quit: bool,
 ) -> std::io::Result<Server> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
-    serve_listener(listener, token, None, allow_fast_quit)
+    serve_listener(listener, token, None, allow_fast_quit, None)
+}
+
+/// Starts the loopback listener with an assistant credential in `assistant_dir/assistant-token`.
+/// The file is read at authentication, so setup connect may mint it while the app runs.
+pub fn start_project(
+    token: String,
+    port: u16,
+    allow_fast_quit: bool,
+    assistant_dir: std::path::PathBuf,
+) -> std::io::Result<Server> {
+    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    serve_listener(
+        listener,
+        token,
+        None,
+        allow_fast_quit,
+        Some((
+            assistant_dir.clone(),
+            crate::automation::AutomationTokens::new(assistant_dir),
+        )),
+    )
+}
+
+pub(crate) fn start_project_grants(
+    token: String,
+    port: u16,
+    host: Option<IpAddr>,
+    allow_fast_quit: bool,
+    dir: std::path::PathBuf,
+    grants: crate::automation::AutomationTokens,
+) -> std::io::Result<Server> {
+    let address = match host {
+        Some(host) => local_address_toward(host)?,
+        None => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    };
+    let listener = TcpListener::bind((address, port))?;
+    serve_listener(listener, token, host, allow_fast_quit, Some((dir, grants)))
 }
 
 /// The log code of a LAN connection from any peer but the dev host (spec 140 § 6.5).
@@ -369,7 +466,7 @@ pub(crate) fn start_lan_with_policy(
 ) -> std::io::Result<Server> {
     let local = local_address_toward(host)?;
     let listener = TcpListener::bind((local, port))?;
-    serve_listener(listener, token, Some(host), allow_fast_quit)
+    serve_listener(listener, token, Some(host), allow_fast_quit, None)
 }
 
 /// The local address the OS would send from to reach `host`: a connected UDP socket picks the
@@ -391,8 +488,18 @@ fn serve_listener(
     token: String,
     only_peer: Option<IpAddr>,
     allow_fast_quit: bool,
+    assistant_dir: Option<(std::path::PathBuf, crate::automation::AutomationTokens)>,
 ) -> std::io::Result<Server> {
     let addr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let binding = ListenerBinding(Arc::new(std::sync::Mutex::new(ListenerState {
+        listener: Some(listener),
+        addr,
+        only_peer,
+        sockets: Vec::new(),
+        stopped: false,
+    })));
+    let serving_binding = binding.clone();
     let (tx, rx) = bounded(INBOX_CAPACITY);
     let live = Arc::new(AtomicUsize::new(0));
     let board = RenderOutBoard::default();
@@ -418,51 +525,80 @@ fn serve_listener(
     std::thread::Builder::new()
         .name("regia-agent-accept".into())
         .spawn(move || {
-            // `None` while a dead listening socket is being replaced (iOS closes it under a
-            // backgrounded app; ADR-10786).
-            let mut listener = Some(listener);
             let mut errors = AcceptErrors::default();
             let mut bind_failures = 0u32;
             loop {
-                let Some(current) = listener.as_ref() else {
-                    match TcpListener::bind(addr) {
-                        Ok(fresh) => {
-                            tracing::warn!(target: "regia_agent", code = AGENT_LISTENER_REBOUND, "agent listener on {addr} bound again after {} failed accepts", errors.streak);
-                            listener = Some(fresh);
+                let mut state = serving_binding.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.listener.is_none() {
+                    if state.stopped { break; }
+                    match TcpListener::bind(state.addr).and_then(|listener| { listener.set_nonblocking(true)?; Ok(listener) }) {
+                        Ok(listener) => {
+                            state.listener = Some(listener);
                             errors.on_ok();
                             bind_failures = 0;
                         }
                         Err(err) => {
                             bind_failures += 1;
                             if bind_failures.is_power_of_two() {
-                                tracing::warn!(target: "regia_agent", "binding the agent listener on {addr} again failed ({bind_failures} tries): {err}");
+                                tracing::warn!(target: "regia_agent", "binding the agent listener again failed ({bind_failures} tries): {err}");
                             }
+                            drop(state);
                             std::thread::sleep(MAX_ACCEPT_PAUSE);
+                            continue;
                         }
                     }
-                    continue;
-                };
-                let stream = match current.accept() {
+                }
+                let Some(listener) = state.listener.as_ref() else { break; };
+                let accepted = listener.accept();
+                let only_peer = state.only_peer;
+                let stream = match accepted {
                     Ok((stream, _)) => {
+                        if stream.set_nonblocking(false).is_err() { continue; }
                         errors.on_ok();
-                        stream
+                        if let Ok(socket) = stream.try_clone() {
+                            let socket = Arc::new(socket);
+                            state.sockets.retain(|socket| socket.strong_count() != 0);
+                            state.sockets.push(Arc::downgrade(&socket));
+                            (stream, socket)
+                        } else { continue; }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        drop(state);
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
                     }
                     Err(err) => {
-                        match errors.on_error() {
+                        let step = errors.on_error();
+                        match step {
                             AcceptStep::Pause { pause, log } => {
-                                if log {
-                                    tracing::warn!(target: "regia_agent", "accept failed ({} in a row): {err}", errors.streak);
-                                }
+                                if log { tracing::warn!(target: "regia_agent", "accept failed ({} in a row): {err}", errors.streak); }
+                                drop(state);
                                 std::thread::sleep(pause);
                             }
                             AcceptStep::Rebind => {
-                                tracing::warn!(target: "regia_agent", "accept failed {} times in a row ({err}): closing the listener on {addr} to bind it again", errors.streak);
-                                listener = None; // drops the dead socket so the port is free
+                                let addr = state.addr;
+                                state.listener.take();
+                                match TcpListener::bind(addr).and_then(|listener| { listener.set_nonblocking(true)?; Ok(listener) }) {
+                                    Ok(listener) => {
+                                        state.listener = Some(listener);
+                                        errors.on_ok();
+                                        bind_failures = 0;
+                                        tracing::warn!(target: "regia_agent", code = AGENT_LISTENER_REBOUND, "agent listener on {addr} bound again");
+                                    }
+                                    Err(err) => {
+                                        bind_failures += 1;
+                                        tracing::warn!(target: "regia_agent", "binding the agent listener on {addr} again failed ({bind_failures} tries): {err}");
+                                    }
+                                }
+                                drop(state);
+                                std::thread::sleep(MAX_ACCEPT_PAUSE);
                             }
                         }
                         continue;
                     }
                 };
+                drop(state);
+                let (stream, shutdown) = stream;
                 if let Some(host) = only_peer {
                     let peer = stream.peer_addr().map(|a| a.ip());
                     if !peer.as_ref().is_ok_and(|ip| peer_matches(*ip, host)) {
@@ -480,9 +616,31 @@ fn serve_listener(
                     continue; // dropping the socket closes it before any thread starts
                 };
                 let (tx, token, board) = (tx.clone(), token.clone(), board.clone());
+                let assistant_dir = assistant_dir.clone();
                 let spawned = std::thread::Builder::new().name("regia-agent-conn".into()).spawn(move || {
                     let _slot = slot;
-                    serve_connection_with_policy(stream, &token, &tx, Some(&board), allow_fast_quit);
+                    let _shutdown = shutdown;
+                    if let Some((path, grants)) = assistant_dir {
+                        serve_with_policy(stream, HANDSHAKE_TIMEOUT, Some(&board), |req| {
+                            if authorised(req, &token) { return Some((None, None)); }
+                            if let Some(grant) = bearer(req).and_then(|token| grants.lookup(token)) {
+                                return Some((None, Some(grant)));
+                            }
+                            crate::endpoint::read_assistant_token(&path).ok().filter(|t| !t.trim().is_empty() && authorised(req, t.trim())).map(|t| (Some(t.trim().to_owned()), None))
+                        }, |_| false, |(_, grant)| if grant.is_some() { Admission::Dispatched } else { Admission::Project },
+                        |(credential, grant), request, reply| {
+                            if let Some(credential) = credential
+                                && crate::endpoint::read_assistant_token(&path).ok().is_none_or(|t| t.trim() != credential) {
+                                take_connection(&reply);
+                                let _ = reply.send(Response::err(request.id.unwrap_or(Value::Null), crate::seat::error("seat_disconnected", "The assistant credential was removed or replaced")));
+                                return Forwarded::Sent;
+                            }
+                            if let Some(grant) = grant { attach_grant(&reply, grant.clone()); }
+                            queue_within(&tx, Inbound { request, reply }, grant.is_none().then_some(&board))
+                        });
+                    } else {
+                        serve_connection_with_policy(stream, &token, &tx, Some(&board), allow_fast_quit);
+                    }
                 });
                 if let Err(err) = spawned {
                     tracing::warn!(target: "regia_agent", "cannot start connection thread: {err}");
@@ -490,6 +648,7 @@ fn serve_listener(
             }
         })?;
     Ok(Server {
+        binding,
         addr,
         inbox: rx,
         progress,
@@ -529,7 +688,7 @@ pub fn set_app_wake(hook: Option<WakeHook>) {
 }
 
 /// Runs the app wake hook, if a host set one.
-fn wake_app() {
+pub(crate) fn wake_app() {
     let hook = APP_WAKE
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -544,6 +703,20 @@ fn wake_app() {
 /// token answers `tool_token_revoked` and the connection closes. `wake` runs after each queued
 /// request.
 pub fn start_scoped(tokens: ToolTokens, wake: Option<WakeHook>) -> std::io::Result<ScopedServer> {
+    start_scoped_with_admission(tokens, wake, false)
+}
+
+/// Starts a hosted assistant listener whose calls always wait for the host's seat/profile checks.
+/// Feed its requests through `process_hosted_request`; transport shortcuts cannot apply edits or quit.
+pub fn start_hosted(tokens: ToolTokens, wake: Option<WakeHook>) -> std::io::Result<ScopedServer> {
+    start_scoped_with_admission(tokens, wake, true)
+}
+
+fn start_scoped_with_admission(
+    tokens: ToolTokens,
+    wake: Option<WakeHook>,
+    assistant: bool,
+) -> std::io::Result<ScopedServer> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let addr = listener.local_addr()?;
     let (tx, rx) = bounded(INBOX_CAPACITY);
@@ -571,9 +744,16 @@ pub fn start_scoped(tokens: ToolTokens, wake: Option<WakeHook>) -> std::io::Resu
                                     None,
                                     move |req| scoped_caller(req, &lookup),
                                     move |scope: &Arc<ToolScope>| {
-                                        fast_quit_tokens.is_live(scope.id)
+                                        !assistant && fast_quit_tokens.is_live(scope.id)
                                             && scope.allows_method("quit.request")
                                             && scope.allows_permission(crate::schema::Permission::Play)
+                                    },
+                                    move |_| {
+                                        if assistant {
+                                            Admission::Dispatched
+                                        } else {
+                                            Admission::Direct
+                                        }
                                     },
                                     |scope: &Arc<ToolScope>, request, reply| {
                                         if !tokens.is_live(scope.id) {
@@ -711,6 +891,7 @@ fn serve_connection_with_policy(
         board,
         |req| authorised(req, token).then_some(()),
         |_: &()| allow_fast_quit,
+        |_| Admission::Direct,
         |_: &(), request, reply| queue_within(inbox, Inbound { request, reply }, board),
     );
 }
@@ -737,7 +918,12 @@ pub(crate) fn queue_within(
         Err(crossbeam_channel::TrySendError::Disconnected(_)) => return Forwarded::Closed,
         Err(crossbeam_channel::TrySendError::Full(inbound)) => inbound,
     };
-    if may_cancel(&inbound.request.method) {
+    let requires_dispatch = REQUEST_CONNECTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|(reply, connection)| reply.same_channel(&inbound.reply) && connection.dispatched);
+    if !requires_dispatch && may_cancel(&inbound.request.method) {
         crate::render_out::note_cancel_request();
     }
     let on_the_board = inbound.request.method == "render.out_progress"
@@ -801,6 +987,20 @@ impl std::io::Write for DeadlineStream {
     }
 }
 
+/// How a connection's caller was authenticated, which decides the transport shortcuts it gets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    /// Not an assistant: every shortcut the listener offers.
+    Direct,
+    /// An assistant with the project's own credential. Its reads need no more than the permission
+    /// and the seat the progress board already checked, so the board answers it, and its cancel
+    /// wakes an app thread stalled in a render-out step. That thread cannot dispatch meanwhile, so
+    /// waiting for dispatch would leave both unanswered until the step ends.
+    Project,
+    /// An assistant whose scope only dispatch can check (a hosted session, a run grant): no shortcut.
+    Dispatched,
+}
+
 /// What became of a request handed to a connection's `forward`.
 pub(crate) enum Forwarded {
     /// Queued for the world; the answer comes back on the reply channel.
@@ -824,7 +1024,15 @@ fn serve_with_deadline<C>(
     authorise: impl FnOnce(&HttpRequest) -> Option<C>,
     forward: impl FnMut(&C, Request, Sender<Response>) -> Forwarded,
 ) {
-    serve_with_policy(stream, handshake_timeout, board, authorise, |_| true, forward);
+    serve_with_policy(
+        stream,
+        handshake_timeout,
+        board,
+        authorise,
+        |_| true,
+        |_| Admission::Direct,
+        forward,
+    );
 }
 
 /// One connection: the handshake (`authorise` turns the HTTP request into the caller, or refuses
@@ -839,6 +1047,7 @@ fn serve_with_policy<C>(
     board: Option<&RenderOutBoard>,
     authorise: impl FnOnce(&HttpRequest) -> Option<C>,
     allow_fast_quit: impl Fn(&C) -> bool,
+    admission: impl Fn(&C) -> Admission,
     mut forward: impl FnMut(&C, Request, Sender<Response>) -> Forwarded,
 ) {
     let peer = stream.peer_addr().ok();
@@ -876,16 +1085,40 @@ fn serve_with_policy<C>(
     let Some(caller) = caller else {
         return;
     };
+    let admission = admission(&caller);
+    let board = board.filter(|_| admission != Admission::Dispatched);
     socket.get_mut().deadline = None;
     if socket.get_ref().stream.set_read_timeout(None).is_err() {
         return;
     }
     tracing::info!(target: "regia_agent", "agent client connected from {peer:?}");
     let mut connection = ConnectionGuard::new();
+    connection.lease.assistant = admission != Admission::Direct;
+    connection.lease.dispatched = admission == Admission::Dispatched;
+    connection.lease.socket = socket.get_ref().stream.try_clone().ok().map(Arc::new);
+    if connection.lease.assistant {
+        let (reply, _answer) = bounded(1);
+        let request = Request {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: "project.seat".into(),
+            params: serde_json::json!({}),
+        };
+        if connection.track(&reply, &request.method) {
+            let tracked_reply = reply.clone();
+            if !matches!(forward(&caller, request, reply), Forwarded::Sent) {
+                take_connection(&tracked_reply);
+                return;
+            }
+        }
+    }
     // Reply channels of the notifications still queued: the world drops the sender once it has
     // handled one, which disconnects the receiver.
     let mut queued_notes: std::collections::VecDeque<Receiver<Response>> = std::collections::VecDeque::new();
     loop {
+        if !connection.next_request() {
+            break;
+        }
         let text = match socket.read() {
             Ok(Message::Text(text)) => text.as_str().to_string(),
             Ok(Message::Binary(_)) => {
@@ -938,7 +1171,7 @@ fn serve_with_policy<C>(
         let fast_quit = allow_fast_quit(&caller) && is_fast_quit(&request);
         // A request that may cancel a render-out also wakes an app thread waiting on a stalled
         // render-out output, once it is queued (ADR-2396; dispatch still decides).
-        let wakes = may_cancel(&request.method);
+        let wakes = !connection.lease.dispatched && may_cancel(&request.method);
         // A progress poll may be answered from the board while the app thread is inside a long
         // render-out step (ADR-2582); only a well-formed request with an id.
         let board_params = board
@@ -1469,13 +1702,86 @@ fn recycle_reply(response: Response) {
 /// Identity and liveness of the transport connection currently being dispatched.
 /// Hosts may keep a clone to finish abandoned work after the connection closes.
 #[derive(Resource, Clone)]
-pub struct ConnectionLease(Arc<std::sync::atomic::AtomicBool>);
+pub struct ConnectionLease {
+    open: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when this side ended the connection; a client that leaves by itself does not set it.
+    revoked: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the world has produced, or is producing, an answer the transport has not written yet.
+    answering: Arc<std::sync::Mutex<bool>>,
+    id: u64,
+    assistant: bool,
+    /// Whether every request waits for dispatch, with no transport shortcut (`Admission::Dispatched`).
+    dispatched: bool,
+    socket: Option<Arc<TcpStream>>,
+    local_disconnect: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) automation: Option<crate::automation::AutomationContext>,
+}
 
 impl ConnectionLease {
+    /// The transport-assigned id, independent of request parameters.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    /// Whether authentication used the assistant credential.
+    #[must_use]
+    pub fn is_assistant(&self) -> bool {
+        self.assistant
+    }
+    /// Closes this connection's OS transport and revokes admission to subsequent requests.
+    ///
+    /// The request being dispatched on this connection still gets its answer: a call that ends its
+    /// own session (opening another project) closes the transport once that answer is written.
+    pub fn disconnect(&self) {
+        let answering = self.lock_answering();
+        self.revoked.store(true, Ordering::Release);
+        self.open.store(false, Ordering::Release);
+        if *answering {
+            return;
+        }
+        drop(answering);
+        self.close_transport();
+    }
+
+    fn lock_answering(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.answering
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The dispatcher starts running a request of this connection that expects an answer.
+    pub(crate) fn begin_answer(&self) {
+        *self.lock_answering() = true;
+    }
+
+    /// The dispatched request answers in a later frame: a disconnect no longer waits for it.
+    pub(crate) fn defer_answer(&self) {
+        let mut answering = self.lock_answering();
+        *answering = false;
+        drop(answering);
+        if !self.is_open() {
+            self.close_transport();
+        }
+    }
+
+    fn close_transport(&self) {
+        if let Some(disconnect) = &self.local_disconnect {
+            disconnect();
+        }
+        if let Some(socket) = &self.socket {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     /// Whether the authenticated transport connection is still open.
     #[must_use]
     pub fn is_open(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.open.load(Ordering::Acquire)
+    }
+    /// Whether [`Self::disconnect`] ended this connection. Requests still queued then are refused.
+    /// Requests a client queued before it closed its own side still run.
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
     }
     /// Whether this connection still has requests waiting for dispatcher admission.
     #[must_use]
@@ -1489,7 +1795,7 @@ impl ConnectionLease {
     /// Whether two leases name the same transport connection.
     #[must_use]
     pub fn same_connection(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.open, &other.open)
     }
 }
 
@@ -1505,15 +1811,49 @@ impl ConnectionGuard {
     /// Starts a live transport identity.
     pub(crate) fn new() -> Self {
         Self {
-            lease: ConnectionLease(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            lease: ConnectionLease {
+                open: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                revoked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                answering: Arc::new(std::sync::Mutex::new(false)),
+                id: {
+                    // Separate transport sessions from tool ids while preserving exact JSON numbers.
+                    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 52);
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                },
+                assistant: false,
+                dispatched: false,
+                socket: None,
+                local_disconnect: None,
+                automation: None,
+            },
             retain_pending: false,
         }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn local_stream(&mut self, stream: &crate::platform::LocalStream) -> std::io::Result<()> {
+        self.lease.local_disconnect = Some(stream.disconnect_handle()?);
+        Ok(())
+    }
+    /// Marks an ordinary local token as an assistant credential.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn assistant(&mut self) {
+        self.lease.assistant = true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn is_open(&self) -> bool {
+        self.lease.is_open()
+    }
+    /// The answer to the last request is written. Returns whether the transport may read another.
+    pub(crate) fn next_request(&self) -> bool {
+        let mut answering = self.lease.lock_answering();
+        *answering = false;
+        self.lease.is_open()
     }
     /// Associates a queued response channel with this connection, bounded like abandonment records.
     pub(crate) fn track(&mut self, reply: &Sender<Response>, method: &str) -> bool {
         // Ordinary hosts may consume the inbox without the dispatcher. Do not keep their
         // notification senders alive: dropping one must still release transport backpressure.
-        self.retain_pending |= method == "editor.transaction_begin";
+        self.retain_pending |= self.lease.assistant || method == "editor.transaction_begin";
         if !self.retain_pending {
             return true;
         }
@@ -1531,7 +1871,12 @@ impl ConnectionGuard {
 }
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        self.lease.0.store(false, Ordering::Release);
+        // A disconnect that waited for the answer closes here, after the answer is written. A lease
+        // clone may outlive this thread and hold the socket open. Disconnecting a Windows pipe
+        // discards what the client has not read yet, so there the stream's own drop closes it.
+        if !self.lease.open.swap(false, Ordering::AcqRel) && !cfg!(windows) {
+            self.lease.close_transport();
+        }
         if !self.retain_pending {
             REQUEST_CONNECTIONS
                 .lock()
@@ -1550,6 +1895,15 @@ pub(crate) fn connection_capacity_error() -> RpcError {
         "the host has too many pending requests",
         "wait for the host to drain its request queues",
     )
+}
+
+fn attach_grant(reply: &Sender<Response>, grant: crate::automation::AutomationContext) {
+    let mut pending = REQUEST_CONNECTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, connection)) = pending.iter_mut().find(|(found, _)| found.same_channel(reply)) {
+        connection.automation = Some(grant);
+    }
 }
 
 /// Removes and returns the transport identity of one queued request.
@@ -1574,6 +1928,44 @@ pub struct RequestLifecycle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assistant_connection_event_untracks_a_refused_queue() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener");
+        let address = listener.local_addr().expect("address");
+        let (seen, event) = bounded(1);
+        let (finished, completion) = bounded(1);
+        let served = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("connection");
+            serve_with_policy(
+                stream,
+                HANDSHAKE_TIMEOUT,
+                None,
+                |_| Some(()),
+                |_| false,
+                |_| Admission::Dispatched,
+                |_: &(), request, reply| {
+                    assert_eq!(request.method, "project.seat");
+                    seen.send(reply).expect("event");
+                    Forwarded::Closed
+                },
+            );
+            finished.send(()).expect("completion");
+        });
+        let _client =
+            crate::client::Client::connect(&format!("ws://{address}"), "fixture").expect("handshake");
+        let reply = event
+            .recv_timeout(Duration::from_secs(90))
+            .expect("event hang guard");
+        completion
+            .recv_timeout(Duration::from_secs(90))
+            .expect("completion hang guard");
+        served.join().expect("server");
+        assert!(
+            take_connection(&reply).is_none(),
+            "refused event must release its identity"
+        );
+    }
 
     #[test]
     fn ordinary_notifications_release_their_reply_without_a_dispatcher() {
@@ -1983,6 +2375,79 @@ mod tests {
     }
 
     #[test]
+    fn lowering_a_lan_seat_rebinds_loopback_and_closes_existing_connections() {
+        for (next, external) in [
+            (crate::seat::Seat::Assist, false),
+            (crate::seat::Seat::Off, false),
+            (crate::seat::Seat::Assist, true),
+            (crate::seat::Seat::Off, true),
+        ] {
+            let root = regia_test_utils::unique_temp_dir("seat-lan-rebind");
+            std::fs::write(root.join("Regia.toml"), "[agent]\nseat='drive'\n").expect("manifest");
+            let server = serve_listener(
+                TcpListener::bind("0.0.0.0:0").expect("LAN binding"),
+                "tok".into(),
+                Some("127.0.0.1".parse().expect("host")),
+                false,
+                None,
+            )
+            .expect("server");
+            let mut client =
+                crate::client::Client::connect(&format!("ws://127.0.0.1:{}", server.addr.port()), "tok")
+                    .expect("old LAN connection");
+            let mut world = regia_ecs::prelude::World::new();
+            world.insert_resource(crate::AgentSettings {
+                project_dir: Some(root.clone()),
+            });
+            world.insert_resource(server.binding.clone());
+            let dir = crate::endpoint::agent_dir(&root);
+            crate::endpoint::prepare_dir(&dir).expect("agent dir");
+            let endpoint = crate::protocol::Endpoint {
+                url: format!("ws://{}", server.addr),
+                pid: std::process::id(),
+                protocol: crate::protocol::PROTOCOL_VERSION.into(),
+                token_file: dir.join("token").display().to_string(),
+                app: "seat-test".into(),
+            };
+            crate::endpoint::write(&dir, &endpoint, "tok").expect("advertise");
+            world.insert_resource(crate::AgentEndpoint {
+                dir: dir.clone(),
+                url: endpoint.url,
+            });
+            assert_eq!(crate::seat::current(&mut world), crate::seat::Seat::Drive);
+            if external {
+                crate::seat::write(&root, next).expect("external change");
+                crate::seat::refresh_network(&mut world);
+                assert_eq!(world.resource::<crate::seat::ProjectSeat>().seat, next);
+            } else {
+                crate::seat::set_owner(&mut world, next).expect("lower seat");
+            }
+            let address = server.binding.address();
+            assert!(address.ip().is_loopback(), "{address}");
+            let (advertised, token) = crate::endpoint::read(&dir).expect("updated endpoint");
+            assert_eq!(advertised.url, format!("ws://{address}"));
+            assert_eq!(advertised.pid, std::process::id());
+            assert_eq!(advertised.app, "seat-test");
+            assert_eq!(token, "tok", "rebind preserves the credential");
+            assert_eq!(
+                world.resource::<crate::AgentEndpoint>().url,
+                format!("ws://{address}")
+            );
+            assert!(
+                TcpStream::connect((std::net::Ipv4Addr::new(127, 0, 0, 2), server.addr.port())).is_err(),
+                "the wildcard binding must be gone"
+            );
+            assert!(
+                client.call("agent.hello", serde_json::json!({})).is_err(),
+                "existing LAN clients must close"
+            );
+            let _loopback =
+                crate::client::Client::connect(&format!("ws://{address}"), "tok").expect("loopback retained");
+            std::fs::remove_dir_all(root).expect("cleanup");
+        }
+    }
+
+    #[test]
     fn the_lan_listener_serves_only_its_dev_host() {
         use tungstenite::client::IntoClientRequest;
         // The dev host is this machine's loopback: the connection is served.
@@ -1992,6 +2457,7 @@ mod tests {
             "secret".into(),
             Some("127.0.0.1".parse().expect("ip")),
             true,
+            None,
         )
         .expect("serves");
         let mut socket = raw_connect(&format!("ws://{}/", server.addr), "secret");
@@ -2015,6 +2481,7 @@ mod tests {
             "secret".into(),
             Some("192.168.77.77".parse().expect("ip")),
             true,
+            None,
         )
         .expect("serves");
         let mut request = format!("ws://{}/", server.addr)
@@ -2667,6 +3134,50 @@ mod tests {
             serde_json::json!("world")
         );
         world.join().expect("world");
+    }
+
+    /// A project's own credential reads the board like any other caller: the app thread cannot
+    /// dispatch the poll while it is inside the step. A run grant is scoped by dispatch, so its poll
+    /// waits for the app.
+    #[test]
+    fn the_board_answers_the_project_credential_and_not_a_run_grant() {
+        let project = regia_test_utils::unique_drive_project("board-project-credential");
+        let grants = crate::automation::AutomationTokens::new(project.clone());
+        grants.issue_device_launch("grant".into());
+        let server = start_project_grants("secret".into(), 0, None, false, project.join(".regia"), grants)
+            .expect("server");
+        server.progress.enter(
+            4,
+            serde_json::json!({ "job": 4, "status": "running", "frame": 0 }),
+            &[],
+            true,
+        );
+        let url = format!("ws://{}/", server.addr);
+        let mut socket = raw_connect(&url, "secret");
+        let response = send_text(
+            &mut socket,
+            r#"{"jsonrpc":"2.0","id":9,"method":"render.out_progress","params":{"job":4}}"#,
+        );
+        let result = response.result.expect("answered from the board");
+        assert_eq!(result["app_busy"], serde_json::json!(true), "{result}");
+        let before = crate::render_out::cancel_notes();
+        let response = send_text(
+            &mut socket,
+            r#"{"jsonrpc":"2.0","id":10,"method":"render.out_cancel","params":{"timeout_ms":1}}"#,
+        );
+        assert!(response.error.is_some(), "the app never dispatched the cancel");
+        assert!(
+            crate::render_out::cancel_notes() > before,
+            "the stalled step is woken"
+        );
+        let mut socket = raw_connect(&url, "grant");
+        let response = send_text(
+            &mut socket,
+            r#"{"jsonrpc":"2.0","id":11,"method":"render.out_progress","params":{"job":4,"timeout_ms":1}}"#,
+        );
+        let error = response.error.expect("not answered from the board");
+        assert_eq!(error.data.expect("data")["code"], serde_json::json!("F0006"));
+        std::fs::remove_dir_all(project).ok();
     }
 
     #[test]

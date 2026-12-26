@@ -971,7 +971,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut ThemePanel) {
                 }
             });
         ui.add(
-            egui::TextEdit::singleline(&mut panel.new_name)
+            crate::controls::floor_singleline(ui, &mut panel.new_name)
                 .hint_text(tr!("ed-theme-panel-new-theme-name", "new theme name"))
                 .desired_width(140.0),
         );
@@ -994,7 +994,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut ThemePanel) {
     });
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut panel.save_path)
+            crate::controls::floor_singleline(ui, &mut panel.save_path)
                 .hint_text(tr!("ed-theme-panel-path-to-my-theme-ron", "path/to/my.theme.ron"))
                 .desired_width(280.0),
         );
@@ -1025,7 +1025,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut ThemePanel) {
     ui.separator();
     draw_preview(ui, panel);
     ui.add(
-        egui::TextEdit::singleline(&mut panel.filter)
+        crate::controls::floor_singleline(ui, &mut panel.filter)
             .hint_text(tr!("ed-theme-panel-filter-tokens", "filter tokens"))
             .desired_width(220.0),
     );
@@ -1090,12 +1090,19 @@ fn draw_row(ui: &mut egui::Ui, panel: &mut ThemePanel, row: &TokenRow) {
             }
         } else {
             let mut text = row.raw.clone().unwrap_or_else(|| row.value.clone());
-            let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(200.0));
+            let response = ui.add(crate::controls::floor_singleline(ui, &mut text).desired_width(200.0));
             if response.lost_focus() && text != row.value && Some(&text) != row.raw.as_ref() {
                 let _ = panel.set_token(&row.key, &text);
             }
         }
-        if row.raw.is_some() && ui.small_button(tr!("ed-theme-panel-reset", "reset")).clicked() {
+        if row.raw.is_some()
+            && ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-theme-panel-reset", "reset"),
+                ))
+                .clicked()
+        {
             let _ = panel.reset_token(&row.key);
         }
     });
@@ -2510,7 +2517,7 @@ pub fn editor_import_source(tokens: &crate::theme::ThemeTokens) -> ThemeFile {
 
 fn named_text(ui: &mut egui::Ui, name: &str, text: &mut String) -> egui::Response {
     ui.label(name);
-    let response = ui.add(egui::TextEdit::singleline(text).desired_width(160.0));
+    let response = ui.add(crate::controls::floor_singleline(ui, text).desired_width(160.0));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, ui.is_enabled(), name));
     response
 }
@@ -2762,8 +2769,9 @@ fn draw_styles(ui: &mut egui::Ui, panel: &mut ThemePanel, editor_source: &ThemeF
                                     .ctx()
                                     .data_mut(|d| d.get_temp::<String>(id))
                                     .unwrap_or_else(|| initial.clone());
-                                let response =
-                                    ui.add(egui::TextEdit::singleline(&mut text).desired_width(200.0));
+                                let response = ui.add(
+                                    crate::controls::floor_singleline(ui, &mut text).desired_width(200.0),
+                                );
                                 response.widget_info(|| {
                                     egui::WidgetInfo::labeled(
                                         egui::WidgetType::TextEdit,

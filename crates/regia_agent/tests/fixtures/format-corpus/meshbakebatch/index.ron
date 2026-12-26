@@ -1,0 +1,11 @@
+(
+    format: "meshbakebatch",
+    entries: [
+        (
+            version: 1,
+            file: "v1.meshbakebatch.json",
+            origin: "hand-written two-item batch (ADR-16813)",
+            exercises: "the current version: defaults, a height range, name matching, skew and per-item settings",
+        ),
+    ],
+)

@@ -223,7 +223,7 @@ pub fn rank_speakers_sticky_into(
     };
     sorted.clear();
     sorted.extend_from_slice(candidates);
-    sorted.sort_by(|a, b| {
+    sorted.sort_unstable_by(|a, b| {
         b.priority
             .cmp(&a.priority)
             .then(effective(b).total_cmp(&effective(a)))

@@ -89,6 +89,7 @@ use thiserror::Error;
 use tracing::{debug_span, warn};
 
 pub mod asset;
+pub mod garment;
 pub mod lod;
 pub mod maps;
 pub mod presets;
@@ -101,6 +102,7 @@ mod vtcol;
 pub mod wind;
 
 pub use asset::{ClothAsset, ClothParams, ClothSource, SoftAsset, SoftSource};
+pub use garment::{GarmentError, GarmentSource};
 pub use lod::{ClothState, LOD_OFF, LodLevel};
 pub use maps::{MapEdit, apply_map_edit, transfer_maps};
 pub use presets::{ClothPreset, GridEdge, PresetRow, UnknownPreset};

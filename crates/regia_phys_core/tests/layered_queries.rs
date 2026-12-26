@@ -89,7 +89,7 @@ fn flat_grid(cols: usize, rows: usize, spacing: f32, height: f32, mirror_x: bool
         origin: [0.0, 0.0],
         spacing,
         mirror_x,
-        height_scale: 1.0,
+        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
         ..GridFrame::default()
     };
     HeightGrid::new(
@@ -122,7 +122,7 @@ fn hilly_grid(seed: u64) -> HeightGrid {
         origin: [-320.0, -320.0],
         spacing: 5.0,
         mirror_x: true,
-        height_scale: 1.0,
+        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
         ..GridFrame::default()
     };
     HeightGrid::new(frame, HeightInterp::Bilinear, cols, rows, samples).expect("hilly grid")
@@ -259,7 +259,7 @@ fn ride_slope_matches_open_ground_on_mirrored_grid_and_ignores_lip() {
         origin: [0.0, 0.0],
         spacing: 5.0,
         mirror_x: true,
-        height_scale: 1.0,
+        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
         ..GridFrame::default()
     };
     let grid = HeightGrid::new(frame, HeightInterp::Bilinear, cols, rows, samples).expect("mirrored grid");
@@ -721,7 +721,7 @@ fn ridge_grid() -> HeightGrid {
         origin: [0.0, 0.0],
         spacing: 5.0,
         mirror_x: true,
-        height_scale: 1.0,
+        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
         ..GridFrame::default()
     };
     HeightGrid::new(frame, HeightInterp::Bilinear, cols, rows, samples).expect("ridge grid")

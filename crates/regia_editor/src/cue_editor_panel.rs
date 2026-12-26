@@ -626,10 +626,12 @@ pub fn cue_editor_panel(ui: &mut egui::Ui, world: &mut World) {
     let mut do_save = false;
     let mut do_audition = false;
     ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut panel.path_input).hint_text(tr!(
-            "ed-cue-editor-panel-audio-footstep-cue-ron",
-            "audio/footstep.cue.ron"
-        )));
+        ui.add(
+            crate::controls::floor_singleline(ui, &mut panel.path_input).hint_text(tr!(
+                "ed-cue-editor-panel-audio-footstep-cue-ron",
+                "audio/footstep.cue.ron"
+            )),
+        );
         if ui.button(tr!("ed-cue-editor-panel-open", "Open")).clicked() {
             open = Some(panel.path_input.clone());
         }
@@ -672,7 +674,10 @@ pub fn cue_editor_panel(ui: &mut egui::Ui, world: &mut World) {
                     change = Some(CueChange::Weight(i, w));
                 }
                 if ui
-                    .small_button(tr!("ed-cue-editor-panel-remove", "Remove"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-cue-editor-panel-remove", "Remove"),
+                    ))
                     .clicked()
                 {
                     change = Some(CueChange::RemoveSound(i));
@@ -682,7 +687,7 @@ pub fn cue_editor_panel(ui: &mut egui::Ui, world: &mut World) {
         });
         ui.horizontal(|ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut panel.add_input)
+                crate::controls::floor_singleline(ui, &mut panel.add_input)
                     .hint_text(tr!("ed-cue-editor-panel-audio-step-03-wav", "audio/step_03.wav")),
             );
             if ui
@@ -823,7 +828,7 @@ pub fn cue_editor_panel(ui: &mut egui::Ui, world: &mut World) {
             }
             if def.caption.is_some() || on {
                 ui.add(
-                    egui::TextEdit::singleline(&mut panel.caption_key)
+                    crate::controls::floor_singleline(ui, &mut panel.caption_key)
                         .hint_text(tr!("ed-cue-editor-panel-caption-key", "caption key"))
                         .desired_width(140.0),
                 );
@@ -894,13 +899,14 @@ pub fn cue_editor_panel(ui: &mut egui::Ui, world: &mut World) {
         ));
     }
     if let Some(e) = &panel.last_error {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 90, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 90, 90),
-            ),
-            e,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, e),
         );
     }
     world.insert_resource(panel);

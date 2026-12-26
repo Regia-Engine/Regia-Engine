@@ -29,9 +29,7 @@ const MEASURED_FRAMES: u32 = 48;
 
 fn ray_queries(device: &RenderDevice) -> bool {
     let features = device.device.features();
-    features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-        && features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN)
-        && features.contains(wgpu::Features::SHADER_F16)
+    features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) && features.contains(wgpu::Features::SHADER_F16)
 }
 
 fn software(device: &RenderDevice) -> bool {
@@ -131,7 +129,8 @@ fn restir_gi_reservoir_packing_reduces_bytes_per_pixel() {
     const OLD_RESERVOIR_BYTES: u64 = 96;
     const PACKED_RESERVOIR_BYTES: u64 = 80;
     const RESERVOIR_BUFFERS: u64 = 3;
-    const DENOISE_PIXEL_BYTES: u64 = 160;
+    // Eleven `vec4` per pixel: input 3, history 3, accumulation 3, two à-trous images.
+    const DENOISE_PIXEL_BYTES: u64 = 176;
     const _: () = assert!(PACKED_RESERVOIR_BYTES < OLD_RESERVOIR_BYTES);
     for (width, height) in [(1920u32, 1080u32), (2560u32, 1440u32), (3840u32, 2160u32)] {
         let pixels = u64::from(width) * u64::from(height);

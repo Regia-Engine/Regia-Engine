@@ -243,6 +243,49 @@ fn push_undo_entries(world: &mut World, answer: &Value) {
 /// Draws the panel.
 pub fn agent_changes_panel(ui: &mut egui::Ui, world: &mut World) {
     let _span = tracing::trace_span!("agent_changes_panel").entered();
+    for proposal in crate::agent_sessions::seat_proposals(world) {
+        ui.label(format!(
+            "{}: {}",
+            proposal["method"].as_str().unwrap_or_default(),
+            proposal["preview"]["summary"].as_str().unwrap_or_default()
+        ));
+        for (action, approve) in [
+            (&crate::agent_parity::SEAT_PROPOSAL_ACCEPT, true),
+            (&crate::agent_parity::SEAT_PROPOSAL_REJECT, false),
+        ] {
+            if crate::agent_parity::action_button(ui, action).clicked()
+                && let Err(error) = crate::agent_sessions::agent_sessions(
+                    world,
+                    &json!({"action":"staged", "session":proposal["session"], "items":[proposal["id"]], "approve":approve}),
+                )
+            {
+                world
+                    .get_resource_or_insert_with::<AgentChangesPanel>(Default::default)
+                    .status = error.message;
+            }
+        }
+    }
+    if let Some(changes) = world.get_resource::<regia_agent::ChangeLog>() {
+        for change in &changes.records {
+            ui.label(tr!(
+                "ed-agent-changes-applied",
+                "Applied: { $method }",
+                method = change.method
+            ));
+        }
+    }
+
+    if world
+        .get_resource::<regia_agent::ChangeLog>()
+        .is_some_and(|log| !log.records.is_empty())
+        && crate::agent_parity::action_button(ui, &crate::agent_parity::SEAT_SAVE_LEVEL).clicked()
+        && let Err(error) = crate::agent_ext::editor_save_level(world, &json!({}))
+    {
+        world
+            .get_resource_or_insert_with::<AgentChangesPanel>(Default::default)
+            .status = error.message;
+    }
+
     let changes = rows(world);
     let mut panel = world
         .get_resource::<AgentChangesPanel>()
@@ -339,7 +382,7 @@ pub fn agent_changes_panel(ui: &mut egui::Ui, world: &mut World) {
             }
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-agent-changes-note", "Note:"));
-                ui.text_edit_singleline(&mut panel.note);
+                ui.add(crate::controls::floor_text_line(ui, &mut panel.note));
             });
             ui.horizontal(|ui| {
                 if ui.button(tr!("ed-agent-changes-accept", "Accept")).clicked() {
@@ -395,7 +438,9 @@ fn panel_state(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     let diff = selected
         .and_then(|id| changes.iter().find(|c| c.id == id))
         .map(regia_agent::review::change_diff);
-    Ok(json!({ "pending": rows, "selected": selected, "diff": diff, "status": panel.status }))
+    Ok(
+        json!({ "pending": rows, "selected": selected, "diff": diff, "status": panel.status, "proposals": crate::agent_sessions::seat_proposals(world), "applied": world.get_resource::<regia_agent::ChangeLog>().map_or_else(Vec::new, |c| c.records.iter().map(|r| json!({"seq":r.seq,"method":r.method,"summary":r.summary,"client":r.client})).collect::<Vec<_>>()) }),
+    )
 }
 
 /// `editor.agent_changes_select`: show one change's diff, as a click on its row does.
@@ -433,7 +478,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "agent_changes_state",
                 description: "The Agent Changes panel: pending staged changes (review.propose) with their summaries, the selected change and its unified diff, and the panel's last status. Decisions are the owner's (the panel's buttons, or review.accept with the review permission).",
                 params: &[],
-                result: "{ pending: [{ id, set, path, kind, status, title, reason, client, model, created_ms, added, removed, images }], selected, diff, status }",
+                result: "{ pending: [{ id, set, path, kind, status, title, reason, client, model, created_ms, added, removed, images }], selected, diff, status, proposals: [{ session, id, method, params, preview }], applied: [{ seq, method, summary, client }] }",
                 mutating: false,
                 permission: Permission::Read,
             },

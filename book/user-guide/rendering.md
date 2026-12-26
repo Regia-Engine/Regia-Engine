@@ -331,9 +331,12 @@ Limits:
 - It combines with `RenderOverride` (a tint still multiplies the base color).
 - A material with `fog: false` stays unfogged.
 - On Desktop High and Ultra HDR frames the outdoor composite (the physical atmosphere's aerial
-  perspective and froxel volumetric fog) runs after the forward pass and hazes the surface by its
-  depth, as it hazes a lit one. It leaves a `ClearMode::Color` background alone, so there a far
-  card reads bluer than a clear of the fog color.
+  perspective and froxel volumetric fog) runs after the forward pass. An opaque `UnlitFog` card
+  is drawn again after that composite, with the opaque colour pipeline, so it keeps the
+  forward result. A far card then matches a `ClearMode::Color` of the fog color. The solid clear
+  itself is left alone. A sky-layer draw with `fog: false` is issued after the froxel composite
+  when that pass runs, so the froxel haze does not cover it. An airless planet does not run the
+  froxel composite.
 - The entity draws in the forward pass (not the visibility buffer) and without subsurface.
 - On an HDR frame the near end goes through exposure and the tonemapper, as every unlit
   material does there.

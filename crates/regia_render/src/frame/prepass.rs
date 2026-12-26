@@ -16,6 +16,8 @@ pub(super) struct PrepassFields<'a> {
     pub(super) meshes: &'a mut crate::key_hash::KeyMap<u64, MeshEntry>,
     pub(super) objects: &'a mut crate::key_hash::KeyMap<ObjectUniformKey, ObjectEntry>,
     pub(super) shared_draw: &'a mut Option<Box<dyn crate::SharedPassDraw + Send + Sync>>,
+    /// Uploaded slot-1 `CURVATURE` buffers per mesh key (ADR-16822).
+    pub(super) curvature_buffers: &'a super::CurvatureBuffers,
 }
 
 /// What the prepass reads from the frame.
@@ -26,6 +28,11 @@ pub(super) struct PrepassInputs<'a> {
     pub(super) instanced: &'a Option<InstancedPasses>,
     pub(super) depth_pipe: &'a wgpu::RenderPipeline,
     pub(super) depth_pipe_ds: &'a wgpu::RenderPipeline,
+    /// Displaced-depth pipelines `[flat, curved]`. Clones of `depth_pipe` when unused.
+    pub(super) depth_pipe_pom: &'a [wgpu::RenderPipeline; 2],
+    pub(super) depth_pipe_pom_ds: &'a [wgpu::RenderPipeline; 2],
+    /// Frame profile flag. Per-material opt-in still displaces when this is false.
+    pub(super) silhouette_pom: bool,
     pub(super) depth_view: &'a wgpu::TextureView,
     pub(super) msaa_depth: &'a Option<wgpu::TextureView>,
     pub(super) view_bg: &'a wgpu::BindGroup,
@@ -66,6 +73,7 @@ pub(super) fn record_depth_prepass(
         meshes,
         objects,
         shared_draw,
+        curvature_buffers,
     } = fields;
     let PrepassInputs {
         draws,
@@ -74,6 +82,9 @@ pub(super) fn record_depth_prepass(
         instanced,
         depth_pipe,
         depth_pipe_ds,
+        depth_pipe_pom,
+        depth_pipe_pom_ds,
+        silhouette_pom,
         depth_view,
         msaa_depth,
         view_bg,
@@ -144,6 +155,8 @@ pub(super) fn record_depth_prepass(
                 bg,
                 depth_batches,
                 depth_pipes,
+                curvature_buffers,
+                silhouette_pom,
                 trims,
                 indirect: two_phase.map(|(phase1, _)| (phase1, depth_base)),
             },
@@ -151,22 +164,10 @@ pub(super) fn record_depth_prepass(
     } else {
         tally.set_pipeline_named(&mut pass, depth_pipe, "depth");
         tally.set_bind_group(&mut pass, 0, view_bg, &[]);
-        let mut bound_graph: (Option<u64>, bool) = (None, false);
+        // The third value is the silhouette POM mode: 0 = geometric, 1 = flat, 2 = curved.
+        let mut bound_graph: (Option<u64>, bool, u8) = (None, false, 0);
         for draw_index in opaque_ix {
             let draw = &draws[*draw_index];
-            let graph = draw.graph.and_then(|key| graph_sets.get(&(key, draw.cull_off)));
-            if (draw.graph, draw.cull_off) != bound_graph {
-                match graph {
-                    Some(graph) => {
-                        tally.set_pipeline_named(&mut pass, graph.depth.get(), "material_graph_depth")
-                    }
-                    None if draw.cull_off => {
-                        tally.set_pipeline_named(&mut pass, depth_pipe_ds, "depth_double_sided")
-                    }
-                    None => tally.set_pipeline_named(&mut pass, depth_pipe, "depth"),
-                }
-                bound_graph = (draw.graph, draw.cull_off);
-            }
             let Some(mesh) = meshes.get(&draw.mesh) else {
                 missing_draw_entry(&entries.skips, "mesh", draw.mesh);
                 continue;
@@ -179,12 +180,50 @@ pub(super) fn record_depth_prepass(
                 missing_draw_entry(&entries.skips, "material", draw.material);
                 continue;
             };
+            let graph = draw.graph.and_then(|key| graph_sets.get(&(key, draw.cull_off)));
+            let curv_buf = curvature_buffers.get(&draw.mesh).map(|(_, buf)| buf);
+            let pom_mode: u8 = if graph.is_none()
+                && super::gpu_types::material_displaces_depth(&material.params, silhouette_pom)
+            {
+                if curv_buf.is_some() { 2 } else { 1 }
+            } else {
+                0
+            };
+            if (draw.graph, draw.cull_off, pom_mode) != bound_graph {
+                match (graph, draw.cull_off, pom_mode) {
+                    (Some(graph), _, _) => {
+                        tally.set_pipeline_named(&mut pass, graph.depth.get(), "material_graph_depth")
+                    }
+                    (None, true, 2) => tally.set_pipeline_named(
+                        &mut pass,
+                        &depth_pipe_pom_ds[1],
+                        "depth_pom_curved_double_sided",
+                    ),
+                    (None, false, 2) => {
+                        tally.set_pipeline_named(&mut pass, &depth_pipe_pom[1], "depth_pom_curved")
+                    }
+                    (None, true, 1) => {
+                        tally.set_pipeline_named(&mut pass, &depth_pipe_pom_ds[0], "depth_pom_double_sided")
+                    }
+                    (None, false, 1) => tally.set_pipeline_named(&mut pass, &depth_pipe_pom[0], "depth_pom"),
+                    (None, true, _) => {
+                        tally.set_pipeline_named(&mut pass, depth_pipe_ds, "depth_double_sided")
+                    }
+                    (None, false, _) => tally.set_pipeline_named(&mut pass, depth_pipe, "depth"),
+                }
+                bound_graph = (draw.graph, draw.cull_off, pom_mode);
+            }
             if graph.is_some_and(|graph| graph.uv1) {
                 let Some(uv1) = mesh.uv1.as_ref() else {
                     continue;
                 };
                 mesh_binds.vertex(&mut pass, 1, uv1);
                 tally.replay_vertex(1, uv1);
+            } else if pom_mode == 2
+                && let Some(buf) = curv_buf
+            {
+                mesh_binds.vertex(&mut pass, 1, buf);
+                tally.replay_vertex(1, buf);
             }
             tally.set_bind_group(&mut pass, 1, &object.bg, &[]);
             tally.set_bind_group(&mut pass, 2, &material.bg, material.offsets());
@@ -223,7 +262,10 @@ struct InstancedDepth<'a> {
     view_bg: &'a wgpu::BindGroup,
     bg: &'a wgpu::BindGroup,
     depth_batches: &'a [crate::gpu_driven::InstanceBatch],
-    depth_pipes: &'a [[wgpu::RenderPipeline; 2]; 2],
+    depth_pipes: &'a [[[wgpu::RenderPipeline; 2]; 2]; 3],
+    curvature_buffers: &'a super::CurvatureBuffers,
+    /// Frame profile flag, so a batch whose material displaces binds the pom pipeline.
+    silhouette_pom: bool,
     trims: bool,
     /// Draw each batch from these commands (one per instance from the first depth instance's
     /// slot) instead of directly.
@@ -253,13 +295,15 @@ fn draw_instanced_depth(
         bg,
         depth_batches,
         depth_pipes,
+        curvature_buffers,
+        silhouette_pom,
         trims,
         indirect,
     } = *batch;
     tally.set_bind_group(pass, 0, view_bg, &[]);
     tally.set_bind_group(pass, 1, bg, &[]);
-    // (graph key or 0, mask, cull-none) of the bound pipeline.
-    let mut bound_pipe: Option<(u64, bool, bool)> = None;
+    // (graph key or 0, mask, cull-none, pom mode 0/1/2) of the bound pipeline.
+    let mut bound_pipe: Option<(u64, bool, bool, u8)> = None;
     let mut bound_material: Option<u64> = None;
     let mut bound_mesh: Option<u64> = None;
     // The bound material group has the standard material layout, not a graph's.
@@ -299,8 +343,22 @@ fn draw_instanced_depth(
             };
             Some((key, pipe, set.uv1))
         });
-        let want = (graph.map_or(0, |(key, ..)| key), mask, group.double_sided);
-        let mergeable = merge && indirect.is_some() && group.graph.is_none() && !mask;
+        let curv_buf = curvature_buffers.get(&group.mesh).map(|(_, buf)| buf);
+        let pom_mode: u8 = if graph.is_none()
+            && super::gpu_types::material_displaces_depth(&material.params, silhouette_pom)
+        {
+            if curv_buf.is_some() { 2 } else { 1 }
+        } else {
+            0
+        };
+        let want = (
+            graph.map_or(0, |(key, ..)| key),
+            mask,
+            group.double_sided,
+            pom_mode,
+        );
+        // A displaced batch reads its material's height map, so it keeps its own material bind.
+        let mergeable = merge && indirect.is_some() && group.graph.is_none() && !mask && pom_mode == 0;
         let joins = mergeable
             && standard_bound
             && bound_pipe == Some(want)
@@ -312,7 +370,9 @@ fn draw_instanced_depth(
         if bound_pipe != Some(want) {
             let pipe = match graph {
                 Some((_, pipe, _)) => pipe,
-                None => &depth_pipes[usize::from(group.double_sided)][usize::from(mask)],
+                None => {
+                    &depth_pipes[usize::from(pom_mode)][usize::from(group.double_sided)][usize::from(mask)]
+                }
             };
             let name = match (graph.is_some(), mask) {
                 (true, true) => "material_graph_depth_mask_instanced",
@@ -334,6 +394,11 @@ fn draw_instanced_depth(
             };
             mesh_binds.vertex(pass, 1, uv1);
             tally.replay_vertex(1, uv1);
+        } else if pom_mode == 2
+            && let Some(buf) = curv_buf
+        {
+            mesh_binds.vertex(pass, 1, buf);
+            tally.replay_vertex(1, buf);
         }
         // The replay log holds every bind, including the ones skipped below as redundant.
         tally.replay_mesh(&mesh.vb, &mesh.ib);
@@ -421,6 +486,8 @@ pub(super) fn record_depth_phase2(
             bg,
             depth_batches,
             depth_pipes,
+            curvature_buffers: fields.curvature_buffers,
+            silhouette_pom: inputs.silhouette_pom,
             trims: inputs.trims,
             indirect: Some((phase2, inputs.depth_base)),
         },

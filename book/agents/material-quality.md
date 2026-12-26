@@ -65,7 +65,8 @@ regia agent call render.set_material_quality '{"follow_shadows": true}' --projec
 ```
 
 `resolutions` counts slot lookups by the slot that answered (`high`, `medium`, `low`, `lowest`); it grows only
-when the level changes or a scheme is edited. The level is not saved.
+when the level changes or a scheme is edited. `render.set_material_quality` changes the renderer's level for
+this session. The saved selection is `MaterialQualityScheme.selected` (see below); that call does not rewrite it.
 
 ## Ambient color
 
@@ -106,10 +107,42 @@ regia agent call render.set_ambient_color '{"rgb": [0.0, 0.0, 1.0]}' --project <
 regia agent call render.set_ambient_color '{"rgb": null}' --project <project>
 ```
 
+## Saved quality scheme
+
+`MaterialQualityScheme` (`regia_matgraph::quality`, format version 1) is the scene and editor selection.
+A scene file stores it in `resources` under `regia_matgraph::quality::MaterialQualityScheme`. The fields are
+`selected` (`high`, `medium`, `low`, or `lowest`) and one render tier for each level. The default is two
+branches: high and medium compile `DesktopHigh`, low and lowest compile `MobileLow`. Replacing the document
+validates it first. An unknown level, an unknown tier, or a newer `format_version` leaves the previous scheme
+in place.
+
+`editor.matgraph_compile` takes `level` (compile that level's tier), `preview` (answer `preview_levels` with
+each level, its tier and its pipeline key) and `quality` (an object `{ selected?, high?, medium?, low?,
+lowest? }` applied only when the result validates). If `tier` and `level` name different tiers, the call is
+refused and nothing is compiled. The material graph panel's Quality combo labels the tier for the chosen
+level. `material.compile` takes optional `tier` (the same render-tier names). An unknown tier is
+`invalid_params` (`F0002`).
+
+`quality_level_branch_node(level, high, low)` builds a render-graph node (`id` `material-quality-branch`).
+High and medium record the `high` callback and list pipeline `quality-branch-high`. Low and lowest record
+`low` and list `quality-branch-low`.
+
+The cook writes `COOKED_MATGRAPH_VERSION` 2: one permutation per distinct render-tier switch set, plus
+`level_branches` from this scheme. A version 1 cooked payload migrates to one permutation listed for every
+tier and selects `high`. `regia_project_upgrade::upgrade_project::migrate_cooked_matgraph` loads and writes
+that payload. A newer cooked version is refused before the body is decoded, and bytes after the
+payload do not decode. A shipped game draws the permutation `selected_level` names; `permutations.json`
+lists that permutation's code, so the runtime permutation guard admits it
+([Shader-permutation policy](permutation-policy.md)).
+
+Per-entity `MaterialScheme` slots (`Arc<CpuMaterial>`, up to four) are still built in code. They are live
+materials, not the saved scheme.
+
 ## Known limits
 
-- There is no scene-file or editor surface for schemes yet: schemes are added from code.
-- There is no render-graph node that branches on the level, and no editor preview of the levels.
+- Per-entity `MaterialScheme` slots are still added from code. The saved scheme stores a selected level and
+  four render-tier names, not those live materials.
+- `render.set_material_quality` does not write `MaterialQualityScheme` back into the scene file.
 - The offline path tracer (`regia_pt`) lights its uniform sky with the sky's colors, not the ambient color.
 
 ## Errors

@@ -499,3 +499,74 @@ The previous snapshot state is restored if the bus rebuild fails (ADR-11063).
 ### Announcer pacing (ADR-11295)
 
 Per logical line/bank cooldown starts on successful playback, with current/queued duplicate rejection. Configurable silence after completion retains queued low-priority lines until due; active-line priority pre-emption remains immediate. Both timers use engine time, default to zero and require no format changes. `audio.announce` configures and reports pacing; see `book/agents/announcer-pacing.md`.
+
+### Hover drive presentation and derived patch rates (ADR-15952)
+
+The fixed-step hover drive reads energy, thrust, load and airspeed and publishes spool, pitch,
+loudness and brightness to a data-authored patch. A rate parameter takes the time derivative of
+a smoothed source and filters it with an authored time constant. See [audio patch v4](../formats/audio-patch-v4.md).
+A seated listener hears the drive over its direct hull path with unity Doppler. An exterior camera
+uses its own position and velocity, including for pan, attenuation and the pass-by pitch shift.
+
+A camera rig targeting a hover hull supplies its cockpit or exterior view to the default camera
+bridge. Switching rig mode changes the contact and pose in the same audio synchronization pass.
+
+## 3h. Multirotor audio (ADR-15930)
+
+- `regia_audio::rotor_audio`: real-time procedural synthesis for multirotor aircraft and jet-boosted drones.
+  Driven by the plain `RotorAudioInputs` struct/component (`rotor_count`, per-rotor `(rpm, load)`,
+  `jet_boost`, `airspeed_mps`) so any flight controller can feed it without coupling to `regia_audio`
+  internals.
+- Per rotor: blade-pass harmonic stack at `(rpm / 60) * blades` and brushless electric motor whine at
+  `(rpm / 60) * (pole_count / 2)`, with amplitude and spectral brightness (harmonic roll-off and TPT SVF
+  low-pass cutoff) rising with load; summing rotors with independent continuous phase accumulators gives
+  natural acoustic beating.
+- Additional procedural layers: two-band jet-boost mixing noise (rumble + hiss + optional turbine tone)
+  and two-stage cascaded bandpass broadband air-wake noise whose level and center frequency track airspeed.
+- Per-sample smoothing on all frequencies, gains, filter states, and spatial controls prevents zipper noise
+  on rapid RPM/load changes; steady-state stepping and rendering allocate nothing; each live voice reports
+  lock-free CPU cost telemetry (`RotorVoiceCpuStats`).
+- Spatialized through existing `AudioEmitter` tracks (`Audio::start_rotor_emitter`) and `RotorAudioPlugin`
+  under `RotorAudioBudget`. Agent surface: `audio.rotor_audio`, `audio.rotor_audio_set`,
+  `audio.rotor_audio_probe` (`book/agents/rotor-audio.md`).
+
+## 3h. Supersonic and retarded-time propagation (ADR-15929)
+
+Standard spatial emitters without `AudioSupersonic` keep their instantaneous, subsonic-clamped
+Doppler path unchanged (`spatial::doppler_ratio`, 150 m/s subsonic regression preserved). Entities
+carrying `AudioSupersonic` opt into causal retarded-time acoustic propagation:
+
+- **Retarded-time equation**: every frame `audio_supersonic_sync` (ordered `.after(audio_propagation_sync).before(audio_sync)`)
+  appends `(t, position, velocity)` to a bounded per-entity `TrajectoryHistory` (rebased cleanly on
+  `OriginShifted`) and solves `t - tau = ||x_l(t) - x_s(tau)|| / c` in closed quadratic form across
+  every history segment (`solve_retarded_roots`).
+- **Mach-cone silence and dual arrivals**: ahead of a supersonic body's Mach cone (`MachConeState::Ahead`),
+  no causal emission root exists and the source renders complete silence. Inside the cone
+  (`MachConeState::Inside`), two roots arrive concurrently: a forward-playing receding branch
+  (`d(tau)/dt > 0`) and a time-reversed approaching branch (`d(tau)/dt < 0`) where later emissions
+  are heard before earlier ones. `RetardedSound` renders up to 4 concurrent branches with lock-free
+  4-point Catmull-Rom interpolation, sub-sample birth delay, and 12 ms raised-cosine birth/death
+  envelopes so cone crossings are click-free and allocation-free on the audio thread.
+- **Double N-wave sonic booms**: interior and vertex radial-Mach crossings (`v_r >= c -> v_r < c`)
+  detected by `find_history_caustics` emit a `SonicBoomEvent` ECS message (flushed by
+  `send_sonic_booms` after `audio_sync`) and schedule `SonicBoomSound` at the sub-sample arrival
+  time. Nose and tail shocks are spaced by `body_length_m / speed_mps` (`MIN_SHOCK_GAP_SECS = 5 ms`)
+  with Whitham far-field overpressure scaling (`whitham_overpressure_pa`), zero-DC smooth Taylor
+  shocks (`n_wave_pressure`), and an 18 Hz acoustic high-pass.
+- **Kilometer-scale ISO 9613-1 air absorption**: `iso9613_attenuation_db_per_m` implements
+  ISO 9613-1:1993 classical plus O2/N2 vibrational relaxation attenuation (`AtmosphereConditions`),
+  scaled by the active `AudioMedium`, and drives a 4-pole cascaded Butterworth low-pass per branch
+  and per sonic boom (`iso9613_filter_cutoffs`).
+- **Far silent flashes**: distant stationary, subsonic, or decelerating sources obey the identical
+  retarded-time equation without special cases, remaining silent until `R / c` or the earlier
+  supersonic Mach cone reaches the moving listener.
+- **Agent surface**: `audio.supersonic_state`, `audio.arrival_time`, and `audio.set_supersonic`
+  (`book/agents/audio-supersonic.md`).
+- **Listening demo**: `cargo run --release -p regia_audio --example supersonic_demo -- [out-dir]`.
+- **Acceptance** (`cargo test -p regia_audio --lib supersonic --test supersonic`): a 150 m/s source
+  matches baseline subsonic Doppler; a 600 m/s source passing 1 km away renders silence ahead of
+  the Mach cone and fires a double N-wave boom at the exact arrival time (within 10 ms) with
+  nose-to-tail shock gap matching `body_length_m / speed_mps`; cone crossings have zero clicks;
+  approaching bursts inside the cone arrive in reversed chronological order; multi-kilometer
+  filtering matches ISO 9613-1; far silent flashes and decelerating supersonic paths produce late
+  arrivals without special cases; renders are bit-deterministic.

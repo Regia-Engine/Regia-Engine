@@ -171,6 +171,7 @@ impl Plugin for VfxPlugin {
             .add_plugins(crate::glass::GlassEffectsPlugin)
             .add_plugins(crate::weather::WeatherPlugin)
             .add_plugins(crate::ambient::AmbientLifePlugin)
+            .add_plugins(crate::impact_fx::ImpactFxPlugin)
             .add_observer(ingest_added_decal)
             .add_observer(retire_removed_decal)
             .add_observer(retire_parked_decal)

@@ -689,6 +689,8 @@ pub enum ViewMode {
     Overdraw,
     /// Lit shading, with each scatter instance colored by mesh LOD, fade, or impostor (ADR-16494).
     ScatterLod,
+    /// Material-capture (matcap) shading indexed by view-space normal (ADR-15975).
+    Matcap,
     /// One of the renderer's buffer views ([`BUFFER_VIEWS`]).
     Buffer(regia_render::DebugViewMode),
 }
@@ -754,6 +756,7 @@ impl ViewMode {
             Self::LightComplexity => D::LightComplexity,
             Self::Overdraw => D::Overdraw,
             Self::ScatterLod => D::Lit,
+            Self::Matcap => D::Matcap,
             Self::Buffer(mode) => mode,
         }
     }
@@ -788,6 +791,7 @@ impl ViewMode {
             Self::LightComplexity => "light_complexity",
             Self::Overdraw => "overdraw",
             Self::ScatterLod => "scatter_lod",
+            Self::Matcap => "matcap",
             Self::Buffer(mode) => BUFFER_VIEWS
                 .iter()
                 .find(|(name, _)| {
@@ -810,6 +814,7 @@ impl ViewMode {
             Self::LightComplexity => "Light complexity",
             Self::Overdraw => "Overdraw",
             Self::ScatterLod => "Scatter LOD",
+            Self::Matcap => "Matcap",
             Self::Buffer(_) => {
                 let name = self.name();
                 BUFFER_VIEWS
@@ -839,6 +844,7 @@ impl ViewMode {
             "light_complexity" => Self::LightComplexity,
             "overdraw" => Self::Overdraw,
             "scatter_lod" => Self::ScatterLod,
+            "matcap" => Self::Matcap,
             other => Self::Buffer(regia_render::DebugView::mode_from_params(
                 other,
                 tile_m,
@@ -865,6 +871,7 @@ impl ViewMode {
             D::Wireframe => Self::LitWireframe,
             D::LightComplexity => Self::LightComplexity,
             D::Overdraw => Self::Overdraw,
+            D::Matcap => Self::Matcap,
             other => Self::Buffer(other),
         }
     }

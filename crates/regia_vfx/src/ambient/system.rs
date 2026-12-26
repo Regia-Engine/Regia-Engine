@@ -234,7 +234,7 @@ fn scene_clock(time: Option<&TimeOfDay>, level: Option<&LevelSettings>) -> TimeO
         .unwrap_or_default()
 }
 
-/// `Update`, after the weather drivers: the conditions, activity and counts, and the drifts on
+/// `PostUpdate`, after the weather drivers: the conditions, activity and counts, and the drifts on
 /// game time. Writes [`AmbientLifeReport`]. Does nothing until [`AmbientLifeSettings::enabled`].
 ///
 /// A game clock that runs backward is a render-out job restarting it (ADR-1881): the animation
@@ -416,7 +416,7 @@ type FlockQuery<'w, 's> = Query<
     ),
 >;
 
-/// `Update`, after [`step_ambient_life`]: inserts or rebuilds each [`AmbientBirds`]' flight,
+/// `PostUpdate`, after [`step_ambient_life`]: inserts or rebuilds each [`AmbientBirds`]' flight,
 /// flies it on game time, and hands the visible birds to the draw. With
 /// [`AmbientLifeSettings::auto_birds`] and no anchor of the host's, puts a flock and a soaring
 /// bird near the eye (and takes them away when the host adds its own or turns that off).
@@ -582,7 +582,7 @@ pub fn step_ambient_birds(
     }
 }
 
-/// `Update`, after [`step_ambient_birds`]: moves every [`FollowAmbientBird`] entity to its bird,
+/// `PostUpdate`, after [`step_ambient_birds`]: moves every [`FollowAmbientBird`] entity to its bird,
 /// and drops the link when the flock is gone.
 pub fn follow_ambient_birds(
     mut followers: Query<(Entity, &FollowAmbientBird, &mut Transform)>,
@@ -618,14 +618,14 @@ impl Plugin for AmbientLifePlugin {
         app.init_resource::<AmbientLifeSettings>()
             .init_resource::<AmbientLifeHandle>()
             .add_systems(
-                Update,
+                PostUpdate,
                 (
-                    step_ambient_life.in_set(regia_app::UpdateAnchor::StepAmbientLife),
-                    step_ambient_birds.in_set(regia_app::UpdateAnchor::StepAmbientBirds),
-                    follow_ambient_birds.in_set(regia_app::UpdateAnchor::FollowAmbientBirds),
+                    step_ambient_life.in_set(regia_app::PostAnchor::StepAmbientLife),
+                    step_ambient_birds.in_set(regia_app::PostAnchor::StepAmbientBirds),
+                    follow_ambient_birds.in_set(regia_app::PostAnchor::FollowAmbientBirds),
                 )
-                    // No sync points in every host's `Update`: what they spawn and insert arrives
-                    // by the next frame, and these read it then.
+                    // No sync points: what they spawn and insert arrives by the next frame, and
+                    // these read it then. Precipitation is sampled in this schedule.
                     .chain_ignore_deferred()
                     .after(crate::precip::step_precipitation),
             );

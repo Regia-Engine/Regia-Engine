@@ -894,7 +894,7 @@ pub fn console_line(ui: &mut egui::Ui, world: &mut World, salt: &str) {
     let mut response = None;
     ui.horizontal(|ui| {
         let label = ui.label(tr!("ed-console-console", "Console"));
-        let edit = egui::TextEdit::singleline(&mut state.input)
+        let edit = crate::controls::floor_singleline(ui, &mut state.input)
             .id(id)
             .lock_focus(true)
             .hint_text(tr!(

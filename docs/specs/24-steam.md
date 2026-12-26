@@ -54,7 +54,11 @@ Optional for other games (`steam` feature). Desktop only.
   (`app_id`, `depots`, `branches`).
 - `regia steam upload --branch <beta|...>` runs `steamcmd +run_app_build` with credentials from the
   environment only (never written to disk by Regia Engine). Default branch upload never targets `default`
-  without `--live` and a confirmation.
+  without `--live` and a confirmation. `--retries N` is the number of steamcmd runs, including the
+  first (default 1, maximum 8). `0` and values above 8 are refused before any project or process
+  work (`steam_upload_retries_invalid`). A transient failure is tried again until that bound
+  (`steam_upload_retry_limit`). Exit 1 (`steam_upload_permanent`) and an interrupt
+  (`steam_upload_cancelled`) stop immediately. This is not `regia release upload --retries`.
 - **Linux builds for Steam** target the Steam Linux Runtime 3.0 ("sniper") glibc baseline (2.31) so the
   binary runs on every supported distro and the Deck: `regia package` links against glibc 2.31 with
   cargo-zigbuild and checks the floor (ADR-148; building inside the sniper SDK container with

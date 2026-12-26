@@ -1159,7 +1159,7 @@ pub fn policy_section(
     }
     ui.horizontal(|ui| {
         ui.label(tr!("ed-hygiene-policy-rule", "Rule"));
-        ui.text_edit_singleline(&mut form.rule_id);
+        ui.add(crate::controls::floor_text_line(ui, &mut form.rule_id));
         if form.rule_kind.is_empty() {
             form.rule_kind = "string".to_owned();
         }
@@ -1170,16 +1170,16 @@ pub fn policy_section(
                     ui.selectable_value(&mut form.rule_kind, kind.to_owned(), kind);
                 }
             });
-        ui.text_edit_singleline(&mut form.rule_body);
+        ui.add(crate::controls::floor_text_line(ui, &mut form.rule_body));
         if ui.button(tr!("ed-hygiene-policy-add-rule", "Add rule")).clicked() {
             *status = add_rule(world, root, state, form);
         }
     });
     ui.horizontal(|ui| {
         ui.label(tr!("ed-hygiene-policy-allowance", "Allowance"));
-        ui.text_edit_singleline(&mut form.allow_rule);
-        ui.text_edit_singleline(&mut form.allow_path);
-        ui.text_edit_singleline(&mut form.allow_reason);
+        ui.add(crate::controls::floor_text_line(ui, &mut form.allow_rule));
+        ui.add(crate::controls::floor_text_line(ui, &mut form.allow_path));
+        ui.add(crate::controls::floor_text_line(ui, &mut form.allow_reason));
         if ui
             .button(tr!("ed-hygiene-policy-add-allowance", "Add allowance"))
             .clicked()

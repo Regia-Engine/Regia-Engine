@@ -859,11 +859,19 @@ pub(crate) fn install(
 
 #[cfg(test)]
 mod tests {
+    /// The parity driver and its two tests are Lua 5.1 only, and they are what this import serves.
+    #[cfg(not(feature = "luau"))]
     use super::*;
+    #[cfg(not(feature = "luau"))]
     use mlua::{LuaOptions, StdLib};
 
     /// Runs every case through the C functions and this port in one plain state and fails on the
     /// first difference in results, or in an error's text (without its position prefix).
+    ///
+    /// Lua 5.1 only. Luau's C matcher is not the 5.1 port this driver compares, and `table.maxn`
+    /// is absent there. `seq_len` is the same length `table.maxn` reports for the `pcall` result
+    /// array, so the comparison stays the 5.1 one when this dialect is built.
+    #[cfg(not(feature = "luau"))]
     const PARITY_DRIVER: &str = r#"
 local cases, c_find, c_match, c_gmatch, c_gsub = ...
 -- A Rust error reaches pcall as "runtime error: <text>" plus a traceback; a C one as the text,
@@ -878,7 +886,15 @@ local function run(f, ...)
   local r = { pcall(f, ...) }
   if not r[1] then return "error: " .. strip(r[2]) end
   local parts = {}
-  for i = 2, table.maxn(r) do parts[#parts + 1] = type(r[i]) .. ":" .. tostring(r[i]) end
+  local function seq_len(t)
+    if table.maxn then return table.maxn(t) end
+    local n = 0
+    for k in pairs(t) do
+      if type(k) == "number" and k > n and k == math.floor(k) then n = k end
+    end
+    return n
+  end
+  for i = 2, seq_len(r) do parts[#parts + 1] = type(r[i]) .. ":" .. tostring(r[i]) end
   return table.concat(parts, "|")
 end
 local function all_gmatch(g, s, p)
@@ -920,6 +936,7 @@ return checked
 "#;
 
     /// A plain state: the C functions are handed to the driver and `string` gets the port.
+    #[cfg(not(feature = "luau"))]
     fn parity(cases: &[(Vec<u8>, Vec<u8>)]) -> u64 {
         let lua = Lua::new_with(StdLib::STRING | StdLib::TABLE, LuaOptions::default()).expect("lua");
         let globals = lua.globals();
@@ -953,6 +970,7 @@ return checked
     }
 
     #[test]
+    #[cfg(not(feature = "luau"))]
     fn the_port_answers_what_the_c_matcher_answers_on_a_hand_written_corpus() {
         let subjects: [&[u8]; 12] = [
             b"",
@@ -1037,6 +1055,7 @@ return checked
     }
 
     #[test]
+    #[cfg(not(feature = "luau"))]
     fn the_port_answers_what_the_c_matcher_answers_on_generated_patterns() {
         // A fixed LCG, so a failure reproduces.
         let mut state = 0x2545_f491_4f6c_dd1du64;
@@ -1119,7 +1138,11 @@ return checked
         assert!(sandbox.budget.memory_tripped());
     }
 
+    /// Lua 5.1 charges this loop per instruction. The matcher's own charges stay under 200_000
+    /// of a 1_000_000 budget. That bound is an instruction count, so it stays on Lua 5.1.
+    /// The Luau test below checks the same chunk against an interrupt budget.
     #[test]
+    #[cfg(not(feature = "luau"))]
     fn ordinary_matching_costs_a_fraction_of_the_budget() {
         let sandbox = sandbox(1_000_000);
         let chunk = r#"
@@ -1131,6 +1154,25 @@ return checked
         assert_eq!(n, 4000);
         assert!(!sandbox.budget.tripped());
         assert!(sandbox.budget.used() < 200_000, "{}", sandbox.budget.used());
+    }
+
+    /// The same ordinary chunk as the Lua 5.1 fraction test. Each loop back-edge costs 1,
+    /// and the matcher's own charges are on top of that. A budget of 1_000 still trips.
+    #[test]
+    #[cfg(feature = "luau")]
+    fn ordinary_matching_finishes_when_the_interrupt_budget_covers_the_loop() {
+        let chunk = r#"
+            local n = 0
+            for word in ("the quick brown fox "):rep(1000):gmatch("%a+") do n = n + 1 end
+            return n, (("k=v, "):rep(1000):gsub("(%w+)=(%w+)", "%2=%1"))
+        "#;
+        let wide = sandbox(50_000_000);
+        let (n, _text): (u32, String) = wide.lua.load(chunk).eval().expect("under budget");
+        assert_eq!(n, 4000);
+        assert!(!wide.budget.tripped());
+        let tight = sandbox(1_000);
+        assert!(tight.lua.load(chunk).exec().is_err());
+        assert!(tight.budget.tripped());
     }
 
     #[test]

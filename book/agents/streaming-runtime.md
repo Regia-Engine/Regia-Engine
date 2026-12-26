@@ -76,7 +76,11 @@ are the ones `StreamStats.sources_dropped` counts.
 Far-away work: `stream.teleport` (`WorldStreaming::prepare_teleport`) pins the target at priority +1000
 and waits for it; pass `move_source` to move a source's entity once the target is ready. Without that,
 wait for it yourself before moving the player. The move lives as long as its pin: `stream.unpin` on the
-teleport's pin (or its `ttl_steps` running out) cancels the move, and it never fires later.
+teleport's pin (or its `ttl_steps` running out) cancels the move, and it never fires later. When multiple
+open levels overlap the target, the move is owned symmetrically by every covering open level (closing any
+one leaves it alive under the remaining covering levels until the last covering level closes), or callers
+can bind a move to one specific open level with `WorldStreaming::queue_move_for_level` and inspect active
+owners with `WorldStreaming::queued_move_levels` (ADR-16585).
 
 ## Methods
 

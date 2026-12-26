@@ -567,7 +567,7 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
         f64::from(state.height_offset),
     );
     let file_label = ui.label(tr!("ed-terrain-region-region-file", "Region file"));
-    ui.text_edit_singleline(&mut state.path)
+    ui.add(crate::controls::floor_text_line(ui, &mut state.path))
         .labelled_by(file_label.id);
     action_toggle(ui, &parity::TERRAIN_REGION_ENDIAN, &mut state.big_endian);
     let mut op = None;

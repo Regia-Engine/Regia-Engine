@@ -476,3 +476,7 @@ detectors. The screenshot check is expect kind `pixel_region`, unit-tested on a 
 is in the set. Capstone checks use `scene.query_entities` and `play.expect`. Cost fields and `--trend` ship. The
 checked-in model record stays the v1 15-of-25 score. A real model run of the v2 set is owed. `cargo xtask manual` still
 has to refresh the generated format page.
+
+### Catmull-Clark with creases (ADR-15483)
+
+The editor extension registers `editor.model_subdivision` (session modifier settings), `editor.model_crease` (edge and vertex sharpness) and `editor.model_subdivision_preview` (limit positions, normals, geometric tangent frames and deterministic hash). They use the same settings and cache as the modeling toolbar and viewport; crease and modifier changes are undoable. The `subdivision` guide topic and `book/agents/subdivision.md` document parameters, session-only lifetime and error codes. Spec 152 defines geometry and numerical acceptance.

@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "music/loop_bright.wav",
+    origin: Generated(
+        generator: "regia_templates:audiogen",
+        seed: 950,
+        params_hash: "b3:e74848b0dd800b6797b427777bd8acd5c1090edea25779c07098162f9c10a722",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:438806e554fa5c5ed62c799ae8c35e8791fe50b29a0ee671b12c40940dfef291",
+)

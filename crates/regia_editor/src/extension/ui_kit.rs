@@ -7,7 +7,8 @@
 //!   into the row once a frame.
 //! - [`confirm`]: a message or confirm box with buttons and a default answer. A headless editor
 //!   (`crate::headless::HeadlessEditor` present) answers it with its default in the next frame;
-//!   in the window, Enter picks the default and Escape the last button.
+//!   in the window, Enter picks the default and Escape the last button. Permission-gated boxes
+//!   wait for an explicit answer in headless runs.
 //! - [`form`]: a parameter dialog drawn from a reflected, serde struct (the inspector's widgets).
 //!   OK hands the edited value to the callback, Cancel hands `None`. A form waits for a person or
 //!   an agent in every run, headless included.
@@ -22,8 +23,10 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+use regia_agent::AgentPermissions;
 use regia_agent::protocol::{self, RpcError};
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
+use regia_agent::scope::current_caller;
 use regia_ecs::prelude::*;
 use regia_ecs::reflect::AppTypeRegistry;
 use serde::Serialize;
@@ -324,6 +327,8 @@ struct Dialog {
     id: String,
     title: String,
     body: DialogBody,
+    /// An additional permission required when an agent answers this dialog.
+    answer_permission: Option<Permission>,
     /// The egui frame that first drew it: keys pressed in that frame belong to whatever opened
     /// it, so Enter and Escape answer it only in a later frame.
     first_frame: Option<u64>,
@@ -356,6 +361,16 @@ pub fn confirm(
     request: ConfirmRequest,
     on_answer: impl FnOnce(&mut World, &str) + Send + Sync + 'static,
 ) -> Result<(), UiKitError> {
+    confirm_with_permission(world, request, None, on_answer)
+}
+
+/// Opens a confirmation whose RPC answers also require `answer_permission`.
+pub(crate) fn confirm_with_permission(
+    world: &mut World,
+    request: ConfirmRequest,
+    answer_permission: Option<Permission>,
+    on_answer: impl FnOnce(&mut World, &str) + Send + Sync + 'static,
+) -> Result<(), UiKitError> {
     if request.buttons.is_empty() {
         return Err(UiKitError::BadButtons(format!("`{}` has no buttons", request.id)));
     }
@@ -378,6 +393,7 @@ pub fn confirm(
         Dialog {
             id: request.id.clone(),
             title: request.title.clone(),
+            answer_permission,
             first_frame: None,
             body: DialogBody::Confirm {
                 request,
@@ -408,6 +424,7 @@ where
         Dialog {
             id: id.to_owned(),
             title: title.into(),
+            answer_permission: None,
             first_frame: None,
             body: DialogBody::Form {
                 value: Box::new(Form {
@@ -458,7 +475,8 @@ pub fn sync(world: &mut World) {
     }
     if world.contains_resource::<crate::headless::HeadlessEditor>() {
         for dialog in &ui.dialogs {
-            if let DialogBody::Confirm { request, .. } = &dialog.body
+            if dialog.answer_permission.is_none()
+                && let DialogBody::Confirm { request, .. } = &dialog.body
                 && !ui.answers.iter().any(|(id, _)| *id == dialog.id)
             {
                 ui.answers
@@ -627,7 +645,7 @@ pub fn asset_picker(
     let mut changed = false;
     ui.horizontal(|ui| {
         let response = ui.add(
-            egui::TextEdit::singleline(value)
+            crate::controls::floor_singleline(ui, value)
                 .hint_text(filter)
                 .desired_width(ui.spacing().text_edit_width),
         );
@@ -656,7 +674,7 @@ pub fn asset_picker(
                     .data(|data| data.get_temp::<String>(search_id))
                     .unwrap_or_default();
                 let field = ui.add(
-                    egui::TextEdit::singleline(&mut search)
+                    crate::controls::floor_singleline(ui, &mut search)
                         .hint_text(tr!("ed-extension-ui-kit-search", "search")),
                 );
                 crate::a11y_audit::name(
@@ -756,6 +774,25 @@ fn dialogs(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     Ok(json!({ "dialogs": dialogs }))
 }
 
+/// Answers a confirmation carrying exactly the requested extra permission.
+/// This keeps a specialized answer method from submitting an ordinary extension form.
+pub(crate) fn answer_with_permission(
+    world: &mut World,
+    id: &str,
+    answer: &str,
+    permission: Permission,
+) -> Result<Value, RpcError> {
+    let matches = world.get_resource::<ToolUi>().is_some_and(|ui| {
+        ui.dialogs
+            .iter()
+            .any(|dialog| dialog.id == id && dialog.answer_permission == Some(permission))
+    });
+    if !matches {
+        return Err(dialog_not_found(id));
+    }
+    dialog_answer(world, &json!({"id":id,"answer":answer}))
+}
+
 fn dialog_answer(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let id = params
         .get("id")
@@ -772,6 +809,25 @@ fn dialog_answer(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             ));
         }
     };
+    if let Some(permission) = world.get_resource::<ToolUi>().and_then(|ui| {
+        ui.dialogs
+            .iter()
+            .find(|dialog| dialog.id == id)
+            .and_then(|dialog| dialog.answer_permission)
+    }) {
+        let profile = world
+            .get_resource::<AgentPermissions>()
+            .cloned()
+            .unwrap_or_default();
+        if !profile.allows(permission) {
+            return Err(profile.denied_error(permission));
+        }
+        if let Some(scope) = current_caller(world)
+            && !scope.allows_permission(permission)
+        {
+            return Err(scope.denied_error("editor.dialog_answer", permission));
+        }
+    }
     let mut ui = world.get_resource_or_insert_with(ToolUi::default);
     if ui.answers.iter().any(|(open, _)| *open == id) {
         return Err(dialog_not_found(&id));

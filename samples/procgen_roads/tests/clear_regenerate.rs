@@ -15,7 +15,7 @@ use regia_procgen::world::{ProcGraphOverlay, ProcInstanceCollider, ProcOutput, P
 use regia_scene::components::{EntityGuid, Generated, Name};
 use regia_scene::{GlobalTransform, Transform};
 use regia_terrain::Terrain;
-use regia_test_utils::unique_temp_dir;
+use regia_test_utils::unique_drive_project;
 use serde_json::{Value, json};
 
 const AUTHORED: &str = "authored lifecycle sentinel";
@@ -27,9 +27,7 @@ struct Project(PathBuf);
 
 impl Project {
     fn new() -> Self {
-        let path = unique_temp_dir("roads-clear-regenerate");
-        std::fs::create_dir_all(&path).expect("create isolated test project");
-        Self(path)
+        Self(unique_drive_project("roads-clear-regenerate"))
     }
 }
 

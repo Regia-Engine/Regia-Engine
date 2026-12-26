@@ -89,7 +89,7 @@ pub fn start_level_weather(
     }
 }
 
-/// `Update`, after [`super::drive_cloud_weather`]: inserts the [`SceneWind`] the first time a
+/// `PostUpdate`, after [`super::drive_cloud_weather`]: inserts the [`SceneWind`] the first time a
 /// [`Weather`] exists while the project's `effects.scene_wind` is on (a host or an agent may insert
 /// it at any time instead), and writes it every frame while its mode is `Weather`.
 pub fn drive_scene_wind(
@@ -123,7 +123,7 @@ pub fn drive_scene_wind(
     }
 }
 
-/// `Update`, after [`drive_scene_wind`]: steps the [`SurfaceWeather`] by the game's frame time while
+/// `PostUpdate`, after [`drive_scene_wind`]: steps the [`SurfaceWeather`] by the game's frame time while
 /// the weather runs. Inserts it dry the first time a [`Weather`] exists while `effects.surface` is
 /// on (a host or an agent may insert it at any time instead). Holds without air.
 #[allow(clippy::too_many_arguments)] // ECS systems pull their inputs as parameters
@@ -182,7 +182,7 @@ pub fn drive_surface_weather(
     }
 }
 
-/// `Update`, after [`drive_surface_weather`]: while the precipitation effect and the config's
+/// `PostUpdate`, after [`drive_surface_weather`]: while the precipitation effect and the config's
 /// `visibility.couple_fog` are on, writes the extinction of what falls into [`WeatherAir`]. Turning
 /// either off removes the resource this system wrote, so a host's own `WeatherAir` is left alone.
 pub fn drive_weather_air(

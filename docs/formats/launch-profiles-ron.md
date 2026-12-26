@@ -7,6 +7,10 @@ project and is never a runtime dependency. The shared loader is
 the external-program fields empty and is written back as version 2. Versions other than 1 and 2
 are refused. `upgrade-project` migrates version 1.
 
+The two iOS targets are values added to version 1: no field changed and every earlier file reads as
+before, so there is no migrator. An editor from before them refuses a file that names one as an
+unknown target and leaves the file untouched.
+
 ```ron
 (format_version: 2, profiles: [
     (name: "Desktop review", target: "standalone", build_profile: "dev", cook: "incremental",
@@ -25,10 +29,12 @@ The scalar and argument fields are required; omitted `device`, `start_level`, `p
 `working_directory` values default to `None`, and omitted `environment` defaults to an empty
 list. Optional values use RON `None`/`Some(...)`. Names are unique and case-sensitive (1–128
 bytes without control characters); there are at most 256 profiles and the document is capped at
-4 MiB. Target is `standalone`, `android` or `external`. Build-profile names use ASCII
+4 MiB. Target is `standalone`, `android`, `external`,
+`ios-simulator` or `ios-device`. Build-profile names use ASCII
 letters/digits/underscore/hyphen (1–128 bytes). Cook is `incremental`, `full` or `skip`;
 packaging can still cook required content. An external target ignores cook and package and
-requires `program`. `package` is a boolean; `device` is an optional adb serial. `start_level`
+requires `program`. `package` is a boolean; `device` is an optional adb serial
+(Android) or UDID (iOS). `start_level`
 is an optional relative path under assets (no absolute prefix, backslash, colon, empty segment,
 control character or `..`). `extra_arguments` is at most 128 tokens, each at most 4096 bytes
 without NUL. Arguments retain token boundaries and are never shell commands.

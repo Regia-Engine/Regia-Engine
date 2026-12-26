@@ -206,7 +206,7 @@ fn draw(ui: &mut egui::Ui, world: &mut World, state: &mut WorldMapUi) {
     ui.horizontal_wrapped(|ui| {
         let label = ui.label(tr!("ed-world-panel-streamed-level", "Streamed level"));
         ui.add(
-            egui::TextEdit::singleline(&mut state.path)
+            crate::controls::floor_singleline(ui, &mut state.path)
                 .hint_text(tr!("ed-world-panel-world-level-d", "world.level.d"))
                 .desired_width(260.0),
         )

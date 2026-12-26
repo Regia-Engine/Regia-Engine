@@ -10,6 +10,8 @@ use crate::frame::*;
 pub(in crate::frame) struct ViewGroupInputs<'a> {
     /// The scene.
     pub(in crate::frame) scene: &'a FrameScene<'a>,
+    /// The frame's modes and matrices.
+    pub(in crate::frame) modes: &'a steps::modes::FrameModes,
     /// The frame's target.
     pub(in crate::frame) target: &'a FrameTarget<'a>,
     /// The CPU shadow plan (the atlas size keys the view group).
@@ -22,30 +24,14 @@ pub(in crate::frame) struct ViewGroupInputs<'a> {
     pub(in crate::frame) csm_views: &'a [wgpu::TextureView],
     /// Local-light atlas view.
     pub(in crate::frame) atlas_view: &'a wgpu::TextureView,
-    /// Jittered view-projection.
-    pub(in crate::frame) view_proj: regia_core::glam::Mat4,
-    /// Internal width.
-    pub(in crate::frame) internal_w: u32,
-    /// Internal height.
-    pub(in crate::frame) internal_h: u32,
     /// MSAA samples.
     pub(in crate::frame) samples: u32,
-    /// MSAA samples as the frame's modes chose them.
-    pub(in crate::frame) samples_early: u32,
     /// Sun cascade size.
     pub(in crate::frame) csm_size: u32,
-    /// The quality the GI passes read.
-    pub(in crate::frame) gi_quality: FrameQuality,
     /// The sun's variant this frame.
     pub(in crate::frame) sun_variant: crate::hwrt::SunShadowVariant,
-    /// Baked GI lights this frame.
-    pub(in crate::frame) baked_on: bool,
     /// The frame renders into a texture view.
     pub(in crate::frame) view_pass: bool,
-    /// Linear HDR target.
-    pub(in crate::frame) linear_hdr: bool,
-    /// The planet sky lights the frame's image light (`FrameModes::planet_ibl`).
-    pub(in crate::frame) planet_ibl: bool,
     /// Whether the active adapter is an integrated / unified-memory GPU.
     pub(in crate::frame) integrated_gpu: bool,
     /// The many-light reservoirs this frame writes and their key bits (1 + parity), from
@@ -97,28 +83,33 @@ impl FrameRenderer {
         let _span = tracing::info_span!("bind_view_group").entered();
         let &ViewGroupInputs {
             scene,
+            modes,
             target,
             plan,
             directional,
             fill_light,
             csm_views,
             atlas_view,
-            view_proj,
-            internal_w,
-            internal_h,
             samples,
-            samples_early,
             csm_size,
-            gi_quality,
             sun_variant,
-            baked_on,
             view_pass,
-            linear_hdr,
-            planet_ibl,
             integrated_gpu,
             many_light: _,
             shared_pipelines,
         } = inputs;
+        let &steps::modes::FrameModes {
+            view_proj,
+            internal_w,
+            internal_h,
+            samples_early,
+            gi_quality,
+            baked_on,
+            linear_hdr,
+            planet_ibl,
+            matcap_view,
+            ..
+        } = modes;
         // ---- View bind group (per ibl + shadow-target-size configuration) ----
         let ssao_size = if linear_hdr {
             (internal_w, internal_h)
@@ -282,6 +273,11 @@ impl FrameRenderer {
             self.view_bgs.clear();
             self.canopy_medium_view_gen = self.canopy_medium.view_generation();
         }
+        // A replaced matcap texture drops the view groups that bind the old one (ADR-15975).
+        if self.matcap.take_view_dirty() {
+            self.view_bgs.clear();
+        }
+        let matcap_bindings = matcap_view.then(|| self.matcap.bindings()).flatten();
         // The forward pass's blue-noise table (ADR-2652): this frame's, when it uses one.
         let blue_noise_view = self.blue_noise.active().map(|noise| noise.view.clone());
         let Some(tviews) = self.translucent_maps.receiver_views() else {
@@ -293,6 +289,7 @@ impl FrameRenderer {
                 | (if baked_shading { 4u64 } else { 0 })
                 | (inputs.many_light.as_ref().map_or(0, |(_, bits)| *bits) << 3)
                 | (u64::from(blue_noise_view.is_some()) << 5)
+                | (u64::from(matcap_bindings.is_some()) << 6)
                 | (u64::from(plan.atlas_size) << 8)
                 | (u64::from(csm_size) << 20),
             if ssao_active || visibility_active {
@@ -346,6 +343,7 @@ impl FrameRenderer {
                     .as_ref()
                     .map_or(&pipes.many_light_stand_in, |(buffer, _)| buffer),
                 blue_noise: blue_noise_view.as_ref(),
+                matcap: matcap_bindings,
             },
         );
         if self.view_model_batch.is_empty() || self.view_model_frame_buf.is_none() {
@@ -395,6 +393,7 @@ impl FrameRenderer {
                         .as_ref()
                         .map_or(&pipes.many_light_stand_in, |(buffer, _)| buffer),
                     blue_noise: blue_noise_view.as_ref(),
+                    matcap: matcap_bindings,
                 },
             ));
         }

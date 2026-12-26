@@ -61,7 +61,7 @@ impl FrameRenderer {
         &mut self,
         faces: impl FnOnce(&mut Self) -> Result<R, RenderError>,
     ) -> Result<R, RenderError> {
-        let saved_up = self.camera_up;
+        let saved_up = (self.camera_up, self.next_view_up.take(), self.view_up);
         // Reflections show the world, not debug lines.
         let gizmos = self.gizmos.take();
         // The probe's faces are not the frame the scene export describes.
@@ -76,6 +76,7 @@ impl FrameRenderer {
         // - the faces place their own (unpaged) cascades and clear the kept placements, which
         //   moved every shadow edge by a texel phase on the next frame.
         let anchors = self.cascade_anchors;
+        let extra_anchors = self.extra_anchors;
         let near_anchor = self.near_anchor;
         let prev_view_proj = self.prev_view_proj;
         let have_prev_vp = self.have_prev_vp;
@@ -87,6 +88,7 @@ impl FrameRenderer {
         let result = faces(self);
         self.capturing_probe = false;
         self.cascade_anchors = anchors;
+        self.extra_anchors = extra_anchors;
         self.near_anchor = near_anchor;
         self.prev_view_proj = prev_view_proj;
         self.have_prev_vp = have_prev_vp;
@@ -95,7 +97,7 @@ impl FrameRenderer {
         self.prev_joints = prev_joints;
         self.prev_pre_exposure = prev_pre_exposure;
         self.cut.suspended -= 1;
-        self.camera_up = saved_up;
+        (self.camera_up, self.next_view_up, self.view_up) = saved_up;
         self.gizmos = gizmos;
         self.scene_export = export;
         result

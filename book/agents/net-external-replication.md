@@ -334,6 +334,13 @@ net.external_byte_profile {"label": "world", "window_ticks": 300}
 
 Result: `{ label, window_ticks, pending }`. `window_ticks` is null when the request turns the profile off.
 
+Turn the profile on, let the game send, then read it:
+
+```text
+net.external_byte_profile { "label": "world", "window_ticks": 300 }
+net.external_bandwidth { "by": "field", "label": "world" }
+```
+
 ### Errors
 
 | Code | Methods | When |

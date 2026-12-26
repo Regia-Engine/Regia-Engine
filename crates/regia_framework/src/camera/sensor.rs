@@ -49,6 +49,7 @@ use regia_physics::{Collider, ContactForce};
 use regia_scene::{GlobalTransform, Transform};
 
 use super::blend::PlayerCamera;
+use super::shock_wave::{ShockWaveProfile, ShockWaveShake};
 use super::{
     CameraDirector, CameraRig, CameraRuntime, CameraSet, CinematicCamera, Shake, mount_strength, noise_pose,
     noise_strength,
@@ -316,6 +317,9 @@ pub enum ShakePreset {
     /// The ground-shock law: the seismic wave and the airblast as two mount oscillations, each on
     /// its own arrival (the emit's travel speed is not used: each wave has its own).
     Ground(GroundShock),
+    /// A sharp-onset, decaying multi-axis shock-wave tumble ([`ShockWaveProfile`], ADR-15937).
+    /// A travel speed on the emit replaces the profile's own speed.
+    ShockWave(ShockWaveProfile),
 }
 
 /// A shake sent into the world: every camera whose sensor listens to one of `channels` feels it
@@ -498,6 +502,18 @@ impl ShakeEmit {
                     });
                 }
             }
+            ShakePreset::ShockWave(mut profile) => {
+                if let Some(speed) = self.travel() {
+                    profile.speed_m_s = speed;
+                }
+                if let Some(shake) = profile.to_shake(distance_m, factor, None, seed) {
+                    out.push(PlannedShake {
+                        delay_s: profile.delay_f64(distance_m),
+                        distance_m,
+                        kind: ShakeKind::ShockWave(shake),
+                    });
+                }
+            }
         }
         out
     }
@@ -514,21 +530,24 @@ pub struct PlannedShake {
     pub kind: ShakeKind,
 }
 
-/// The two shapes a shake can take on a camera.
+/// The shapes a shake can take on a camera.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ShakeKind {
     /// Smooth value noise with a decaying envelope (the director's [`Shake`]).
     Noise(Shake),
     /// A damped mount oscillation (the ground-shock waves).
     Mount(MountShock),
+    /// A sharp-onset decaying multi-axis shock-wave tumble ([`ShockWaveShake`], ADR-15937).
+    ShockWave(ShockWaveShake),
 }
 
 impl ShakeKind {
-    /// The kind's name in agent reports: `noise` or `mount`.
+    /// The kind's name in agent reports: `noise`, `mount` or `shock_wave`.
     pub fn name(&self) -> &'static str {
         match self {
             Self::Noise(_) => "noise",
             Self::Mount(_) => "mount",
+            Self::ShockWave(_) => "shock_wave",
         }
     }
 
@@ -537,6 +556,7 @@ impl ShakeKind {
         match self {
             Self::Noise(shake) => noise_pose(shake, elapsed, seed),
             Self::Mount(shock) => (elapsed < shock.duration_s()).then(|| shock.pose(elapsed)),
+            Self::ShockWave(wave) => (elapsed < wave.duration_s()).then(|| wave.pose(elapsed)),
         }
     }
 
@@ -545,14 +565,17 @@ impl ShakeKind {
         match self {
             Self::Noise(shake) => noise_strength(shake, elapsed),
             Self::Mount(shock) => mount_strength(shock, elapsed),
+            Self::ShockWave(wave) => wave.strength(elapsed),
         }
     }
 
-    /// The peak amplitude: metres for noise, the peak pitch in radians for a mount oscillation.
+    /// The peak amplitude: metres for noise, peak pitch in radians for mount, peak rotational or
+    /// translational amplitude for shock waves.
     pub fn peak(&self) -> f32 {
         match self {
             Self::Noise(shake) => shake.amplitude,
             Self::Mount(shock) => shock.angle_rad,
+            Self::ShockWave(wave) => wave.peak(),
         }
     }
 
@@ -561,6 +584,7 @@ impl ShakeKind {
         match self {
             Self::Noise(shake) => shake.duration_secs,
             Self::Mount(shock) => shock.duration_s(),
+            Self::ShockWave(wave) => wave.duration_s(),
         }
     }
 }
@@ -871,6 +895,23 @@ impl ShakeField {
     /// Steps from the emit to the arrival for a delay of `delay_s` seconds.
     pub fn delay_steps(&self, delay_s: f64) -> u64 {
         frame_after(delay_s, self.fixed_hz, 0)
+    }
+
+    /// Allocates the next deterministic seed pair for an emit (shared by [`super::shock_wave`]).
+    pub(super) fn take_seed_pair(&mut self) -> u64 {
+        let seed = self.next_seed;
+        self.next_seed = self.next_seed.wrapping_add(2);
+        seed
+    }
+
+    /// Records one emitted event.
+    pub(super) fn note_emit(&mut self) {
+        self.emitted += 1;
+    }
+
+    /// Records one delivered camera shake.
+    pub(super) fn note_delivery(&mut self) {
+        self.delivered += 1;
     }
 }
 

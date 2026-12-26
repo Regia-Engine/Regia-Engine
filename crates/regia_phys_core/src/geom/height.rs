@@ -43,7 +43,9 @@ use crate::state::{self, DetReadLimits, DetReader, DetState, DetStateError, DetW
 ///
 /// Version 3 adds stable `u64` hook keys (and `within_cell` for [`CustomInterp`]) after custom
 /// interpolation, edge-rule and patch-rule tags so custom hooks round-trip through a
-/// [`HeightHookResolver`] and enter [`StateHash`].
+/// [`HeightHookResolver`] and enter [`StateHash`]. A division scale, a non-default cell rule or a
+/// non-default peak margin adds an extension block that a bit in the convention byte announces;
+/// grids without them keep the same bytes (ADR-16752).
 pub const HEIGHT_GRID_SNAPSHOT_VERSION: u32 = 3;
 
 /// Oldest [`HeightGrid`] snapshot version accepted by [`HeightGrid::restore_with_hooks`] and
@@ -67,13 +69,25 @@ pub const fn custom_hook_key(name: &str) -> u64 {
     h
 }
 
+/// Which height terms feed [`PeakBound::relative`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PeakMargin {
+    /// Include the grid's lowest decoded sample:
+    /// `(top + (|top| + |lowest|) * relative) + absolute`.
+    #[default]
+    TopAndLowest,
+    /// Scale only the covered tiles' peak height:
+    /// `(top + |top| * relative) + absolute`.
+    TopOnly,
+}
+
 /// The parameters of the peak bound (module docs).
 ///
 /// [`HeightGrid::peak_between`] over a segment whose clamped lattice coordinates run from `lo` to `hi` on
 /// an axis takes the cells `floor(lo) - pad_cells ..= floor(hi) + pad_cells` on that axis (a coordinate on
 /// the far edge in the last cell, the range limited to the grid), the tiles of `tile_cells` cells holding
-/// them, and the highest of those tiles' maxima `top`. It returns, in this order, with `f32` rounding at
-/// each step:
+/// them, and the highest of those tiles' maxima `top`. Under [`PeakMargin::TopAndLowest`] (the default)
+/// it returns, in this order, with `f32` rounding at each step:
 ///
 /// ```text
 /// m = |top| + |lowest|        (lowest: the grid's lowest decoded sample)
@@ -81,27 +95,92 @@ pub const fn custom_hook_key(name: &str) -> u64 {
 /// r = top + m
 /// r = r + absolute
 /// ```
+///
+/// Under [`PeakMargin::TopOnly`] it omits `|lowest|` and computes:
+///
+/// ```text
+/// m = |top| * relative
+/// r = top + m
+/// r = r + absolute
+/// ```
+///
+/// Under [`CellRule::TruncateWorld`] when a segment touches negative world coordinates, `top` is
+/// the conservative extrapolated ceiling over `[-1, 1] × [-1, 1]` on the covered tiles, and the
+/// combined margin `(m + absolute)` is multiplied by [`PeakBound::negative_side_scale`] (default
+/// `1.0`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PeakBound {
-    /// Cells per side of a peak tile; 0 is taken as 1.
+    /// Cells per side of a peak tile (tile split size); 0 is taken as 1.
     pub tile_cells: usize,
     /// Cells added on each side of the segment's cell range before the tiles are read.
     pub pad_cells: usize,
-    /// The margin's share of `|top| + |lowest|`.
+    /// The margin's relative share (multiplies `|top| + |lowest|` under
+    /// [`PeakMargin::TopAndLowest`] or `|top|` under [`PeakMargin::TopOnly`]).
     pub relative: f32,
     /// The margin's constant part, metres.
     pub absolute: f32,
+    /// Which height terms feed [`PeakBound::relative`].
+    pub margin: PeakMargin,
+    /// Multiplier applied to the peak-bound margin on negative world coordinates under
+    /// [`CellRule::TruncateWorld`] (default `1.0`).
+    pub negative_side_scale: f32,
 }
 
 impl PeakBound {
-    /// Regia's bound: 8 x 8-cell tiles, no padding, a margin of `1e-5` of the heights plus `1e-6` m (a few
-    /// units in the last place of the samples, for the interpolation's rounding).
+    /// Regia's bound: 8 x 8-cell tiles, no padding, a margin of `1e-5` of `|top| + |lowest|` plus
+    /// `1e-6` m (a few units in the last place of the samples, for the interpolation's rounding).
     pub const REGIA: PeakBound = PeakBound {
         tile_cells: 8,
         pad_cells: 0,
         relative: 1e-5,
         absolute: 1e-6,
+        margin: PeakMargin::TopAndLowest,
+        negative_side_scale: 1.0,
     };
+
+    /// A bound with configurable `tile_cells` split size and [`PeakMargin::TopOnly`] margin
+    /// `(top + |top| * relative) + absolute` (`negative_side_scale = 1.0`).
+    #[must_use]
+    pub const fn top_margin(tile_cells: usize, relative: f32, absolute: f32) -> Self {
+        PeakBound {
+            tile_cells,
+            pad_cells: 0,
+            relative,
+            absolute,
+            margin: PeakMargin::TopOnly,
+            negative_side_scale: 1.0,
+        }
+    }
+
+    /// Return a copy with peak tile split size set to `tile_cells` (0 is taken as 1).
+    #[must_use]
+    pub const fn with_tile_cells(mut self, tile_cells: usize) -> Self {
+        self.tile_cells = tile_cells;
+        self
+    }
+
+    /// Return a copy with cell padding set to `pad_cells`.
+    #[must_use]
+    pub const fn with_pad_cells(mut self, pad_cells: usize) -> Self {
+        self.pad_cells = pad_cells;
+        self
+    }
+
+    /// Return a copy with margin rule and coefficients updated.
+    #[must_use]
+    pub const fn with_margin(mut self, margin: PeakMargin, relative: f32, absolute: f32) -> Self {
+        self.margin = margin;
+        self.relative = relative;
+        self.absolute = absolute;
+        self
+    }
+
+    /// Return a copy with [`Self::negative_side_scale`] set to `scale`.
+    #[must_use]
+    pub const fn with_negative_side_scale(mut self, scale: f32) -> Self {
+        self.negative_side_scale = scale;
+        self
+    }
 
     fn tile(&self) -> usize {
         self.tile_cells.max(1)
@@ -163,7 +242,86 @@ impl GridConvention {
     }
 }
 
+/// How a [`HeightGrid`] converts a raw stored sample into metres.
+///
+/// IEEE `f32` division `x / s` is not bit-identical to `x * (1.0 / s)` for non-powers-of-two, so
+/// multiplication and division are distinct variants.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scale {
+    /// Multiply each stored sample by the factor: `sample * factor`.
+    Mul(f32),
+    /// Divide each stored sample by the divisor: `sample / divisor`.
+    Div(f32),
+}
+
+impl Scale {
+    /// Neutral scale (`Scale::Mul(1.0)`): stored samples are metres bit for bit.
+    pub const IDENTITY: Self = Self::Mul(1.0);
+
+    /// Convert a raw stored sample into metres in strict `f32` order.
+    #[inline]
+    #[must_use]
+    pub fn apply(self, raw: f32) -> f32 {
+        match self {
+            Self::Mul(s) => raw * s,
+            Self::Div(s) => raw / s,
+        }
+    }
+
+    /// Convert metres back into a raw stored sample using the inverse operation.
+    #[inline]
+    #[must_use]
+    pub fn invert(self, height: f32) -> f32 {
+        match self {
+            Self::Mul(s) => height / s,
+            Self::Div(s) => height * s,
+        }
+    }
+
+    /// The underlying scalar parameter (`s` in `Mul(s)` or `Div(s)`).
+    #[inline]
+    #[must_use]
+    pub const fn value(self) -> f32 {
+        match self {
+            Self::Mul(s) | Self::Div(s) => s,
+        }
+    }
+
+    /// Whether the scale parameter is finite and non-zero.
+    #[inline]
+    #[must_use]
+    pub fn is_usable(self) -> bool {
+        let s = self.value();
+        s.is_finite() && s != 0.0
+    }
+
+    /// Whether the scale parameter is finite and strictly positive.
+    #[inline]
+    #[must_use]
+    pub fn is_positive(self) -> bool {
+        let s = self.value();
+        s.is_finite() && s > 0.0
+    }
+}
+
+impl Default for Scale {
+    /// [`Scale::IDENTITY`] (`Scale::Mul(1.0)`).
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl From<f32> for Scale {
+    /// Wrap a multiplicative factor as [`Scale::Mul`].
+    fn from(factor: f32) -> Self {
+        Self::Mul(factor)
+    }
+}
+
 /// Where a [`HeightGrid`] sits in the world and how its samples decode to metres.
+///
+/// `origin` places the grid's low corner directly: pass `[0.0, 0.0]` (or `[corner_x, corner_z]`)
+/// for a corner-origin grid, or `[-extent_x * 0.5, -extent_z * 0.5]` for a centred grid.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GridFrame {
     /// World `(x, z)` of the grid's low corner (sample row 0; column 0, or the last column when
@@ -173,22 +331,23 @@ pub struct GridFrame {
     pub spacing: f32,
     /// Sample column 0 is at the grid's `+x` edge instead of its origin.
     pub mirror_x: bool,
-    /// Metres per sample unit: a sample's height is `sample * height_scale`. With a scale of 1 the
+    /// Conversion from raw sample units to metres: `sample * factor` under [`Scale::Mul`] or
+    /// `sample / divisor` under [`Scale::Div`]. With [`Scale::IDENTITY`] (`Scale::Mul(1.0)`) the
     /// stored samples are the heights, bit for bit.
-    pub height_scale: f32,
+    pub height_scale: Scale,
     /// How [`GridFrame::from_extent`] turns an extent into a spacing (and [`HeightGrid::extent`] back).
     pub convention: GridConvention,
 }
 
 impl Default for GridFrame {
-    /// A neutral frame: origin at the world origin, 1 m spacing, no mirror, samples in metres,
-    /// [`GridConvention::SpanNMinus1`].
+    /// A neutral corner-origin frame: origin at `[0.0, 0.0]`, 1 m spacing, no mirror, samples in
+    /// metres ([`Scale::IDENTITY`]), [`GridConvention::SpanNMinus1`].
     fn default() -> Self {
         GridFrame {
             origin: [0.0, 0.0],
             spacing: 1.0,
             mirror_x: false,
-            height_scale: 1.0,
+            height_scale: Scale::IDENTITY,
             convention: GridConvention::SpanNMinus1,
         }
     }
@@ -318,6 +477,11 @@ pub enum TriangleForm {
     /// The right-angle corner plus the slopes: `(c + du * (u - uc)) + dv * (v - vc)`, where a `- 0`
     /// is skipped (it changes no bit).
     Corner,
+    /// Evaluate from the cell's `(0, 0)` sample `h00` using `(h00 + u * du) + v * dv` for both
+    /// triangles of [`Diagonal::Rising`] and the first triangle of [`Diagonal::Falling`] (the
+    /// second triangle of [`Diagonal::Falling`] does not contain `h00` and uses
+    /// `(h11 + du * (u - 1)) + dv * (v - 1)`).
+    Origin,
 }
 
 /// A game's own interpolation ([`HeightInterp::Custom`]): plain functions of the grid and world `(x, z)`,
@@ -465,6 +629,20 @@ impl core::fmt::Debug for EdgeRuleFn {
     }
 }
 
+/// How a [`HeightGrid`] selects the cell index `(ix, iz)` for a world coordinate `(x, z)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CellRule {
+    /// Floor the lattice coordinate toward negative infinity:
+    /// `floor((coord - origin) / spacing)`.
+    #[default]
+    Floor,
+    /// Truncate the world coordinate in cell units toward zero:
+    /// `trunc(coord / spacing) - trunc(origin / spacing)`, clamped to `0..=cells - 1`, with
+    /// signed local offset `k - index`. Differs from [`CellRule::Floor`] on negative world
+    /// coordinates that are not exact multiples of `spacing`.
+    TruncateWorld,
+}
+
 /// How a [`HeightGrid`] handles world coordinates past the grid's border samples.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum EdgeRule {
@@ -476,6 +654,9 @@ pub enum EdgeRule {
     NoneOutside,
     /// Periodically wrap coordinates into `[0, max)` via `rem_euclid`.
     Wrap,
+    /// Extend the nearest edge cell's triangle plane linearly past the map border instead of
+    /// clamping to a flat edge; corners past the map read the edge sample.
+    Extrapolate,
     /// A game's own boundary mapping function.
     Custom(EdgeRuleFn),
 }
@@ -486,7 +667,7 @@ impl EdgeRule {
     fn map(self, k: f32, max: usize) -> Option<f32> {
         let max_f = max as f32;
         match self {
-            EdgeRule::Clamp => Some(clamp_keep_sign(k, 0.0, max_f)),
+            EdgeRule::Clamp | EdgeRule::Extrapolate => Some(clamp_keep_sign(k, 0.0, max_f)),
             EdgeRule::NoneOutside => {
                 if k.is_finite() && k >= 0.0 && k <= max_f {
                     Some(k)
@@ -508,6 +689,11 @@ impl EdgeRule {
     #[inline]
     fn is_clamp(self) -> bool {
         matches!(self, EdgeRule::Clamp)
+    }
+
+    #[inline]
+    fn is_extrapolate(self) -> bool {
+        matches!(self, EdgeRule::Extrapolate)
     }
 }
 
@@ -1064,6 +1250,9 @@ impl std::error::Error for HeightGridError {}
 pub struct Peaks {
     cols: usize,
     max: Vec<f32>,
+    /// Derived per-tile upper bound for cells evaluated on `[-1, 1] x [-1, 1]` under
+    /// [`CellRule::TruncateWorld`]; empty under [`CellRule::Floor`].
+    neg_max: Vec<f32>,
 }
 
 impl Peaks {
@@ -1086,6 +1275,7 @@ pub struct HeightGrid {
     frame: GridFrame,
     interp: HeightInterp,
     edge_rule: EdgeRule,
+    cell_rule: CellRule,
     cols: usize,
     rows: usize,
     max_x: usize,
@@ -1138,6 +1328,7 @@ impl HeightGrid {
             frame,
             interp,
             edge_rule: EdgeRule::Clamp,
+            cell_rule: CellRule::Floor,
             cols,
             rows,
             max_x: cols - 1,
@@ -1220,6 +1411,20 @@ impl HeightGrid {
     #[must_use]
     pub fn edge_rule(&self) -> EdgeRule {
         self.edge_rule
+    }
+
+    /// Set how world coordinates select their cell index ([`CellRule::Floor`] by default).
+    #[must_use]
+    pub fn with_cell_rule(mut self, cell_rule: CellRule) -> Self {
+        self.cell_rule = cell_rule;
+        self.peaks = self.build_peaks();
+        self
+    }
+
+    /// The active cell-index selection rule.
+    #[must_use]
+    pub fn cell_rule(&self) -> CellRule {
+        self.cell_rule
     }
 
     /// Attach a per-cell hole/shaft mask (`(cols - 1) * (rows - 1)` entries in row-major world
@@ -1349,16 +1554,25 @@ impl HeightGrid {
         }
     }
 
-    /// World-ordered cell `(ix, iz)` holding `(x, z)` under the grid's [`EdgeRule`], or `None` if
-    /// out of range.
+    /// World-ordered cell `(ix, iz)` holding `(x, z)` under the grid's [`EdgeRule`] and
+    /// [`CellRule`], or `None` if out of range.
     pub(crate) fn world_cell_at(&self, x: f32, z: f32) -> Option<(usize, usize)> {
         let kx = (x - self.frame.origin[0]) / self.frame.spacing;
         let kz = self.row_unclamped(z);
         let cx = self.edge_rule.map(kx, self.max_x)?;
         let cz = self.edge_rule.map(kz, self.max_z)?;
-        let ix = (cx.floor() as usize).min(self.max_x - 1);
-        let iz = (cz.floor() as usize).min(self.max_z - 1);
-        Some((ix, iz))
+        match self.cell_rule {
+            CellRule::Floor => {
+                let ix = (cx.floor() as usize).min(self.max_x - 1);
+                let iz = (cz.floor() as usize).min(self.max_z - 1);
+                Some((ix, iz))
+            }
+            CellRule::TruncateWorld => {
+                let (ix, _) = self.cell_and_frac(x, self.frame.origin[0], kx, self.max_x);
+                let (iz, _) = self.cell_and_frac(z, self.frame.origin[1], kz, self.max_z);
+                Some((ix, iz))
+            }
+        }
     }
 
     /// Whether `(x, z)` lies inside the grid's domain under [`HeightGrid::edge_rule`] and is not a
@@ -1445,12 +1659,12 @@ impl HeightGrid {
         &self.peaks
     }
 
-    /// Sample `(ix, iz)` in metres (`stored * height_scale`), stored column order. Out-of-range indices
-    /// read the nearest edge sample.
+    /// Sample `(ix, iz)` in metres (`height_scale.apply(stored)`), stored column order.
+    /// Out-of-range indices read the nearest edge sample.
     #[must_use]
     pub fn sample(&self, ix: usize, iz: usize) -> f32 {
         let (ix, iz) = (ix.min(self.max_x), iz.min(self.max_z));
-        self.samples[iz * self.cols + ix] * self.frame.height_scale
+        self.frame.height_scale.apply(self.samples[iz * self.cols + ix])
     }
 
     /// The two-triangle rule, if the grid uses one.
@@ -1510,12 +1724,77 @@ impl HeightGrid {
         }
     }
 
+    /// Analytic upper bound of world-ordered cell `(world_ix, iz)` over `[-1, 1] x [-1, 1]` for
+    /// [`CellRule::TruncateWorld`] negative-coordinate queries.
+    fn cell_extrapolated_max(&self, world_ix: usize, iz: usize) -> f32 {
+        let stored = |c: usize| if self.frame.mirror_x { self.max_x - c } else { c };
+        let h00 = self.sample(stored(world_ix), iz);
+        let h10 = self.sample(stored(world_ix + 1), iz);
+        let h01 = self.sample(stored(world_ix), iz + 1);
+        let h11 = self.sample(stored(world_ix + 1), iz + 1);
+        let mut top = det_max(det_max(h00, h10), det_max(h01, h11));
+        match self.interp {
+            HeightInterp::TwoTriangle { diagonal, .. } => {
+                if diagonal.rising(world_ix, iz) {
+                    // Rising first (v <= u): du = h10 - h00, dv = h11 - h10.
+                    let du1 = h10 - h00;
+                    let dv1 = h11 - h10;
+                    // Rising second (v >= u): du = h11 - h01, dv = h01 - h00.
+                    let du2 = h11 - h01;
+                    let dv2 = h01 - h00;
+                    for v in [
+                        h00 - dv1,
+                        h10 - dv1,
+                        (h00 - du1) - dv1,
+                        h00 - du2,
+                        h01 - du2,
+                        (h00 - du2) - dv2,
+                    ] {
+                        top = det_max(top, v);
+                    }
+                } else {
+                    // Falling first (u + v <= 1): du = h10 - h00, dv = h01 - h00.
+                    let du = h10 - h00;
+                    let dv = h01 - h00;
+                    for v in [
+                        h00 - du,
+                        h00 - dv,
+                        (h00 - du) + dv,
+                        (h00 + du) - dv,
+                        (h00 - du) - dv,
+                    ] {
+                        top = det_max(top, v);
+                    }
+                }
+            }
+            HeightInterp::Bilinear | HeightInterp::BilinearDiff => {
+                let xm1_0 = h00 - (h10 - h00);
+                let xm1_1 = h01 - (h11 - h01);
+                let x0_m1 = h00 - (h01 - h00);
+                let x1_m1 = h10 - (h11 - h10);
+                let xm1_m1 = xm1_0 - (xm1_1 - xm1_0);
+                for v in [xm1_0, xm1_1, x0_m1, x1_m1, xm1_m1] {
+                    top = det_max(top, v);
+                }
+            }
+            HeightInterp::Custom(_) => {}
+        }
+        top
+    }
+
     fn build_peaks(&self) -> Peaks {
         let n = self.bound.tile();
         let (cols, rows) = (self.max_x.div_ceil(n), self.max_z.div_ceil(n));
         let mut max = Vec::with_capacity(cols * rows);
+        let track_neg = self.cell_rule == CellRule::TruncateWorld;
+        let mut neg_max = if track_neg {
+            Vec::with_capacity(cols * rows)
+        } else {
+            Vec::new()
+        };
         for tz in 0..rows {
             let zs = tz * n..=((tz + 1) * n).min(self.max_z);
+            let cell_z_end = ((tz + 1) * n).min(self.max_z);
             for tx in 0..cols {
                 let xs = tx * n..=((tx + 1) * n).min(self.max_x);
                 let top = zs
@@ -1525,9 +1804,24 @@ impl HeightGrid {
                         det_max(top, self.sample(ix, iz))
                     });
                 max.push(top);
+                if track_neg {
+                    let cell_x_end = ((tx + 1) * n).min(self.max_x);
+                    let mut ntop = top;
+                    for iz in tz * n..cell_z_end {
+                        for sc in tx * n..cell_x_end {
+                            let world_ix = if self.frame.mirror_x {
+                                (self.max_x - 1) - sc
+                            } else {
+                                sc
+                            };
+                            ntop = det_max(ntop, self.cell_extrapolated_max(world_ix, iz));
+                        }
+                    }
+                    neg_max.push(ntop);
+                }
             }
         }
-        Peaks { cols, max }
+        Peaks { cols, max, neg_max }
     }
 
     /// The tiles holding the cells a clamped lattice coordinate range `[lo, hi]` touches (a coordinate on
@@ -1543,11 +1837,49 @@ impl HeightGrid {
         first / n..=last / n
     }
 
+    /// The tile span widened to also include any cells selected by [`CellRule::TruncateWorld`]
+    /// along the segment endpoints `world_ends`.
+    fn tile_span_trunc(
+        &self,
+        stored_bounds: [f32; 2],
+        world_ends: [f32; 2],
+        origin: f32,
+        max: usize,
+        mirror: bool,
+    ) -> core::ops::RangeInclusive<usize> {
+        let [lo, hi] = stored_bounds;
+        let [wa, wb] = world_ends;
+        let max_cell = max - 1;
+        let cell = |c: f32| {
+            let i = c as usize;
+            i.min(max_cell)
+        };
+        let trunc_stored = |w: f32| {
+            let s = self.frame.spacing;
+            let cell_f = (w / s).trunc() - (origin / s).trunc();
+            let world_i = if !cell_f.is_finite() || cell_f <= 0.0 {
+                0
+            } else if cell_f >= max_cell as f32 {
+                max_cell
+            } else {
+                cell_f as usize
+            };
+            if mirror { max_cell - world_i } else { world_i }
+        };
+        let (c_lo, c_hi) = (cell(lo), cell(hi));
+        let (ta, tb) = (trunc_stored(wa), trunc_stored(wb));
+        let (pad, n) = (self.bound.pad_cells, self.bound.tile());
+        let first = c_lo.min(ta.min(tb)).saturating_sub(pad);
+        let last = c_hi.max(ta.max(tb)).saturating_add(pad).min(max_cell);
+        first / n..=last / n
+    }
+
     /// A height at or above every point of the grid's surface under the level segment from `a` to `b`
     /// (world `[x, y, z]`, `y` ignored), displacement aside: the highest peak tile over the cells the
     /// segment's bounding box covers, plus a margin for the interpolation's rounding ([`PeakBound`] has
-    /// the exact steps). `None` when a coordinate is not finite, or for a [`CustomInterp`] that is not
-    /// `within_cell`.
+    /// the exact steps). `None` when a coordinate is not finite, for a [`CustomInterp`] that is not
+    /// `within_cell`, when a segment leaves the grid under [`EdgeRule::Extrapolate`], or when
+    /// [`CellRule::TruncateWorld`] is used with a non-integer-aligned origin.
     #[must_use]
     pub fn peak_between(&self, a: [f32; 3], b: [f32; 3]) -> Option<f32> {
         if ![a[0], a[2], b[0], b[2]].iter().all(|v| v.is_finite()) {
@@ -1556,21 +1888,79 @@ impl HeightGrid {
         if self.custom().is_some_and(|c| !c.within_cell) {
             return None;
         }
-        if !self.edge_rule.is_clamp()
-            || (!self.patches.is_empty() && !matches!(self.patch_rule, PatchRule::MinWithGrid))
-        {
+        if !self.patches.is_empty() && !matches!(self.patch_rule, PatchRule::MinWithGrid) {
             return None;
         }
-        let (ca, cb) = (self.column(a[0]), self.column(b[0]));
-        let (ra, rb) = (self.row(a[2]), self.row(b[2]));
-        let xs = self.tile_span(det_min(ca, cb), det_max(ca, cb), self.max_x);
-        let zs = self.tile_span(det_min(ra, rb), det_max(ra, rb), self.max_z);
+        let trunc = self.cell_rule == CellRule::TruncateWorld;
+        let neg = trunc && (a[0] < 0.0 || b[0] < 0.0 || a[2] < 0.0 || b[2] < 0.0);
+        if trunc {
+            let s = self.frame.spacing;
+            let aligned =
+                (self.frame.origin[0] / s).fract() == 0.0 && (self.frame.origin[1] / s).fract() == 0.0;
+            if !aligned {
+                return None;
+            }
+        }
+        let (ca, cb, ra, rb) = if self.edge_rule.is_clamp() {
+            (
+                self.column(a[0]),
+                self.column(b[0]),
+                self.row(a[2]),
+                self.row(b[2]),
+            )
+        } else if self.edge_rule.is_extrapolate() {
+            let (ca, cb) = (self.column_unclamped(a[0]), self.column_unclamped(b[0]));
+            let (ra, rb) = (self.row_unclamped(a[2]), self.row_unclamped(b[2]));
+            let (mx, mz) = (self.max_x as f32, self.max_z as f32);
+            if ca < 0.0 || ca > mx || cb < 0.0 || cb > mx || ra < 0.0 || ra > mz || rb < 0.0 || rb > mz {
+                return None;
+            }
+            (ca, cb, ra, rb)
+        } else {
+            return None;
+        };
+        let (lo_x, hi_x) = (det_min(ca, cb), det_max(ca, cb));
+        let (lo_z, hi_z) = (det_min(ra, rb), det_max(ra, rb));
+        let xs = if neg {
+            self.tile_span_trunc(
+                [lo_x, hi_x],
+                [a[0], b[0]],
+                self.frame.origin[0],
+                self.max_x,
+                self.frame.mirror_x,
+            )
+        } else {
+            self.tile_span(lo_x, hi_x, self.max_x)
+        };
+        let zs = if neg {
+            self.tile_span_trunc(
+                [lo_z, hi_z],
+                [a[2], b[2]],
+                self.frame.origin[1],
+                self.max_z,
+                false,
+            )
+        } else {
+            self.tile_span(lo_z, hi_z, self.max_z)
+        };
         let p = &self.peaks;
+        let table = if neg && !p.neg_max.is_empty() {
+            &p.neg_max
+        } else {
+            &p.max
+        };
         let top = zs
-            .flat_map(|tz| xs.clone().map(move |tx| p.max[tz * p.cols + tx]))
+            .flat_map(|tz| xs.clone().map(move |tx| table[tz * p.cols + tx]))
             .fold(f32::NEG_INFINITY, det_max);
-        let margin = (top.abs() + self.lowest.abs()) * self.bound.relative;
-        Some((top + margin) + self.bound.absolute)
+        let rel_margin = match self.bound.margin {
+            PeakMargin::TopAndLowest => (top.abs() + self.lowest.abs()) * self.bound.relative,
+            PeakMargin::TopOnly => top.abs() * self.bound.relative,
+        };
+        if neg && self.bound.negative_side_scale != 1.0 {
+            Some(top + (rel_margin + self.bound.absolute) * self.bound.negative_side_scale)
+        } else {
+            Some((top + rel_margin) + self.bound.absolute)
+        }
     }
 
     /// Whether march points `i` and `j` of `steps` from `p0` along `d` (point `k` at `p0 + d * t`, `t = k /
@@ -1601,6 +1991,20 @@ impl HeightGrid {
             return (c.height)(self, x, z);
         }
         if matches!(self.interp, HeightInterp::BilinearDiff) {
+            if self.edge_rule.is_extrapolate() || self.cell_rule != CellRule::Floor {
+                let kx = (x - self.frame.origin[0]) / self.frame.spacing;
+                let kz = self.row_unclamped(z);
+                let (ix, tx) = self.cell_and_frac(x, self.frame.origin[0], kx, self.max_x);
+                let (iz, tz) = self.cell_and_frac(z, self.frame.origin[1], kz, self.max_z);
+                let stored = |c: usize| if self.frame.mirror_x { self.max_x - c } else { c };
+                let h00 = self.sample(stored(ix), iz);
+                let h10 = self.sample(stored(ix + 1), iz);
+                let h01 = self.sample(stored(ix), iz + 1);
+                let h11 = self.sample(stored(ix + 1), iz + 1);
+                let top = h00 + (h10 - h00) * tx;
+                let bottom = h01 + (h11 - h01) * tx;
+                return top + (bottom - top) * tz;
+            }
             let fx = if self.edge_rule.is_clamp() {
                 det_clamp(self.column_unclamped(x), 0.0, self.max_x as f32)
             } else {
@@ -1624,6 +2028,16 @@ impl HeightGrid {
             let top = h00 + (h10 - h00) * tx;
             let bottom = h01 + (h11 - h01) * tx;
             return top + (bottom - top) * tz;
+        }
+        if self.edge_rule.is_extrapolate() || self.cell_rule != CellRule::Floor {
+            let kx = (x - self.frame.origin[0]) / self.frame.spacing;
+            let kz = self.row_unclamped(z);
+            let (ix, tx) = self.cell_and_frac(x, self.frame.origin[0], kx, self.max_x);
+            let (iz, tz) = self.cell_and_frac(z, self.frame.origin[1], kz, self.max_z);
+            let stored = |c: usize| if self.frame.mirror_x { self.max_x - c } else { c };
+            let a = self.sample(stored(ix), iz) * (1.0 - tx) + self.sample(stored(ix + 1), iz) * tx;
+            let b = self.sample(stored(ix), iz + 1) * (1.0 - tx) + self.sample(stored(ix + 1), iz + 1) * tx;
+            return a * (1.0 - tz) + b * tz;
         }
         let (fx, fz) = (self.column(x), self.row(z));
         let (ix, iz) = (fx as usize, fz as usize);
@@ -1659,6 +2073,102 @@ impl HeightGrid {
         }
     }
 
+    /// World-ordered cell index `0..=max - 1` and cell-local offset `u` for world coordinate
+    /// `coord` with unclamped lattice coordinate `k = (coord - origin) / spacing`.
+    #[inline]
+    fn cell_and_frac(&self, coord: f32, origin: f32, k: f32, max: usize) -> (usize, f32) {
+        let max_cell = max - 1;
+        let clamp_cell = |cell_f: f32| -> usize {
+            if !cell_f.is_finite() {
+                if cell_f.is_infinite() && cell_f.is_sign_positive() {
+                    max_cell
+                } else {
+                    0
+                }
+            } else if cell_f <= 0.0 {
+                0
+            } else if cell_f >= max_cell as f32 {
+                max_cell
+            } else {
+                cell_f as usize
+            }
+        };
+        let trunc_world_cell = |w: f32| -> usize {
+            let s = self.frame.spacing;
+            let cell_f = (w / s).trunc() - (origin / s).trunc();
+            clamp_cell(cell_f)
+        };
+        match self.edge_rule {
+            EdgeRule::Extrapolate => {
+                let i = match self.cell_rule {
+                    CellRule::Floor => clamp_cell(k.floor()),
+                    CellRule::TruncateWorld => trunc_world_cell(coord),
+                };
+                (i, k - i as f32)
+            }
+            EdgeRule::Clamp => match self.cell_rule {
+                CellRule::Floor => {
+                    let c = clamp_keep_sign(k, 0.0, max as f32);
+                    let i = (c as usize).min(max_cell);
+                    (i, c - i as f32)
+                }
+                CellRule::TruncateWorld => {
+                    let max_f = max as f32;
+                    if k < 0.0 {
+                        (0, 0.0)
+                    } else if k > max_f {
+                        (max_cell, 1.0)
+                    } else if !k.is_finite() {
+                        (0, k)
+                    } else {
+                        let i = trunc_world_cell(coord);
+                        (i, k - i as f32)
+                    }
+                }
+            },
+            EdgeRule::NoneOutside => match self.cell_rule {
+                CellRule::Floor => {
+                    let c = self
+                        .edge_rule
+                        .map(k, max)
+                        .unwrap_or_else(|| clamp_keep_sign(k, 0.0, max as f32));
+                    let i = (c as usize).min(max_cell);
+                    (i, c - i as f32)
+                }
+                CellRule::TruncateWorld => {
+                    let max_f = max as f32;
+                    if k < 0.0 {
+                        (0, 0.0)
+                    } else if k > max_f {
+                        (max_cell, 1.0)
+                    } else if !k.is_finite() {
+                        (0, k)
+                    } else {
+                        let i = trunc_world_cell(coord);
+                        (i, k - i as f32)
+                    }
+                }
+            },
+            EdgeRule::Wrap | EdgeRule::Custom(_) => {
+                let c = self
+                    .edge_rule
+                    .map(k, max)
+                    .unwrap_or_else(|| clamp_keep_sign(k, 0.0, max as f32));
+                match self.cell_rule {
+                    CellRule::Floor => {
+                        let i = (c as usize).min(max_cell);
+                        (i, c - i as f32)
+                    }
+                    CellRule::TruncateWorld => {
+                        let mapped_coord = origin + c * self.frame.spacing;
+                        let i = trunc_world_cell(mapped_coord);
+                        (i, c - i as f32)
+                    }
+                }
+            }
+        }
+    }
+
     /// The triangle under `(x, z)`: its height and slope `(d/dx, d/dz)` (module docs).
     fn triangle(&self, x: f32, z: f32, rule: (Diagonal, DiagonalTie, TriangleForm)) -> (f32, [f32; 2]) {
         let (diagonal, tie, form) = rule;
@@ -1667,20 +2177,8 @@ impl HeightGrid {
             (x - self.frame.origin[0]) / self.frame.spacing,
             self.row_unclamped(z),
         );
-        // The cell holding a mapped lattice coordinate (the far edge in the last cell) and the fraction
-        // across it, in `[0, 1]`.
-        let cell = |k: f32, max: usize| {
-            let c = if self.edge_rule.is_clamp() {
-                clamp_keep_sign(k, 0.0, max as f32)
-            } else {
-                self.edge_rule
-                    .map(k, max)
-                    .unwrap_or_else(|| clamp_keep_sign(k, 0.0, max as f32))
-            };
-            let i = (c as usize).min(max - 1);
-            (i, c - i as f32)
-        };
-        let ((ix, u), (iz, v)) = (cell(kx, self.max_x), cell(kz, self.max_z));
+        let (ix, u) = self.cell_and_frac(x, self.frame.origin[0], kx, self.max_x);
+        let (iz, v) = self.cell_and_frac(z, self.frame.origin[1], kz, self.max_z);
         let stored = |c: usize| if self.frame.mirror_x { self.max_x - c } else { c };
         let h00 = self.sample(stored(ix), iz);
         let h10 = self.sample(stored(ix + 1), iz);
@@ -1703,6 +2201,7 @@ impl HeightGrid {
                 let h = match f {
                     TriangleForm::Barycentric => h00 * (1.0 - u) + h10 * (u - v) + h11 * v,
                     TriangleForm::Corner => corner(h10, du, dv, true, false),
+                    TriangleForm::Origin => (h00 + u * du) + v * dv,
                 };
                 (h, du, dv)
             }
@@ -1711,6 +2210,7 @@ impl HeightGrid {
                 let h = match f {
                     TriangleForm::Barycentric => h00 * (1.0 - v) + h01 * (v - u) + h11 * u,
                     TriangleForm::Corner => corner(h01, du, dv, false, true),
+                    TriangleForm::Origin => (h00 + u * du) + v * dv,
                 };
                 (h, du, dv)
             }
@@ -1719,6 +2219,7 @@ impl HeightGrid {
                 let h = match f {
                     TriangleForm::Barycentric => h00 * ((1.0 - u) - v) + h10 * u + h01 * v,
                     TriangleForm::Corner => corner(h00, du, dv, false, false),
+                    TriangleForm::Origin => (h00 + u * du) + v * dv,
                 };
                 (h, du, dv)
             }
@@ -1726,7 +2227,7 @@ impl HeightGrid {
                 let (du, dv) = (h11 - h01, h11 - h10);
                 let h = match f {
                     TriangleForm::Barycentric => h11 * ((u + v) - 1.0) + h10 * (1.0 - v) + h01 * (1.0 - u),
-                    TriangleForm::Corner => corner(h11, du, dv, true, true),
+                    TriangleForm::Corner | TriangleForm::Origin => corner(h11, du, dv, true, true),
                 };
                 (h, du, dv)
             }
@@ -1874,6 +2375,116 @@ impl TerrainHeight for HeightGrid {
     }
 }
 
+/// Bit of the convention byte that marks an extension block after it. Grids that use only default
+/// extensions never set it, so their bytes match frames written before the extensions existed.
+const GRID_EXTENSION_BIT: u8 = 0x80;
+
+/// The leading fields a [`HeightGrid`] and a height field snapshot share.
+pub(crate) struct GridHead {
+    /// Sample frame.
+    pub(crate) frame: GridFrame,
+    /// How a coordinate picks its cell.
+    pub(crate) cell_rule: CellRule,
+    /// Which samples the peak margin scales with.
+    pub(crate) margin: PeakMargin,
+    /// Margin factor on the negative side of the world origin.
+    pub(crate) negative_side_scale: f32,
+}
+
+/// Encode the frame, then the scale operation, cell rule and peak margin when any is not default.
+pub(crate) fn save_grid_head(grid: &HeightGrid, w: &mut DetWriter) {
+    let f = &grid.frame;
+    w.f32(f.origin[0]);
+    w.f32(f.origin[1]);
+    w.f32(f.spacing);
+    w.bool(f.mirror_x);
+    w.f32(f.height_scale.value());
+    let convention = match f.convention {
+        GridConvention::SpanNMinus1 => 0,
+        GridConvention::SpanN => 1,
+    };
+    let divides = matches!(f.height_scale, Scale::Div(_));
+    let extended = divides
+        || grid.cell_rule != CellRule::Floor
+        || grid.bound.margin != PeakMargin::TopAndLowest
+        || grid.bound.negative_side_scale != 1.0;
+    if !extended {
+        w.u8(convention);
+        return;
+    }
+    w.u8(convention | GRID_EXTENSION_BIT);
+    w.u8(u8::from(divides));
+    w.u8(match grid.cell_rule {
+        CellRule::Floor => 0,
+        CellRule::TruncateWorld => 1,
+    });
+    w.u8(match grid.bound.margin {
+        PeakMargin::TopAndLowest => 0,
+        PeakMargin::TopOnly => 1,
+    });
+    w.f32(grid.bound.negative_side_scale);
+}
+
+/// Decode what [`save_grid_head`] writes. `extensions` is false for version 2 frames, which have no
+/// extension block.
+pub(crate) fn load_grid_head(r: &mut DetReader<'_>, extensions: bool) -> Result<GridHead, DetStateError> {
+    let origin = [r.f32()?, r.f32()?];
+    let spacing = r.f32()?;
+    let mirror_x = r.bool()?;
+    let scale = r.f32()?;
+    let tag = r.u8()?;
+    let extended = extensions && tag & GRID_EXTENSION_BIT != 0;
+    let convention = match if extended { tag & !GRID_EXTENSION_BIT } else { tag } {
+        0 => GridConvention::SpanNMinus1,
+        1 => GridConvention::SpanN,
+        _ => return Err(DetStateError::bad_value(format_args!("grid convention {tag}"))),
+    };
+    let mut head = GridHead {
+        frame: GridFrame {
+            origin,
+            spacing,
+            mirror_x,
+            height_scale: Scale::Mul(scale),
+            convention,
+        },
+        cell_rule: CellRule::Floor,
+        margin: PeakMargin::TopAndLowest,
+        negative_side_scale: 1.0,
+    };
+    if !extended {
+        return Ok(head);
+    }
+    let divides = match r.u8()? {
+        0 => false,
+        1 => true,
+        v => return Err(DetStateError::bad_value(format_args!("grid scale op {v}"))),
+    };
+    if divides {
+        head.frame.height_scale = Scale::Div(scale);
+    }
+    head.cell_rule = match r.u8()? {
+        0 => CellRule::Floor,
+        1 => CellRule::TruncateWorld,
+        v => return Err(DetStateError::bad_value(format_args!("grid cell rule {v}"))),
+    };
+    head.margin = match r.u8()? {
+        0 => PeakMargin::TopAndLowest,
+        1 => PeakMargin::TopOnly,
+        v => return Err(DetStateError::bad_value(format_args!("grid peak margin {v}"))),
+    };
+    head.negative_side_scale = r.f32()?;
+    if !divides
+        && head.cell_rule == CellRule::Floor
+        && head.margin == PeakMargin::TopAndLowest
+        && head.negative_side_scale == 1.0
+    {
+        return Err(DetStateError::bad_value(
+            "grid extension block holds only defaults",
+        ));
+    }
+    Ok(head)
+}
+
 /// Encode a [`HeightInterp`] into `w` (v3 layout: tag 2 writes key + `within_cell`).
 pub(crate) fn save_interp(interp: HeightInterp, w: &mut DetWriter) {
     match interp {
@@ -1894,7 +2505,9 @@ pub(crate) fn save_interp(interp: HeightInterp, w: &mut DetWriter) {
 }
 
 /// Decode a built-in two-triangle [`HeightInterp`] payload after tag 1.
-fn load_two_triangle(r: &mut DetReader<'_>) -> Result<HeightInterp, DetStateError> {
+///
+/// `extensions` admits [`TriangleForm::Origin`], which version 2 frames never carried.
+fn load_two_triangle(r: &mut DetReader<'_>, extensions: bool) -> Result<HeightInterp, DetStateError> {
     let diagonal = match r.u8()? {
         0 => Diagonal::Rising,
         1 => Diagonal::Falling,
@@ -1910,6 +2523,7 @@ fn load_two_triangle(r: &mut DetReader<'_>) -> Result<HeightInterp, DetStateErro
     let form = match r.u8()? {
         0 => TriangleForm::Barycentric,
         1 => TriangleForm::Corner,
+        2 if extensions => TriangleForm::Origin,
         v => return Err(DetStateError::bad_value(format_args!("grid form {v}"))),
     };
     Ok(HeightInterp::TwoTriangle { diagonal, tie, form })
@@ -1922,7 +2536,7 @@ pub(crate) fn load_interp_with_hooks<R: HeightHookResolver + ?Sized>(
 ) -> Result<HeightInterp, DetStateError> {
     match r.u8()? {
         0 => Ok(HeightInterp::Bilinear),
-        1 => load_two_triangle(r),
+        1 => load_two_triangle(r, true),
         2 => {
             let key = r.u64()?;
             let within_cell = r.bool()?;
@@ -1952,7 +2566,7 @@ pub(crate) fn load_interp_with_hooks<R: HeightHookResolver + ?Sized>(
 pub(crate) fn load_interp_v2(r: &mut DetReader<'_>) -> Result<HeightInterp, DetStateError> {
     match r.u8()? {
         0 => Ok(HeightInterp::Bilinear),
-        1 => load_two_triangle(r),
+        1 => load_two_triangle(r, false),
         2 => Err(DetStateError::bad_value(
             "v2 height grid snapshot has unkeyed custom height interp (tag 2); re-save with v3 keyed hooks",
         )),
@@ -1971,6 +2585,7 @@ pub(crate) fn save_edge_rule(rule: EdgeRule, w: &mut DetWriter) {
             w.u8(3);
             w.u64(f.key);
         }
+        EdgeRule::Extrapolate => w.u8(4),
     }
 }
 
@@ -1996,6 +2611,7 @@ pub(crate) fn load_edge_rule_with_hooks<R: HeightHookResolver + ?Sized>(
             }
             Ok(EdgeRule::Custom(hook))
         }
+        4 => Ok(EdgeRule::Extrapolate),
         v => Err(DetStateError::bad_value(format_args!("grid edge rule {v}"))),
     }
 }
@@ -2078,7 +2694,7 @@ impl StateHash for HeightGrid {
         mix.f32(f.origin[1]);
         mix.f32(f.spacing);
         mix.u64(u64::from(f.mirror_x));
-        mix.f32(f.height_scale);
+        mix.f32(f.height_scale.value());
         mix.u64(match f.convention {
             GridConvention::SpanNMinus1 => 0,
             GridConvention::SpanN => 1,
@@ -2106,6 +2722,7 @@ impl StateHash for HeightGrid {
                 mix.u64(3);
                 mix.u64(f.key);
             }
+            EdgeRule::Extrapolate => mix.u64(4),
         }
         mix.u64(self.cols as u64);
         mix.u64(self.rows as u64);
@@ -2129,6 +2746,23 @@ impl StateHash for HeightGrid {
         mix.u64(self.bound.pad_cells as u64);
         mix.f32(self.bound.relative);
         mix.f32(self.bound.absolute);
+        // Domain-tagged extensions folded only when non-default so existing default hashes stay
+        // bit-identical while non-default configurations hash distinctly.
+        if matches!(f.height_scale, Scale::Div(_)) {
+            mix.u64(u64::from_le_bytes(*b"HGDIVSCL"));
+        }
+        if self.cell_rule != CellRule::Floor {
+            mix.u64(u64::from_le_bytes(*b"HGCELLRL"));
+            mix.u64(self.cell_rule as u64);
+        }
+        if self.bound.margin != PeakMargin::TopAndLowest {
+            mix.u64(u64::from_le_bytes(*b"HGPKMRGN"));
+            mix.u64(self.bound.margin as u64);
+        }
+        if self.bound.negative_side_scale != 1.0 {
+            mix.u64(u64::from_le_bytes(*b"HGPKNGSC"));
+            mix.f32(self.bound.negative_side_scale);
+        }
     }
 }
 
@@ -2146,6 +2780,7 @@ impl HeightGrid {
     ) -> Result<Self, DetStateError> {
         Self::load_body(
             r,
+            true,
             |r| load_interp_with_hooks(r, resolver),
             |r| load_edge_rule_with_hooks(r, resolver),
             |r| load_patch_rule_with_hooks(r, resolver),
@@ -2155,25 +2790,17 @@ impl HeightGrid {
     /// Decode a v2 [`HeightGrid`] body (built-in hooks only; v2 unkeyed custom tags fail with a
     /// clear `bad_value` error).
     pub(crate) fn load_v2(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
-        Self::load_body(r, load_interp_v2, load_edge_rule_v2, load_patch_rule_v2)
+        Self::load_body(r, false, load_interp_v2, load_edge_rule_v2, load_patch_rule_v2)
     }
 
     fn load_body(
         r: &mut DetReader<'_>,
+        extensions: bool,
         read_interp: impl FnOnce(&mut DetReader<'_>) -> Result<HeightInterp, DetStateError>,
         read_edge: impl FnOnce(&mut DetReader<'_>) -> Result<EdgeRule, DetStateError>,
         read_patch: impl FnOnce(&mut DetReader<'_>) -> Result<PatchRule, DetStateError>,
     ) -> Result<Self, DetStateError> {
-        let ox = r.f32()?;
-        let oz = r.f32()?;
-        let spacing = r.f32()?;
-        let mirror_x = r.bool()?;
-        let height_scale = r.f32()?;
-        let convention = match r.u8()? {
-            0 => GridConvention::SpanNMinus1,
-            1 => GridConvention::SpanN,
-            v => return Err(DetStateError::bad_value(format_args!("grid convention {v}"))),
-        };
+        let head = load_grid_head(r, extensions)?;
         let interp = read_interp(r)?;
         let edge_rule = read_edge(r)?;
         let pb = PeakBound {
@@ -2181,6 +2808,8 @@ impl HeightGrid {
             pad_cells: r.u32()? as usize,
             relative: r.f32()?,
             absolute: r.f32()?,
+            margin: head.margin,
+            negative_side_scale: head.negative_side_scale,
         };
         let cols = r.u32()? as usize;
         let rows = r.u32()? as usize;
@@ -2202,17 +2831,11 @@ impl HeightGrid {
         for _ in 0..patch_count {
             patches.push(HeightPatch::load(r)?);
         }
-        let frame = GridFrame {
-            origin: [ox, oz],
-            spacing,
-            mirror_x,
-            height_scale,
-            convention,
-        };
-        let grid = HeightGrid::new(frame, interp, cols, rows, samples)
+        let grid = HeightGrid::new(head.frame, interp, cols, rows, samples)
             .map_err(|e| DetStateError::bad_value(format_args!("height grid: {e}")))?
             .with_peak_bound(pb)
             .with_edge_rule(edge_rule)
+            .with_cell_rule(head.cell_rule)
             .with_hole_mask(cell_holes)
             .map_err(|e| DetStateError::bad_value(format_args!("height grid holes: {e}")))?
             .with_patches(patches, patch_rule);
@@ -2305,16 +2928,7 @@ impl DetState for HeightGrid {
     const STATE_VERSION: u32 = HEIGHT_GRID_SNAPSHOT_VERSION;
 
     fn save(&self, w: &mut DetWriter) {
-        let f = &self.frame;
-        w.f32(f.origin[0]);
-        w.f32(f.origin[1]);
-        w.f32(f.spacing);
-        w.bool(f.mirror_x);
-        w.f32(f.height_scale);
-        w.u8(match f.convention {
-            GridConvention::SpanNMinus1 => 0,
-            GridConvention::SpanN => 1,
-        });
+        save_grid_head(self, w);
         save_interp(self.interp, w);
         save_edge_rule(self.edge_rule, w);
         w.u32(self.bound.tile_cells as u32);

@@ -94,6 +94,20 @@ pub fn write(dir: &Path, endpoint: &Endpoint, token: &str) -> std::io::Result<()
     )
 }
 
+/// Updates the advertised address after a trusted listener rebind without changing its token.
+pub(crate) fn update_url(dir: &Path, url: &str) -> std::io::Result<()> {
+    refuse_linked_agent_dir(dir)?;
+    let bytes =
+        regia_core::project_path::read_regular_capped(&dir.join("endpoint.json"), MAX_ENDPOINT_BYTES)?;
+    let mut endpoint: Endpoint = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+    endpoint.url = url.into();
+    write_owner_only(
+        dir,
+        "endpoint.json",
+        &serde_json::to_vec_pretty(&endpoint).map_err(std::io::Error::other)?,
+    )
+}
+
 /// Whether `dir`, or the project state folder that holds it, is a symbolic link (a Windows junction
 /// counts). A project is often a cloned repository, and git stores links: `.regia/agent -> ~/.config/x`
 /// would put the token and the audit log in the link's target, with the renames below replacing
@@ -285,14 +299,24 @@ const MAX_TOKEN_BYTES: u64 = 256;
 
 /// The token file: at most [`MAX_TOKEN_BYTES`] of `[A-Za-z0-9_-]` around optional whitespace.
 fn read_token(dir: &Path) -> std::io::Result<String> {
+    read_named_token(dir, "token")
+}
+
+/// Reads the setup-created assistant credential without following links or unbounded files.
+pub fn read_assistant_token(dir: &Path) -> std::io::Result<String> {
+    refuse_linked_agent_dir(dir)?;
+    read_named_token(dir, "assistant-token")
+}
+
+fn read_named_token(dir: &Path, name: &str) -> std::io::Result<String> {
     let bad = || {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("{}: not an agent token", dir.join("token").display()),
+            format!("{}: not an agent token", dir.join(name).display()),
         )
     };
     let bytes =
-        regia_core::project_path::read_regular_capped(&dir.join("token"), MAX_TOKEN_BYTES).map_err(|e| {
+        regia_core::project_path::read_regular_capped(&dir.join(name), MAX_TOKEN_BYTES).map_err(|e| {
             if e.kind() == std::io::ErrorKind::InvalidData {
                 bad()
             } else {

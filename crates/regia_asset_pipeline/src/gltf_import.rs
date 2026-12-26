@@ -20,7 +20,7 @@ use crate::gltf_normalize::{
 };
 use crate::gltf_settings::GltfImporterSettings;
 use crate::lod_classes::LodThresholdInputs;
-use crate::mesh_cook::{cook_mesh_with_remap, pack_cooked_mesh, scatter_attribute};
+use crate::mesh_cook::{cook_mesh_with_remap, pack_cooked_mesh_with_deform, scatter_attribute};
 use crate::texture_compress::{TextureCookError, TextureCookQuality};
 use crate::{Forward, ImportError};
 
@@ -75,6 +75,15 @@ pub struct GltfImportResult {
     /// cooked mesh's vertex order (empty/absent for primitives without `TEXCOORD_1`). Not part of
     /// any cooked mesh format: consumed by the lightmap CLI (`--unwrap uv2`, SP-50).
     pub mesh_uv2: HashMap<AssetId, Vec<[f32; 2]>>,
+    /// Problems the import settled by itself, one line each: `mask_cutoff_conflict` when `MASK`
+    /// materials of different cutoffs share a base color image (ADR-17182). A cook reports them
+    /// with the file's path.
+    pub warnings: Vec<String>,
+    /// The `_DEFORM` vertex weights of each cooked mesh sub-asset that has them (ADR-15400):
+    /// rigid (0), partial and free (1) vertex counts after the `unorm8` quantization. Meshes
+    /// without the attribute are absent. Values outside 0..1 were clamped, with one warning per
+    /// mesh node.
+    pub mesh_deform: HashMap<AssetId, regia_asset::DeformWeightCounts>,
 }
 
 /// Import a `.gltf` or `.glb` from disk (supports external buffers and images).
@@ -166,6 +175,8 @@ fn import_gltf_path_inner(
     } = parse_gltf_path(source)?;
     let buffer_bytes: Vec<Vec<u8>> = buffers.into_iter().map(|b| b.0).collect();
     let importer_settings = GltfImporterSettings::from_meta_string(meta_settings);
+    let attach_points = regia_asset::static_attach_points(meta_settings)
+        .map_err(|e| ImportError::Gltf(format!("invalid attach_points: {e}")))?;
     // An explicit `.meta` `forward` overrides the argument. Omitted, the argument stands, so a
     // caller that passes `Forward::Keep` without that key still keeps the file's axes. `scale`
     // always comes from the settings (default 1). Converted importers do not take this path:
@@ -200,6 +211,7 @@ fn import_gltf_path_inner(
         &lod,
         &load_data,
         &importer_settings.part_options(),
+        &attach_points,
     )
 }
 
@@ -246,7 +258,10 @@ pub fn import_gltf_glb_bytes_with_handlers(
         platform,
         texture_quality,
         handlers,
-        &crate::gltf_settings::PartOptions::default(),
+        GlbImportOptions {
+            part_options: &crate::gltf_settings::PartOptions::default(),
+            attach_points: &[],
+        },
     )
 }
 
@@ -267,6 +282,8 @@ pub fn import_gltf_glb_bytes_with_settings(
     meta_settings: Option<&str>,
 ) -> Result<GltfImportResult, ImportError> {
     let settings = GltfImporterSettings::from_meta_string_converted(meta_settings);
+    let attach_points = regia_asset::static_attach_points(meta_settings)
+        .map_err(|e| ImportError::Gltf(format!("invalid attach_points: {e}")))?;
     glb_bytes_with_parts(
         bytes,
         parent_id,
@@ -274,8 +291,16 @@ pub fn import_gltf_glb_bytes_with_settings(
         platform,
         texture_quality,
         &mut GltfExtensionRegistry::new(),
-        &settings.part_options(),
+        GlbImportOptions {
+            part_options: &settings.part_options(),
+            attach_points: &attach_points,
+        },
     )
+}
+
+struct GlbImportOptions<'a> {
+    part_options: &'a crate::gltf_settings::PartOptions,
+    attach_points: &'a [regia_asset::StaticAttachPoint],
 }
 
 fn glb_bytes_with_parts(
@@ -285,7 +310,7 @@ fn glb_bytes_with_parts(
     platform: &str,
     texture_quality: TextureCookQuality,
     handlers: &mut GltfExtensionRegistry,
-    part_options: &crate::gltf_settings::PartOptions,
+    options: GlbImportOptions<'_>,
 ) -> Result<GltfImportResult, ImportError> {
     let (gltf, raw) = parse_gltf_bytes(bytes)?;
     let buffers = embedded_buffers(&gltf, &raw, "GLB")?;
@@ -313,7 +338,8 @@ fn glb_bytes_with_parts(
         GltfExtensionTable::from_bytes(bytes, handlers),
         &extras_only_lod_inputs(bytes),
         &load_data,
-        part_options,
+        options.part_options,
+        options.attach_points,
     )
 }
 
@@ -398,6 +424,8 @@ pub(crate) fn import_gltf_converted(
         });
     }
     let importer_settings = GltfImporterSettings::from_meta_string_converted(meta_settings);
+    let attach_points = regia_asset::static_attach_points(meta_settings)
+        .map_err(|e| ImportError::Gltf(format!("invalid attach_points: {e}")))?;
     import_document(
         &document,
         &buffers,
@@ -417,6 +445,7 @@ pub(crate) fn import_gltf_converted(
         lod,
         &load_data,
         &importer_settings.part_options(),
+        &attach_points,
     )
 }
 
@@ -480,6 +509,10 @@ struct MeshContext<'a> {
     instances: &'a BTreeMap<usize, Vec<[f32; 16]>>,
     /// Mesh keys the `.meta` `meshes` option leaves out (ADR-8376).
     skip_meshes: &'a std::collections::BTreeSet<String>,
+    /// Compute `CURVATURE` from normals for every primitive lacking `_CURVATURE` (ADR-16822).
+    compute_curvature_all: bool,
+    /// Mesh keys that opted into cook-time `CURVATURE` computation when lacking `_CURVATURE`.
+    curvature_meshes: &'a std::collections::BTreeSet<String>,
 }
 
 /// Reject a GLB whose declared header length is below the 12-byte header, which the `gltf` crate
@@ -1044,7 +1077,16 @@ pub(crate) fn disk_buffers(
     raw: &serde_json::Value,
     base: &Path,
 ) -> Result<Vec<Vec<u8>>, ImportError> {
-    reject_hostile_uris(&gltf.document, Some(base))?;
+    load_buffers(gltf, raw, Some(base))
+}
+
+/// [`disk_buffers`] where `None` refuses every buffer outside the file itself.
+pub(crate) fn load_buffers(
+    gltf: &gltf::Gltf,
+    raw: &serde_json::Value,
+    base: Option<&Path>,
+) -> Result<Vec<Vec<u8>>, ImportError> {
+    reject_hostile_uris(&gltf.document, base)?;
     let mut blob = gltf.blob.clone();
     let mut buffers = Vec::new();
     for buffer in gltf.document.buffers() {
@@ -1052,7 +1094,7 @@ pub(crate) fn disk_buffers(
             buffers.push(Vec::new());
             continue;
         }
-        let data = gltf::buffer::Data::from_source_and_blob(buffer.source(), Some(base), &mut blob)
+        let data = gltf::buffer::Data::from_source_and_blob(buffer.source(), base, &mut blob)
             .map_err(|e| ImportError::Gltf(e.to_string()))?;
         if data.len() < buffer.length() {
             return Err(ImportError::Gltf(format!(
@@ -1346,15 +1388,19 @@ pub(crate) fn visit_gltf_images(
     let source_bytes = std::fs::read(source).map_err(|e| ImportError::Gltf(e.to_string()))?;
     let extensions = GltfExtensionTable::from_bytes(&source_bytes, &mut GltfExtensionRegistry::new());
     let texture_usage = texture_usages_for_document(&document, &extensions);
+    let mask_cutoffs = mask_cutoffs_for_document(&document);
     let base_dir = source.parent();
     for (index, image) in document.images().enumerate() {
-        let settings = gltf_image_settings(&image, base_dir);
+        let mut settings = gltf_image_settings(&image, base_dir);
         let usage = settings.usage_or(
             texture_usage
                 .get(&index)
                 .copied()
                 .unwrap_or(TextureCookUsage::ColorSrgb),
         );
+        if let Some(mask) = mask_cutoffs.get(&index) {
+            settings.derive_alpha_cutoff(usage, mask.cutoff);
+        }
         let input = load_image_rgba8(image, &disk_images, base_dir).map(|(w, h, rgba)| GltfImageInput {
             image: settings.fit(w, h, rgba),
             usage,
@@ -1385,14 +1431,17 @@ fn import_document(
     lod: &LodThresholdInputs,
     load_data: &GltfLoadData,
     part_options: &crate::gltf_settings::PartOptions,
+    attach_points: &[regia_asset::StaticAttachPoint],
 ) -> Result<GltfImportResult, ImportError> {
     let mut sub_assets = Vec::new();
     let mut meta_entries = Vec::new();
     let mut texture_ids: HashMap<usize, AssetId> = HashMap::new();
     let texture_usage = texture_usages_for_document(document, &extensions);
+    let mask_cutoffs = mask_cutoffs_for_document(document);
+    let mut warnings = Vec::new();
 
     for (image_index, image) in document.images().enumerate() {
-        let settings = gltf_image_settings(&image, base_dir);
+        let mut settings = gltf_image_settings(&image, base_dir);
         let path = format!("texture/{image_index}");
         let usage = settings.usage_or(
             texture_usage
@@ -1400,6 +1449,12 @@ fn import_document(
                 .copied()
                 .unwrap_or(TextureCookUsage::ColorSrgb),
         );
+        // Before the shared identity: the cutoff is part of the settings a shared cook is keyed on.
+        if let Some(mask) = mask_cutoffs.get(&image_index)
+            && settings.derive_alpha_cutoff(usage, mask.cutoff)
+        {
+            warnings.extend(mask.conflict(&image));
+        }
         let shared_id =
             crate::gltf_texture_share::identity(&image, base_dir, &settings, usage, texture_quality);
         let id = shared_id.unwrap_or_else(|| crate::gltf_texture_share::private_id(parent_id, &path));
@@ -1438,7 +1493,8 @@ fn import_document(
             settings.orm_channel_order_or_default(),
         );
         let cooked = if settings.compress() {
-            // The image's own `.meta` `alpha_cutoff` keeps its mips' coverage (ADR-3090).
+            // The image's own `.meta` `alpha_cutoff`, else its MASK materials' cutoff, keeps its
+            // mips' coverage (ADR-3090, ADR-17182).
             let rdo_lambda = if settings.bc7_rdo() {
                 crate::bc7_rdo::BC7_RDO_DEFAULT_LAMBDA
             } else {
@@ -1541,6 +1597,8 @@ fn import_document(
         eight_influences,
         instances: &load_data.instances,
         skip_meshes: &part_options.skip_meshes,
+        compute_curvature_all: part_options.compute_curvature_all,
+        curvature_meshes: &part_options.curvature_meshes,
     };
     let scene = document.default_scene().or_else(|| document.scenes().next());
     let root_nodes: Vec<gltf::Node<'_>> = scene.into_iter().flat_map(|s| s.nodes()).collect();
@@ -1705,6 +1763,17 @@ fn import_document(
         &walk.slots,
         &material_names,
     ));
+    for point in attach_points {
+        let local_matrix = point.to_local_matrix();
+        if let Some(existing) = sockets.iter_mut().find(|s| s.name == point.name) {
+            existing.local_matrix = local_matrix;
+        } else {
+            sockets.push(regia_asset::PrefabSocket {
+                name: point.name.clone(),
+                local_matrix,
+            });
+        }
+    }
     let sockets = crate::gltf_conventions::prefab_socket_set(sockets);
 
     // Persist convention payloads as cooked sub-assets.
@@ -1829,6 +1898,8 @@ fn import_document(
         material_ids: material_names.iter().map(|(_, id)| *id).collect(),
         instances,
         mesh_uv2: walk.mesh_uv2,
+        warnings,
+        mesh_deform: walk.mesh_deform,
     })
 }
 
@@ -2405,13 +2476,35 @@ fn image_data_to_rgba8(data: &gltf::image::Data) -> Result<(u32, u32, Vec<u8>), 
     Ok((w, h, rgba))
 }
 
+/// The primitive's authored `_CURVATURE` values (empty without the attribute). The accessor must be
+/// a VEC2 of floats: gltf's element reader trusts the caller on the type and misreads any other.
+fn read_curvatures(primitive: &gltf::Primitive, buffers: &[Vec<u8>]) -> Result<Vec<[f32; 2]>, ImportError> {
+    let semantic = gltf::Semantic::Extras(regia_asset::CURVATURE_ATTRIBUTE_NAME.into());
+    let Some(accessor) = primitive.get(&semantic) else {
+        return Ok(Vec::new());
+    };
+    let (kind, component) = (accessor.dimensions(), accessor.data_type());
+    if kind != gltf::accessor::Dimensions::Vec2 || component != gltf::accessor::DataType::F32 {
+        return Err(ImportError::Gltf(format!(
+            "{} must be a VEC2 of floats, got {kind:?} of {component:?}",
+            regia_asset::GLTF_CURVATURE_ATTRIBUTE_NAME
+        )));
+    }
+    // An accessor without a buffer view holds zeros (glTF 2.0 § 3.6.2.1).
+    let count = accessor.count();
+    Ok(gltf::accessor::Iter::<[f32; 2]>::new(accessor, |buffer| {
+        buffers.get(buffer.index()).map(Vec::as_slice)
+    })
+    .map_or_else(|| vec![[0.0; 2]; count], Iterator::collect))
+}
+
 fn read_primitive(
     primitive: &gltf::Primitive,
     buffers: &[Vec<u8>],
     world: &[f32; 16],
     skin: Option<&SkinJointLayout>,
     target_names: &[String],
-) -> Result<(CpuMesh, Vec<[f32; 2]>), ImportError> {
+) -> Result<(CpuMesh, Vec<[f32; 2]>, DeformRead), ImportError> {
     let reader = primitive.reader(|buffer| {
         let idx = buffer.index();
         buffers.get(idx).map(|b| b.as_slice())
@@ -2440,6 +2533,7 @@ fn read_primitive(
         Some(uv) => uv.into_f32().map(|t| [t[0], t[1]]).collect(),
         None => Vec::new(),
     };
+    let mut curvatures_raw = read_curvatures(primitive, buffers)?;
     // Every attribute of a primitive has one entry per vertex (glTF 2.0 § 3.7.2.1): a short
     // `NORMAL` or `TEXCOORD_0` is an error naming it, not a mesh cut to the shorter list.
     for (attribute, count) in [("NORMAL", normals_raw.len()), ("TEXCOORD_0", uvs_raw.len())] {
@@ -2456,6 +2550,22 @@ fn read_primitive(
             uv2_raw.len(),
             positions_raw.len()
         )));
+    }
+    if !curvatures_raw.is_empty() && curvatures_raw.len() != positions_raw.len() {
+        return Err(ImportError::Gltf(format!(
+            "{} has {} entries for {} vertices",
+            regia_asset::GLTF_CURVATURE_ATTRIBUTE_NAME,
+            curvatures_raw.len(),
+            positions_raw.len()
+        )));
+    }
+    if !curvatures_raw.is_empty() {
+        // Object-space curvature has units `1/m`: uniform scaling by `s` divides `k` by `s`.
+        let sx = (world[0] * world[0] + world[1] * world[1] + world[2] * world[2]).sqrt();
+        let sy = (world[4] * world[4] + world[5] * world[5] + world[6] * world[6]).sqrt();
+        let sz = (world[8] * world[8] + world[9] * world[9] + world[10] * world[10]).sqrt();
+        let avg_scale = (sx + sy + sz) / 3.0;
+        regia_asset::scale_curvatures(&mut curvatures_raw, avg_scale);
     }
     let mut indices: Vec<u32> = if let Some(idx) = reader.read_indices() {
         idx.into_u32().collect()
@@ -2500,6 +2610,7 @@ fn read_primitive(
         base_normals: &normals_raw,
     };
     let morph_targets = read_morph_targets(&reader, &frame, vertex_count, target_names)?;
+    let deform = read_deform_weights(primitive, buffers, vertex_count)?;
 
     let mut mesh = CpuMesh {
         positions,
@@ -2510,10 +2621,94 @@ fn read_primitive(
         skin,
         colors,
         morph_targets,
+        curvatures: curvatures_raw,
+        uv1: uv2_raw.clone(),
     };
     mesh.tangents = generate_mikkt_tangents(&mesh)?;
     mesh.validate()?;
-    Ok((mesh, uv2_raw))
+    Ok((mesh, uv2_raw, deform))
+}
+
+/// The glTF attribute name of the per-vertex "deform allowed" weight (ADR-15400).
+pub const DEFORM_ATTRIBUTE: &str = "_DEFORM";
+
+/// A primitive's `_DEFORM` weights, one per source vertex, clamped to 0..1. Empty when the
+/// primitive has no `_DEFORM` attribute (the runtime reads that as 1.0 everywhere).
+#[derive(Debug, Default)]
+struct DeformRead {
+    /// Weights in 0..1, in source vertex order.
+    weights: Vec<f32>,
+    /// How many source values fell outside 0..1 and were clamped.
+    clamped: u32,
+}
+
+/// Reads the `_DEFORM` attribute: SCALAR FLOAT, or SCALAR UNSIGNED_BYTE / UNSIGNED_SHORT with
+/// `normalized: true` (glTF 2.0 § 3.11 decodes those as `c / 255` and `c / 65535`). Out-of-range
+/// floats are clamped and counted; a NaN, a wrong type or a count other than `vertex_count` is
+/// [`ImportError::DeformWeightInvalid`].
+fn read_deform_weights(
+    primitive: &gltf::Primitive,
+    buffers: &[Vec<u8>],
+    vertex_count: usize,
+) -> Result<DeformRead, ImportError> {
+    use gltf::accessor::{DataType, Dimensions, Iter};
+    let semantic = gltf::Semantic::Extras(DEFORM_ATTRIBUTE[1..].to_string());
+    let Some(accessor) = primitive.get(&semantic) else {
+        return Ok(DeformRead::default());
+    };
+    let invalid = |why: String| ImportError::DeformWeightInvalid(format!("{DEFORM_ATTRIBUTE}: {why}"));
+    if accessor.dimensions() != Dimensions::Scalar {
+        return Err(invalid(format!("type {:?}, want SCALAR", accessor.dimensions())));
+    }
+    // The accessor iterator computes `count - 1` bytes ahead of reading, so an empty accessor
+    // is refused here (a primitive always has at least one vertex by this point).
+    if accessor.count() != vertex_count || accessor.count() == 0 {
+        return Err(invalid(format!(
+            "{} entries for {vertex_count} vertices",
+            accessor.count()
+        )));
+    }
+    let data = |buffer: gltf::Buffer<'_>| buffers.get(buffer.index()).map(Vec::as_slice);
+    let unreadable = || invalid("accessor data lies outside its buffer".to_string());
+    let raw: Vec<f32> = match (accessor.data_type(), accessor.normalized()) {
+        (DataType::F32, _) => Iter::<f32>::new(accessor, data).ok_or_else(unreadable)?.collect(),
+        (DataType::U8, true) => Iter::<u8>::new(accessor, data)
+            .ok_or_else(unreadable)?
+            .map(|c| f32::from(c) / 255.0)
+            .collect(),
+        (DataType::U16, true) => Iter::<u16>::new(accessor, data)
+            .ok_or_else(unreadable)?
+            .map(|c| f32::from(c) / 65535.0)
+            .collect(),
+        (kind, normalized) => {
+            return Err(invalid(format!(
+                "component type {kind:?} (normalized: {normalized}), want FLOAT or normalized \
+                 UNSIGNED_BYTE / UNSIGNED_SHORT"
+            )));
+        }
+    };
+    if raw.len() != vertex_count {
+        return Err(invalid(format!(
+            "{} entries for {vertex_count} vertices",
+            raw.len()
+        )));
+    }
+    if let Some(vertex) = raw.iter().position(|w| w.is_nan()) {
+        return Err(invalid(format!("vertex {vertex} is NaN")));
+    }
+    let mut clamped = 0_u32;
+    let weights = raw
+        .into_iter()
+        .map(|w| {
+            if (0.0..=1.0).contains(&w) {
+                w
+            } else {
+                clamped = clamped.saturating_add(1);
+                w.clamp(0.0, 1.0)
+            }
+        })
+        .collect();
+    Ok(DeformRead { weights, clamped })
 }
 
 /// Reads `JOINTS_0`/`WEIGHTS_0` (and `JOINTS_1`/`WEIGHTS_1` when present) into a [`CpuSkin`].
@@ -2930,6 +3125,71 @@ fn texture_usages_for_document(
     map
 }
 
+/// The alpha-test cutoff the `MASK` materials of one glTF give a base color image.
+pub(crate) struct MaskCutoff {
+    /// The lowest of the materials' cutoffs: it keeps the most texels.
+    pub(crate) cutoff: f32,
+    /// Each material's name and cutoff, in document order.
+    materials: Vec<(String, f32)>,
+}
+
+impl MaskCutoff {
+    /// The warning for materials that disagree on the cutoff of `image`; `None` when they agree.
+    fn conflict(&self, image: &gltf::Image<'_>) -> Option<String> {
+        if self.materials.iter().all(|(_, cutoff)| *cutoff == self.cutoff) {
+            return None;
+        }
+        let label = match (image.source(), image.name()) {
+            (gltf::image::Source::Uri { uri, .. }, _) if !uri.starts_with("data:") => format!("{uri:?}"),
+            (_, Some(name)) => format!("{name:?}"),
+            _ => image.index().to_string(),
+        };
+        let materials: Vec<String> = self
+            .materials
+            .iter()
+            .map(|(name, cutoff)| format!("{name:?} ({cutoff})"))
+            .collect();
+        Some(format!(
+            "mask_cutoff_conflict: image {label} is the base color of MASK materials with different alpha \
+             cutoffs: {}; its mips keep the coverage of the lowest, {}. An external image's .meta \
+             `alpha_cutoff` chooses another",
+            materials.join(", "),
+            self.cutoff
+        ))
+    }
+}
+
+/// The cutoff each base color image of a `MASK` material is tested against, by image index
+/// (ADR-17182). glTF's default cutoff is 0.5. A cutoff every texel passes (0 or less) or none can
+/// (above 1) has no coverage to keep and is left out.
+pub(crate) fn mask_cutoffs_for_document(document: &gltf::Document) -> HashMap<usize, MaskCutoff> {
+    let mut map: HashMap<usize, MaskCutoff> = HashMap::new();
+    for (index, material) in document.materials().enumerate() {
+        if material.alpha_mode() != gltf::material::AlphaMode::Mask {
+            continue;
+        }
+        let cutoff = material.alpha_cutoff().unwrap_or(0.5);
+        if !(cutoff > 0.0 && cutoff <= 1.0) {
+            continue;
+        }
+        let Some(texture) = material.pbr_metallic_roughness().base_color_texture() else {
+            continue;
+        };
+        let name = material
+            .name()
+            .map_or_else(|| format!("material {index}"), str::to_owned);
+        let mask = map
+            .entry(texture.texture().source().index())
+            .or_insert_with(|| MaskCutoff {
+                cutoff,
+                materials: Vec::new(),
+            });
+        mask.cutoff = mask.cutoff.min(cutoff);
+        mask.materials.push((name, cutoff));
+    }
+    map
+}
+
 /// Deepest node nesting the importer walks. Real hierarchies (armatures, nested prefabs) are a
 /// few dozen levels; a cycle or a hostile chain stops here with an error instead of exhausting
 /// the stack, which aborts the process (the cook, the editor) rather than failing one asset.
@@ -2963,6 +3223,8 @@ struct NodeWalk {
     skipped_paths: Vec<String>,
     /// Authored `TEXCOORD_1` per cooked mesh sub-asset id (reordered with the cooked vertices).
     mesh_uv2: HashMap<AssetId, Vec<[f32; 2]>>,
+    /// `_DEFORM` weight counts per cooked mesh sub-asset id (primitives with the attribute).
+    mesh_deform: HashMap<AssetId, regia_asset::DeformWeightCounts>,
 }
 
 /// One cooked primitive and where it came from.
@@ -3109,7 +3371,9 @@ fn visit_node(
             }
         }
     }
-    let skip_mesh = name.starts_with("socket_") || name.starts_with("collision_");
+    let skip_mesh = name.starts_with("socket_")
+        || name.starts_with("collision_")
+        || regia_asset::is_guide_node_name(name);
     if !skip_mesh && let Some(mesh) = node.mesh() {
         let skin = match node.skin().map(|s| (s.index(), mesh_ctx.skins.get(s.index()))) {
             Some((index, Some(Ok(layout)))) => mesh_ctx.skin_bakes.get(index).map(|bake| (layout, bake)),
@@ -3134,28 +3398,34 @@ fn visit_node(
             .map(Vec::as_slice)
             .unwrap_or_default();
         let mut cooked_parts = Vec::new();
+        let mut deform_clamped = 0_u32;
         // The `meshes` option (ADR-8376): a node whose first primitive's key is skipped cooks no
         // primitive; its paths stay reserved so no other node's id moves.
         let clean_name = sanitize_name(name);
         let skipped = mesh_sub_path(sub_assets, &walk.skipped_paths, &clean_name, node.index(), 0);
-        let primitives: Vec<(usize, gltf::mesh::Primitive<'_>)> =
-            if crate::gltf_settings::mesh_key_of(&skipped)
-                .is_some_and(|key| mesh_ctx.skip_meshes.contains(key))
-            {
-                for prim_index in 0..mesh.primitives().count() {
-                    let path = mesh_sub_path(
-                        sub_assets,
-                        &walk.skipped_paths,
-                        &clean_name,
-                        node.index(),
-                        prim_index,
-                    );
-                    walk.skipped_paths.push(path);
-                }
-                Vec::new()
-            } else {
-                mesh.primitives().enumerate().collect()
-            };
+        let mesh_key_owned = crate::gltf_settings::mesh_key_of(&skipped).map(str::to_owned);
+        let primitives: Vec<(usize, gltf::mesh::Primitive<'_>)> = if mesh_key_owned
+            .as_deref()
+            .is_some_and(|key| mesh_ctx.skip_meshes.contains(key))
+        {
+            for prim_index in 0..mesh.primitives().count() {
+                let path = mesh_sub_path(
+                    sub_assets,
+                    &walk.skipped_paths,
+                    &clean_name,
+                    node.index(),
+                    prim_index,
+                );
+                walk.skipped_paths.push(path);
+            }
+            Vec::new()
+        } else {
+            mesh.primitives().enumerate().collect()
+        };
+        let want_curvature = mesh_ctx.compute_curvature_all
+            || mesh_key_owned
+                .as_deref()
+                .is_some_and(|key| mesh_ctx.curvature_meshes.contains(key));
         for (prim_index, primitive) in primitives {
             if !matches!(primitive.mode(), gltf::mesh::Mode::Triangles) {
                 return Err(ImportError::UnsupportedMode(primitive.mode() as u32));
@@ -3166,20 +3436,35 @@ fn visit_node(
                 Some((layout, bake)) => (bake, Some(layout)),
                 None => (&world, None),
             };
-            let (mut cpu, uv2_raw) = read_primitive(&primitive, buffers, bake, layout, target_names)?;
+            let (mut cpu, uv2_raw, deform_raw) =
+                read_primitive(&primitive, buffers, bake, layout, target_names)?;
+            deform_clamped = deform_clamped.saturating_add(deform_raw.clamped);
             if mesh_ctx.vertex_ao {
                 crate::gltf_settings::clamp_vertex_ao(&mut cpu.colors);
             }
             if mesh_ctx.eight_influences {
                 crate::gltf_settings::opt_into_eight_influences(&mut cpu, name);
             }
+            // Cook-time curvature fit (ADR-16822): opt-in only, and never overwrites an authored
+            // `_CURVATURE` attribute.
+            if cpu.curvatures.is_empty() && want_curvature {
+                cpu.curvatures = regia_asset::compute_vertex_curvatures(
+                    &cpu.positions,
+                    &cpu.normals,
+                    &cpu.tangents,
+                    &cpu.indices,
+                );
+            }
             let (cooked, remap, unique) = cook_mesh_with_remap(cpu);
-            let uv2 = if uv2_raw.is_empty() {
-                Vec::new()
-            } else if let Some(remap) = remap.as_deref() {
-                scatter_attribute(&uv2_raw, remap, unique)
-            } else {
-                uv2_raw
+            let uv2 = cooked.uv1.clone();
+            let _ = uv2_raw;
+            // The weights follow the cook's vertex renumbering one to one: the reorder never merges
+            // two source vertices, so differing weights stay on distinct vertices.
+            let deform = match remap.as_deref() {
+                Some(remap) if !deform_raw.weights.is_empty() => {
+                    scatter_attribute(&deform_raw.weights, remap, unique)
+                }
+                _ => deform_raw.weights,
             };
             // Authored LOD levels keep their own mesh; only LOD0 (or non-LOD meshes)
             // may receive generated LODs from cook settings.
@@ -3187,7 +3472,7 @@ fn visit_node(
                 Some((_, level)) if level > 0 => None,
                 _ => mesh_lods,
             };
-            let packed = pack_cooked_mesh(&cooked, pack_lods)?;
+            let packed = pack_cooked_mesh_with_deform(&cooked, pack_lods, &deform)?;
             // Two nodes with one name (or two unnamed ones) must not share a sub-asset id: the
             // first keeps the plain path, later ones carry their node index.
             // (A counter follows the node index when that path is taken too: an authored name
@@ -3202,6 +3487,9 @@ fn visit_node(
             let id = crate::subasset_remap::sub_id(parent_id, &sub_path);
             if !uv2.is_empty() {
                 walk.mesh_uv2.insert(id, uv2);
+            }
+            if let Some(counts) = packed.deform_weight_counts(0) {
+                walk.mesh_deform.insert(id, counts);
             }
             let sub_path_slot = sub_path.strip_prefix("mesh/").unwrap_or(&sub_path).to_string();
             let payload = packed
@@ -3235,6 +3523,14 @@ fn visit_node(
             // the lowest index wins, and the first mesh of that index wins a tie.
             // Generated LODs stay off for n > 0, as before (ADR-7959).
             consider_primary(name, packed, primary_mesh, lod_fallback);
+        }
+        if deform_clamped > 0 {
+            tracing::warn!(
+                target: "regia_asset_pipeline",
+                node = name,
+                clamped = deform_clamped,
+                "{DEFORM_ATTRIBUTE}: {deform_clamped} value(s) outside 0..1 were clamped"
+            );
         }
         if let Some(locals) = mesh_ctx.instances.get(&node.index())
             && !cooked_parts.is_empty()
@@ -3364,7 +3660,9 @@ pub(crate) fn part_keys(document: &gltf::Document) -> crate::gltf_settings::Gltf
             return;
         }
         let name = node.name().unwrap_or("Unnamed");
-        let skip_mesh = name.starts_with("socket_") || name.starts_with("collision_");
+        let skip_mesh = name.starts_with("socket_")
+            || name.starts_with("collision_")
+            || regia_asset::is_guide_node_name(name);
         if !skip_mesh && let Some(mesh) = node.mesh() {
             let clean = sanitize_name(name);
             let mut key = None;
@@ -4338,7 +4636,7 @@ mod texcoord1_tests {
     use regia_asset::AssetId;
 
     use crate::texture_compress::TextureCookQuality;
-    use crate::{Forward, ImportError, import_gltf_glb_bytes};
+    use crate::{Forward, ImportError, import_gltf_glb_bytes, import_gltf_glb_bytes_with_settings};
 
     /// GLB: one upward quad with `TEXCOORD_0` and, when `uv2_count` is `Some(n)`, a `TEXCOORD_1`
     /// accessor of `n` entries (fewer than the four positions when `n < 4`).
@@ -4463,4 +4761,172 @@ mod texcoord1_tests {
         let without = import(&quad_with_uv2_glb(None)).expect("no TEXCOORD_1 imports");
         assert!(without.mesh_uv2.is_empty());
     }
+
+    /// ADR-16822: `_CURVATURE` authored on a glTF primitive is preserved across cook (even when
+    /// `compute_curvature` is on); without `_CURVATURE`, default off leaves `stream_curvature`
+    /// empty and opt-in `compute_curvature: true` (file-wide or per-mesh) fits it from normals.
+    #[test]
+    fn curvature_attribute_imports_and_cook_opt_in_computes_when_absent() {
+        // Build a curved cylindrical strip (radius 1 m along X/Z, height along Y) with optional `_CURVATURE`.
+        let build_glb = |authored: Option<Vec<[f32; 2]>>| -> Vec<u8> {
+            let mut bin: Vec<u8> = Vec::new();
+            let push_f32s = |bin: &mut Vec<u8>, data: &[f32]| -> (usize, usize) {
+                while !bin.len().is_multiple_of(4) {
+                    bin.push(0);
+                }
+                let offset = bin.len();
+                for v in data {
+                    bin.extend_from_slice(&v.to_le_bytes());
+                }
+                (offset, bin.len() - offset)
+            };
+            let angles = [-0.2_f32, 0.0, 0.2];
+            let ys = [0.0_f32, 1.0];
+            let mut pos = Vec::new();
+            let mut nrm = Vec::new();
+            let mut uv = Vec::new();
+            for &y in &ys {
+                for (ai, &a) in angles.iter().enumerate() {
+                    let (s, c) = a.sin_cos();
+                    pos.extend_from_slice(&[s, y, c]);
+                    nrm.extend_from_slice(&[s, 0.0, c]);
+                    uv.extend_from_slice(&[ai as f32 * 0.5, y]);
+                }
+            }
+            let idx: [u16; 12] = [0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4];
+            let (po, pl) = push_f32s(&mut bin, &pos);
+            let (no, nl) = push_f32s(&mut bin, &nrm);
+            let (uo, ul) = push_f32s(&mut bin, &uv);
+            let curv_view = authored.as_ref().map(|vals| {
+                let flat: Vec<f32> = vals.iter().flat_map(|v| *v).collect();
+                push_f32s(&mut bin, &flat)
+            });
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            let io = bin.len();
+            for i in idx {
+                bin.extend_from_slice(&i.to_le_bytes());
+            }
+            let il = bin.len() - io;
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            let (extra_attr, extra_bv, extra_acc, idx_bv, idx_acc) = match (authored.as_ref(), curv_view) {
+                (Some(vals), Some((co, cl))) => (
+                    r#","_CURVATURE":3"#.to_string(),
+                    format!(r#",{{"buffer":0,"byteOffset":{co},"byteLength":{cl}}}"#),
+                    format!(
+                        r#",{{"bufferView":3,"componentType":5126,"count":{},"type":"VEC2"}}"#,
+                        vals.len()
+                    ),
+                    4,
+                    4,
+                ),
+                _ => (String::new(), String::new(), String::new(), 3, 3),
+            };
+            let json = format!(
+                r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"name":"rock","mesh":0}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2{extra_attr}}},"indices":{idx_acc}}}]}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":{po},"byteLength":{pl}}},{{"buffer":0,"byteOffset":{no},"byteLength":{nl}}},{{"buffer":0,"byteOffset":{uo},"byteLength":{ul}}}{extra_bv},{{"buffer":0,"byteOffset":{io},"byteLength":{il}}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":6,"type":"VEC3","min":[-1,0,0],"max":[1,1,1]}},{{"bufferView":1,"componentType":5126,"count":6,"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":6,"type":"VEC2"}}{extra_acc},{{"bufferView":{idx_bv},"componentType":5123,"count":12,"type":"SCALAR"}}]}}"#,
+                bin.len()
+            );
+            let mut jb = json.into_bytes();
+            while !jb.len().is_multiple_of(4) {
+                jb.push(b' ');
+            }
+            let total = 12 + 8 + jb.len() + 8 + bin.len();
+            let mut glb = Vec::with_capacity(total);
+            glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+            glb.extend_from_slice(&2u32.to_le_bytes());
+            glb.extend_from_slice(&(total as u32).to_le_bytes());
+            glb.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+            glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+            glb.extend_from_slice(&jb);
+            glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+            glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+            glb.extend_from_slice(&bin);
+            glb
+        };
+
+        let glb_plain = build_glb(None);
+        let glb_authored = build_glb(Some(vec![[3.5, -1.25]; 6]));
+
+        // Default off: plain mesh cooks with empty curvature stream.
+        let default_res = import_gltf_glb_bytes_with_settings(
+            &glb_plain,
+            AssetId::new_random(),
+            Forward::Keep,
+            "linux",
+            TextureCookQuality::Low,
+            None,
+        )
+        .expect("default import");
+        assert!(default_res.primary_mesh.stream_curvature.is_empty());
+
+        // Opt-in compute_curvature (file-wide and per-mesh): fits ~1/m along circumference, ~0 along axis.
+        for settings in [
+            "(compute_curvature: true)",
+            r#"(meshes: [(mesh: "rock", compute_curvature: true)])"#,
+        ] {
+            let computed = import_gltf_glb_bytes_with_settings(
+                &glb_plain,
+                AssetId::new_random(),
+                Forward::Keep,
+                "linux",
+                TextureCookQuality::Low,
+                Some(settings),
+            )
+            .expect("computed import");
+            let fitted = computed.primary_mesh.curvatures();
+            assert_eq!(fitted.len(), 6);
+            for &[kt, kb] in &fitted {
+                assert!(
+                    (kt - 1.0).abs() < 0.05 && kb.abs() < 0.05,
+                    "{settings}: expected ~[1.0, 0.0], got [{kt}, {kb}]"
+                );
+            }
+        }
+
+        // Authored `_CURVATURE` is kept even when `compute_curvature: true` is set.
+        let kept = import_gltf_glb_bytes_with_settings(
+            &glb_authored,
+            AssetId::new_random(),
+            Forward::Keep,
+            "linux",
+            TextureCookQuality::Low,
+            Some("(compute_curvature: true)"),
+        )
+        .expect("authored import");
+        let kept_curv = kept.primary_mesh.curvatures();
+        assert_eq!(kept_curv.len(), 6);
+        for &[kt, kb] in &kept_curv {
+            assert!(
+                (kt - 3.5).abs() < 1e-5 && (kb + 1.25).abs() < 1e-5,
+                "authored curvature must be preserved, got [{kt}, {kb}]"
+            );
+        }
+
+        // A `_CURVATURE` accessor of another component type is an import error naming the attribute.
+        let float = br#""bufferView":3,"componentType":5126"#;
+        let short = br#""bufferView":3,"componentType":5123"#;
+        let mut glb_short = glb_authored.clone();
+        let at = glb_short
+            .windows(float.len())
+            .position(|w| w == float)
+            .expect("the curvature accessor");
+        glb_short[at..at + short.len()].copy_from_slice(short);
+        let err = import_gltf_glb_bytes_with_settings(
+            &glb_short,
+            AssetId::new_random(),
+            Forward::Keep,
+            "linux",
+            TextureCookQuality::Low,
+            None,
+        )
+        .expect_err("a U16 _CURVATURE is refused");
+        assert!(err.to_string().contains("_CURVATURE"), "{err}");
+    }
 }
+
+/// The `_DEFORM` vertex weight (ADR-15400).
+#[cfg(test)]
+mod deform_tests;

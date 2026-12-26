@@ -425,6 +425,7 @@ pub fn shot_content_hash(
 struct ShotCameraFrame {
     eye: Vec3,
     target: Vec3,
+    up: Vec3,
     fov_y: f32,
     fade: f32,
     fade_color: [f32; 3],
@@ -454,6 +455,7 @@ fn sample_shot_camera(shot: &Shot, local_t: f64) -> Option<ShotCameraFrame> {
     Some(ShotCameraFrame {
         eye: sample.eye,
         target: sample.target,
+        up: regia_render::view_math::camera_view_up(sample.target - sample.eye, sample.up),
         fov_y: sample.fov_y_degrees.clamp(1.0, 170.0).to_radians(),
         fade: sample.fade.clamp(0.0, 1.0),
         fade_color: sample.fade_color,
@@ -513,6 +515,7 @@ fn render_shot_gpu(
     let ShotCameraFrame {
         eye,
         target,
+        up,
         fov_y,
         fade,
         fade_color,
@@ -533,6 +536,7 @@ fn render_shot_gpu(
         camera: ExtractedCamera {
             eye: eye.to_array(),
             target: target.to_array(),
+            up: up.to_array(),
             fov_y,
             near: 0.1,
             far: 500.0,
@@ -557,7 +561,9 @@ fn render_shot_gpu(
     static RENDERER: OnceLock<Mutex<DeviceFrameRenderer>> = OnceLock::new();
     let renderer = RENDERER.get_or_init(|| Mutex::new(DeviceFrameRenderer::new()));
     let mut guard = renderer.lock().unwrap_or_else(|e| e.into_inner());
-    let mut result = guard.get(&device).render_offscreen(&device, &scene).ok()?;
+    let renderer = guard.get(&device);
+    renderer.set_next_view_up(up.to_array());
+    let mut result = renderer.render_offscreen(&device, &scene).ok()?;
     if fade > 0.0 {
         apply_fade(&mut result.pixels, fade, fade_color);
     }
@@ -579,6 +585,7 @@ fn render_shot_software(
     let ShotCameraFrame {
         eye,
         target,
+        up,
         fov_y,
         fade,
         fade_color,
@@ -587,7 +594,11 @@ fn render_shot_software(
     let h = height.max(1) as usize;
     let mut rgba = vec![0u8; w * h * 4];
     let fwd = (target - eye).normalize_or_zero();
-    let up_hint = if fwd.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
+    let up_hint = if up == Vec3::Y && fwd.y.abs() > 0.98 {
+        Vec3::Z
+    } else {
+        up
+    };
     let right = fwd.cross(up_hint).normalize_or_zero();
     let up = right.cross(fwd).normalize_or_zero();
     let tan_half = (fov_y * 0.5).tan().max(0.05);

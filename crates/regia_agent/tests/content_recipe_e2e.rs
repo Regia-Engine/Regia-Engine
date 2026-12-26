@@ -112,6 +112,7 @@ fn content_recipe_steps_3_and_4_wait_until_level_open_and_screenshot() {
     let project = root.join("project");
     let content = root.join("content");
     let cdn = root.join("cdn");
+    regia_test_utils::drive_seat(&project);
     std::fs::create_dir_all(project.join("assets")).expect("assets");
     std::fs::create_dir_all(project.join(".regia")).expect(".regia");
     std::fs::create_dir_all(&content).expect("content");

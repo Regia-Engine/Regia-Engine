@@ -1250,6 +1250,34 @@ mod tests {
         }
     }
 
+    /// The fuzz crate is its own build root, so the workspace's patch table never reaches it, and `regia_render` refuses to
+    /// build without the vendored crates.
+    #[test]
+    fn the_fuzz_crate_patches_what_the_workspace_patches() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let patches = |dir: PathBuf| -> BTreeMap<String, PathBuf> {
+            let text = std::fs::read_to_string(dir.join("Cargo.toml")).expect("a manifest");
+            let manifest: toml::Value = toml::from_str(&text).expect("a TOML manifest");
+            let table = manifest
+                .get("patch")
+                .and_then(|patch| patch.get("crates-io"))
+                .and_then(toml::Value::as_table)
+                .cloned()
+                .unwrap_or_default();
+            table
+                .into_iter()
+                .map(|(name, source)| {
+                    let path = source.get("path").and_then(toml::Value::as_str);
+                    let path = dir.join(path.expect("a path patch"));
+                    (name, path.canonicalize().expect("the patched crate"))
+                })
+                .collect()
+        };
+        let workspace = patches(root.clone());
+        assert!(!workspace.is_empty());
+        assert_eq!(patches(root.join(FUZZ_DIR)), workspace);
+    }
+
     /// Every extra target's own fixture loads: a broken fixture would fuzz nothing but the first error.
     #[test]
     fn extra_fixtures_are_accepted() {

@@ -63,6 +63,17 @@ const MAX_CONE_HALF_ANGLE: f32 = 1.55;
 
 use crate::format::{BlendMode, EmitterDef, RangeDef, ShapeDef, SpawnMode, VelocityMode, VfxSystemDef};
 
+/// Screen-space distortion kernel used by emitters with `render.heat_haze > 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum DistortionMode {
+    /// Rising turbulent heat shimmer (default for heat-haze emitters).
+    #[default]
+    HeatHaze = 0,
+    /// Outward radial shock-front refraction edge along an expanding blast ring.
+    ShockRing = 1,
+}
+
 /// One particle to insert into the GPU pool this frame (written into the spawn-job buffer).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpawnJob {
@@ -82,6 +93,8 @@ pub struct SpawnJob {
     pub color: [f32; 4],
     /// Flipbook start phase in `0..1`. Zero unless the emitter set `random_start`.
     pub phase: f32,
+    /// Pre-stepped age in seconds (non-zero for sub-frame spawns born earlier in the frame).
+    pub initial_age: f32,
 }
 
 /// LOD evaluation input: where the viewer is.
@@ -200,6 +213,10 @@ impl<V: Coalesce> OrderMap<V> {
 
     fn len(&self) -> usize {
         self.len
+    }
+
+    fn nodes_capacity(&self) -> usize {
+        self.nodes.capacity()
     }
 
     fn prio(key: TimeKey) -> u32 {
@@ -455,6 +472,10 @@ impl DeathSchedule {
 
     fn len(&self) -> usize {
         self.times.len()
+    }
+
+    fn nodes_capacity(&self) -> usize {
+        self.times.nodes_capacity()
     }
 }
 
@@ -804,8 +825,18 @@ pub struct VfxInstance {
     /// Instance world velocity (velocity inheritance, per-distance spawn).
     velocity: Vec3,
     last_origin: Vec3,
+    /// Origin at the start of the most recent [`Self::advance`] step (sub-frame interpolation).
+    step_origin_start: Vec3,
+    /// Scene wind used during sub-frame kinematic pre-integration (m/s).
+    step_wind: Vec3,
     /// Distance the origin moved in the last [`Self::advance`] (per-distance spawns).
     moved: f32,
+    /// Interpolate sub-frame birth positions, ages and kinematics along the motion segment.
+    subframe_spawning: bool,
+    /// Per-emitter distortion mode (`HeatHaze` default, or `ShockRing` radial wave).
+    distortion_modes: Vec<DistortionMode>,
+    /// Per-emitter heat-haze amplitude override in pixels (`None`: use the definition's value).
+    haze_overrides: Vec<Option<f32>>,
     /// Age since trigger (seconds).
     age: f32,
     /// Whether this instance still spawns (`false` = dying: emitters off, particles play out).
@@ -857,6 +888,7 @@ impl VfxInstance {
     pub fn shift_origin(&mut self, shift: Vec3) {
         self.origin -= shift;
         self.last_origin -= shift;
+        self.step_origin_start -= shift;
         for emitter in &mut self.emitters {
             for job in &mut emitter.pending {
                 for (axis, amount) in job.position.iter_mut().zip(shift.to_array()) {
@@ -889,7 +921,12 @@ impl VfxInstance {
             oriented: false,
             velocity: Vec3::ZERO,
             last_origin: origin,
+            step_origin_start: origin,
+            step_wind: Vec3::ZERO,
             moved: 0.0,
+            subframe_spawning: false,
+            distortion_modes: Vec::new(),
+            haze_overrides: Vec::new(),
             age: 0.0,
             active: true,
             stopped: false,
@@ -1062,6 +1099,116 @@ impl VfxInstance {
         self.origin
     }
 
+    /// Enables or disables sub-frame spawn interpolation and pre-integration along the frame's
+    /// motion segment. Off by default so existing effects keep their exact frame-end spawn bits.
+    pub fn set_subframe_spawning(&mut self, enabled: bool) {
+        self.subframe_spawning = enabled;
+    }
+
+    /// Whether sub-frame spawning is enabled on this instance.
+    #[must_use]
+    pub fn subframe_spawning(&self) -> bool {
+        self.subframe_spawning
+    }
+
+    /// Overrides the instance's world velocity (m/s) directly (e.g. from a physics body's
+    /// `LinearVelocity`) for velocity inheritance. Non-finite values are ignored.
+    pub fn set_velocity(&mut self, velocity: Vec3) {
+        if velocity.is_finite() {
+            self.velocity = velocity;
+        }
+    }
+
+    /// Sets the screen-space distortion kernel for emitter `index`.
+    pub fn set_distortion_mode(&mut self, index: usize, mode: DistortionMode) {
+        if self.distortion_modes.len() <= index {
+            self.distortion_modes.resize(index + 1, DistortionMode::HeatHaze);
+        }
+        self.distortion_modes[index] = mode;
+    }
+
+    /// Screen-space distortion kernel for emitter `index` ([`DistortionMode::HeatHaze`] by default).
+    #[must_use]
+    pub fn distortion_mode(&self, index: usize) -> DistortionMode {
+        self.distortion_modes
+            .get(index)
+            .copied()
+            .unwrap_or(DistortionMode::HeatHaze)
+    }
+
+    /// Overrides the heat-haze distortion amplitude (in pixels) for emitter `index`. Passing
+    /// `Some(0.0)` disables distortion for this instance (allowing the GPU layer to skip the
+    /// scene copy when no other emitter needs haze); `None` restores the authored value.
+    pub fn set_emitter_heat_haze(&mut self, index: usize, pixels: Option<f32>) {
+        if self.haze_overrides.len() <= index {
+            self.haze_overrides.resize(index + 1, None);
+        }
+        self.haze_overrides[index] = pixels.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+    }
+
+    /// Per-instance heat-haze amplitude override for emitter `index`, if set.
+    #[must_use]
+    pub fn emitter_heat_haze(&self, index: usize) -> Option<f32> {
+        self.haze_overrides.get(index).copied().flatten()
+    }
+
+    /// Sets the scene wind applied to sub-frame kinematic pre-integration.
+    pub(crate) fn set_step_wind(&mut self, wind: Vec3) {
+        if wind.is_finite() {
+            self.step_wind = wind;
+        }
+    }
+
+    /// Enqueues externally computed spawn jobs directly onto `emitter_index` within the
+    /// definition's system budget, keeping CPU live counts and death scheduling exact.
+    ///
+    /// Returns the number of jobs accepted.
+    pub fn push_direct_jobs(&mut self, emitter_index: usize, def: &VfxSystemDef, jobs: &[SpawnJob]) -> u32 {
+        if emitter_index >= def.emitters.len() || jobs.is_empty() || !self.active {
+            return 0;
+        }
+        if self.emitters.len() != def.emitters.len() {
+            self.sync_emitter_states(def);
+        }
+        let live_now = self.live_particles();
+        let cap = def.system.budget.saturating_sub(live_now) as usize;
+        if cap == 0 {
+            return 0;
+        }
+        let state = &mut self.emitters[emitter_index];
+        let mut accepted = 0u32;
+        for &job in jobs.iter().take(cap) {
+            if !job.lifetime.is_finite() || job.lifetime <= 0.0 {
+                continue;
+            }
+            let remaining = (job.lifetime - job.initial_age.max(0.0)).max(0.0);
+            if remaining <= 0.0 {
+                continue;
+            }
+            let death_age = self.age + remaining;
+            state.deaths.insert(death_age, 1);
+            state.live += 1;
+            state.pending.push(job);
+            state.pending_deaths.push(death_age);
+            state.pending_holds.push(None);
+            accepted += 1;
+        }
+        accepted
+    }
+
+    fn sync_emitter_states(&mut self, def: &VfxSystemDef) {
+        if self.emitters.is_empty() {
+            self.emitters = std::mem::take(&mut self.spare);
+            for (i, state) in self.emitters.iter_mut().enumerate() {
+                state.reset(self.seed, i);
+            }
+        }
+        self.emitters.truncate(def.emitters.len());
+        for i in self.emitters.len()..def.emitters.len() {
+            self.emitters.push(EmitterState::new(self.seed, i));
+        }
+    }
+
     /// Instance world velocity (m/s).
     pub fn velocity(&self) -> Vec3 {
         self.velocity
@@ -1227,6 +1374,7 @@ impl VfxInstance {
         if !dt.is_finite() || dt <= 0.0 {
             return false;
         }
+        self.step_origin_start = self.last_origin;
         self.moved = (self.origin - self.last_origin).length();
         self.last_origin = self.origin;
         self.age += dt;
@@ -1234,16 +1382,7 @@ impl VfxInstance {
         if self.emitters.len() != def.emitters.len() {
             // A live reload changed the emitter count: keep the state (and death records) of
             // emitters that still exist so their GPU particles stay accounted for.
-            if self.emitters.is_empty() {
-                self.emitters = std::mem::take(&mut self.spare);
-                for (i, state) in self.emitters.iter_mut().enumerate() {
-                    state.reset(self.seed, i);
-                }
-            }
-            self.emitters.truncate(def.emitters.len());
-            for i in self.emitters.len()..def.emitters.len() {
-                self.emitters.push(EmitterState::new(self.seed, i));
-            }
+            self.sync_emitter_states(def);
         }
 
         // A stopped instance never uploads its pending jobs; drop them so it can retire. A spent
@@ -1311,6 +1450,8 @@ impl VfxInstance {
                 None => true,
             };
             let mut count = 0u32;
+            let mut raw_count = 0u32;
+            let mut subframe_timing: Option<(f32, f32, f32)> = None;
             if self.active && activated && window_open && lod_scale > 0.0 && cap > 0 {
                 let scale = emitter.spawn.count_scale * lod_scale * self.intensity;
                 match emitter.spawn.mode {
@@ -1318,17 +1459,30 @@ impl VfxInstance {
                         if !state.burst_fired {
                             state.burst_fired = true;
                             count = ((n as f32) * scale).round() as u32;
+                            raw_count = count;
                         }
                     }
                     SpawnMode::Rate(rate) => {
-                        state.rate_accum += rate * scale * dt;
+                        let before = state.rate_accum;
+                        let added = rate * scale * dt;
+                        state.rate_accum += added;
                         count = state.rate_accum as u32;
+                        raw_count = count;
                         state.rate_accum -= count as f32;
+                        if added > 0.0 {
+                            subframe_timing = Some((before, 1.0, added));
+                        }
                     }
                     SpawnMode::PerDistance { every } => {
-                        state.distance_accum += moved * scale;
+                        let before = state.distance_accum;
+                        let added = moved * scale;
+                        state.distance_accum += added;
                         count = (state.distance_accum / every) as u32;
+                        raw_count = count;
                         state.distance_accum -= count as f32 * every;
+                        if added > 0.0 {
+                            subframe_timing = Some((before, every, added));
+                        }
                     }
                     // Spawned by the parent's events, on the GPU (`crate::events`).
                     SpawnMode::Event => {}
@@ -1399,7 +1553,21 @@ impl VfxInstance {
                     axes
                 };
             let birth_color = crate::curves::sample_color(&emitter.init.color, 0.0);
-            for _ in 0..count {
+            let subframe = self.subframe_spawning && count > 0;
+            let step_start = self.step_origin_start;
+            let step_wind = self.step_wind;
+            for idx in 0..count {
+                let (spawn_origin, sub_age) = if subframe {
+                    let frac = match subframe_timing {
+                        Some((before, unit, added)) if count == raw_count => {
+                            (((idx as f32 + 1.0) * unit - before) / added).clamp(1e-5, 1.0)
+                        }
+                        _ => ((idx as f32 + 1.0) / (count as f32)).clamp(1e-5, 1.0),
+                    };
+                    (step_start.lerp(origin, frac), ((1.0 - frac) * dt).max(0.0))
+                } else {
+                    (origin, 0.0)
+                };
                 let mut job = sample_job(
                     emitter,
                     birth_color,
@@ -1408,7 +1576,7 @@ impl VfxInstance {
                         mesh,
                         palette: &self.palette,
                     },
-                    origin,
+                    spawn_origin,
                     velocity,
                     SpawnAxes {
                         shape: axes,
@@ -1422,9 +1590,15 @@ impl VfxInstance {
                     job.size *= lod_size_compensation(lod_scale);
                 }
                 if self.scale != 1.0 || self.intensity != 1.0 {
-                    tune_job(&mut job, origin, self.scale, self.intensity);
+                    tune_job(&mut job, spawn_origin, self.scale, self.intensity);
                 }
-                let death_age = self.age + job.lifetime;
+                if sub_age > 0.0 {
+                    let clamped_age = sub_age.min((job.lifetime - 1e-4).max(0.0));
+                    if clamped_age > 0.0 {
+                        advance_subframe_job(&mut job, &emitter.update, step_wind, clamped_age);
+                    }
+                }
+                let death_age = self.age + (job.lifetime - job.initial_age).max(0.0);
                 // Equal ages share one record. A later, shorter-lived particle still retires
                 // on its own frame: the map is ordered by death time.
                 state.deaths.insert(death_age, 1);
@@ -1515,6 +1689,26 @@ impl VfxInstance {
             (total + e.deaths.len(), most.max(e.deaths.len()))
         })
     }
+
+    /// Total treap node capacity allocated across every emitter's death schedule.
+    pub(crate) fn death_nodes_capacity(&self) -> usize {
+        self.emitters.iter().map(|e| e.deaths.nodes_capacity()).sum()
+    }
+}
+
+/// Integrates a sub-frame particle across its remainder `sub_age` using the GPU update kernel's
+/// implicit Euler step (`gravity + wind`, linear drag, and spin) so trails stay continuous across
+/// frame boundaries and frame rates.
+fn advance_subframe_job(job: &mut SpawnJob, update: &crate::format::UpdateModule, wind: Vec3, sub_age: f32) {
+    let coupling = update.wind_response * update.wind_drag;
+    let accel = Vec3::new(update.gravity.0, update.gravity.1, update.gravity.2) + wind * coupling;
+    let damp = 1.0 + (update.drag.max(0.0) + coupling) * sub_age;
+    let v = (Vec3::from_array(job.velocity) + accel * sub_age) / damp;
+    let p = Vec3::from_array(job.position) + v * sub_age;
+    job.velocity = v.to_array();
+    job.position = p.to_array();
+    job.rotation += job.spin * sub_age;
+    job.initial_age = sub_age;
 }
 
 /// Applies an instance's [`VfxInstance::set_scale`] / [`VfxInstance::set_intensity`] to a job.
@@ -1591,6 +1785,7 @@ fn sample_job(
         spin,
         color,
         phase: 0.0,
+        initial_age: 0.0,
     }
 }
 

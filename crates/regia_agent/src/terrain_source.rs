@@ -656,6 +656,7 @@ fn raster_json(source: &TerrainSource) -> Value {
         "registration": layout.registration,
         "spacing_m": source.spacing_m(),
         "sample0_m": source.sample0(),
+        "missing_data": source.missing_data_policy(),
         "missing_samples": source.missing_samples(),
         "missing_cells": missing,
         "missing_cells_truncated": source.missing_samples() > missing.len(),
@@ -682,13 +683,17 @@ pub(crate) fn mapping_json(m: &regia_terrain::source::CountMapping) -> Value {
 fn runtime_map_json(source: &TerrainSource) -> Value {
     let report = |policy| match source.terrain_map(policy) {
         Ok((map, hole)) => json!({
-            "loadable": true, "grid_origin": map.grid_origin(), "world_width": map.world_width(),
+            "loadable": true,
+            "grid_origin": map.grid_origin(),
+            "world_width": map.world_width(),
+            "world_depth": map.world_depth(),
             "hole": hole.is_some(),
         }),
         Err(e) => json!({ "loadable": false, "reason": e.0 }),
     };
-    let mut value = report(MissingDataPolicy::Refuse);
+    let mut value = report(source.missing_data_policy());
     if source.missing_samples() > 0
+        && source.missing_data_policy() == MissingDataPolicy::Refuse
         && let Some(object) = value.as_object_mut()
     {
         object.insert("with_holes".into(), report(MissingDataPolicy::Holes));
@@ -1117,12 +1122,16 @@ pub fn publish_source_asset(
         ));
     }
     let json_path = png_path.with_file_name("heightfield.json");
-    // A raster source with unequal spacing or missing samples has no count mapping (ADR-8542):
-    // publishing it would write a mapping that does not describe it.
-    let mapping = read
-        .source
-        .count_mapping()
+    let raster_path = png_path.with_file_name("heightfield.raster.json");
+    // Validate cook policy (ADR-16594): unequal spacing is accepted; missing samples require
+    // `missing_data: "holes"`, otherwise refused with `terrain_raster_missing_data`.
+    read.source
+        .validate_for_cook()
         .map_err(|e| coded(e.code(), e.to_string()))?;
+    let mapping = read.source.mapping();
+    let [sx, sz] = read.source.spacing_m();
+    let needs_raster = sx.to_bits() != sz.to_bits() || read.source.missing_samples() > 0;
+    let canonical_raster = needs_raster.then(|| read.source.canonical_raster_descriptor());
     let [cols, rows] = read.source.dimensions();
     let existing = match std::fs::read(&png_path) {
         Ok(bytes) => Some(decode_counts_png(&bytes).ok_or_else(|| {
@@ -1153,10 +1162,17 @@ pub fn publish_source_asset(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(coded("height_io_read", e.to_string())),
     };
-    let mapping_match = match &dest_mapping {
-        None => true,
-        Some(Some(m)) => m.canonical_bytes() == mapping.canonical_bytes(),
-        Some(None) => false,
+    let dest_raster = match std::fs::read(&raster_path) {
+        Ok(bytes) => Some(
+            RasterDescriptor::from_json(&bytes, read.limits).map_err(|e| coded(e.code(), e.to_string()))?,
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(coded("height_io_read", e.to_string())),
+    };
+    let mapping_match = match (&dest_mapping, &dest_raster, &canonical_raster) {
+        (None, None, _) => true,
+        (Some(Some(m)), dr, cr) => m.canonical_bytes() == mapping.canonical_bytes() && dr == cr,
+        _ => false,
     };
     let changed = existing.as_ref().map_or(read.source.counts().len(), |(_, old)| {
         old.iter()
@@ -1206,7 +1222,26 @@ pub fn publish_source_asset(
         .with_file_name("heightfield.json")
         .to_string_lossy()
         .replace('\\', "/");
-    Ok(json!({ "dry_run": false, "written": [dest, json_rel], "preview": preview }))
+    let mut written = vec![dest.to_owned(), json_rel];
+    if let Some(descriptor) = &canonical_raster {
+        let raster_doc =
+            serde_json::to_vec_pretty(descriptor).map_err(|e| coded("height_io_write", e.to_string()))?;
+        crate::bake_export::write_atomic(&raster_path, &raster_doc)
+            .map_err(|e| coded("height_io_write", e.to_string()))?;
+        let raster_rel = Path::new(dest)
+            .with_file_name("heightfield.raster.json")
+            .to_string_lossy()
+            .replace('\\', "/");
+        written.push(raster_rel);
+    } else if dest_raster.is_some() {
+        // A stale descriptor would override the new grid and mask on the next cook.
+        match std::fs::remove_file(&raster_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(coded("height_io_write", e.to_string())),
+        }
+    }
+    Ok(json!({ "dry_run": false, "written": written, "preview": preview }))
 }
 
 /// The files a published tile set must not sit beside: the cook reads one or the other
@@ -1322,4 +1357,70 @@ fn publish_tile_set(
     crate::bake_export::write_atomic(&tiles_path, &bytes)
         .map_err(|e| coded("height_io_write", e.to_string()))?;
     Ok(json!({ "dry_run": false, "written": written, "preview": preview }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kib_terrain_import_spacing_inspect_and_publish_anisotropic_masked_source() {
+        let root = regia_test_utils::unique_temp_dir("kib-agent-terrain-source");
+        std::fs::create_dir_all(&root).expect("root");
+        let src = json!({
+            "schema": 2,
+            "grid": {"cols": 5, "rows": 3, "cell_m": 1.0},
+            "units": {"kind": "counts", "meters_per_count": 0.125, "zero_counts": 1000},
+            "counts": [1000, 1008, 1016, 1024, 1032, 1008, 1016, 65535, 1032, 1040, 1016, 1024, 1032, 1040, 1048]
+        });
+        std::fs::write(root.join("src.json"), src.to_string()).expect("src");
+        let desc = json!({
+            "raster_descriptor": 2,
+            "spacing_m": [2.0, 0.5],
+            "registration": "edge",
+            "origin_m": [10.0, -4.0],
+            "nodata_counts": 65535,
+            "missing_data": "holes"
+        });
+        let report = inspect_project_source(
+            &root,
+            ImportLimits::default(),
+            &json!({"path": "src.json", "raster": desc}),
+        )
+        .expect("inspect v2 holes descriptor");
+        assert_eq!(report["runtime_map"]["loadable"], true);
+        assert_eq!(report["runtime_map"]["hole"], true);
+        assert_eq!(report["runtime_map"]["world_width"], 8.0);
+        assert_eq!(report["runtime_map"]["world_depth"], 1.0);
+
+        let published = publish_source_asset(
+            &root,
+            ImportLimits::default(),
+            &json!({"path": "src.json", "raster": desc}),
+            "assets/maps/aniso/heightfield.png",
+            false,
+            false,
+        )
+        .expect("publish anisotropic masked source");
+        let written = published["written"].as_array().expect("written list");
+        assert!(
+            written
+                .iter()
+                .any(|v| v == "assets/maps/aniso/heightfield.raster.json"),
+            "{written:?}"
+        );
+        let descriptor = root.join("assets/maps/aniso/heightfield.raster.json");
+        assert!(descriptor.is_file());
+        publish_source_asset(
+            &root,
+            ImportLimits::default(),
+            &json!({"path": "src.json"}),
+            "assets/maps/aniso/heightfield.png",
+            true,
+            false,
+        )
+        .expect("replace with the square source");
+        assert!(!descriptor.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

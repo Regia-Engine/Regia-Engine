@@ -27,6 +27,7 @@
 //! with it.
 
 use regia_animation::curve::{Curve, CurveKey, CurveKeyKind};
+use regia_animation::curve_tangents::{CurveKeyHandles, TangentMode, resolved_kind, value_at_authored};
 use regia_framework::sequencer::edit::EditError;
 use regia_framework::sequencer::{Channel, Ease, ScalarKey, Tangent, Vec3Key};
 
@@ -243,6 +244,7 @@ pub fn span_of(len: usize, span: Option<(usize, usize)>) -> Result<(usize, usize
 /// # Errors
 /// `curve_cleanup_bad_span`, `curve_cleanup_bad_param`, or `curve_cleanup_too_many_keys` when a
 /// bake would write more than [`MAX_BAKED_KEYS`]. On an error `keys` is unchanged.
+#[cfg(test)]
 pub fn cleanup<K: CurveKeys>(
     keys: &mut K,
     tool: CleanupTool,
@@ -490,6 +492,28 @@ impl CleanupOp {
         }
     }
 
+    /// The Clip panel and the agent edit the same keys and handles as one undo step.
+    pub(crate) fn run_authored(
+        &self,
+        curve: &mut Curve,
+        handles: &mut Vec<CurveKeyHandles>,
+    ) -> Result<CleanupReport, EditError> {
+        if handles.is_empty() || handles.len() != curve.keys.len() {
+            let result = self.run(curve, 0)?;
+            // A stale list must not become valid if a later edit happens to match its length.
+            handles.clear();
+            return Ok(result);
+        }
+        let mut keys = ClipKeys {
+            curve: std::mem::take(curve),
+            handles: std::mem::take(handles),
+        };
+        let result = self.run(&mut keys, 0);
+        *curve = keys.curve;
+        *handles = keys.handles;
+        result
+    }
+
     /// The agent name of the edit (a tool name, or `retime`).
     pub(crate) fn name(&self) -> &'static str {
         match self {
@@ -683,6 +707,85 @@ impl CurveKeys for Curve {
             })
             .collect();
         self.keys.splice(first..=last, new);
+    }
+}
+
+/// The curve and its one-to-one handle list must stay together in reduction trial copies.
+#[derive(Clone)]
+struct ClipKeys {
+    curve: Curve,
+    handles: Vec<CurveKeyHandles>,
+}
+
+impl CurveKeys for ClipKeys {
+    fn len(&self) -> usize {
+        self.curve.keys.len()
+    }
+
+    fn components(&self) -> usize {
+        1
+    }
+
+    fn time(&self, i: usize) -> f32 {
+        self.curve.time(i)
+    }
+
+    fn value(&self, i: usize, c: usize) -> f32 {
+        self.curve.value(i, c)
+    }
+
+    fn set_value(&mut self, i: usize, c: usize, value: f32) {
+        self.curve.set_value(i, c, value);
+    }
+
+    fn set_time(&mut self, i: usize, t: f32) {
+        self.curve.set_time(i, t);
+    }
+
+    fn scale_slopes(&mut self, i: usize, factor: &[f32]) {
+        self.curve.scale_slopes(i, factor);
+    }
+
+    fn sample(&self, t: f32, _c: usize) -> f32 {
+        value_at_authored(&self.curve, &self.handles, t)
+    }
+
+    fn remove(&mut self, i: usize) {
+        if self.curve.remove_key(i).is_some() {
+            self.handles.remove(i);
+        }
+    }
+
+    fn holds(&self, i: usize) -> bool {
+        self.handles
+            .get(i)
+            .is_some_and(|h| h.mode == TangentMode::Constant)
+    }
+
+    fn replace_span(&mut self, first: usize, last: usize, baked: &[BakedKey]) {
+        let left = self.handles[first].left_weight;
+        let right = self.handles[last].right_weight;
+        // Resolve both boundary slopes before changing their neighbors. Slopes on baked
+        // keys are explicit, even if one happens to match an automatic slope.
+        for i in [first, last] {
+            self.curve.keys[i].kind = resolved_kind(&self.curve.keys, &self.handles, i);
+        }
+        self.curve.replace_span(first, last, baked);
+        let end = first + baked.len();
+        let replacement = self.curve.keys[first..end].iter().map(|key| {
+            CurveKeyHandles::new(match key.kind {
+                CurveKeyKind::Linear => TangentMode::Linear,
+                CurveKeyKind::Constant => TangentMode::Constant,
+                CurveKeyKind::Cubic {
+                    left_tangent,
+                    right_tangent,
+                } if left_tangent == right_tangent => TangentMode::Aligned,
+                CurveKeyKind::Cubic { .. } => TangentMode::Broken,
+            })
+        });
+        self.handles.splice(first..=last, replacement);
+        self.handles[first].left_weight = left;
+        self.handles[end - 1].right_weight = right;
     }
 }
 

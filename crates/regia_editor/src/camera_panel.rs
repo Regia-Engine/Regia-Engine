@@ -764,7 +764,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World) {
     });
     ui.horizontal(|ui| {
         ui.label(tr!("ed-camera-panel-load", "Load"));
-        ui.text_edit_singleline(&mut panel.load_path);
+        ui.add(crate::controls::floor_text_line(ui, &mut panel.load_path));
         if ui.button(tr!("ed-camera-panel-load", "Load")).clicked() {
             let path = panel.load_path.clone();
             let result = load_project_file(world, &path).map(|status| json!({ "status": status.name() }));
@@ -920,13 +920,14 @@ fn asset_page(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World) {
         n = page["director"].as_str().unwrap_or("?")
     ));
     if let Some(detail) = row["file_error"]["detail"].as_str() {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 90, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 90, 90),
-            ),
-            detail,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, detail),
         );
     }
     egui::ScrollArea::vertical()
@@ -1056,7 +1057,7 @@ fn params_editor(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World, 
                     });
                     any
                 }
-                ParamValue::Name(v) => ui.text_edit_singleline(v).changed(),
+                ParamValue::Name(v) => ui.add(crate::controls::floor_text_line(ui, v)).changed(),
             };
             if edited {
                 changed = Some((key, value));
@@ -1139,7 +1140,7 @@ fn rigs_editor(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World, na
                     Some((rig, text)) if *rig == rig_name => text.clone(),
                     _ => rig_name.clone(),
                 };
-                if ui.text_edit_singleline(&mut text).changed() {
+                if ui.add(crate::controls::floor_text_line(ui, &mut text)).changed() {
                     panel.rename = Some((rig_name.clone(), text.clone()));
                 }
                 if ui
@@ -1481,13 +1482,14 @@ fn node_details(ui: &mut egui::Ui, panel: &mut CameraPanel, world: &mut World, n
                 }
             }
             Err(e) => {
+                let kib_status_color_2 = crate::theme::tone(
+                    ui.ctx(),
+                    crate::theme::Tone::Error,
+                    egui::Color32::from_rgb(230, 90, 90),
+                );
                 ui.colored_label(
-                    crate::theme::tone(
-                        ui.ctx(),
-                        crate::theme::Tone::Error,
-                        egui::Color32::from_rgb(230, 90, 90),
-                    ),
-                    e.message,
+                    kib_status_color_2,
+                    crate::controls::status_line(crate::theme::Tone::Error, e.message),
                 );
             }
         });

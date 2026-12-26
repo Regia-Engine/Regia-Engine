@@ -38,9 +38,9 @@ use crate::constants::{FLT_MAX, PI};
 use crate::field::{DirtyCell, HeightDeltaEdit, HeightDeltaField, HeightDeltaHook};
 use crate::float::{det_max, det_min};
 use crate::geom::height::{
-    Diagonal, EdgeRule, GridConvention, GridFrame, HeightGrid, HeightHookResolver, HeightInterp, HeightPatch,
-    NoHeightHooks, PatchRule, PeakBound, TriangleForm, load_edge_rule_v2, load_edge_rule_with_hooks,
-    load_interp_v2, load_interp_with_hooks, load_patch_rule_v2, load_patch_rule_with_hooks, save_edge_rule,
+    Diagonal, EdgeRule, HeightGrid, HeightHookResolver, HeightInterp, HeightPatch, NoHeightHooks, PatchRule,
+    PeakBound, TriangleForm, load_edge_rule_v2, load_edge_rule_with_hooks, load_grid_head, load_interp_v2,
+    load_interp_with_hooks, load_patch_rule_v2, load_patch_rule_with_hooks, save_edge_rule, save_grid_head,
     save_interp, save_patch_rule,
 };
 use crate::hash::{Mix, StateHash};
@@ -1106,11 +1106,21 @@ pub fn eval_source_triangle_height(
             let dv = v2.y - v0.y;
             (v0.y + du * (u - 1.0)) + dv * v
         }
+        (true, 0, TriangleForm::Origin) => {
+            let du = v0.y - v1.y;
+            let dv = v2.y - v0.y;
+            (v1.y + u * du) + v * dv
+        }
         (true, _, TriangleForm::Barycentric) => v2.y * (1.0 - v) + v0.y * (v - u) + v1.y * u,
         (true, _, TriangleForm::Corner) => {
             let du = v1.y - v0.y;
             let dv = v0.y - v2.y;
             (v0.y + du * u) + dv * (v - 1.0)
+        }
+        (true, _, TriangleForm::Origin) => {
+            let du = v1.y - v0.y;
+            let dv = v0.y - v2.y;
+            (v2.y + u * du) + v * dv
         }
         (false, 0, TriangleForm::Barycentric) => v0.y * ((1.0 - u) - v) + v2.y * u + v1.y * v,
         (false, 0, TriangleForm::Corner) => {
@@ -1118,8 +1128,13 @@ pub fn eval_source_triangle_height(
             let dv = v1.y - v0.y;
             (v0.y + du * u) + dv * v
         }
+        (false, 0, TriangleForm::Origin) => {
+            let du = v2.y - v0.y;
+            let dv = v1.y - v0.y;
+            (v0.y + u * du) + v * dv
+        }
         (false, _, TriangleForm::Barycentric) => v0.y * ((u + v) - 1.0) + v1.y * (1.0 - v) + v2.y * (1.0 - u),
-        (false, _, TriangleForm::Corner) => {
+        (false, _, TriangleForm::Corner | TriangleForm::Origin) => {
             let du = v0.y - v2.y;
             let dv = v0.y - v1.y;
             (v0.y + du * (u - 1.0)) + dv * (v - 1.0)
@@ -1445,8 +1460,7 @@ impl HeightField {
         let scale = self.grid.frame().height_scale;
         if width == 0
             || height == 0
-            || !scale.is_finite()
-            || scale == 0.0
+            || !scale.is_usable()
             || heights_mm.len() != width as usize * height as usize
         {
             return (Vec::new(), None);
@@ -1474,7 +1488,7 @@ impl HeightField {
                 let new_y = crate::debris::fixed::mm_to_m(heights_mm[dr * width as usize + dc]);
                 lo_y = det_min(lo_y, det_min(old_y, new_y));
                 hi_y = det_max(hi_y, det_max(old_y, new_y));
-                self.grid.set_raw_sample(sc, wr, new_y / scale);
+                self.grid.set_raw_sample(sc, wr, scale.invert(new_y));
                 self.bounds.lower.y = det_min(self.bounds.lower.y, new_y);
                 self.bounds.upper.y = det_max(self.bounds.upper.y, new_y);
             }
@@ -1553,6 +1567,7 @@ impl HeightField {
     ) -> Result<Self, DetStateError> {
         Self::load_body(
             r,
+            true,
             |r| load_interp_with_hooks(r, resolver),
             |r| load_edge_rule_with_hooks(r, resolver),
             |r| load_patch_rule_with_hooks(r, resolver),
@@ -1560,31 +1575,25 @@ impl HeightField {
     }
 
     fn load_v2(r: &mut DetReader<'_>) -> Result<Self, DetStateError> {
-        Self::load_body(r, load_interp_v2, load_edge_rule_v2, load_patch_rule_v2)
+        Self::load_body(r, false, load_interp_v2, load_edge_rule_v2, load_patch_rule_v2)
     }
 
     fn load_body(
         r: &mut DetReader<'_>,
+        extensions: bool,
         read_interp: impl FnOnce(&mut DetReader<'_>) -> Result<HeightInterp, DetStateError>,
         read_edge: impl FnOnce(&mut DetReader<'_>) -> Result<EdgeRule, DetStateError>,
         read_patch: impl FnOnce(&mut DetReader<'_>) -> Result<PatchRule, DetStateError>,
     ) -> Result<Self, DetStateError> {
-        let ox = r.f32()?;
-        let oz = r.f32()?;
-        let spacing = r.f32()?;
-        let mirror_x = r.bool()?;
-        let height_scale = r.f32()?;
-        let convention = match r.u8()? {
-            0 => GridConvention::SpanNMinus1,
-            1 => GridConvention::SpanN,
-            v => return Err(DetStateError::bad_value(format_args!("grid convention {v}"))),
-        };
+        let head = load_grid_head(r, extensions)?;
         let interp = read_interp(r)?;
         let pb = PeakBound {
             tile_cells: r.u32()? as usize,
             pad_cells: r.u32()? as usize,
             relative: r.f32()?,
             absolute: r.f32()?,
+            margin: head.margin,
+            negative_side_scale: head.negative_side_scale,
         };
         let cols = r.u32()? as usize;
         let rows = r.u32()? as usize;
@@ -1613,17 +1622,11 @@ impl HeightField {
             patches.push(HeightPatch::load(r)?);
         }
         let displacement = HeightDeltaField::load(r)?;
-        let frame = GridFrame {
-            origin: [ox, oz],
-            spacing,
-            mirror_x,
-            height_scale,
-            convention,
-        };
-        let grid = HeightGrid::new(frame, interp, cols, rows, samples)
+        let grid = HeightGrid::new(head.frame, interp, cols, rows, samples)
             .map_err(|e| DetStateError::bad_value(format_args!("height grid: {e}")))?
             .with_peak_bound(pb)
             .with_edge_rule(edge_rule)
+            .with_cell_rule(head.cell_rule)
             .with_hole_mask(cell_holes)
             .map_err(|e| DetStateError::bad_value(format_args!("height grid holes: {e}")))?
             .with_patches(patches, patch_rule);
@@ -1733,16 +1736,7 @@ impl DetState for HeightField {
     const STATE_VERSION: u32 = HEIGHT_FIELD_SNAPSHOT_VERSION;
 
     fn save(&self, w: &mut DetWriter) {
-        let f = self.grid.frame();
-        w.f32(f.origin[0]);
-        w.f32(f.origin[1]);
-        w.f32(f.spacing);
-        w.bool(f.mirror_x);
-        w.f32(f.height_scale);
-        w.u8(match f.convention {
-            GridConvention::SpanNMinus1 => 0,
-            GridConvention::SpanN => 1,
-        });
+        save_grid_head(&self.grid, w);
         save_interp(self.grid.interp(), w);
         let pb = self.grid.peak_bound();
         w.u32(pb.tile_cells as u32);

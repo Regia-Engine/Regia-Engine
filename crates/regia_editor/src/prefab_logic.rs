@@ -66,7 +66,7 @@ pub struct PrefabLogic {
 
 /// Registers the component's types in the edit world (the editor's edit world runs no
 /// `regia_ai::AiPlugin`, so they are not there unless the host added them).
-fn ensure_registered(world: &mut World) {
+pub(crate) fn ensure_registered(world: &mut World) {
     let registry = world
         .get_resource_or_insert_with(AppTypeRegistry::default)
         .clone();

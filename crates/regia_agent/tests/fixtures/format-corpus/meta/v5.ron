@@ -1,0 +1,15 @@
+(
+    format_version: 5,
+    id: "67e55044-10b1-426f-9247-bb680e5fe0c8",
+    importer: "gltf",
+    settings: "(forward: Convert, scale: 1.0, meshlets: true, attach_points: [(name: \"muzzle\", position: (0.0, 0.25, -1.2), rotation: (0.0, 0.0, 0.0, 1.0)), (name: \"scope\", position: (0.0, 0.4, 0.1), rotation: (0.0, 0.70710677, 0.0, 0.70710677))])",
+    sub_assets: [
+        (path: "mesh/Helmet", id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890", type_path: "regia_asset::CpuMesh"),
+    ],
+    provenance: (
+        origin: "Static mesh attachment points fixture",
+        tool: import,
+        reviewer: pending,
+        created_utc: "2026-12-21T08:00:00Z",
+    ),
+)

@@ -114,6 +114,7 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `regia_editor` | (always) `import_fuzz` | `import.gltf`, `import.obj`, `import.bvh`, `import.ply`, `import.stl`, `import.psd` and `import.font_subset` (`regia_asset_pipeline::fuzz_entry`) in `fuzz.targets` (ADR-2084, ADR-2532, ADR-2697, ADR-3244). | [Fuzzing](agents/fuzzing.md) |
 | `regia_editor` | (always) `import_fuzz` | `import.gltf`, `import.obj`, `import.bvh` and `import.font_subset` (`regia_asset_pipeline::fuzz_entry`) in `fuzz.targets` (ADR-2084, ADR-2532, ADR-2697). | [Fuzzing](agents/fuzzing.md) |
 | `regia_editor` | (always) `import_fuzz` | `import.hdr`, `import.exr`, `import.tiled_tmx`, `import.tiled_tmj`, `import.tiled_tsx`, `import.tiled_tsj`, `import.ies`, `import.audio_wav`, `import.audio_flac`, `import.audio_ogg`, `import.webm`, `import.heightmap_r16`, `import.atlas_ron` and `import.fbx` (`regia_asset_pipeline::fuzz_entry::more_entries`) in `fuzz.targets`, and in `cargo xtask fuzz list` (ADR-3262). | [Fuzzing](agents/fuzzing.md) |
+| `regia_editor` | (always) `import_fuzz` | `import.gltf_splat` and `import.spz` (`regia_asset_pipeline::fuzz_entry::more_entries`) in `fuzz.targets`, and in `cargo xtask fuzz list` (ADR-16762). | [Fuzzing](agents/fuzzing.md) |
 | `regia_render`, `regia_terrain` | `quality::TerrainVtPolicy`, `VirtualTextureSettings::late_depth_fallback` | Opt-ins for the terrain virtual texture beyond Desktop Low on Linux: Desktop High (11.5 GB+ cards, 768 MiB budget), Windows, AMD; the late-depth path for DX12 and Metal; all off by default (ADR-2122). | [Terrain virtual texture tiers](agents/terrain-vt-tiers.md) |
 | `arena` (sample) | `agent` (default) | Install the `abilities.*` and `chooser.*` agent-extension methods for the arena's state-tree bots, abilities and weapon chooser (ADR-2134). | [Arena](agents/arena.md) |
 | `regia_editor` | `pie` play level, `render` terrain bridge | Play registers its snapshot as the play level, so an `absent` layer despawns and respawns its members in play; the editor's terrain bridge skips a parked terrain; `level.layers` reports `despawned` and `parked` (spec 37, ADR-2161). | [Levels](agents/levels-layers-instances.md) |
@@ -219,6 +220,7 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `regia_render` | Visibility path in the game-frame warm (`warm_extracted_at`, `visbuffer/gpu/warm.rs`) | A profile selecting `dense` draws one window-size warm frame through the path and keeps a list reserve from its thresholds: the frame a scene turns dense creates nothing (ADR-2689). | [Visibility buffer](agents/visbuffer.md#dense-scenes-selecting-the-path) |
 | `regia_render` | `visbuffer::DensityMetrics`, `DENSITY_TILE_PX`, `DenseSceneSelect::at_density` | Density units for the dense-scene thresholds (triangles per pixel, meshes per Mpx, clusters per 16 px tile), printed by `visbuffer_dense_bench` (ADR-2689). | [Visibility buffer](agents/visbuffer.md#choosing-the-thresholds) |
 | `regia_render` | `VisBufferSettings::software_raster` with double-sided materials | The compute rasterizer takes double-sided clusters and draws their back faces; shadow clusters stay in hardware (ADR-2689). | [Visibility buffer](agents/visbuffer.md#software-raster) |
+| `regia_render` | (always) `CameraRollDriven`, `camera_draws_roll`, `ExtractedCamera::up`, `ExtractedFrame::view_up`, `FrameRenderer::set_next_view_up`, `view_math::{camera_view_up, level_look_rotation}` | A camera's roll in the picture: which cameras draw it, the up direction of an extracted view, how a host hands it to the renderer, and the rotation of a camera without roll (ADR-17485). | [Camera paths](agents/camera-paths.md) |
 | `regia_render` | `DdgiSettings::{seed_updates, visibility_blend, screen_max, recent_weight}` (no Cargo feature; all four on for the `low` and `medium` tiers) | Probe seeding after a scroll or on leaving geometry, the visibility blend between cascades (a tall room's top stays dark), a per-tier screen lookup region with a quarter-resolution fallback, a recent-weighted running average for faster multi-bounce convergence (ADR-2605). | [Dynamic GI tiers](agents/dynamic-gi.md#after-a-fast-camera-stops) |
 | `regia_render` | `RadianceCacheSettings::{rays, steps, sky_early_out, count_work}`, `economy()` (no Cargo feature) | The radiance cache gather's cost: rays taking turns, steps, the sky stop, and GPU work counters (`RadianceCacheStatus::work`); `render.set_radiance_cache {gather, count_work}`, `renderer.work` (ADR-2605). | [Radiance cache](agents/radiance-cache.md) |
 | `regia_pt`, `regia_asset` | `checkpoint` / `bake_checkpoint` (modules, no Cargo feature) | Resumable bakes (ADR-3095): `bake_lightmap_checkpointed`, `bake_lightmap_gpu_checkpointed` (`lightmap-gpu`), `bake_gi_volume_checkpointed`, `BakeCheckpointPlan`, `BakeCheckpointStats`, `BakeProgressEstimate`, `bake_checkpoint_error_code`, `lightmap_input_hash`, `gi_input_hash`; `BakeCheckpoint`, `read_header`, `checkpoint_status`, `bake_eta_seconds`. | [Resumable bakes](agents/bake-checkpoints.md) |
@@ -309,7 +311,7 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `regia_net` | `replication::{client_apply_state, despawn_copies, client_drop_for_travel}`, `ClientStateChannel::{begin_travel_floor, clear_travel_tombstone, is_tombstoned}`, `ClientStateCounters::tombstoned` (no Cargo feature) | Travel tombstones on the reliable tick stream (spec 77 § 6.2 step 3; ADR-7295): a travel's watermark floors the old level's `NetId`s on every wire, so spawn and update records still in flight when `TravelBegin` overtakes the stream are dropped and counted instead of showing the copies until the despawn records arrive; each despawn record clears its id; a client's `session.state` → `travel.tombstoned` reports the drops. Two-process loopback-UDP travel test (`tests/session_post05w4_udp.rs`). | [Net session (agents)](agents/net-session.md) |
 | `regia_scene`, `regia_editor` | (always) `spawn::{SnapshotCache, SnapshotComponents, snapshot_scene_cached}`, `level::snapshot_level_cached`, `autosave_incremental` (`LevelSnapshotCache`, `SnapshotStats`) | The incremental level autosave: an entity whose saved components did not change since the last tick is not reflected again; the file is byte-identical to a full snapshot's; `editor.autosave_state` reports `level_snapshot { reflected, reused, full }` (ADR-7748). | [Editor autosave and crash recovery](agents/editor-autosave.md) |
 | `regia_editor` | (always) `state_fuzz` | `editor.view_state` (`.regia/editor_view.ron`), `editor.autosave_index` (the document autosave index) and `editor.tool_manifest` (`<id>.tool.toml`) in `fuzz.targets`, each through the editor's own loader (ADR-7748). | [Fuzzing](agents/fuzzing.md) |
-| `regia_asset`, `regia_asset_pipeline` | `META_FORMAT_VERSION` 4, `LOSSLESS_CLIPS_KEY`, `LOSSLESS_CLIP_NAMES_KEY`, `clip_cook_lossless`, `MetaSidecar::lossless_clips`; `GltfImporterSettings::{lossless_clips, lossless_clip_names}`, `FbxImportSettings::{lossless_clips, lossless_clip_names}`, `BvhImportSettings::{lossless_clips, lossless_clip_names}` (no Cargo feature) | A per-asset `.meta` switch (`lossless_clips`) and per-clip list (`lossless_clip_names`, `.meta` v4, ADR-13933, ADR-13956) that cook animation clips bit-exact instead of compressed; settable per source or by an import rule (ADR-7819). Agent: `editor.set_import_settings` with `(lossless_clips: true)` or `(lossless_clip_names: ["take"])`. | [Lossless animation clips](agents/lossless-clips.md) |
+| `regia_asset`, `regia_asset_pipeline` | `META_FORMAT_VERSION` 5, `LOSSLESS_CLIPS_KEY`, `LOSSLESS_CLIP_NAMES_KEY`, `clip_cook_lossless`, `MetaSidecar::lossless_clips`; `GltfImporterSettings::{lossless_clips, lossless_clip_names}`, `FbxImportSettings::{lossless_clips, lossless_clip_names}`, `BvhImportSettings::{lossless_clips, lossless_clip_names}` (no Cargo feature) | A per-asset `.meta` switch (`lossless_clips`) and per-clip list (`lossless_clip_names`, `.meta` v4, ADR-13933, ADR-13956) that cook animation clips bit-exact instead of compressed; settable per source or by an import rule (ADR-7819). Agent: `editor.set_import_settings` with `(lossless_clips: true)` or `(lossless_clip_names: ["take"])`. | [Lossless animation clips](agents/lossless-clips.md) |
 | `regia_asset_pipeline` | `gltf_material_lint` (module, always on) | Configurable factor, ORM, transmission and emissive authoring checks and metadata-only repair (ADR-8061). | [glTF material lint](agents/gltf-material-lint.md) |
 | `regia_detsim` | `serde` | `Serialize`/`Deserialize` on the lockstep hover parameters and state (`regia_detsim::hover::HoverParams`, `HoverState`) for a game that keeps them in wire snapshots or settings files; off by default (ADR-8079). | [Hover step (lockstep)](agents/det-hover.md) |
 | `regia_audio`, `regia_editor`, `regia_cli` | (always) `bus` (`AUDIO_BUSES_FORMAT_VERSION` 1, `BusLayout::{version, snapshots, parse, to_ron, same_tracks, snapshot}`, `BusEffect::{Bypassed, is_bypassed, active, with_bypass, kind, of_kind}`, `BUS_EFFECT_KINDS`, `migrate_audio_buses_ron`, `bus_layout_schema_fingerprint`), `snapshot` (`AudioSnapshot::{bus_mutes, send_volumes, blend_secs}`, `SnapshotSend`), `Audio::{set_bus_layout, apply_snapshot, snapshot}`; `audio_mixer_panel` chain editor | The mixer dock edits each bus's effect chain (add, remove, reorder, bypass), its post-fader sends and named snapshots (save, apply with a blend time, release), and writes `config/audio.ron` as the new `audio-buses` v1 format (v0 migrates; `regia upgrade-project` row) (P-227, ADR-8105 (g), ADR-8354). Agent: `editor.audio_mixer_chain`, `editor.audio_mixer_send`, `editor.audio_mixer_snapshot`, `editor.audio_mixer_save`. | [audio mixer](agents/audio-mixer.md) |
@@ -325,6 +327,7 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `regia_dylib` | `logic` | Forward `regia/logic` (logic graphs, `regia::logic_bridge`) through the hot-reload dylib (ADR-8716). | [Logic graphs](agents/logic-graph.md) |
 | `regia_steam` | `steamworks` (example `steam_live_two_account`; `LiveSteamTickets` share one `ValidateAuthTicketResponse` registration) | Live two-account check: lobby game-server field after `set_server` / `clear_server` as the other account reads it, `LiveSteamTickets` against Steam's real answers (Ok, `AuthTicketCancelled`, restart), every callback logged; owner-run test tool, no protocol method (ADR-10123). | [Steam real run (§ 6)](user-guide/steam-real-run.md#6-live-lobby-game-server-and-auth-tickets-steam_live_two_account) |
 | `regia_render` | (always) `ForwardVariantMode`, `ForwardExtras`, `PipelineKey::extras`, `REGIA_FORWARD_VARIANTS` | Per-frame forward variants: the five v0.6 forward blocks (debug views, extra directional lights, ambient volumes, far band, interior bake) are variant flags; on Adreno each frame composes only the blocks it uses, same pixels (ADR-10767). | [Forward variants](agents/forward-variants.md) |
+| `regia_gen` | `rayon` | Optional parallel closed-solid boolean kernel; output bytes must match serial. | [Closed mesh booleans](agents/mesh-boolean.md) |
 
 | Crate | Feature | What it does | Page |
 |---|---|---|---|
@@ -588,6 +591,7 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `regia_render` | Pre-device primary-window branding (ADR-13209), `BootSplash::with_native_present()`, `render.boot_timeline` native and swapchain marks, `agent.guide` topic `native-boot-splash` | [Check the native boot splash](agents/native-boot-splash.md) |
 | `regia_render` | `prepare-record` | Capture native pipeline descriptors for a scene prepare using the matching wgpu-hal patch. | [Record a scene prepare](agents/scene-prepare-record.md) |
 | `regia_editor` | `zoom2d` (module: `View2dZoom`, `Zoom2dAction`, `Frame2dError`, `zoom_of`, `set_zoom`, `step_zoom`, `zoom_label`, `apply`, `apply_to_front_pane`, `take_digit_preset`, `pane_readout`, `tab_row`), `go_to_position` (module: `GoToForm`, `GoToError`, `parse_fields`, `go_to`, `open_form`, `window`), `transform_reset` (module: `ResetPart`, `ResetError`, `reset_selection`) (no Cargo feature) | The 2D front pane's zoom readout with steps, a 100 % reset, digit-key presets, integer-only stops, center on selection and fit selection; Go to position for the active pane's camera; reset position, rotation or scale of the top-level selection as one undo step (ADR-12771). Agent: `editor.view2d_zoom`, `editor.view2d_frame`, `editor.go_to_position`, `editor.reset_transform`. | [2D mode](agents/editor-2d.md), [Viewport tools](agents/viewport-tools.md) |
+| `regia_editor` | `mode2d::scene_view` (module: `SceneView2d`, `candidates`, `pick_click`, `pick_hook`, `gizmo_drag_2d`, `snap_to`, `render_image`, `set_layout`), `handles::handle2d` (module: `Handle2dRegistry`, `Handle2dKind`, `rect_resize`) (no Cargo feature) | The 2D scene view: a front orthographic layout remembered per project, drawn by the 2D renderer with the camera frame, alpha-tested picking in draw order with click cycling and box select, a 2D gizmo without Z, pixel, grid and rotation snaps, rect handles on `Sprite::size`, and play through the game's `Camera2d` (ADR-15329). Agent: `editor.view2d_get`, `editor.view2d_set`, `editor.handle2d_list`, `editor.handle2d_drag`; `world.pick {view: "2d"}`. | [2D mode: the 2D scene view](agents/editor-2d.md) |
 | `regia_editor` | `brand_motion` (`OverlayMotionStatus`, `OverlayState`, `BackdropRegion`, `overlay_status`, `publish_status`, `closing_layer`, `fade_out_opacity`, `fades_out`, `MAX_FADE_OUT_SHAPES`, `BACKDROP_BLUR_POINTS`), `overlay_backdrop` (`BackdropBlur`, `BackdropMarker`, `split_at_backdrops`, `backdrop_quads`, `OVERLAY_BLUR_PREF`), `editor.overlay_motion` | Menu and popup fade-out (ADR-12877): a menu or popup closed by a pointer click keeps its last picture on a paint-only layer and fades it out over 100 ms; keyboard, agent and program closes, windows, tooltips and reduced motion are instant. Each open or closing overlay reports its backdrop region and optionally draws translucent backdrop blur when `appearance.overlay_blur` is on (ADR-12879). | [Editor motion: overlay fades](agents/editor-motion.md) |
 | `regia_framework` / `regia_editor` | `extension::identity` (`ExtensionIdentity`, `IDENTITY_MAGIC`, `IDENTITY_VERSION`, `IDENTITY_SIZE`, `IDENTITY_DATA_SYMBOL`, `IDENTITY_ID_BYTES`, `IDENTITY_VERSION_BYTES`, `IDENTITY_FIELDS`), `DynamicRecord::identity`, `regia_editor::extension::load::check_library`, `LoadedExtension::identity` | A dynamic extension's identity record (`REGIA_EXTENSION_IDENTITY`: manifest id, version and manifest hash), built by `regia::extension!` and read from the library file next to the stamp; a missing or inconsistent identity is `not_an_extension`, and `plugin.info` reports `dynamic.identity` (spec 57 § 2.8.1, ADR-12189). | [Extensions](agents/plugins.md) |
 | `audio_lab` (sample) | `dsp_page` (module, no Cargo feature): `DspPagePlugin`, `DspPage`, `render_dsp_page`, `DspPageTake`, `DspPageError`, `project_bus_layout`, `probe_sine_440`, `page_bus_values`; `audio_lab --project <dir>` | The DSP graph end to end (spec 130 § 12 M5, ADR-12525): the lab plays a project's `config/audio_graph.ron` on its `config/audio.ron` bus tree, counts the fixed frames on which the graph moved the `Ambience` values, and renders a runtime take whose hash equals `editor.dsp_audition`'s. | [DSP graph (agents)](agents/dsp-graph.md#the-audio_lab-dsp-page), [DSP Graph](user-guide/editor-guide/dsp-graph.md) |
@@ -619,7 +623,7 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `regia_phys_core` | CCD speed for a single step | `World::step_without_bullet_speed_cap` advances CCD bodies at their authored linear velocity. The 3D facade selects this policy for `RigidBody::ccd`. | [Physics backend](agents/physics-backend.md#selecting-a-backend) |
 | `regia_physics` | `default = ["phys_v2"]`, `rapier` (ADR-15623) | Regia Physics (`phys_v2`) is the default 3D backend; `--no-default-features --features rapier` selects the legacy rapier3d pipeline for one release. | [Physics backend](agents/physics-backend.md#selecting-a-backend) |
 | `regia_phys_core` | `tools` | Default-off offline heightfield cave baking: parameterized raising, hollow floors, mouth holes, lintels and deterministic static-triangle merging. No runtime crate enables it. | [Heightfield cave baking](agents/cave-carve.md) |
-| `regia_script_lua` | `default` = `ecs`, `ecs` (ADR-16218) | `ecs` adds the ECS adapter (`EcsModWorld`, `LuaModsPlugin` with its `lua.*` agent methods, save sections and fuzz targets, `ModFiles::from_mods_vfs`, and the component derives); with `--no-default-features` the crate builds without `regia_ecs` or `bevy_ecs`, and a game-owned simulation hosts mods, including `parallel_tick`, through `ModWorld` and `ModWorldView`. | [Hosting Lua in a game-owned simulation](agents/lua-parallel-mods.md#hosting-lua-in-a-game-owned-simulation) |
+| `regia_script_lua` | `default` = `ecs` and `lua51`, `ecs` (ADR-16218) | `ecs` adds the ECS adapter (`EcsModWorld`, `LuaModsPlugin` with its `lua.*` agent methods, save sections and fuzz targets, `ModFiles::from_mods_vfs`, and the component derives); with `--no-default-features --features lua51` the crate builds without `regia_ecs` or `bevy_ecs`, and a game-owned simulation hosts mods, including `parallel_tick`, through `ModWorld` and `ModWorldView`. | [Hosting Lua in a game-owned simulation](agents/lua-parallel-mods.md#hosting-lua-in-a-game-owned-simulation) |
 | `regia_net`, `regia_agent`, `regia_editor` | external replication byte profile (no Cargo feature; spec 120 addendum A2, ADR-16395) | Per-field, per-class and per-record-kind byte breakdown of ECS-free replication (`ExternalReplication::set_byte_profile`), `net.external_bandwidth`, `net.external_byte_profile`, the Net panel table and one overlay line. | [External replication](agents/net-external-replication.md) |
 | `regia_net`, `regia_agent` | `input_delay` (`InputDelayPolicy`, `InputDelayController`, `InputDelayError`, `MAX_INPUT_DELAY_TICKS`, `INPUT_DELAY_CALM_MS`; no Cargo feature; spec 120 addendum A1, ADR-16447) | Per-connection client-server input delay for both ECS `ClientPrediction` and ECS-free `PredictionDriver` (`config/net.ron` v6 `prediction.input_delay`, off by default, migrator v1–v5 → v6). `net.set_input_delay` and `net.prediction` (`input_delay_ticks`, `predicted_ticks`, `resim_ticks_saved`, `input_delay_policy`). | [Net prediction (agents)](agents/net-prediction.md#input-delay) |
 | `regia_render` | `hwrt::cutout_mask` (`cutout_mask_tier`, `CutoutMaskTier`, `CUTOUT_MASK_CAPACITY`, `nearest_texel`, `nearest_alpha_byte`, `cutout_accepts`, `interpolate_hit_uv`, `split_cutout_triangles`, `CutoutSplit`, `CutoutPrimitiveMap`); `hwrt::BlasGeometry`; `GpuAccelMesh::geometries` (no new agent method; the sun trace is still `render.set_sun_shadow_trace`) | Ray-query cutout masks (ADR-16426): a device with a texture binding array samples albedo alpha at the hit's texture coordinate; opaque triangles skip any-hit, fully transparent triangles are dropped, and the mixed remainder is alpha-tested. The primitive map names the source triangle. A device without binding arrays keeps the fixed per-instance coverage. | [Cutout mask on the ray-query sun trace](agents/hwrt-cutout-mask.md) |
@@ -628,6 +632,32 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `regia_tune` | `ecs` | Copies committed dials onto resources and components (`TunePlugin`). Off unless a host asks. | [Live tuning (agents)](agents/live-tuning.md) |
 | `regia_tune` | `lua` | Plain `declare` and `get` helpers for the script host. No scripting runtime. | [Live tuning (agents)](agents/live-tuning.md) |
 | `regia_render`, `regia_agent` | `FrameRenderer::prepare_materials`, `RendererUploadStats`, `FrameRenderer::upload_stats`; `render.upload_stats` | Move a material's first upload to a load step and read that renderer's cumulative mesh, material and texture upload bytes and CPU time (ADR-16490). Error `F0003` when the app has no `RuntimeRenderer`. | [Upload accounting and material preparation (agents)](agents/upload-stats.md) |
+| `regia` | `experimental_gpu_physics` | Re-exports `regia_phys_gpu` as `regia::phys_gpu` and forwards `regia_agent/experimental_gpu_physics` (spec 146, ADR-15690, ADR-15740, ADR-15780). Off by default. | [GPU physics tier 1](agents/gpu-physics.md) |
+| `regia_internal` | `experimental_gpu_physics` | Forwards the feature of `regia` to the shared engine copy. Off by default. | [GPU physics tier 1](agents/gpu-physics.md) |
+| `regia_dylib` | `experimental_gpu_physics` | Forwards the feature of `regia` to the shared engine copy. Off by default. | [GPU physics tier 1](agents/gpu-physics.md) |
+| `regia_agent` | `experimental_gpu_physics` | Links `regia_phys_gpu` into `gpu_physics.*` handlers for live GPU stepping and zero-readback instanced debris draw (ADR-15780). Off by default. | [GPU physics tier 1](agents/gpu-physics.md) |
+| `regia_phys_gpu` | `default`, `experimental_gpu_physics` | Non-authoritative tier-1 rigid-body physics: `default` compiles CPU fallback, picker, and lockstep guard with zero GPU crates; `experimental_gpu_physics` enables wgpu compute shaders and zero-readback instanced pose binding (spec 146, ADR-15740, ADR-15780). | [GPU physics tier 1](agents/gpu-physics.md) |
+| `regia_phys_gpu_spike` | `default`, `gpu` | Standalone tier-1 GPU physics LBVH broadphase spike benchmark crate (`gpu` enables wgpu compute passes; spec 146 § 10, ADR-15690). | [GPU physics tier 1](agents/gpu-physics.md) |
+| `regia_matgraph`, `regia_editor`, `regia_asset_pipeline`, `regia_project_upgrade`, `regia_agent` | (always) `MaterialQualityScheme`, `quality_level_branch_node`, `COOKED_MATGRAPH_VERSION` 2, `CookedMaterialGraph::{cook_with_scheme, reload_from_postcard, permutation_for_level, to_postcard_v1}`, `migrate_cooked_matgraph`; `material.compile` `tier`; `editor.matgraph_compile` `level`, `preview`, `quality` | Saved quality scheme and cooked per-tier permutations (ADR-10496 (5), ADR-15812): the scene resource selects a level and a render tier per level (default two branches), the cook stores one permutation per distinct tier set, a version 1 payload migrates without compiling, and a refused scheme or tier does not replace the previous document. | [Material quality](agents/material-quality.md), [Material graphs](agents/material-graph.md), [Material graph editor](agents/material-graph-editor.md) |
+| `regia_script_lua` | `default`, `lua51` | Lua 5.1.5 is the default dialect (`lua51`). `default` enables it (ADR-1751, ADR-15578). | [Lua dialect](agents/lua-dialect.md) |
+| `regia_script_lua` | `luau` | Luau instead of Lua 5.1. Not combined with `lua51`. Native code generation stays off (ADR-15578). | [Lua dialect](agents/lua-dialect.md) |
+| `regia` | `luau` | Re-export `regia_script_lua` built on Luau as `regia::lua`. Not combined with `lua` (ADR-15578). | [Lua dialect](agents/lua-dialect.md) |
+| `regia_dylib` | `luau` | Forward `regia/luau` to the shared engine copy. | [Lua dialect](agents/lua-dialect.md) |
+| `regia_2d`, `regia_audio`, `regia_editor` | `game2d_config` (module: `Game2dConfig`, `Game2dSource`, `Game2dResolved`, `GAME2D_KEYS`, `read_project_game2d`, `active_tile_size`), `regia_audio::listener2d`, `regia_editor::project2d` (`is_2d`, `is_2d_project`, `read_game2d`, `write_game2d`), `project2d_panel` (no Cargo feature) | The `[game2d]` table of `Regia.toml` read into the `Game2dConfig` resource with derived defaults; it seeds the 2D view, the 2D audio listener follows the active 2D camera, and Project Settings ▸ 2D edits the table with one undo step per write (ADR-15289). | [2D (agents)](agents/2d.md#project-mode) |
+| `regia`, `regia_kit` | `kit` | Re-export `regia_kit` as `regia::kit`: the gameplay kit (spec 143 § 4.2, ADR-15326) of `KitPlugin`, `KitInputMap`, `KitMover3d`, `KitCameraFollow`, `KitTrigger`, `KitHealth`, `KitDamageOnTouch`, `KitHitbox`, `KitPickup`, `KitInventory`, `KitGameState` and `KitCountdowns`, raising logic-graph events with `event/other` and `event/amount`, the 22 `kit::` tasks with `regia_kit::api` functions, and reflected resources as `play.wait_until` resource predicates. Tests: `cargo test -p regia_kit`; `cargo test -p regia_agent --lib reflected_resources_are_predicate_resources_by_type_path`. | [Gameplay kit](agents/kit.md) |
+| `regia_script_lua` | `lua51` | Lua 5.1.5, the default dialect. `default` enables it (ADR-1751, ADR-15578). | [Lua dialect](agents/lua-dialect.md) |
+| `regia_internal` | `luau` | Re-export `regia_script_lua` built on Luau for `regia` and `regia_dylib`. Not combined with `lua` (ADR-15578). | [Lua dialect](agents/lua-dialect.md) |
+| `regia_internal` | `kit` | Re-export `regia_kit` for `regia` and `regia_dylib`; turns on `logic`. Off by default. | [Gameplay kit](agents/kit.md) |
+| `regia_dylib` | `kit` | Forward `regia_internal/kit` to the shared engine copy. | [Gameplay kit](agents/kit.md) |
+| `regia_ai` | `logic-eject` | Compiled task metadata for the tool that ejects a logic graph to Rust. A game that runs the ejected code does not need it. Off by default. | [Logic graphs](agents/logic-graph.md) |
+| `regia_templates` | `logic-eject` | Source generation and template metadata for the tool that ejects a logic graph to Rust. A game that runs the ejected code does not need it. Off by default. | [Logic graphs](agents/logic-graph.md) |
+| `regia_gen` | `default` | Empty. | [Closed mesh booleans](agents/mesh-boolean.md) |
+| `regia_mesh_bool` | `default` | Empty: booleans run on one thread. | [Mesh boolean core](agents/mesh-boolean-core.md) |
+| `regia_mesh_bool` | `rayon` | Runs the boolean on the rayon thread pool. | [Mesh boolean core](agents/mesh-boolean-core.md) |
+| `regia_asset`, `regia_asset_pipeline`, `regia_agent`, `regia_editor` | `regia_asset::groom` (`GroomAsset`, `GroomGuideCurve`, `GroomRootBinding`, `GroomInterpolation`, `GroomShading`, `GroomDerivedData`, `GroomSummary`, `closest_point_on_triangle`, `bind_point_to_triangles`, `migrate_groom`, `check_groom_ron`), `regia_asset::{is_guide_node_name, parse_guide_node_group}`, `regia_asset_pipeline::guide_curves` (`GuideReadOptions`, `ImportedGuideSet`, `ImportedGuideCurve`, `read_guide_curves_from_path`, `read_guide_curves_from_bytes`, `import_groom_from_gltf_path`, `import_groom_from_gltf_bytes`, `agent_groom_import`), `regia_agent::groom::GroomImportHook`; format `groom` (`.groom.ron` v1); `hair.groom_import`, `hair.groom_get` | Strand hair groom format `.groom.ron` v1 and shared glTF 2.0 guide-curve reader (line primitives and `guides_*`/`guide_*`/`groom_*` nodes with closest-triangle skinned root binding, load-time derived buffers, project cook, fuzz target `groom` and `regia upgrade-project` baseline; un-parks L-08 Hair, ADR-15803). | [Hair grooms (agents)](agents/hair-groom.md) |
+| `regia` | `link-static`, `hot-reload` | Exclusive link-mode selection on the public facade (ADR-15801): `link-static` (default, also implied by `client` and `server`) re-exports `regia_internal`; `hot-reload` (off by default) re-exports `regia_dylib` without linking a second static umbrella copy. | [Hot-reload facade](agents/kib-hot-reload-facade.md) |
+| `regia_dylib` | `steamworks`, `tracy` | Forward `regia_internal/steamworks` and `regia_internal/tracy` through the hot-reload dylib (ADR-15801). | [Hot-reload facade](agents/kib-hot-reload-facade.md) |
+| `regia_internal` | `default`, `accesskit`, `agent`, `client`, `content-http`, `content-signing`, `crash`, `dcc-feed`, `destruction-fx`, `dev-assets`, `dlss`, `explosion-fx`, `fluid`, `frame-gen`, `functional-tests`, `logic`, `lua`, `media`, `media-codecs`, `media-codecs-asm`, `media-encode`, `net`, `net-quic`, `physics2d`, `procgen`, `quick`, `server`, `static-dxc`, `steam`, `steamworks`, `tracy`, `ui`, `update`, `upstream-wgpu-hal`, `voice-net`, `voice-opus`, `xess`, `xr` | Internal engine umbrella behind the `regia` facade and `regia_dylib` (ADR-15801); exposes the engine feature table once and is re-exported by `regia` (`link-static`) or `regia_dylib` (`hot-reload`). | [Hot-reload facade](agents/kib-hot-reload-facade.md) |
 
 ## 2. Agent protocol methods → agent guide
 
@@ -815,9 +845,11 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `tilemap.list` | `tilemap_list` | [2d](agents/2d.md) |
 | `tilemap.get_tile` | `tilemap_get_tile` | [2d](agents/2d.md) |
 | `view2d.get` | `view2d_get` | [2d](agents/2d.md) |
+| `game2d.get` | `game2d_get` | [2d](agents/2d.md) |
 | `vfx.decal_budget` | `decal_budget` | [decals](agents/decals.md) |
 | `vfx.get_look` | `vfx_get_look` | [vfx](agents/vfx.md) |
 | `vfx.set_look` | `vfx_set_look` | [vfx](agents/vfx.md) |
+| `vfx.parity` | `vfx_parity` | [vfx](agents/vfx.md) |
 | `vfx.medium` | `vfx_medium` | [vfx](agents/vfx.md) |
 | `vfx.hover_washes` | `vfx_hover_washes` | [vfx](agents/vfx.md) |
 | `vfx.set_hover_wash` | `vfx_set_hover_wash` | [vfx](agents/vfx.md) |
@@ -1421,6 +1453,8 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `nav.stream_unload_cell` | `nav_stream_unload_cell` | [navigation world](agents/navigation-world.md) |
 | `nav.stream_find_path` | `nav_stream_find_path` | [navigation world](agents/navigation-world.md) |
 | `nav.det_agents` | `nav_det_agents` | [Deterministic navigation grid](agents/det-grid.md) |
+| `nav.det_cell_search` | `nav_det_cell_search` | [Deterministic navigation grid](agents/det-grid.md) |
+| `nav.det_tunnel_layer` | `nav_det_tunnel_layer` | [Deterministic navigation grid](agents/det-grid.md) |
 | `nav.area_status` | `nav_area_status` | [navigation areas and lanes](agents/navigation-lanes.md) |
 | `nav.set_area_cost` | `nav_set_area_cost` | [navigation areas and lanes](agents/navigation-lanes.md) |
 | `nav.add_area_volume` | `nav_add_area_volume` | [navigation areas and lanes](agents/navigation-lanes.md) |
@@ -2208,6 +2242,7 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `crowd.promote` | `crowd_promote` | [Crowd promotion (agents)](agents/crowd-promotion.md) |
 | `crowd.demote` | `crowd_demote` | [Crowd promotion (agents)](agents/crowd-promotion.md) |
 | `crowd.promotion_status` | `crowd_promotion_status` | [Crowd promotion (agents)](agents/crowd-promotion.md) |
+| `crowd.validate` | `crowd_validate` | [Crowd files from a tool](agents/crowd-files.md) |
 | `wind.field` | `wind_field` | [Wind field (agents)](agents/wind-field.md) |
 | `wind.sample` | `wind_sample` | [Wind field (agents)](agents/wind-field.md) |
 | `wind.set_field` | `wind_set_field` | [Wind field (agents)](agents/wind-field.md) |
@@ -2299,6 +2334,14 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `terrain.build_report` | `terrain_build_report` | [Terrain build reports](agents/terrain-build-report.md) |
 | `terrain.estimate` | `terrain_estimate` | [Terrain build reports](agents/terrain-build-report.md) |
 | `render.capture_frame` | `render_capture_frame` | [Profiling a launched or remote game](agents/remote-profiling.md) |
+| `physics.decompose` | `physics_decompose` | [Collision-aware decomposition](agents/collision-aware-decomposition.md) |
+| `sculpt.begin` | `sculpt_begin` | [Sculpt meshes](agents/sculpt.md) |
+| `sculpt.stroke` | `sculpt_stroke` | [Sculpt meshes](agents/sculpt.md) |
+| `sculpt.end` | `sculpt_end` | [Sculpt meshes](agents/sculpt.md) |
+| `sculpt.remesh` | `sculpt_remesh` | [Sculpt meshes](agents/sculpt.md) |
+| `sculpt.set_level` | `sculpt_set_level` | [Sculpt meshes](agents/sculpt.md) |
+| `sculpt.undo` | `sculpt_undo` | [Sculpt meshes](agents/sculpt.md) |
+| `sculpt.stats` | `sculpt_stats` | [Sculpt meshes](agents/sculpt.md) |
 | `physics.debris_replay` | `physics_debris_replay` | [Debris replay](agents/debris-replay.md) |
 | `ragdoll.spawn_from_skeleton` | `ragdoll_spawn_from_skeleton` | [Physics v2 ragdolls (agents)](agents/ragdoll-v2.md) |
 | `ragdoll.set_strength` | `ragdoll_set_strength` | [Physics v2 ragdolls (agents)](agents/ragdoll-v2.md) |
@@ -2340,6 +2383,8 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `terrain.load_crater_state` | `terrain_load_crater_state` | [Runtime impact craters](agents/terrain-crater.md) |
 | `render.canopy_medium` | `render_canopy_medium` | [Far-field canopy density clipmap (agents)](agents/canopy-medium.md) |
 | `render.set_canopy_medium` | `render_set_canopy_medium` | [Far-field canopy density clipmap (agents)](agents/canopy-medium.md) |
+| `render.lava_heat_haze` | `render_lava_heat_haze` | [Lava heat haze](agents/lava-haze.md) |
+| `render.set_lava_heat_haze` | `render_set_lava_heat_haze` | [Lava heat haze](agents/lava-haze.md) |
 | `physics.record_start` | `physics_record_start` | [Physics recorder (agents)](agents/physics-recorder.md) |
 | `physics.record_stop` | `physics_record_stop` | [Physics recorder (agents)](agents/physics-recorder.md) |
 | `physics.recorder_status` | `physics_recorder_status` | [Physics recorder (agents)](agents/physics-recorder.md) |
@@ -2349,6 +2394,8 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `physics.capture_open` | `physics_capture_open` | [Physics recorder (agents)](agents/physics-recorder.md) |
 | `physics.capture_save` | `physics_capture_save` | [Physics recorder (agents)](agents/physics-recorder.md) |
 | `physics.prediction_tiered` | `physics_prediction_tiered` | [Physics prediction with rewind](agents/physics-prediction.md) |
+| `material.silhouette_pom` | `material_silhouette_pom` | [Silhouette POM](agents/silhouette-pom.md) |
+| `material.set_silhouette_pom` | `material_set_silhouette_pom` | [Silhouette POM](agents/silhouette-pom.md) |
 | `physics.overlap_contacts` | `physics_overlap_contacts` | [Physics contact queries (agents)](agents/physics-contact-queries.md) |
 | `physics.sweep_contacts` | `physics_sweep_contacts` | [Physics contact queries (agents)](agents/physics-contact-queries.md) |
 | `physics.signed_distance` | `physics_signed_distance` | [Physics contact queries (agents)](agents/physics-contact-queries.md) |
@@ -2371,6 +2418,7 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `anim.spring_limits_get` | `anim_spring_limits_get` | [spring bones](agents/spring-bones.md) |
 | `anim.spring_limits_set` | `anim_spring_limits_set` | [spring bones](agents/spring-bones.md) |
 | `net.external_bandwidth` | `net_external_bandwidth` | [External replication](agents/net-external-replication.md) |
+| `net.encode_jobs` | `net_encode_jobs` | [Net encode jobs](agents/net-encode-jobs.md) |
 | `net.external_byte_profile` | `net_external_byte_profile` | [External replication](agents/net-external-replication.md) |
 | `physics.overlap_contacts_batch` | `physics_overlap_contacts_batch` | [Batched collision contacts (agents)](agents/physics-contact-batch.md) |
 | `project.brief` | `project_brief` | [Project brief](agents/project-brief.md) |
@@ -2428,6 +2476,10 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `audio.surf_enable` | `audio_surf_enable` | [Synthesized surf](agents/audio-surf.md) |
 | `audio.surf_levels` | `audio_surf_levels` | [Synthesized surf](agents/audio-surf.md) |
 | `audio.surf_voices` | `audio_surf_voices` | [Synthesized surf](agents/audio-surf.md) |
+| `mesh.bake_maps` | `mesh_bake_maps` | [Mesh map bake](agents/mesh-map-bake.md) |
+| `mesh.bake_batch` | `mesh_bake_batch` | [Mesh map bake](agents/mesh-map-bake.md) |
+| `mesh.bake_status` | `mesh_bake_status` | [Mesh map bake](agents/mesh-map-bake.md) |
+| `mesh.bake_cancel` | `mesh_bake_cancel` | [Mesh map bake](agents/mesh-map-bake.md) |
 | `input.joysticks` | `input_joysticks` | [Joysticks, throttles and wheels](agents/input-joysticks.md) |
 | `water.hull_floaters` | `water_hull_floaters` | [water](agents/water.md) |
 | `water.hull_step` | `water_hull_step` | [water](agents/water.md) |
@@ -2456,6 +2508,9 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `handoff.cancel` | `handoff_cancel` | [Companion handoff](agents/companion-handoff.md) |
 | `handoff.receive` | `handoff_receive` | [Companion handoff](agents/companion-handoff.md) |
 | `terrain.wave_wet` | `terrain_wave_wet` | [Moving-water wetness](agents/wave-wet.md) |
+| `splat.inspect` | `splat_inspect` | [Gaussian splats](agents/gaussian-splats.md) |
+| `splat.load` | `splat_load` | [Gaussian splats](agents/gaussian-splats.md) |
+| `splat.set` | `splat_set` | [Gaussian splats](agents/gaussian-splats.md) |
 | `terrain.wave_wet_set` | `terrain_wave_wet_set` | [Moving-water wetness](agents/wave-wet.md) |
 | `terrain.wave_wet_step` | `terrain_wave_wet_step` | [Moving-water wetness](agents/wave-wet.md) |
 | `beach_lab.load` | `beach_lab_load` | [Beach lab](agents/beach-lab.md) |
@@ -2473,6 +2528,75 @@ in that table, a mention on the mapped page, and a test that calls it.
 | `net.play_feel` | `net_play_feel` | [Net play feel](agents/net-play-feel.md) |
 | `net.seat_health` | `net_seat_health` | [Net seat health](agents/net-seat-health.md) |
 | `net.rules_transfer` | `net_rules_transfer` | [PIE with several clients and net stats](agents/pie-net.md) |
+| `fps_kit.state` | `fps_kit_state` | [First-person weapon feel kit](agents/fps-kit.md) |
+| `fps_kit.set_params` | `fps_kit_set_params` | [First-person weapon feel kit](agents/fps-kit.md) |
+| `fps_kit.action` | `fps_kit_action` | [First-person weapon feel kit](agents/fps-kit.md) |
+| `gpu_physics.status` | `gpu_physics_status` | [GPU physics tier 1](agents/gpu-physics.md) |
+| `gpu_physics.set_mode` | `gpu_physics_set_mode` | [GPU physics tier 1](agents/gpu-physics.md) |
+| `gpu_physics.tag_body` | `gpu_physics_tag_body` | [GPU physics tier 1](agents/gpu-physics.md) |
+| `gpu_physics.untag_body` | `gpu_physics_untag_body` | [GPU physics tier 1](agents/gpu-physics.md) |
+| `camera.zoom` | `camera_zoom` | [High-speed camera](agents/camera-highspeed.md) |
+| `camera.zoom_state` | `camera_zoom_state` | [High-speed camera](agents/camera-highspeed.md) |
+| `camera.gimbal` | `camera_gimbal` | [High-speed camera](agents/camera-highspeed.md) |
+| `camera.set_gimbal` | `camera_set_gimbal` | [High-speed camera](agents/camera-highspeed.md) |
+| `camera.shock_wave` | `camera_shock_wave` | [High-speed camera](agents/camera-highspeed.md) |
+| `drone.spawn` | `drone_spawn` | [Multirotor drone flight](agents/drone-flight.md) |
+| `drone.command` | `drone_command` | [Multirotor drone flight](agents/drone-flight.md) |
+| `drone.apply_impulse` | `drone_apply_impulse` | [Multirotor drone flight](agents/drone-flight.md) |
+| `drone.state` | `drone_state` | [Multirotor drone flight](agents/drone-flight.md) |
+| `audio.sim_events` | `audio_sim_events` | [Simulation event sounds](agents/sim-event-audio.md) |
+| `audio.sim_events_set` | `audio_sim_events_set` | [Simulation event sounds](agents/sim-event-audio.md) |
+| `audio.fire_probe` | `audio_fire_probe` | [Simulation event sounds](agents/sim-event-audio.md) |
+| `audio.cooling_probe` | `audio_cooling_probe` | [Simulation event sounds](agents/sim-event-audio.md) |
+| `audio.trigger_sim_event` | `audio_trigger_sim_event` | [Simulation event sounds](agents/sim-event-audio.md) |
+| `foliage.add_force_source` | `foliage_add_force_source` | [External foliage forces and blowdown](agents/foliage-blowdown.md) |
+| `foliage.remove_force_source` | `foliage_remove_force_source` | [External foliage forces and blowdown](agents/foliage-blowdown.md) |
+| `foliage.force_sources` | `foliage_force_sources` | [External foliage forces and blowdown](agents/foliage-blowdown.md) |
+| `foliage.blowdown_state` | `foliage_blowdown_state` | [External foliage forces and blowdown](agents/foliage-blowdown.md) |
+| `audio.rotor_audio` | `audio_rotor_audio` | [Multirotor audio](agents/rotor-audio.md) |
+| `audio.rotor_audio_set` | `audio_rotor_audio_set` | [Multirotor audio](agents/rotor-audio.md) |
+| `audio.rotor_audio_probe` | `audio_rotor_audio_probe` | [Multirotor audio](agents/rotor-audio.md) |
+| `audio.supersonic_state` | `audio_supersonic_state` | [Supersonic and retarded-time audio](agents/audio-supersonic.md) |
+| `audio.arrival_time` | `audio_arrival_time` | [Supersonic and retarded-time audio](agents/audio-supersonic.md) |
+| `audio.set_supersonic` | `audio_set_supersonic` | [Supersonic and retarded-time audio](agents/audio-supersonic.md) |
+| `vfx.far_flash` | `vfx_far_flash` | [High-speed and impact VFX](agents/impact-vfx.md) |
+| `vfx.attached_trail` | `vfx_attached_trail` | [High-speed and impact VFX](agents/impact-vfx.md) |
+| `vfx.shock_ring` | `vfx_shock_ring` | [High-speed and impact VFX](agents/impact-vfx.md) |
+| `vfx.impact_set` | `vfx_impact_set` | [High-speed and impact VFX](agents/impact-vfx.md) |
+| `vfx.persistent_fire` | `vfx_persistent_fire` | [High-speed and impact VFX](agents/impact-vfx.md) |
+| `vfx.impact_state` | `vfx_impact_state` | [High-speed and impact VFX](agents/impact-vfx.md) |
+| `water.reflections` | `water_reflections` | [Off-screen water reflections (agents)](agents/water-offscreen-reflections.md) |
+| `water.set_reflections` | `water_set_reflections` | [Off-screen water reflections (agents)](agents/water-offscreen-reflections.md) |
+| `render.get_matcap` | `render_get_matcap` | [Matcap viewport mode](agents/matcap-view.md) |
+| `render.set_matcap` | `render_set_matcap` | [Matcap viewport mode](agents/matcap-view.md) |
+| `anim.spring_bake_report` | `anim_spring_bake_report` | [spring bones](agents/spring-bones.md) |
+| `text.font_coverage` | `text_font_coverage` | [Script font coverage (agents)](agents/script-font-coverage.md) |
+| `atlas.pack_report` | `atlas_pack_report` | [Sprite atlas pack report](agents/atlas.md) |
+| `light2d.list` | `light2d_list` | [Lights](agents/2d.md) |
+| `light2d.get` | `light2d_get` | [Lights](agents/2d.md) |
+| `light2d.occluders` | `light2d_occluders` | [Shadows](agents/2d.md) |
+| `plugin.install` | `plugin_install` | [Out-of-process add-on packages](agents/addon-package.md) |
+| `plugin.uninstall` | `plugin_uninstall` | [Out-of-process add-on packages](agents/addon-package.md) |
+| `plugin.update` | `plugin_update` | [Out-of-process add-on packages](agents/addon-package.md) |
+| `procgen.wfc_generate` | `procgen_wfc_generate` | [WFC tile sets](agents/wfc-tiles.md) |
+| `project.seat` | `project_seat` | [Agent seat](agents/agent-seat.md) |
+| `project.seat_set` | `project_seat_set` | [Agent seat](agents/agent-seat.md) |
+| `hair.groom_import` | `hair_groom_import` | [Hair grooms (agents)](agents/hair-groom.md) |
+| `hair.groom_get` | `hair_groom_get` | [Hair grooms (agents)](agents/hair-groom.md) |
+| `mesh.boolean` | `mesh_boolean` | [Closed mesh booleans](agents/mesh-boolean.md) |
+| `material.real_size` | `material_real_size` | [Material real-world size and 16-bit height maps](agents/material-real-size.md) |
+| `material.set_real_size` | `material_set_real_size` | [Material real-world size and 16-bit height maps](agents/material-real-size.md) |
+| `anim.retarget_live_start` | `anim_retarget_live_start` | [Retargeting and crowds](agents/retarget-crowds.md) |
+| `anim.retarget_live_push` | `anim_retarget_live_push` | [Retargeting and crowds](agents/retarget-crowds.md) |
+| `anim.retarget_live_stop` | `anim_retarget_live_stop` | [Retargeting and crowds](agents/retarget-crowds.md) |
+| `asset.decompose` | `asset_decompose` | [Skinning decomposition](agents/skin-decomposition.md) |
+| `gen.remesh_uniform` | `gen_remesh_uniform` | [Geometry processing](agents/geometry-processing.md) |
+| `gen.remesh_adaptive` | `gen_remesh_adaptive` | [Geometry processing](agents/geometry-processing.md) |
+| `gen.fair` | `gen_fair` | [Geometry processing](agents/geometry-processing.md) |
+| `gen.fill_holes` | `gen_fill_holes` | [Geometry processing](agents/geometry-processing.md) |
+| `gen.curvature` | `gen_curvature` | [Geometry processing](agents/geometry-processing.md) |
+| `gen.geodesic` | `gen_geodesic` | [Geometry processing](agents/geometry-processing.md) |
+| `gen.decimate` | `gen_decimate` | [Geometry processing](agents/geometry-processing.md) |
 
 | Rust method (host simulation) | Stats surface | Agent guide |
 |---|---|---|
@@ -2564,7 +2688,7 @@ of them except `render.fault_inject` in every app with the agent, so they have r
 `render.fault_inject` stays with test hosts that call `install_breadcrumb_methods`.
 
 Editor tools (ADR-1523): `editor.tool_list`, `editor.tool_status`, `editor.tool_methods`, `editor.tool_call`,
-`editor.tool_launch`, `editor.tool_stop`, `editor.tool_click`, `editor.tool_panel` and the tool-side
+`editor.tool_launch`, `editor.tool_stop`, `editor.tool_click`, `editor.tool_panel`, `editor.tool_health` (ADR-15345) and the tool-side
 `editor.tool_poll`, `editor.tool_reply`, `editor.tool_progress` and `editor.tool_set_view` are registered by
 `regia_editor::tools::agent` and documented on the [editor tools](agents/editor-tools.md) page.
 
@@ -2670,6 +2794,7 @@ are registered by `regia_editor::prefab_variant_edit` and documented on the [pre
 | `regia agent call <method> [json] [--project …]` | Call one protocol method and print its result. | [Agent protocol](user-guide/agent-protocol.md) |
 | `regia test [PROJECT] --level L [--filter G] [--tag T] [--seed N] [--param k=v] [--report FILE] [--junit FILE] [--update-expected] [--loop]` | Run the functional tests of a level headless; exit 0 passed, 1 failed, 2 aborted or undecided, 3 none ran, 4 harness failure. | [Functional tests](agents/functional-tests.md) |
 | `regia test session FILE [--recover] [--keep-artifacts] [--param k=v]` | Launch the processes of a `.session.ron`, or drive the device a `Remote` build names, and decide from verdicts and logs. | [Functional tests](agents/functional-tests.md) |
+| `regia test fleet --copies N [--level L] [--driver D] [--detect KINDS] [--frames F] [--json FILE] [--exe PATH] [--arg ARG]...` | Launch N copies of the game, drive each one and report the problems found. | [Functional tests](agents/functional-tests.md) |
 | `regia mcp [--project …] [--attach]` | Run an MCP stdio server over the protocol. | [Agent protocol](user-guide/agent-protocol.md) |
 | `regia-editor [--project DIR] [--game CRATE]` | The editor (separate binary, not a `regia` subcommand). | [Editor](user-guide/editor.md) |
 | `regia bake-gi <scene> [--dry-run] [--out …]` | Bake a GI probe volume (`.fgiv`) from a built-in or a `.bake.ron`; `--dry-run` prints the layout without tracing. | [Baking GI from meshes](agents/baked-gi-bake.md) |
@@ -2677,6 +2802,7 @@ are registered by `regia_editor::prefab_variant_edit` and documented on the [pre
 | `cargo xtask windows-pass [--read <summary.json>]` | Windows test subset, pipeline compile times and start-and-quit runs; `--read` prints the verdict. | [Windows](user-guide/windows.md) |
 | `cargo xtask mac-pass [--dry-run] [--only <steps>] [--read <budgets.json>]` (repository tool) | The macOS pass of the budget matrix's `mac-m5` rows: release build, windowed showcase frame times, editor launch to agent ready, headless showcase memory, `regia bench`; one verdict per row in `budgets.json`/`budgets.tsv`; `--dry-run` prints the steps and the slots on any host (ADR-10542). | [macOS](user-guide/macos.md#the-mac-pass-cargo-xtask-mac-pass) |
 | `regia bake-gi <scene> --check-volume <volume.fgiv>` | Compare a baked volume with its description (no GPU) and fail with `bake_volume_stale` and the reasons when a mesh, interior, light or setting changed. | [Baking GI from meshes](agents/baked-gi-bake.md) |
+| `regia bake-mesh-maps <manifest> [--report FILE] [--json]` | Bake every mesh pair of a `meshbakebatch` manifest and write a report with the hash of each file (ADR-16813). | [Mesh map bake](agents/mesh-map-bake.md) |
 | `sky_lab [--frames N] [--size WxH] [--from P] [--to P] [--start-hour H] [--end-hour H] [--out DIR] [--every N] [--list]` | Sample binary: render a day cycle with a weather change headless; writes PNG frames and `report.json`. | [Sky Lab (user guide)](user-guide/sky-lab.md), [Sky Lab (agent guide)](agents/sky-lab.md) |
 | `regia bake-gi --from-scene <level> [--from-static-meshes …] [--check \| --bake \| --write-level]` | Export a level (and a partner game bundle) to its `.bake.ron`; `--check` exits 2 when it is stale. | [Exporting a map's bake input](agents/baked-gi-export.md) |
 | `regia bake-gi … --cpu` | Bake on the CPU probe tracer instead of the GPU (no GPU needed; checks and small scenes). | [Checking a bake end to end](agents/baked-gi-bake-check.md) |
@@ -2745,6 +2871,7 @@ are registered by `regia_editor::prefab_variant_edit` and documented on the [pre
 | Editor **Sequence Curves** tab (`editor.seq_curve_state`, `editor.seq_curve_edit`, `editor.seq_curve_open`, `editor.seq_curve_save`); `regia_framework::sequencer::edit::apply_key_edit` | Edit one component of a sequence player's float or vec3 track as a curve with the engine's own sampling: drag, add, remove keys, Bezier tangent handles (aligned, broken with Alt), ease and tangent mode menus, handle weights, scrubbing, undo, opening and saving project `.seq.ron` files; the same edits by agent call (ADR-1880). | [Sequence curves panel](agents/seq-curve-panel.md) |
 | `sequence.player` `library` and `clip` actions, `sample` `clips` / `sounds` / `depth`, state `version` / `track_kinds` / `sub_sequences` / `targets` / `flat_markers` / `voices`; `regia_framework::sequencer::{SequenceLibrary, SequenceClips, SequenceVoices}` | `.seq.ron` v2 playback (ADR-1880): Bezier keys, animation-clip tracks with crossfades, audio tracks in sync with the clock, sub-sequence tracks with renamed targets and `track/marker` markers. | [Sequence players](agents/sequence-player.md) |
 | `render.out_job` with a `.render_job.ron` v2 `bindings` table, plan `bindings`, error `render_job_unbound` | A render job that plays its own sequence: resolves the table, loads the sub-sequences, creates an external-clock player for the run and removes it after (ADR-1880). | [Render jobs](agents/render-jobs.md) |
+| `render.out_job` with a `.render_job.ron` v5 `camera`, `exposure_ev` and `setup`, plan `camera`, `exposure_ev`, `setup_calls`, warning `camera_pins_exposure`, errors `render_job_no_camera`, `render_job_setup_failed` | A render job that names its level camera, its fixed exposure and the protocol calls to make before it starts (ADR-17263). | [Render jobs](agents/render-jobs.md) |
 | `cargo test -p regia_test_utils --test determinism_matrix [--release]` | Determinism matrix: each headless scene gives the same trace on both executors, with 1/2/4/8 compute threads, and matches the trace pinned for the target (`REGIA_BLESS=1` writes it). | [Determinism matrix](agents/determinism-matrix.md) |
 | Editor **Sequence Curves** section strip (`editor.seq_sections_state`, `editor.seq_section_edit`); `regia_framework::sequencer::sections::{apply_section_edit, section_spans}`; the showcase intro (`samples/showcase/example_scene/cinematics/intro.seq.ron`, `intro.render_job.ron`); fuzz target `sequence.eval` | Edit the sections of clip, audio and sub-sequence tracks as bars on a time strip: move, trim (content kept on the clock), snap to frames, duplicate, delete, speed, offset, ramps and gain, one undo entry per gesture; the same edits by agent call; a showcase sequence with every v2 track kind and a two-level sub-sequence tree, rendered by its job; validated sequences always sample finite values (ADR-2135). | [Sequence curves panel](agents/seq-curve-panel.md) |
 | `cargo run -p terrain_lab -- --foliage-wind <dir> [--bench] [--size WxH]` | Spec 88 § 2.5 sample (ADR-2304): a scatter wood of adopted swaying pines, an adopted imported tree and a still painted patch in deterministic gusts; writes `calm.png`, `gust.png`, `lull.png` and the class's report per shot; `--bench` prints the GPU shadow time with the dynamic-caster class on and off | [Foliage wind](agents/foliage-wind.md) |
@@ -2869,6 +2996,7 @@ version and migrators: [Content formats](reference/formats.md).
 | `regia cook --quality final`, `regia package` with `config/provenance.ron`; `regia assets validate` (validator `provenance_policy`) | Refuse (cook, package) or report (validate) sources whose `.meta` provenance breaks the project policy, code `provenance_policy`; a project without the file is unchanged (ADR-2428). | [Asset provenance and repair](agents/asset-provenance.md) |
 | `regia cook` (any quality): `asset_meta_repaired`, `asset_meta_orphaned`, `asset_subasset_remapped`, `asset_subasset_missing` warnings | Orphaned `.meta` files re-paired with moved sources before the cook; renamed glTF/FBX sub-assets keep their ids; vanished ones are listed with their referrers (ADR-2428). | [Asset provenance and repair](agents/asset-provenance.md) |
 | `regia editor [PROJECT_DIR] [--project DIR] [--headless] [--no-gpu] [--game CRATE_DIR] [--exit-after-frames N] [--editor-bin FILE]` | Run the editor on a project; `--headless` runs the edit world, asset DB, hot reload and agent server without a window (offscreen views, `editor_headless` without an adapter), prints a `{"event":"ready"}` JSON line when the agent server listens, and exits cleanly, saving, on `agent.shutdown`, SIGTERM or Ctrl+C (ADR-2412). | [Headless editor](agents/headless-editor.md) |
+| `regia editor --headless --render-job FILE [--level LEVEL]` | The supported path-shot host: opens a level, renders a `.render_job.ron` over it, prints a ready line and an exit line, and exits 0 done, 1 not started, 2 bad input, 3 failed, 4 cancelled, 5 no GPU (ADR-16650). | [Path-shot host](agents/path-shot-host.md) |
 | `regia gen list [--json]`, `regia gen run <name>... \| --all [--json]`, `regia gen verify [<name>...] [--json]` (`--project DIR`) | Generators (`generators/<name>.toml`): run one and install its outputs with provenance generator + seed in each `.meta` (re-runs are byte-identical); re-run into staging folders and exit 1 with a diff list (changed, missing, extra) when any byte differs (ADR-2412). | [Generators](agents/generators.md) |
 | Editor **Net** tab, client worlds (`editor.pie_net_clients`, `editor.pie_net_entities`, `editor.pie_net_focus`, `editor.pie_net_key`; `client` on `editor.capture_viewport` and `editor.hierarchy`) | With a game crate open, each PIE client gets its own ECS world running the game's client side (replication, prediction, interpolation) joined to the play world over the in-memory transport, a view with its own renderer in the Net tab, a picker and an input-focus toggle; all worlds step one fixed tick per editor frame (ADR-2623). | [PIE with several clients and net stats](agents/pie-net.md) |
 | `regia golden list [--json]`, `regia golden accept <id>`, `regia golden reject <id> [--note TEXT]` (`--project DIR`) | The owner's side of golden proposals: accepting needs a person at a terminal typing the golden's name, installs the proposal's exact bytes and adds the reason to `.regia/agent/review/golden_commit_message.txt` (ADR-2821). | [Golden images](agents/goldens.md) |
@@ -3017,6 +3145,7 @@ version and migrators: [Content formats](reference/formats.md).
 | `regia hooks` | Git pre-commit hook (`install`, `uninstall`, `status`, with `--project`, `--force` and `--json`) that runs staged asset validation. Install refuses a foreign hook unless `--force` (ADR-7789). | [Project health and staged validation](agents/project-health.md) |
 | Sequencer preview fidelity (ADR-8591): `editor.seq_preview` `sounds[].{pitch, doppler, velocity, occlusion, cutoff_hz, stretched}`, `videos[].{publishes, message}`, `media.{stretches, occlusion_mirror_builds}`; `regia_editor::seq_tracks::{preview_overlay_frame, paint_preview_overlay, PreviewFrame}`; `regia_media::publish_frames_once`; `regia_framework::sequencer::audio::world_velocity` | Hear pitch-preserving sound sections stretched (the runtime's WSOLA), Doppler and occlusion (the edit world's colliders) in the edit-world preview as the runtime plays them; see fullscreen video sections over the viewport and mesh video sections on their material slot while scrubbing; UI image sections say why they show only with Play. | [Sequence curves panel](agents/seq-curve-panel.md) |
 | `regia rules check <file>... [--project DIR] [--json]` | Parse, check and resolve `.rules.ron` rule sets (against the shipped defaults, the project's `assets/rules/` and the other named files); print each error with its code and field path; exit non-zero on errors (ADR-8694). | [Game modes](user-guide/game-modes.md) |
+| `regia crowd check <file>... [--json]` | Load crowd files (`.crowdbrain.ron`, `.motiontree.ron`, `.crowdplace.ron`, `.crowdarchetype.ron`, `.crowdbake.bin`) with the engine's loaders; print each problem with its code and field path; exit non-zero on errors (ADR-16641). | [Crowd files from a tool](agents/crowd-files.md) |
 | `regia feel compare BEFORE AFTER --tol T [--json]`; `regia feel record --scenario <name> --out FILE [--build B]` | Compare two `.feelrec` recordings under a `.feeltol.ron` tolerance (exit 0 pass, 1 fail, failing metrics first); record a built-in feel scenario (`hover-accel`, `hover-coast`, `hover-turn`, `car-accel`, `car-skidpad`, `car-bump-strip`) (ADR-14792). | [Feel recordings and comparison](agents/feel.md) |
 | `showcase <tunnels_scene>` agent `tunnels.state`, `tunnels.view` | A showcase scene with tunnels armed (`tunnels/tunnels.ron`: the mesh layers cooked at load, the mouth cut on the terrain draw, tube meshes and lights, indoor cells); the armed state, the views and view pairs; play a tube view or its matching outdoor view for a render-out job timed with `play.hitch_report`. Registered by the showcase sample on `AgentExtension` (capability `showcase_tunnels`, ADR-8825). | [Showcase tunnels](agents/showcase-tunnels.md) |
 | `regia assets provenance-import RECORD... [--project DIR] [--under DIR] [--dry-run] [--json]`; agent `assets.provenance_import` | Move pack provenance records (`provenance/<pack>.toml`) into each source's `.meta` provenance block: voice-row and unknown fields kept as extensions, duplicates reported, all or nothing, idempotent (ADR-8834). | [Pack provenance records into .meta provenance](agents/provenance-import.md) |
@@ -3039,6 +3168,7 @@ version and migrators: [Content formats](reference/formats.md).
 | `regia bake-lightmaps <scene> --unwrap uv2 [--atlas-size N]` | Bake glTF receivers from their authored `TEXCOORD_1` second UV set instead of unwrapping (ADR-12171, SP-50): one receiver goes through `regia_pt::lightmap::mesh_layout` (matching `bake_mesh_lightmap`), several receivers get one tile each on one atlas; `lightmap_uv_missing` when a receiver has no `TEXCOORD_1`, `--atlas-size` (with `--unwrap uv2`, one texel at least inside the padding, one receiver) sizes one receiver's atlas; `uv2_hash` per entry in `--inspect`, `--dry-run` and the bake JSON. | [Lightmaps](agents/lightmaps.md) |
 | `regia render --sequence FILE \| --queue FILE [--project DIR] [--level PATH] [--out-dir DIR] [--format FMT] [--start N] [--end N] [--width PX] [--height PX] [--fps N] [--pattern PAT] [--dry-run]` | Render a single `.seq.ron` or a `.render_queue.ron` batch headless (no editor, no window) in job order, printing per-job status lines and a summary, continuing past failures, refusing output conflicts before rendering, and exiting non-zero on failure (ADR-14896). | [Render queue (agents)](agents/render-queue.md) |
 | `regia agent web-bridge (--cdp URL \| --webdriver URL) --page-url URL --origin ORIGIN... [--frame NAME] [--permissions read,play] [--project DIR] [--wait-secs N] [--browser NAME]` | Attach to a browser game's development facade over CDP or WebDriver and advertise it in `.regia/agent/` like a running game (spec 141 § 10, ADR-11328). | [Browser games (agents)](agents/web-games.md) |
+| `cargo xtask seat-parity [--json]` (repository tool); `crates/regia_editor/agent-ui-paths.ron`, `docs/api-snapshots/editor-actions.txt` | Both halves of the seat-parity rule in one report: every agent method a UI control does not name has a classified row (`panel`, `menu`, `shortcut`, `gesture`, `cli`, `protocol_only`, `gap`); fails on `unclassified`, `stale_row`, `gap_without_follow_up`, `ui_path_unknown` and `ratchet_grew`; the gap counts of both directions may only fall; `book-check` runs the same check (spec 143 § 5.5). | [Seat parity](agents/editor-command.md#seat-parity-cargo-xtask-seat-parity) |
 
 ## 4. Content formats → user guide
 
@@ -3069,7 +3199,7 @@ version and migrators: [Content formats](reference/formats.md).
 | Pak | `.fpak` | Cooked-content archive. | [Packaging](user-guide/packaging.md) |
 | glTF | `.gltf` / `.glb` | Neutral import format (cooked to the above). | [Materials](user-guide/materials.md) |
 | glTF material detail layer | `REGIA_materials_detail` extension or `extras.regia_detail` on a glTF material | Sets `HardSurfaceParams::detail` from the glTF: normal, albedo, roughness and mask textures, UV scale, strengths and distance fade; `docs/formats/gltf-extensions.md`, no stored format changes (ADR-2000). | [Materials](user-guide/materials.md) |
-| GPU-ready mesh | pak entry, magic `FGPM` (type `regia_asset::GpuMesh`), layout v2 (v1 still reads; `gpu-mesh`, ADR-2788) | Opt-in desktop pak mesh entry: the renderer's vertices with tangents, `u32` indices and the submesh ranges with their material slots (`REGIA_PAK_GPU_MESHES=1`, `pak_migrate`). | [Assets (agents)](agents/assets.md) |
+| GPU-ready mesh | pak entry, magic `FGPM` (type `regia_asset::GpuMesh`), layout v4 (v1, v2 and v3 still read; `gpu-mesh`, ADR-2788, ADR-10080, ADR-15400) | Opt-in desktop pak mesh entry: the renderer's vertices with tangents, `u32` indices, the submesh ranges with their material slots, and the optional deform-weight block (`REGIA_PAK_GPU_MESHES=1`, `pak_migrate`). | [Assets (agents)](agents/assets.md), [Marking rigid zones for dents](user-guide/marking-rigid-zones-for-dents.md) |
 | glTF punctual lights | `KHR_lights_punctual` on import: `GltfExtensionTable::lights`, `node_lights`; `GltfSpawnOptions::lights`, `editor.spawn_gltf_hierarchy { lights }` | Reads each light with the extension's defaults and spawns it on its node as `PointLight`, `SpotLight` or `DirectionalLight`. Not cooked (ADR-3016). | [glTF extensions on import](agents/gltf-extensions.md) |
 | Baked GI volume | `.fgiv` (v3; v1 and v2 load) | Probe grid, detail and interior bricks of a baked light volume; cooked as an asset. | [Baked GI](agents/baked-gi.md), [Baked GI from the level](agents/baked-gi-maps.md) |
 | Cooked clip | pak entry, magic `FCLP` (v2; v1 loads unbound) | Animation clip payload with per-node morph tracks. | [Morph weights](agents/morph-weights.md) |
@@ -3119,6 +3249,7 @@ version and migrators: [Content formats](reference/formats.md).
 | Soft-body asset | `.soft.ron` | A soft body: closed surface (glTF node), model (pressure, tetra with listed or generated tets, shape matching), parameters, maps (v1, ADR-2083). | [Soft bodies](agents/soft-bodies.md#soft-body-assets) |
 | Cooked cloth (`cooked-cloth`) | `.cloth.bin` | `FCKD`-wrapped `RCLO` payload: rest positions, triangles, constraints, maps, quantized joint weights, render binding, params, LODs (v1, rebuilt from source, ADR-2083). | [Cloth](user-guide/cloth.md#cloth-assets-on-a-character) |
 | Cooked soft body (`cooked-soft`) | `.soft.bin` | `FCKD`-wrapped `RSOF` payload: rest positions, surface, model, tet binding, UVs, maps, params (v1, rebuilt from source, ADR-2083). | [Soft bodies](agents/soft-bodies.md#soft-body-assets) |
+| Garment source (`garment`) | `.garment.ron` | A character garment: ordered cloth layers with pattern rest shapes and vertex maps, stitches, an optional volumetric trim, body colliders, solver parameters and LODs. The file is read, checked and written; no cooker or solver uses it yet (v1, ADR-16642). | [Cloth](user-guide/cloth.md#garment-files) |
 | Auto-tiling rules | `.autotile.ron` (v2, frozen, ADR-1889, ADR-2597) | Terrains of one tileset (Edge16, Blob47, Wang corner sets or 3×3 pattern rules, weighted variants; cooked into the pak; imported from Tiled terrain and Wang sets) that painting resolves into edge, corner and inner tiles. | [2D](user-guide/2d.md#auto-tiling) |
 | Destructible (destruction level 2) | `.destructible.ron` | Pre-fractured chunks (mass, convex hull, bounds, support flag) and the breakable bonds between them (area, anchor, normal, break impulse), plus the material that turns hits into bond damage (v1, ADR-1597); v2 adds optional structural load, falling sections and per-bond `max_load` (ADR-2734). | [Destruction (agents)](agents/destruction.md) |
 | Net settings (`net-settings`) | `config/net.ron` (`NetSettings`, `format_version` 2 since ADR-4854, version 1 files are migrated; every field has a default; registered by ADR-2316) | Project settings of the replication layer: the `messages` section (flood guard, unresolved wait, spec 70) and the `replication` section (sleep switch, pending-reference cap, `NetVec` cap, spec 71); later specs add their sections (ADR-1643). | [Net model](agents/net-model.md#settings) |
@@ -3157,7 +3288,7 @@ version and migrators: [Content formats](reference/formats.md).
 | Generated extension list | `src/extensions_generated.rs` | The extension crates a game links, the `[extensions]` table and the other manifests of the set, written by `regia plugin sync` and committed (spec 57 § 3.2, ADR-1885). | [Extensions](agents/plugins.md) |
 | Session file | `.session.ron` | `Session`: how to build, the roles (name, kind, count, args, driver), the tests each role runs, harness script, frame limit, restarts, allowed log errors and what to keep (v1, ADR-1673). | [Functional tests](agents/functional-tests.md) |
 | Permutation manifest | `permutations.json` (cooked cache) | `PermutationManifest`: per render profile of the platform, every material-graph pipeline set (key, source, sidedness, passes), pipeline and module counts, code bytes, estimated cold compile time, budget and verdict (v1, ADR-2026). Derived data, rewritten by every cook. | [Shader-permutation policy](agents/permutation-policy.md) |
-| Weather config | `config/weather.ron` | The project's weather: which effects run, named presets, the start preset, and the numbers of the precipitation, wind and surface models (v1, ADR-1847). | [Rain, snow and wet surfaces](agents/weather-precipitation.md) |
+| Weather config | `config/weather.ron` | The project's weather: which effects run, named presets, the start preset, and the numbers of the precipitation, wind and surface models (v2, ADR-1847). | [Rain, snow and wet surfaces](agents/weather-precipitation.md) |
 | World index (`world-index`) | `.wstream` (cooked) | `WorldIndex`: grid settings, cell records with amortized costs, world bounds, HLOD tree inputs, replicated table (v1, ADR-1888). | [Streaming runtime](agents/streaming-runtime.md) |
 | Cell blob (`cell-blob`) | `.wcell` (cooked) | `CellBlob`: one cell's cooked entities relative to an origin-space anchor, nav tiles (v1, ADR-1888). | [Streaming runtime](agents/streaming-runtime.md) |
 | Ban list | `bans.ron` (`BanList`, `format_version` 1; registered by ADR-2316) | The server's bans: platform id, address or CIDR range, or name, with expiry and reason; written atomically, an unreadable file is never overwritten (spec 77 § 7.3, ADR-1663, `docs/formats/bans-ron.md`). | [Net session](agents/net-session.md#leaving-kicks-bans-reconnect) |
@@ -3186,7 +3317,7 @@ version and migrators: [Content formats](reference/formats.md).
 | Music track | `.music.ron` (`music`, v2) | A music track: tempo, meter, stems with intensity curves, stingers and transition rules (`regia_audio::MusicDef`, `docs/formats/music-ron.md`). | [Audio](user-guide/audio.md) |
 | Audio patch | `.audiopatch.ron` (`audiopatch`, v2) | A parametric patch: game-state parameters (with smoothing times, optionally bound to reflected component fields) and layers whose volume, pitch and filter cutoff follow polylines of them: looping sounds, crossfaded loop sets, one-shots fired by parameter crossings, and granular layers (`regia_audio::patch`, `docs/formats/audio-patch-v2.md`; v1 migrates, ADR-7226). | [Audio](user-guide/audio.md), [Audio patches (agents)](agents/audio-patch.md) |
 | Cooked clip | cooked animation clip payload in the cooked cache (`cooked-clip`, v2) | A cooked clip: per-joint tracks, morph weight tracks, notifies, curves, property tracks and root motion; v2 adds each morph track's node (ADR-297); a v1 payload loads with its morph tracks unbound. | [Animation robustness](agents/animation-robustness.md) |
-| Cooked mesh | cooked mesh payload in the cooked cache (`cooked-mesh`, v3) | A cooked mesh with its LOD levels and skin data; v1 and v2 payloads load with four influences and `regia upgrade-project` rewrites the cooked files. | [Assets and the cook](fundamentals/assets.md) |
+| Cooked mesh | cooked mesh payload in the cooked cache (`cooked-mesh`, v4) | A cooked mesh with its LOD levels, skin data and an optional per-vertex deform-weight block; v1, v2 and v3 payloads load and `regia upgrade-project` rewrites them. | [Assets and the cook](fundamentals/assets.md), [Marking rigid zones for dents](user-guide/marking-rigid-zones-for-dents.md) |
 | Cooked model | cooked model payload in the cooked cache (`cooked-model`, v2) | The parts of an imported model (mesh, material, node name) and its node table: each node's name, local and world matrices and parent, and each part's node index; v1 payloads load with an empty table and `regia upgrade-project` rewrites the cooked files (ADR-13214, `docs/formats/cooked-model.md`). | [Load every cooked model LOD](agents/cooked-model-all-lods.md#node-transforms) |
 | Corrective drivers | `.drivers.ron` (`drivers`, v1) | Drivers (one input channel mapped through a curve to outputs), twist chains and pose-space correctives of a rig. | [Character rig](user-guide/character-rig.md) |
 | Glass crack pattern | `.glasscrack.ron` (`glasscrack`, v1) | A crack set: per damage level (D1 to D3) the stamp textures plus the shading and escalation rules of one glass type (`docs/formats/glass-crack.md`). | [Glass](agents/glass.md) |
@@ -3199,8 +3330,8 @@ version and migrators: [Content formats](reference/formats.md).
 | Terrain holes | `<map>.holes.ron` (`terrain-holes`, v2) | The terrain's hole mask; v2 adds named holes (ADR-1595), v1 loads unchanged. | [Tunnels](agents/tunnels.md) |
 | Terrain layers | `*.terrain.layers.ron` (`terrain-layers`, v3) | A terrain's material layer stack: textures, height blend and detail-normal knobs; v3 adds `orm_texture`; v1 migrates through both steps. | [Terrain data](user-guide/terrain-data.md) |
 | Terrain scatter set | `.scatter.ron` (`scatter`, v2; v1 converts on load) | Seeded procedural scatter: classes of weighted glTF meshes with density rules and look parameters, placed deterministically over a terrain (`docs/formats/terrain.md` § 2). | [Terrain scatter](agents/terrain-scatter.md) |
-| Sequence | `.seq.ron` (`sequence`, v1) | One master clock: named tracks that each animate a property of a named target (float, vec3 or bool keys in seconds) and named markers (ADR-1507, `docs/formats/seq-ron.md`). | [Sequence player](agents/sequence-player.md) |
-| Shot sequence | `.shots.ron` (`shots`, v3) | Shots played back to back, each with its own clock: a camera path (position keys, a look-at rule), field-of-view and roll tracks, optional depth-of-field tracks and a fade; path and look-at keys may pass a shot's end (v3, ADR-8640) (ADR-268, `docs/formats/shots-ron.md`). | [Camera paths](agents/camera-paths.md) |
+| Sequence | `.seq.ron` (`sequence`, v7) | One master clock: named tracks that each animate a property of a named target (float, vec3 or bool keys in seconds) and named markers (ADR-1507, `docs/formats/seq-ron.md`). | [Sequence player](agents/sequence-player.md) |
+| Shot sequence | `.shots.ron` (`shots`, v4) | Shots played back to back, each with its own clock: a camera path (position keys, a look-at rule), field-of-view and roll tracks, optional depth-of-field tracks and a fade; path and look-at keys may pass a shot's end (v3, ADR-8640) (ADR-268, `docs/formats/shots-ron.md`). | [Camera paths](agents/camera-paths.md) |
 | Skeleton slot table | `.slots.ron` (`slots`, v1) | The montage slots a skeleton offers: name, group and optional joint mask (ADR-1644). | [Montages](agents/montages.md#skeleton-slot-table-slotsron) |
 | Wayland frame callback | `regia_render::swapchain::wants_frame_callback`, `regia_platform::FocusedWindow` | A focused window skips the compositor's frame callback on every present mode (FIFO and vsync off) so its frames overlap; other windows keep it for hidden-window detection (ADR-1750, ADR-8170). | [Swapchain](agents/swapchain.md), [Steam Deck](user-guide/steam-deck.md) |
 | Nav cell (`nav-cell`) | cooked, inside a cell blob | The walkable cells of the navmesh tiles of one streaming cell, and since v2 the off-mesh links each tile owns (v2, ADR-1934, ADR-2589, [navigation world](agents/navigation-world.md), [navigation links](agents/navigation-links.md), `docs/formats/nav-cell.md`) |
@@ -3235,7 +3366,7 @@ version and migrators: [Content formats](reference/formats.md).
 | FFT ocean grids and modes | water.set_mode { grid }, water.ocean_cost, water.ocean (reports grid) | Per-body switch between the trochoidal swell and the FFT ocean that keeps both setups, a drawn grid of 128 to 1024 (`FftOcean::grid`, off unless asked), the CPU reference FFT at every grid, and the compute pass's cost per grid on the GPU in use (ADR-2126). | [FFT ocean](agents/water-ocean.md) |
 | Water caustics and underwater sun shafts | water.set_caustics, water.caustics_stats | Opt-in per body (`look.caustics`, off by default, Low compiles it out): the sun refracted at the ripples, focused as the inverse footprint area of the refracted beam, from a 256 x 256 tile the GPU writes each frame and read at the receiver's depth; a half-resolution shaft march under a surface (ADR-2432). | [terrain water](agents/terrain-water.md) |
 | Material weather response | `weather` block in `.material.ron` (`material`, v5; cooked material v6 reads v5 and v4; v4 loads with the default response) | How rain and snow change a material: porosity, wetness and snow scales, puddles (spec 99 § 7.3, ADR-2032, `docs/formats/material-v5.example.ron`). | [Rain, snow and wet surfaces](agents/weather-precipitation.md#surface-weather) |
-| Weather config schema | `docs/formats/weather.ron.schema.json` | JSON Schema of `config/weather.ron` v1, kept equal to the serde fields by a test (spec 99 § 7.1, ADR-2032). | [Rain, snow and wet surfaces](agents/weather-precipitation.md) |
+| Weather config schema | `docs/formats/weather.ron.schema.json` | JSON Schema of `config/weather.ron` v2, kept equal to the serde fields by a test (spec 99 § 7.1, ADR-2032). | [Rain, snow and wet surfaces](agents/weather-precipitation.md) |
 | Weather-steered terrain wind | `regia_terrain::couple_scene_wind`; `terrain.wind` `weather_steered` | The weather's scene wind steers the shared terrain wind by its gust-free mean (spec 99 § 3.3, ADR-2032). | [Terrain wind](agents/terrain-wind.md#the-weather-steers-it) |
 | Lite forward surface weather | `regia_render::forward_lite::LITE_SURFACE_WEATHER_DEF` | The Mobile tiers' lite forward path shades the surface weather and the precipitation extinction in a variant composed only on wet frames (spec 99 § 6.5, ADR-2032). | [Rain, snow and wet surfaces](agents/weather-precipitation.md#surface-weather) |
 | Terrain layer weather response | `weather` block per layer and stack `puddles` in `.terrain.layers.ron` (`terrain-layers`, v4; v3 loads with the default response); `render.surface_weather` `terrain_layers` | How rain and snow change each terrain layer: porosity and snow scale, blended by the layer weights, and whether the terrain holds puddles (spec 99 § 7.3, ADR-2032). | [Rain, snow and wet surfaces](agents/weather-precipitation.md#surface-weather) |
@@ -3247,7 +3378,7 @@ version and migrators: [Content formats](reference/formats.md).
 | DLC chunk map | `<chunk>.chunk-map.bin` next to a DLC pak (chunk-map v1 layout, the DLC's own ids) | Written by `regia content dlc`; the asset server and `ContentManager` merge it with `chunk-map.bin` for each `<chunk>.chunk.ron` they add to the manifest, so a DLC id reports `unavailable:<chunk>` while it is unmounted (spec 40 § 2.4, audit v0.2.12, ADR-2138). | [Content chunks](agents/content-chunks.md) |
 | Plain-http content override | `REGIA_CONTENT_ALLOW_HTTP=1` | Lets plain `http://` content reach a host other than this machine for one run (a LAN test host); without it such a source is `source_not_supported` and only `https://` reaches another machine (spec 40 § 2.6, ADR-2138). | [Content chunks](agents/content-chunks.md) |
 | GPU lightmap bake tiles, memory chunks and device loss | `regia_pt::lightmap::{bake_lightmap_gpu_with, LightmapGpuOptions, LightmapGpuControl, LightmapGpuProgress, LightmapGpuStats, LightmapGpuTile, lightmap_gpu_schedule, lightmap_gpu_schedule_hash, plan_gpu_chunk, lightmap_gpu_error_code, compare_lightmaps, LIGHTMAP_GPU_PSNR_FLOOR_DB}` (feature `lightmap-gpu`; the comparison always) | The GPU baker cut into tiles of bounded rays and memory chunks within a budget, a control callback between tiles that can cancel, `lightmap_gpu_device_lost` on a lost device, and the PSNR comparison its tolerance is held to (ADR-2125). | [Lightmaps](agents/lightmaps.md) |
-| Input overrides and profiles | `input_overrides.ron`, `input_profiles/<name>.ron` under `user://` | The player's rebound bindings per action and device, dead zones and invert (`format_version` 2). | [Input rebinding](agents/input-rebind.md) |
+| Input overrides and profiles | `input_overrides.ron`, `input_profiles/<name>.ron` under `user://` | The player's rebound bindings per action and device, dead zones and invert (`format_version` 4). | [Input rebinding](agents/input-rebind.md) |
 | Cooked data table (`data-table-cooked`) | pak entry of a `.table.ron` / `.table.csv` (cooked v1) | A little-endian version plus postcard of the table's row type, columns and per-row key, line and cell texts (a CSV table keeps its records, so the typed CSV cell rules run at load); checked on load, the text wins at run time, and `regia package` still ships the raw file (ADR-2132, `docs/formats/data-table-ron.md`). | [Data tables](user-guide/data-tables.md) |
 | Session file v2 | `.session.ron` (`format_version` 2) | v2 adds the optional role field `remote` (a device instance inside a local session); v1 files read unchanged and a v1 harness refuses v2 files (ADR-2137). | [Functional tests](agents/functional-tests.md#device-instances) |
 | Material graph `Wind` node | `Wind` in `.matgraph.ron` (`matgraph`, v3) and `.matfunc.ron` (`matfunc`, v2) | The scene wind (m/s on world X and Z, graph slot 0 `zw`) as a `Vec2` node in both stages; reading it makes the graph time-reading. v2 graphs and v1 functions load unchanged, and `regia upgrade-project --write` rewrites both (spec 88 § 3). | [Material graphs](agents/material-graph.md#wind-v3) |
@@ -3268,7 +3399,7 @@ version and migrators: [Content formats](reference/formats.md).
 | Server key (`server-key`) | `server.key` (`format_version` 1) | A dedicated server's static X25519 key pair; machine-local secret, not content; registered by ADR-2316 (`docs/formats/server-key.md`). | [Net crypto](agents/net-crypto.md) |
 | Lobby keys (`lobby-keys`) | `regia.*` lobby data (layout `regia.v` 1; not a file) | The engine's keys on a platform lobby: layout version, game, protocol and content hashes, server, state, member ready; hashed from `regia_net::lobby::keys::ALL` (ADR-2316, `docs/formats/lobby-keys.md`). | [Net lobbies](agents/net-lobbies.md) |
 | Engine release manifest (`engine-release`) | `regia-engine.release.ron` (`format_version` 1) | A packaged engine release: version, commit, Rust version, crate list and every file's size and BLAKE3; registered by ADR-2316 (`docs/formats/engine-release-ron.md`). | [Distribution and upgrades](agents/distribution-upgrade.md) |
-| Validation rules (`validation`) | `config/validation.ron` (`format_version` 1) | The project's asset validation rules: cook gate, excludes, limits and path-style, size-budget, forbid, dependency and cycle rules; registered by ADR-2316 (`docs/formats/validation-ron.md`). | [Asset validators](agents/asset-validators.md) |
+| Validation rules (`validation`) | `config/validation.ron` (`format_version` 2) | The project's asset validation rules: cook gate, excludes, limits and path-style, size-budget, forbid, dependency and cycle rules; registered by ADR-2316 (`docs/formats/validation-ron.md`). | [Asset validators](agents/asset-validators.md) |
 | UI animation library (`uianim`) | `.uianim.ron` (`format_version` 1) | Named keyframed animations of UI node properties: tracks, keys with easing, loop mode, loops, speed; registered by ADR-2316 (`docs/formats/uianim-ron.md`). | [UI timeline](agents/ui-timeline.md) |
 | Painted terrain layer weights (`terrain-weights`) | `<map>.weights.bin` (postcard, `version` 1) | One 8-bit painted weight per material layer per heightfield sample; registered by ADR-2316 (`docs/formats/terrain-weights.md`). | [Terrain editing](agents/terrain-editing.md) |
 | Staged-review queue | `.regia/agent/review/queue.json` | The pending, accepted and rejected staged changes of `review.*` (JSON, `format_version` 1; ADR-2346). | [Staged review](agents/staged-review.md) |
@@ -3304,7 +3435,7 @@ version and migrators: [Content formats](reference/formats.md).
 | Traversal settings | `regia_framework::traversal::TraversalSettings` component inside `.level.ron` / `.prefab.ron` (`traversal-settings` v1) | A character's swim, ladder, mantle and vault tuning; its presence gives the character the moves | [character traversal](agents/character-traversal.md) |
 | Traversal ladder | `regia_framework::traversal::Ladder` component inside `.level.ron` / `.prefab.ron` (`traversal-ladder` v1) | A ladder volume on an entity: size, climb speed, top exit and nav link | [character traversal](agents/character-traversal.md) |
 | Traversal jump point | `regia_framework::traversal::TraversalJumpPoint` component inside `.level.ron` / `.prefab.ron` (`traversal-jump-point` v1) | An authored jump: landing in local space, published as a nav link | [character traversal](agents/character-traversal.md) |
-| Product viewer package (`viewer-package`) | folder: `manifest.json` (`regia.viewer_package/1`, `format_version` 1), `mesh.rvm` (binary, magic `RVM1`, mesh format_version 1), `recipe.json`, `options.json` (`regia.viewer_options/1`), `materials.json` (`regia.viewer_materials/1`), `textures/` | One product for the web player and the Android viewer: quantized meshes of every part, part-swap alternative and gem size, the option data and material entries, every file's size and BLAKE3 plus a `package_hash`; cooked data, re-cooked on a version change (ADR-2540). | [Product viewer packages](agents/viewer-pack.md), `docs/formats/viewer-package.md` |
+| Product viewer package (`viewer-package`) | folder: `manifest.json` (`regia.viewer_package/1`, `format_version` 1), a binary `.rvm` mesh (magic `RVM1`, mesh format_version 1), `recipe.json`, `options.json` (`regia.viewer_options/1`), `materials.json` (`regia.viewer_materials/1`), `textures/` | One product for the web player and the Android viewer: quantized meshes of every part, part-swap alternative and gem size, the option data and material entries, every file's size and BLAKE3 plus a `package_hash`; cooked data, re-cooked on a version change (ADR-2540). | [Product viewer packages](agents/viewer-pack.md), `docs/formats/viewer-package.md` |
 | Cooked video (`cooked-video`) | cooked payload of a `.webm` / `.mkv` source (v1, binary, magic `RGVIDEO\0`) | The clip report (RON) and the media file byte for byte, never transcoded; the file data starts at 4 KiB so a pak keeps it aligned (`regia_media::validate::encode_cooked_video`, ADR-2410). | [Video boot movies and cues](agents/video-boot-and-cues.md#import-and-cook) |
 | Part kit (`jewelry-part-kit`) | `kit.json` (`jewelry.part_kit/1`, JSON, format version 1) | Parts with parametric sizes in mm, sockets, material slots, LODs, source and accuracy; gem cuts as ordered facet planes in mm with proportions, convexity, symmetry and girdle finish; file SHA-256s (ADR-2535, `docs/formats/jewelry-part-kit.md`). | [Product viewer contracts (agents)](agents/configurator-contracts.md) |
 | Material library (`jewelry-material-library`) | `library.json` (`jewelry.material_library/1`, JSON, format version 1) | Simple look data: metals (base color, roughness), anodized metals (plain color or a small cos-theta table), gems (index, tint, sparkle, surface), special stones and finishes; physical fields accepted and ignored (ADR-2535, `docs/formats/jewelry-material-library.md`). | [Product viewer contracts (agents)](agents/configurator-contracts.md) |
@@ -3340,6 +3471,7 @@ version and migrators: [Content formats](reference/formats.md).
 | Trailer configuration | `.trailer.ron` | `TrailerAsset`: a named `TrailerConfig` (a `VehicleConfig` chassis whose wheels neither drive nor steer, a tow-ball or fifth-wheel coupling with its limits and capture radius, follow or surge brakes, parking brake, stand, rear hitch) (v2, ADR-3281/4590, v1 migration, `docs/formats/trailer.md`). | [Trailers (agents)](agents/trailers.md) |
 | SVG sources (.svg) | `.svg` (SVG 1.1 / 2 documents; not a Regia format, no version), `.meta` `settings` `sizes_px`, `scale` (additive keys); `.atlas.ron` sprites may name an `.svg` | Rasterized at cook time by `regia_asset_pipeline::svg_import` (`resvg`) to straight-alpha sRGB RGBA8 and cooked like a PNG (`regia_asset::CookedTexture`, or `CookedImage` with `compress: false`); an atlas sprite becomes `name@<px>` at 1x and 2x. Limits and `svg_*` refusal codes in the guide (ADR-3350). | [SVG import](agents/svg-import.md) |
 | Render job v3 | `.render_job.ron` (`render-job` v3) | Adds the optional `output.encode` (the `webm` encoder settings, ADR-3369); v2 files load unchanged and `regia upgrade-project` rewrites the version. | [Video encoding](agents/video-encode.md), [Render jobs](agents/render-jobs.md) |
+| Render job v5 | `.render_job.ron` (`render-job` v5) | Adds the optional `camera`, `exposure_ev` and `setup` (ADR-17263); v4 files load unchanged and `regia upgrade-project` rewrites the version. | [Render jobs](agents/render-jobs.md) |
 | Encoded movie (not a Regia format) | `.webm` (AV1 8-bit 4:2:0 + Opus; standard WebM written by `regia_media::mux::WebmWriter`) | Output of render-out `webm` and `regia media encode`; the cook copies and validates it like any `.webm` (ADR-3369). | [Video encoding](agents/video-encode.md) |
 | Aircraft configuration | `.aircraft.ron` (`aircraft` v1) | `AircraftAsset`: a named `AircraftConfig` (mass, center of mass, inertia, fuselage box, parasite drag area, lifting surfaces with their controls, engines with a thrust model, landing gear legs, ray layers); every field defaults to the sample trainer's value (ADR-3374, `docs/formats/aircraft-ron.md`). | [Aircraft (agents)](agents/aircraft.md) |
 | Ragdoll profile v4 (recovery, sole feet) | `.ragdoll.ron` (`RagdollProfileFile`, `format_version` 4) | Adds the `Sole` body shape (a level foot for imported foot bones) and the optional `active.recovery` block: capture-point stepping, landing from the air, planting on moving bodies (ADR-2963). v3 files load with recovery off; `regia upgrade-project` rewrites them as v4. | [Active ragdolls (agents)](agents/ragdoll-active.md), `docs/formats/ragdoll-ron.md` |
@@ -3400,7 +3532,7 @@ version and migrators: [Content formats](reference/formats.md).
 | Editor theme (`editor-theme`) | `themes/<name>.editor_theme.ron` in the user config directory, or any exported copy (`format_version` 1) | A saved custom editor theme: its name and the `editor.get_theme` token shape; absent keys keep the default; per-user, not content (ADR-7838). | [Editor theme](agents/theme.md#saved-themes) |
 | `launch-profiles` | `config/launch_profiles.ron` | Version 2 named editor launch recipes; version 1 fills the external-program fields; loader, future-version refusal and upgrade-project recognition (ADR-7843, ADR-16404). | [Build and launch profiles](agents/editor-launch.md) |
 | Level variant | `.levelvariant.ron` (`level-variant` v1, `.meta` kind `level_variant_ron`; a package ships it flattened as a `SceneFile`) | A base level (or variant) by id and only the differences: field overrides by guid and path, added/removed components, record edits, added/removed entities, set/dropped resources (`format_version`, `base`; ADR-7823). | [Level variants (agents)](agents/level-variants.md) |
-| `.meta` v2–v4 (`meta`), lossless clip switches | `<asset>.meta` (`meta`, v4) | The importer setting `lossless_clips: true` keeps every animation clip of a glTF, FBX, USD or BVH source lossless at cook, and `.meta` v4 adds per-clip `lossless_clip_names: ["take"]` (which also skips BVH import-time key reduction for named clips; v3 files upgrade without the list; ADR-7819, ADR-13933, ADR-13956, `docs/formats/meta.md`). | [Lossless animation clips](agents/lossless-clips.md) |
+| `.meta` v2–v5 (`meta`), lossless clip switches | `<asset>.meta` (`meta`, v5) | The importer setting `lossless_clips: true` keeps every animation clip of a glTF, FBX, USD or BVH source lossless at cook, and `.meta` v4 adds per-clip `lossless_clip_names: ["take"]` (which also skips BVH import-time key reduction for named clips; v3 files upgrade without the list; ADR-7819, ADR-13933, ADR-13956, `docs/formats/meta.md`). | [Lossless animation clips](agents/lossless-clips.md) |
 | Saved tile patterns | `.tilepatterns.ron` (`tilepatterns` v1, frozen, ADR-7853) | Named multi-cell stamps of one tileset, saved by the editor's 2D mode next to the tileset image (local tile ids + 1 with flip bits, so a pattern survives another `first_gid`). | [2D](user-guide/2d.md#tools-random-brush-patterns-layers-and-guides) |
 | UI layout variants (v11 fold) | `.ui.ron` (`ui` v11, folded before the v0.6.0 tag; ADR-7858) | Top-level `variants: [(name?, when: (orientation?, min_width?, max_width?, min_aspect?, max_aspect?), overrides: { "<node>": { "<field>": <value> } })]`; corpus `format-corpus/ui/v11-variants.ui.ron`. Tests: `cargo test -p regia_ui --test layout_variants`; `cargo test -p regia_agent --test format_corpus`. | [UI designer](agents/ui-designer.md) |
 | Terrain mesh layers (`terrain-mesh-layers`) | `<map>.meshlayers.ron`, `<map>.passages.ron` (v1) | Authored mesh sources, geometry settings, ground mode and passage descriptions; version refusal and passage import/export (ADR-8112). | [World geometry formats](agents/terrain-mesh-layers-formats.md) |
@@ -3486,8 +3618,14 @@ version and migrators: [Content formats](reference/formats.md).
 | Pipeline manifest (`pipeline-manifest`) | `*.rpman` (v1) | The pipelines a run created, keyed by device, driver, wgpu version, engine build and shader sources, for a later run to create before its first window. A 48-byte frame (magic `RPMF`, version, body length, BLAKE3) around a RON body. A cache: a truncated, corrupt, future-version or other-key file loads empty with a reason; unknown entry kinds are skipped and counted; no migrator. Fuzz target `pipeline-manifest` (ADR-14654, `docs/formats/pipeline-manifest.md`). | [Pipeline manifest (agents)](agents/pipeline-manifest.md) |
 | Plant dynamics source (`plantdyn-ron`) | `.plantdyn.ron` (v1) | The plant dynamics source a project keeps (spec 141 § 3): the plant export or mesh binding, the preset and its per-bone-group overrides that the modal cook reads. Fuzz target plantdyn-ron. | [Foliage dynamics](agents/foliage-dynamics.md), [`.plantdyn.ron`](../docs/formats/plantdyn.md) |
 | Cooked plant dynamics (`plantdyn-bin`) | `.plantdyn.bin` (v1) | The cooked modal model the run time reads (spec 141 § 3.3): bones, modes (frequency, damping, angle and displacement shapes, wind projections), the bounding cylinder and the contact data. Fuzz target plantdyn-bin. | [Foliage dynamics](agents/foliage-dynamics.md), [`.plantdyn.bin`](../docs/formats/plantdyn.md) |
-| `.meta` v4 (`meta`), BVH retarget setup path | `<asset>.meta` (`meta`, v4) | `BvhRetarget.setup` (`Option<String>`, project path to a `.retarget.ron` setup file) inside BVH importer `retarget` settings; v3 files migrate by version stamp only and `regia upgrade-project` rewrites only the version number; `editor.retarget_write_bvh` preserves an existing `setup`; the cook does not read `setup` yet (ADR-14068, `docs/formats/meta.md`, `docs/formats/meta.schema.json`). | [BVH import](agents/bvh-import.md), [Retargeting editor](agents/retargeting.md) |
+| `.meta` v4 (`meta`), BVH retarget setup path | `<asset>.meta` (`meta`, v5) | `BvhRetarget.setup` (`Option<String>`, project path to a `.retarget.ron` setup file) inside BVH importer `retarget` settings; v3 files migrate by version stamp only and `regia upgrade-project` rewrites only the version number; `editor.retarget_write_bvh` writes the panel's saved file or preserves an existing `setup`; the BVH cook bakes under it and hashes its bytes into the cook key (ADR-14068, ADR-16675, `docs/formats/meta.md`, `docs/formats/meta.schema.json`). | [BVH import](agents/bvh-import.md), [Retargeting editor](agents/retargeting.md) |
+| `.meta` v4 (`meta`), BVH retarget setup path | `<asset>.meta` (`meta`, v4) | `BvhRetarget.setup` (`Option<String>`, project path to a `.retarget.ron` setup file) inside BVH importer `retarget` settings; v3 files migrate by version stamp only and `regia upgrade-project` rewrites only the version number; `editor.retarget_write_bvh` writes the panel's saved file or preserves an existing `setup`; the BVH cook bakes under it and hashes its bytes into the cook key (ADR-14068, ADR-16675, `docs/formats/meta.md`, `docs/formats/meta.schema.json`). | [BVH import](agents/bvh-import.md), [Retargeting editor](agents/retargeting.md) |
 | Render queue (`render-queue`) | `.render_queue.ron` (v1) | Ordered batch of sequence and `.render_job.ron` renders with per-entry overrides (`out`, `path`, `format`, `start`, `end`, `width`, `height`, `fps`, `bindings`) and optional headless `level`; conflict detection refuses colliding output targets before rendering; fuzz target `render-queue`, `regia upgrade-project` lists `render-queue` (ADR-14896, `docs/formats/render-queue-ron.md`). | [Render queue (agents)](agents/render-queue.md) |
+| Crowd brain (`crowd-brain`) | `.crowdbrain.ron` (v1) | A fuzzy-logic decision graph for crowd agents: variables, input channels with terms, outputs and rules (ADR-15606, ADR-16641, `docs/formats/crowds.md`). | [Crowd files from a tool](agents/crowd-files.md) |
+| Crowd motion tree (`crowd-motion-tree`) | `.motiontree.ron` (v1) | Crowd motion states, transitions with sync markers, additive layers and slope adaptation (ADR-15606, ADR-16641, `docs/formats/crowds.md`). | [Crowd files from a tool](agents/crowd-files.md) |
+| Crowd placement (`crowd-place`) | `.crowdplace.ron` (v1) | Seeded area, spline, grid and formation generators and single locators (ADR-15606, ADR-16641, `docs/formats/crowds.md`). | [Crowd files from a tool](agents/crowd-files.md) |
+| Crowd archetype (`crowd-archetype`) | `.crowdarchetype.ron` (v1) | One kind of agent: skeleton, meshes, clips, gaits, sync markers and bake settings (ADR-15606, ADR-16641, `docs/formats/crowds.md`). | [Crowd files from a tool](agents/crowd-files.md) |
+| Crowd bake (`crowd-bake`) | `.crowdbake.bin` (binary `RCBK`, v1) | An archetype's clip textures and impostor atlases, written by the engine (ADR-15606, ADR-16641, `docs/formats/crowds.md`). | [Crowd files from a tool](agents/crowd-files.md) |
 | Material parameter set (`matparams`) | `.matparams.ron` (`matparams`, v1) | A project-wide shared material parameter set: name, description and up to 64 uniquely named parameters that `.matgraph.ron` v7 graphs declare in `shared_param_sets` and read with `SharedParam` nodes (ADR-14432). Fuzz target `matparams`. | [Material graph](systems/material-graph.md) |
 | Material layer (`matlayer`) | `.matlayer.ron` (`matlayer`, v1) | A reusable material layer: name, category, description, exposed parameters and its surface outputs; a `.matgraph.ron` v7 material stacks up to 8 of them bottom to top with per-entry blend, mask and weight (ADR-14432). Fuzz target `matlayer`. | [Material graph editor](agents/material-graph-editor.md) |
 | Build v2 (`jewelry-build`) | `jewelry.build/2` (JSON; reads v1 and v2) | Neutral storefront cart spelling with v1 field migration, idempotent project upgrade, and unchanged build hash, kit and viewer-package versions (ADR-10521, ADR-14416). | [Product configurator contracts](agents/configurator-contracts.md) |
@@ -3496,6 +3634,13 @@ version and migrators: [Content formats](reference/formats.md).
 | Physics capture (`physrec`) | `.physrec` (v1, binary, magic `RGPR`) | One physics capture another machine can open with no project: id, source, channel byte, byte cap and one frame per recorded step (ADR-15324, `docs/formats/physrec.md`). | [Physics recorder (agents)](agents/physics-recorder.md) |
 | Corridor profile (`corridor`) | `.corridor.ron` (`format_version` 1) | Spline cut-and-fill cross-section and vertical grading profile: left/right bed half-widths, crown percent, optional superelevation and ditch, cut/fill H:V slope ratios, max cut/fill, optional cut benching, catch-point rounding, vertical profile grade limit and parabolic vertical curves; fuzz target `corridor`, corpus `corridor/v1.ron`, `regia upgrade-project` lists `corridor` (spec 82 § 16, ADR-16089, `docs/formats/corridor-ron.md`). | [Terrain cut-and-fill corridors (agents)](agents/terrain-corridor.md) |
 | Live dial overlay (`tune`) | `.tune.ron` (v1) | Shipped dial values and named presets. Sorted canonical RON. `tune.save` writes the live values as the new baseline. v1 has no migrator. Fuzz target `tune_parse` (ADR-16389, `docs/formats/live-tuning-v1.md`). | [Live tuning (agents)](agents/live-tuning.md) |
+| WFC tile set (`wfc-tileset`) | `.wfctiles.ron` (v1; v0 is a versionless `edge` file) | Named tiles, weights and socket labels, compiled into the tiled wave-function-collapse solver. `match_mode` `same` or `edge`, optional connection pairs, author pins and level occupancy. Fuzz target `wfc_tileset_parse`. `regia upgrade-project` migrates v0 (ADR-15572, `docs/specs/wfc-tile-set.md`). | [WFC tile sets](agents/wfc-tiles.md), [WFC tile sets (guide)](user-guide/wfc-tiles.md), [Socket tile set](../docs/specs/wfc-tile-set.md) |
+| Mesh-map image (`mbk1`) | `.mbk` (v1) | Unorm16 and float baked mesh maps; unorm8 maps are PNG (`docs/formats/mbk1.md`). | [Mesh map bake](agents/mesh-map-bake.md) |
+| Mesh-map sidecar (`meshbake`) | `.meshbake.ron` (v1) | The mesh paths, high-mesh hash, map files and height range of a bake (`docs/formats/meshbake.md`). | [Mesh map bake](agents/mesh-map-bake.md) |
+| Mesh-map batch manifest (`meshbakebatch`) | JSON manifest, any file name (v1) | The mesh pairs, settings and output folders of a batch bake (`docs/formats/meshbakebatch.md`). | [Mesh map bake](agents/mesh-map-bake.md) |
+| Co-editing session log export (`collab-session-log`) | `.regia/collab/sessions/<epoch>.jsonl` (`format_version` 1) | Opt-in host-only JSONL audit export of co-editing session commit metadata (header plus `LogRow` lines, never property values or asset bytes; spec 127 § 10, ADR-15621, `docs/formats/collab-session-log.md`). | [Live co-editing](agents/co-editing.md) |
+| Template descriptor (`template-descriptor`) | `template.ron` (v1) | One project template's descriptor (spec 143 § 3.4): id, aliases, title, summary, kind, dimension (`"2d"`/`"3d"`), gameplay variants, gallery placement, thumbnail, platforms, features, starter default, constraints, smoke test and minimum engine version; compiled into `regia_templates` and read by `regia new --list-templates`, the editor's project browser and `cargo xtask templates-check`. Fuzz test template_ron_never_panics in regia_templates (ADR-15290, `docs/formats/template-ron.md`). | [Content formats](reference/formats.md) |
+| Hair groom (`groom`) | `.groom.ron` (v1) | Strand hair groom asset: root-to-tip guide curves with points and per-point widths, optional skinned-mesh root bindings (`triangle_id`, `barycentric`, `submesh`), deterministic interpolation settings (`strands_per_guide`, `clumping`, `seed`, `root_radius_m`) and per-groom fiber shading parameters (`melanin`, `red_melanin`, `roughness`, `azimuthal_roughness`, `cuticle_tilt`, `per_strand_variation`, `root_color`, `tip_color`). `format_version` is peeked before typed parsing (`groom_version`), unknown fields are refused (`groom_parse`), runtime buffers are derived at load, `regia cook` stores canonical RON under `regia_asset::GroomAsset`, and `regia upgrade-project` validates v1 byte for byte and refuses other versions. Fuzz target `groom` (spec 55 § 11, ADR-15803, `docs/formats/groom.md`). | [Hair grooms (agents)](agents/hair-groom.md) |
 
 ## 5. Host extension methods → agent guide
 
@@ -3631,6 +3776,7 @@ against this table (spec 96, [Book coverage](agents/book-coverage.md)).
 | `editor.ply_inspect` | `regia_editor` (`mesh_image_agent`) | [PLY, STL and PSD import (`editor.ply_inspect`, `editor.stl_inspect`, `editor.psd_inspect`)](agents/mesh-image-import.md) |
 | `editor.stl_inspect` | `regia_editor` (`mesh_image_agent`) | [PLY, STL and PSD import (`editor.ply_inspect`, `editor.stl_inspect`, `editor.psd_inspect`)](agents/mesh-image-import.md) |
 | `editor.psd_inspect` | `regia_editor` (`mesh_image_agent`) | [PLY, STL and PSD import (`editor.ply_inspect`, `editor.stl_inspect`, `editor.psd_inspect`)](agents/mesh-image-import.md) |
+| `editor.splat_inspect` | `regia_editor` (`mesh_image_agent`) | [Gaussian splats](agents/gaussian-splats.md) |
 | `editor.content_view` | `regia_editor` (`thumb_cache`) | [Asset browser: search, thumbnails, large projects (`editor.asset_thumbnails`)](agents/editor-asset-browser.md), [Content Browser navigation params](agents/content-browser.md) |
 | `editor.create_asset` | `regia_editor` (`agent_ext`) | [Editor surface (M10 shell, M11 workflows)](agents/editor.md) |
 | `editor.create_script` | `regia_editor` (`agent_ext`) | [Editor surface (M10 shell, M11 workflows)](agents/editor.md) |
@@ -3660,7 +3806,7 @@ against this table (spec 96, [Book coverage](agents/book-coverage.md)).
 | `editor.model_nodes` | `regia_editor` (`model_nodes`) | [Model nodes: per-node view of a glTF/GLB](agents/model-nodes.md) |
 | `editor.model_preview` | `regia_editor` (`model_preview`) | [Model preview](agents/model-preview.md) |
 | `editor.model_report` | `regia_editor` (`model_report`) | [Model map and node report](agents/model-report.md) |
-| `editor.new_project` | `regia_editor` (`agent_ext`) | [Editor surface (M10 shell, M11 workflows)](agents/editor.md) |
+| `editor.new_project` | `regia_editor` (`agent_ext`) | [Editor surface (M10 shell, M11 workflows)](agents/editor.md), [Project creation: template, gameplay, starter, platforms, seat, name](agents/project-creation.md) |
 | `editor.obj_inspect` | `regia_editor` (`fbx_agent`) | [FBX and OBJ import (`editor.fbx_inspect`, `editor.obj_inspect`, `regia import`)](agents/fbx-import.md) |
 | `editor.open_kit` | `regia_editor` (`kit_view`) | [Open kit](agents/open-kit.md) |
 | `editor.open_prefab` | `regia_editor` (`agent_ext`) | [Editor surface (M10 shell, M11 workflows)](agents/editor.md) |
@@ -3740,6 +3886,7 @@ against this table (spec 96, [Book coverage](agents/book-coverage.md)).
 | `editor.timeline_state` | `regia_editor` (`anim::agent`) | [Animation editor](agents/animation-editor.md) |
 | `editor.tool_call` | `regia_editor` (`tools::agent`) | [Editor tools (`editor.tool_*`, the Tools panel)](agents/editor-tools.md) |
 | `editor.tool_click` | `regia_editor` (`tools::agent`) | [Editor tools (`editor.tool_*`, the Tools panel)](agents/editor-tools.md) |
+| `editor.tool_health` | `regia_editor` (`tools::agent`) | [Editor tools (`editor.tool_*`, the Tools panel)](agents/editor-tools.md) |
 | `editor.tool_launch` | `regia_editor` (`tools::agent`) | [Editor tools (`editor.tool_*`, the Tools panel)](agents/editor-tools.md) |
 | `editor.tool_list` | `regia_editor` (`tools::agent`) | [Editor tools (`editor.tool_*`, the Tools panel)](agents/editor-tools.md) |
 | `editor.tool_methods` | `regia_editor` (`tools::agent`) | [Editor tools (`editor.tool_*`, the Tools panel)](agents/editor-tools.md) |
@@ -4040,8 +4187,8 @@ against this table (spec 96, [Book coverage](agents/book-coverage.md)).
 | `editor.view_preset` | `regia_editor` (`viewport_ops_agent`) | [Viewport tools: vertex snap, drop to floor, collider handles, World Settings, log links](agents/viewport-tools.md) |
 | `editor.camera_ease` | `regia_editor` (`viewport_ops_agent`) | [Viewport tools: vertex snap, drop to floor, collider handles, World Settings, log links](agents/viewport-tools.md) |
 | `editor.set_pivot_mode` | `regia_editor` (`viewport_ops_agent`) | [Viewport tools: vertex snap, drop to floor, collider handles, World Settings, log links](agents/viewport-tools.md) |
-| `editor.set_snap` | `regia_editor` (`viewport_ops_agent`) | [Viewport tools: vertex snap, drop to floor, collider handles, World Settings, log links](agents/viewport-tools.md) |
-| `editor.gizmo_drag` | `regia_editor` (`viewport_ops_agent`) | [Viewport tools: vertex snap, drop to floor, collider handles, World Settings, log links](agents/viewport-tools.md) |
+| `editor.set_snap` | `regia_editor` (`viewport_ops_agent`) | [Viewport tools: vertex snap, drop to floor, collider handles, World Settings, log links](agents/viewport-tools.md), [2D mode: the 2D scene view](agents/editor-2d.md) |
+| `editor.gizmo_drag` | `regia_editor` (`viewport_ops_agent`) | [Viewport tools: vertex snap, drop to floor, collider handles, World Settings, log links](agents/viewport-tools.md), [2D mode: the 2D scene view](agents/editor-2d.md) |
 | `editor.menu_invoke` | `regia_editor` (`viewport_ops_agent`) | [Viewport tools: vertex snap, drop to floor, collider handles, World Settings, log links](agents/viewport-tools.md) |
 | `editor.outliner_set` | `regia_editor` (`viewport_ops_agent`) | [Viewport tools: vertex snap, drop to floor, collider handles, World Settings, log links](agents/viewport-tools.md) |
 | `editor.keep_simulation_changes` | `regia_editor` (`agent_ext`) | [Play-in-editor modes and editor jobs](agents/pie-modes.md) |
@@ -4181,6 +4328,7 @@ against this table (spec 96, [Book coverage](agents/book-coverage.md)).
 | `editor.logic_edit` | `regia_editor` (`logic_graph_editor::agent`) | [Logic graphs](agents/logic-graph.md) |
 | `editor.logic_save` | `regia_editor` (`logic_graph_editor::agent`) | [Logic graphs](agents/logic-graph.md) |
 | `editor.logic_validate` | `regia_editor` (`logic_graph_editor::agent`) | [Logic graphs](agents/logic-graph.md) |
+| `editor.logic_attach` | `regia_editor` (`logic_graph_editor::attach`) | [Logic graphs](agents/logic-graph.md) |
 | `editor.extension_ui` | `regia_editor` (`extension::actions`) | [Editor extensions](agents/editor-extensions.md) |
 | `editor.extension_action` | `regia_editor` (`extension::actions`) | [Editor extensions](agents/editor-extensions.md) |
 | `editor.extension_asset_tool` | `regia_editor` (`extension::actions`) | [Editor extensions](agents/editor-extensions.md) |
@@ -4395,7 +4543,7 @@ against this table (spec 96, [Book coverage](agents/book-coverage.md)).
 | `editor.collab_leave` | `regia_editor` (`collab`) | [Live co-editing: the edit channel](agents/co-editing.md) |
 | `editor.collab_participants` | `regia_editor` (`collab`) | [Live co-editing: the edit channel](agents/co-editing.md) |
 | `editor.collab_jump` | `regia_editor` (`collab`) | [Live co-editing: the edit channel](agents/co-editing.md) |
-| `editor.agent_sessions` | `regia_editor` (`agent_sessions`) | [Hosted Agent panel](agents/agent-panel.md) |
+| `editor.agent_sessions` | `regia_editor` (`agent_sessions`; also its usage and `continue_budget`, ADR-16400) | [Hosted Agent panel](agents/agent-panel.md) |
 | `agent.panel` | `regia_editor` (`agent_sessions`, alias of `editor.agent_sessions`) | [Hosted Agent panel](agents/agent-panel.md) |
 | `editor.mm_db_scrub` | `regia_editor` (`mm_db_editor::agent`) | [Motion database editor](agents/motion-database-editor.md) |
 | `editor.profiler_freeze` | `regia_editor` (`profiler_source`) | [Profiler (agents)](agents/profiler.md) |
@@ -4569,6 +4717,9 @@ against this table (spec 96, [Book coverage](agents/book-coverage.md)).
 | `editor.layout_export` | `regia_editor` (`workspaces`) | [Editor layouts](agents/editor-layouts.md) |
 | `editor.layout_import` | `regia_editor` (`workspaces`) | [Editor layouts](agents/editor-layouts.md) |
 | `editor.search_view` | `regia_editor` (`universal_search`) | [Universal search, saved searches and the selection history](agents/universal-search.md) |
+| `editor.play_dock` | `regia_editor` (`pie_dock`) | [Play-in-editor modes and editor jobs](agents/pie-modes.md) |
+| `editor.play_window_placement` | `regia_editor` (`play_placement`) | [Play-in-editor modes and editor jobs](agents/pie-modes.md) |
+| `editor.ide_files` | `regia_editor` (`ide_files`) | [IDE debug files (agents)](agents/ide-files.md) |
 | `editor.memory_allocations` | `regia_editor` (`memory_callstacks`) | [Profiler (agents)](agents/profiler.md) |
 | `editor.first_hour` | `regia_editor` (`first_hour_guide`) | [Guided first-hour walk-through (agents)](agents/first-hour-guide.md) |
 | `editor.content_encryption` | `regia_editor` (`content_encryption`) | [Content encryption (agents)](agents/content-encryption.md) |
@@ -4597,6 +4748,10 @@ against this table (spec 96, [Book coverage](agents/book-coverage.md)).
 | `editor.console_var_edit` | `regia_editor` (`console_vars_panel`) | [Editor status bar, drawers and console line (agents)](agents/editor-console.md) |
 | `editor.view2d_zoom` | `regia_editor` (`zoom2d`) | [2D mode: 2D zoom and framing](agents/editor-2d.md) |
 | `editor.view2d_frame` | `regia_editor` (`zoom2d`) | [2D mode: 2D zoom and framing](agents/editor-2d.md) |
+| `editor.view2d_get` | `regia_editor` (`mode2d::scene_view`) | [2D mode: the 2D scene view](agents/editor-2d.md) |
+| `editor.view2d_set` | `regia_editor` (`mode2d::scene_view`) | [2D mode: the 2D scene view](agents/editor-2d.md) |
+| `editor.handle2d_list` | `regia_editor` (`handles::handle2d`) | [2D mode: 2D handles](agents/editor-2d.md) |
+| `editor.handle2d_drag` | `regia_editor` (`handles::handle2d`) | [2D mode: 2D handles](agents/editor-2d.md) |
 | `editor.go_to_position` | `regia_editor` (`go_to_position`) | [Viewport tools: Go to position](agents/viewport-tools.md) |
 | `editor.reset_transform` | `regia_editor` (`transform_reset`) | [Viewport tools: Reset transform](agents/viewport-tools.md) |
 | `editor.loc_variants` | `regia_editor` (`loc_panel::variants`) | [Editor Localization panel (agents)](agents/editor-localization.md) |
@@ -4689,6 +4844,9 @@ against this table (spec 96, [Book coverage](agents/book-coverage.md)).
 | `editor.vfx_inputs` | `regia_editor` (`vfx_editor::input_agent`) | [VFX (agents)](agents/vfx.md) |
 | `editor.vfx_input_set` | `regia_editor` (`vfx_editor::input_agent`) | [VFX (agents)](agents/vfx.md) |
 | `editor.vfx_input_clear` | `regia_editor` (`vfx_editor::input_agent`) | [VFX (agents)](agents/vfx.md) |
+| `editor.model_subdivision` | `regia_editor` (`model_subdivision`) | [Subdivision](agents/subdivision.md) |
+| `editor.model_crease` | `regia_editor` (`model_subdivision`) | [Subdivision](agents/subdivision.md) |
+| `editor.model_subdivision_preview` | `regia_editor` (`model_subdivision`) | [Subdivision](agents/subdivision.md) |
 | `lua.query_stats` | `regia_script_lua` (`agent`) | [Query batches](agents/lua-query-batch.md) |
 
 Recipe rows are prose, not table rows (the tables name protocol surfaces; a verification recipe
@@ -4753,13 +4911,41 @@ Texture-set materials (spec 22 T2.14, ADR-3320): the detector/generator core is
 | `editor.statetree_history_control` | `regia_editor` (`state_tree_editor::agent`) | [State tree editor](agents/state-tree-editor.md) |
 | `editor.preview_sun` | `regia_editor` (`preview_sun`; view state, ADR-13270) | [Preview sun and sky](agents/preview-sun.md) |
 | `editor.preview_sun_add` | `regia_editor` (`preview_sun`; one undo step, ADR-13270) | [Preview sun and sky](agents/preview-sun.md) |
+| `geonodes.create` | `regia_editor` (`geometry_nodes`) | [Geometry nodes (agents)](agents/geometry-nodes.md) |
+| `geonodes.catalog` | `regia_editor` (`geometry_nodes`) | [Geometry nodes (agents)](agents/geometry-nodes.md) |
+| `geonodes.add_node` | `regia_editor` (`geometry_nodes`) | [Geometry nodes (agents)](agents/geometry-nodes.md) |
+| `geonodes.connect` | `regia_editor` (`geometry_nodes`) | [Geometry nodes (agents)](agents/geometry-nodes.md) |
+| `geonodes.disconnect` | `regia_editor` (`geometry_nodes`) | [Geometry nodes (agents)](agents/geometry-nodes.md) |
+| `geonodes.set_params` | `regia_editor` (`geometry_nodes`) | [Geometry nodes (agents)](agents/geometry-nodes.md) |
+| `geonodes.set_output` | `regia_editor` (`geometry_nodes`) | [Geometry nodes (agents)](agents/geometry-nodes.md) |
+| `geonodes.remove_node` | `regia_editor` (`geometry_nodes`) | [Geometry nodes (agents)](agents/geometry-nodes.md) |
+| `geonodes.evaluate` | `regia_editor` (`geometry_nodes`) | [Geometry nodes (agents)](agents/geometry-nodes.md) |
+| `geonodes.stats` | `regia_editor` (`geometry_nodes`) | [Geometry nodes (agents)](agents/geometry-nodes.md) |
+| `geonodes.document` | `regia_editor` (`geometry_nodes`) | [Geometry nodes (agents)](agents/geometry-nodes.md) |
+| `geonodes.load` | `regia_editor` (`geometry_nodes`) | [Geometry nodes (agents)](agents/geometry-nodes.md) |
+| `geonodes.save` | `regia_editor` (`geometry_nodes`) | [Geometry nodes (agents)](agents/geometry-nodes.md) |
 | `editor.icons` | `regia_editor` (`icons`) | [Editor line icons (agents)](agents/editor-icons.md) |
-| `editor.agent_sessions` | `regia_editor` (`agent_sessions` usage, `continue_budget`; ADR-16400) | [Agent panel](agents/agent-panel.md) |
-| `editor.generative_asset` | `regia_editor` (`generative_asset` `quote`, status `estimate`; ADR-16400) | [Model-driven texture creation](agents/generative-assets.md) |
 | `editor.brief_open` | `regia_editor` (`project_brief`; read, ADR-16398) | [Project brief](agents/project-brief.md) |
 | `editor.agent_turn` | `regia_editor` (`agent_turns`; ADR-16448) | [Hosted Agent panel](agents/agent-panel.md) |
 | `editor.history_mark` | `regia_editor` (`history_markers`; ADR-16448) | [History markers](agents/history-markers.md) |
 | `editor.history_markers` | `regia_editor` (`history_markers`; ADR-16448) | [History markers](agents/history-markers.md) |
+| `lua.dialect` | `regia_script_lua` (`agent`) | [Lua dialect](agents/lua-dialect.md) |
+| `lua.typecheck` | `regia_script_lua` (`agent`) | [Lua dialect](agents/lua-dialect.md) |
+| `editor.mesh_attach_points` | `regia_editor` (`mesh_attach_points`; AST-20, KIF-1994, ADR-16599) | [Static mesh attachment points (agents)](agents/kib-static-attachment-import.md) |
+| `editor.get_matcap` | `regia_editor` (`viewport_agent`; ADR-15975) | [Matcap viewport mode](agents/matcap-view.md) |
+| `editor.set_matcap` | `regia_editor` (`viewport_agent`; ADR-15975) | [Matcap viewport mode](agents/matcap-view.md) |
+| `editor.project2d_get` | `regia_editor` (`project2d`; ADR-15289) | [2D project mode](agents/2d.md) |
+| `editor.project2d_set` | `regia_editor` (`project2d`; ADR-15289) | [2D project mode](agents/2d.md) |
+| `editor.addon_list` | `regia_editor` (`addon_manager`; ADR-15350) | [Add-on manager and tool dock tabs (agents)](agents/addon-manager.md) |
+| `editor.addon_set_enabled` | `regia_editor` (`addon_manager`; ADR-15350) | [Add-on manager and tool dock tabs (agents)](agents/addon-manager.md) |
+| `editor.addon_update` | `regia_editor` (`addon_manager`; ADR-15350) | [Add-on manager and tool dock tabs (agents)](agents/addon-manager.md) |
+| `editor.addon_start_on_open_get` | `regia_editor` (`addon_manager`; ADR-15350) | [Add-on manager and tool dock tabs (agents)](agents/addon-manager.md) |
+| `editor.addon_start_on_open_set` | `regia_editor` (`addon_manager`; ADR-15350) | [Add-on manager and tool dock tabs (agents)](agents/addon-manager.md) |
+| `editor.tool_view_open` | `regia_editor` (`tools::agent`; ADR-15350) | [Add-on manager and tool dock tabs (agents)](agents/addon-manager.md) |
+| `editor.tool_change` | `regia_editor` (`tools::agent`; ADR-15397) | [Tool view items](agents/tool-view-items.md) |
+| `editor.tool_confirm` | `regia_editor` (`tools::agent`; ADR-15397) | [Tool view items](agents/tool-view-items.md) |
+| `project.new` | `regia_editor` (`project::create_project`; spec 143 § 3.7) | [Project creation: template, gameplay, starter, platforms, seat, name](agents/project-creation.md) |
+| `project.templates` | `regia_editor` (`agent_ext`; spec 143 § 3.7) | [Project creation: template, gameplay, starter, platforms, seat, name](agents/project-creation.md) |
 
 
 ## 6. Runtime UI behavior coverage
@@ -5368,6 +5554,7 @@ No new protocol method. A refused store ticket is the existing `net.status` clie
 | Accepted gait limits (KI-AN-005, KI-AN-006; ADR-11361, O-BD) | No new protocol method or error code. Existing `scene.get_entity`, `play.expect` and `play.wait_until` read `GaitState` `settled`, `refused`, `feet[i].position` and `position`. `cargo test -p regia_animation --test gait_by_design` checks the book section and the decision and pins both behaviors; `--test gait_followups` (`a_yaw_updated_every_third_step_steps_no_more_often`) covers the fixed half of KI-AN-005. | [Procedural gait](agents/procedural-gait.md#accepted-gait-limits-ki-an-005-ki-an-006) |
 | Voice chat AEC follow-ups: bulk delay estimation (`AEC_MAX_DELAY_MS`, `AecStats::{estimated_delay_ms, delay_changes}`), post-convergence residual echo suppressor (`AecStats::residual_suppressed_blocks`), and lock-free main-track final-mix bus-tree echo tap (`ECHO_TAP_CAPACITY`, `EchoTapBatch`, `Audio::{set_echo_reference_tap, echo_reference_tap_enabled, echo_reference_latency_ms, drain_echo_reference}`, `EchoReference::BusTap`, `ProcessingStats::reference_latency_ms`, `VoiceChatSession::push_bus_tap_reference`; ADR-11571) | No new protocol method: `voice_chat.processing` accepts `echo_reference: "bus_tap"` and `aec` gains `estimated_delay_ms`, `delay_changes`, `residual_suppressed_blocks`, and `reference_latency_ms`. `cargo test -p regia_audio --test voice_chat_followups --test voice_chat_tick_alloc`, `cargo test -p regia_agent --lib -- voice_chat::tests::processing_accepts_bus_tap_and_reports_delay_and_latency`. | [Voice chat](agents/voice-chat.md) |
 | Formation leader slack, host-owned (no new protocol method; KI-GP-015 (b), ADR-12576 (2)): `regia_nav::NavCrowd::set_formation_leader_slack` and `formation_leader_slack` | `cargo test -p regia_nav --test crowd_groups` | [Squads](agents/ai-squads.md) |
+| Mesh-particle overlap (KIF-0400): per-instance back face then front face, and a private depth target for opaque fragments (`vs_mesh_asset_faces`, `fs_mesh_faces`, `fs_mesh_occ`) | No new protocol method. `vfx.describe` `mesh_draws[].instances` stays the particle count. The scene depth stays read-only. `cargo test -p regia_vfx --lib kib_vfx_mesh_depth`. | [VFX (agents)](agents/vfx.md) |
 
 ## Sound delivery lint (ADR-8548)
 
@@ -5608,6 +5795,13 @@ No new protocol method. A refused store ticket is the existing `net.status` clie
 | Agent method | Behavior covered | Guide |
 |---|---|---|
 | `editor.create_picks` | Create ▸ Recently placed (kinds and assets, per project, places again), Create ▸ Favorites (add, remove, reorder), Change kind ordered favorites, recents and description pane, the empty Outliner's quick-create buttons; `regia_editor::create_picks`, `regia_editor::kind_picks`, `CommandPalette::placed` (ADR-13268). | [Create menu and viewport helpers](agents/create-menu.md) |
+
+## Floating windows and responsive viewport controls (ADR-13202)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `editor.panel_float` optional `target`; `OsWindowRequest::DockTo`; cross-window tab and payload handoff | `editor_os_windows` restores replaced windows and signed positions; docks between OS windows and back through the shared request. `os_windows` tests destination-pass payload delivery and cancellation. `floating_window_and_overflow_controls_agent_smoke` exercises JSON-RPC, wait/expect and screenshot. No document undo or format change. | [Floated panels and OS windows](agents/editor-os-windows.md) |
+| `editor.viewport_overlays` and existing viewport control methods | `viewport_overlays` checks quarter-width keyboard overflow, pane/window occlusion, resize recovery, inherited scale and existing group controls. | [Viewport tools](agents/viewport-tools.md#responsive-overlay-controls-and-floating-windows-adr-13202) |
 | Play from a clicked point: `editor.play { start: "point", point }` or `{ start: "point", x, y, view?, width?, height? }`, `play_start_no_surface`, the viewport pane context menu's Play from here (right-click or Shift+F10) | `cargo test -p regia_editor --test pie_play_options from_a_clicked_point_spawns_the_player_on_the_point`; `cargo test -p regia_editor --lib viewport_context_menu::`; `cargo test -p regia_editor --test agent_parity_shell`. No new method. | [Play-in-editor modes](agents/pie-modes.md) |
 | Launch-time debug overlays: `editor.launch { debug_overlays }`, `launch_bad_overlay`, the launch bar's Overlays toggles, `--debug-overlays` / `REGIA_DEBUG_OVERLAYS`, the `avoidance` gizmo group (`regia_framework::launch_overlays`) | `cargo test -p regia_editor --test editor_launch a_launch_passes_the_debug_overlays_to_the_game`; `cargo test -p regia_framework --lib launch_overlays::`; `cargo test -p regia_editor --lib launch_overlays_ui::`. No new method. | [Launch standalone and on a device](agents/editor-launch.md) |
 | Redraw-region overlay: `ui.debug_overlay { redraw_regions }` and its `redraw_regions` / `redraw` result keys, `regia_ui::redraw_regions::UiRedrawRegions`, the `redraw_regions` launch overlay (`--debug-overlays=redraw_regions`, the launch bar's Redraw regions toggle) | `cargo test -p regia_ui --test redraw_regions`; `cargo test -p regia_ui --lib redraw_regions::`; `cargo test -p regia_agent --lib ui_parity::tests::debug_overlay_switches_the_redraw_regions`; `cargo test -p regia_framework --lib launch_overlays::`. No new method. | [UI layout debug overlay](agents/ui-debug-overlay.md) |
@@ -5623,7 +5817,7 @@ No new protocol method. A refused store ticket is the existing `net.status` clie
 |---|---|---|
 | `editor.extension_http` | `regia_editor` (`agent_ext::install`); `--test parity_nice_b`: opt-in, empty grants, real loopback dispatch, bad token/Host/Origin, ungranted edits, status secrecy and restart revocation | [Extension HTTP](agents/extension-http.md) |
 | `editor.terrain_georeference` | `regia_editor` (`agent_ext::install`); `--test parity_nice_b` georeference preview; `regia_editor --lib georeference` generation and refusal | [Georeferenced terrain](agents/georeferenced-terrain.md) |
-| `editor.generative_asset` | `regia_editor` (`agent_ext::install`); `--lib generative` and `--test parity_nice_b` provider staging, explicit publication, cancellation and errors; `--test generative_assets` window picker, review gate, digest copy, reveal, keyboard reach and localized recovery | [Generative assets](agents/generative-assets.md) |
+| `editor.generative_asset` | `regia_editor` (`agent_ext::install`; `quote` and the status field `estimate`, ADR-16400); `--lib generative` and `--test parity_nice_b` provider staging, explicit publication, cancellation and errors; `--test generative_assets` window picker, review gate, digest copy, reveal, keyboard reach and localized recovery | [Generative assets](agents/generative-assets.md) |
 
 The existing `editor.terrain_create` method also accepts the optional
 `georeference` object. `regia_editor --lib georeference` verifies north-up row preservation,
@@ -6020,6 +6214,8 @@ Verified by `cargo test -p regia_editor --test extension_loc_presets_new` (`an_e
 |---|---|---|
 | `editor.curve_cleanup` | `regia_editor` (`anim::agent`) | [Curve clean-up, retime box and curve views (agents)](agents/curve-cleanup.md) |
 | `editor.curve_view` | `regia_editor` (`anim::agent`) | [Curve clean-up, retime box and curve views (agents)](agents/curve-cleanup.md) |
+| `editor.curve_editor` | `regia_editor` (`anim::agent`) | [Animation curve editor (agents)](agents/curve-editor.md) |
+| `editor.curve_view` | `regia_editor` (`anim::agent`) | [Animation curve editor (agents)](agents/curve-editor.md) |
 
 | Surface | Coverage | Page |
 |---|---|---|
@@ -6139,7 +6335,8 @@ No new agent method. The types are components and a schema check.
 | `regia upgrade-project` row for `test-report` (`.json` probe, v1 → v2 via `TestReport::from_json`) | `cargo test -p regia_project_upgrade --lib upgrade_project_migrates_a_v1_test_report`; `cargo test -p regia_cli --test format_corpus_upgrade` | [Functional tests](agents/functional-tests.md) |
 | `regia_asset::data_asset::DataAssetLoader::load` (`.data.ron` decode for registered `#[derive(Asset)]` types) | `cargo test -p regia_asset --lib data_asset_loader_decodes_registered_asset`; `cargo test -p regia_asset_pipeline --test data_assets_and_net_profiles data_asset_loader_loads_a_derived_asset_type` | [Editor creators (agents)](agents/editor-creators.md) |
 | `regia_input::Actions::phase_action` (`#[derive(InputAction)]` typed phase read) | `cargo test -p regia_input --test input_action_derive phase_action_returns_the_phased_action` | [Input](user-guide/input.md), [Input (agents)](agents/input.md) |
-| `.meta` v4 `BvhRetarget.setup: Option<String>` (`.retarget.ron` path; preserved by `editor.retarget_write_bvh`; cook consumer not wired yet) | `cargo test -p regia_asset_pipeline --lib a_meta_round_trips_retarget_setup_path`; `cargo test -p regia_asset_pipeline --lib fingerprint_keeps_literal_setup_none_text_in_bone_map`; `cargo test -p regia_editor --lib ani_16_bvh_write_preserves_settings_and_refuses_missing_joints_or_unimported`; `cargo test -p regia_cli --test format_corpus_upgrade the_v3_meta_fixtures_upgrade_to_v4_by_bytes` | [BVH import](agents/bvh-import.md), [Retargeting editor](agents/retargeting.md) |
+| `.meta` v4 `BvhRetarget.setup: Option<String>` (`.retarget.ron` path; written or preserved by `editor.retarget_write_bvh`; the BVH cook bakes under it) | `cargo test -p regia_asset_pipeline --lib kib_bvh_retarget_cook`; `cargo test -p regia_editor --lib kib_bvh_retarget_cook`; `cargo test -p regia_asset_pipeline --lib a_meta_round_trips_retarget_setup_path`; `cargo test -p regia_asset_pipeline --lib fingerprint_keeps_literal_setup_none_text_in_bone_map`; `cargo test -p regia_editor --lib ani_16_bvh_write_preserves_settings_and_refuses_missing_joints_or_unimported`; `cargo test -p regia_cli --test format_corpus_upgrade the_v3_meta_fixtures_upgrade_to_the_current_version_by_bytes` | [BVH import](agents/bvh-import.md), [Retargeting editor](agents/retargeting.md) |
+| `.meta` v4 `BvhRetarget.setup: Option<String>` (`.retarget.ron` path; written or preserved by `editor.retarget_write_bvh`; the BVH cook bakes under it) | `cargo test -p regia_asset_pipeline --lib kib_bvh_retarget_cook`; `cargo test -p regia_editor --lib kib_bvh_retarget_cook`; `cargo test -p regia_asset_pipeline --lib a_meta_round_trips_retarget_setup_path`; `cargo test -p regia_asset_pipeline --lib fingerprint_keeps_literal_setup_none_text_in_bone_map`; `cargo test -p regia_editor --lib ani_16_bvh_write_preserves_settings_and_refuses_missing_joints_or_unimported`; `cargo test -p regia_cli --test format_corpus_upgrade the_v3_meta_fixtures_upgrade_to_v4_by_bytes` | [BVH import](agents/bvh-import.md), [Retargeting editor](agents/retargeting.md) |
 | `regia_editor::volume_handles` (`BoxFace`, `BoxFrame`, `BoxFaceGrip`, `VolumeKind`, `box_face_handles`, `box_outline_segments`, `resize_box_face`, `draw_box_handles`, `SetVolumeBox`); `command_palette` `create.water_plane`, `create.fog_volume` (ADR-14141) | Shared box face handles across post volumes, fog volumes, reflection probes, decals, triggers/colliders, audio reverb zones, and exposure zones (one-sided resize by default, Alt for symmetric, one undo step per drag; `editor.volume_handles`, `editor.volume_handle_drag`), plus `create.water_plane` and `create.fog_volume` command-palette commands (`tests/volume_handles.rs`, `tests/create_menu_helpers.rs`). | [Viewport tools](agents/viewport-tools.md), [Create menu and viewport helpers](agents/create-menu.md) |
 
 ## Outliner folder persistence and pinned rows (OUT-07, OUT-10, ADR-14151)
@@ -6647,12 +6844,31 @@ One new agent method, `editor.matgraph_stack_reset` (row in § 5); the section's
 |---|---|---|
 | `regia_editor` `shapes::create_actor` adds `regia_render::LightLayers` (every layer) to a new point light and a new spot light, on the same undo step as the light. `level_templates` does the same for a template point light. A directional light stays without the component. `change_kind` adds the mask when a light becomes a point or spot light and removes it when it becomes a rectangle, tube or directional light, in the same undo step. No new method: `editor.create_entity`, `editor.change_kind` and `editor.set_property` already cover it. The GPU light passes still do not apply the mask. | `light_layer_mask_draws_named_bits_and_undoes`, `a_template_point_light_carries_light_layers_and_a_sun_does_not`, `interior_point_lights_spawn_with_light_layers_and_the_sun_without` (`--test level_templates`), `change_kind::tests::a_light_changed_to_point_or_spot_gains_light_layers_in_one_step`, `change_kind::tests::a_mask_survives_point_to_spot_and_leaves_with_a_maskless_kind` | [Create menu and viewport helpers](agents/create-menu.md) |
 
+## GPU mesh maps (ADR-15356)
+
+The baker is `regia_asset_pipeline::mesh_map_bake`. The editor panel is `Panel::MeshMaps`
+(`mesh_maps`), drawn by `regia_editor::mesh_map_panel`. The runtime does not link the baker.
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `mesh.bake_maps`, `mesh.bake_status`, `mesh.bake_cancel`: tangent-space normal, ambient occlusion, curvature, thickness, world and object position, material id, vertex color, bent normal; auto and user cage; missed texels; dilation; unorm8 / unorm16 / float; `.meshbake.ron` stale when the high mesh changes; background job, progress and cancel | `cargo test -p regia_asset_pipeline --lib mesh_map_bake`; `cargo test -p regia_agent --lib mesh_map_bake`; `cargo test -p regia_editor --lib mesh_map_panel` | [Mesh map bake](agents/mesh-map-bake.md) |
+| `mesh.bake_maps` height map with its range in the result and the sidecar, matching by part name, averaged rays with skew correction, up to 4096 texels, every map on the GPU against the CPU reference (ADR-16813) | `cargo test -p regia_asset_pipeline --lib mesh_map_bake` (`height_is_signed_and_the_range_is_recorded`, `matched_parts_do_not_bleed_into_each_other`, `skew_correction_straightens_averaged_rays`, `gpu_maps_match_the_cpu_reference`); `cargo test -p regia_asset_pipeline --test mesh_map_bake_memory` (8192 texels in bounded memory) | [Mesh map bake](agents/mesh-map-bake.md) |
+| `mesh.bake_batch { manifest \| manifest_path, report_path }`: every bake of a `meshbakebatch` manifest, with a report (ADR-16813) | `cargo test -p regia_asset_pipeline --lib a_batch_gives_the_same_report_and_files_twice`; `cargo test -p regia_agent --lib mesh_map_bake` | [Mesh map bake](agents/mesh-map-bake.md) |
+| `regia bake-mesh-maps <manifest> [--report FILE] [--json]` | `cargo test -p regia_cli --test bake_mesh_maps` | [Mesh map bake](agents/mesh-map-bake.md) |
+| `render.get_frame_stats` key `cull_distance_m`; `RenderProfile::cull_to_fog`; `FrameRenderer::set_cull_to_fog` | `cargo test -p regia_agent --lib frame_stats_json`; `cargo test -p regia_render --lib cull_to_fog_is_on_in_every_preset_and_does_not_change_the_preset`; `cargo test -p regia_render --lib fog_cull_drops_a_fully_fogged_quad_and_keeps_the_image` | [Bindless step 1](agents/renderer-excellence.md#bindless-step-1-draw-counters-and-the-bindless-tier) |
+
 ## Underwater view for ribbons, highest-surface selection and dry banks (ADR-2342)
 
 | Surface | Coverage | Page |
 |---|---|---|
 | The underwater view (`water.set { underwater }`, `water.state` `last_frame.underwater` and `underwater_depth_m`) now answers a ribbon's sloped surface (fogged through the surface height at the eye as a local level), picks the highest wet surface over overlapping bodies as `water.surface` does, and respects a bound shore field so a dry bank or an outline lake's island hole is not wet. | `cargo test -p regia_terrain --test waterline_transition` (selection matches `water.surface` across a calm lake, a swell plane, an FFT ocean, an outline lake with a hole and a ribbon; the highest of overlapping bodies; a dry bank and an island hole; exactly one flip across the waterline; Snell's window brighter than the TIR mirror). | [Water (agents): Underwater view](agents/water.md) |
 | Extra directional lights (ADR-10495) reach the underwater column's in-scatter (`water_body.wgsl` `volume_radiance` / `water_extra_column_light`): a light bound through `TranslucentLayer::bind_light_shadows` brightens the fogged frame under the surface, and no bound light leaves the frame unchanged (off by default). | `cargo test -p regia_terrain --test waterline_transition extra_light_reaches_the_underwater_column` (a bound light changes the underwater frame; the unbound frame is the baseline). | [Water (agents): Underwater view](agents/water.md) |
+
+## Sculpt core (ADR-15486)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| CPU sculpt core: `sculpt.begin`, `sculpt.stroke`, `sculpt.end`, `sculpt.remesh`, `sculpt.set_level`, `sculpt.undo`, `sculpt.stats` (ADR-15486) | `cargo test -p regia_sculpt` (500k-triangle replay, all brushes, BVH refits, masks, symmetry, dyntopo, multires, voxel volume and undo); `cargo test -p regia_agent --lib sculpt` (agent lifecycle and discovery). | [Sculpt meshes (agents)](agents/sculpt.md), [Host integration](user-guide/sculpt-core.md) |
 | Editor library regression repairs: version-safe legacy state-tree saves, typed material names and coedit socket lifetime (ADR-15393) | `regia_ai --lib state_tree_edit::tests::rv2_versioned_writer`; `regia_editor --lib rv2_legacy_edit_save_and_autosave_use_the_required_format`; `regia_editor --lib rv2_name_edit_survives_frames_and_commits_once_like_the_agent`; `regia_editor --lib rv2_port_zero_reserves_both_protocols_before_first_tick`; `regia_editor --lib rv2_leave_before_first_tick_releases_edit_listener` | [State-tree editor](agents/state-tree-editor.md), [Material-graph editor](agents/material-graph-editor.md), [Collaboration](agents/collaboration.md) |
 | `editor.modal_transform` `amount` accepts the typed-entry grammar (coordinates, relative offsets, polar and units) as the viewport keys do, reports `field`, and returns structured `typed_*` error codes | `cargo test -p regia_editor --lib giz_09` (`giz_09_modal_transform_keys_pointer_typed_amount_enter_and_escape`, `giz_09_modal_transform_agent_method`, `giz_09_typed_coordinates_set_position_relative_offset_and_units`, `giz_09_typed_entry_polar_constraints_keyboard_tab_undo_and_mode_validation`) | [Transform drag sessions](agents/gizmo-drag-session.md) |
 | `render_placed_part_overrides_debug_with` (twin residency, caller renderer state) | `cargo test -p regia_editor --test model_debug debug_twins_stay_resident_across_calls_and_never_alias_a_dropped_twin` (no mesh uploads or new cache entries across repeated UV-checker, texel-density and material-id renders; a dropped twin's key is never reused); `cargo test -p regia_editor --test model_debug lit_keeps_caller_gizmos_and_non_lit_modes_reset_them` (lit leaves caller gizmos in place, non-lit resets to the lit defaults) | [Model preview](agents/model-preview.md#rust-render_placed_part_overrides) |
@@ -6924,6 +7140,7 @@ No agent method yet; the world wiring brings them. The types are a library surfa
 | Surface | Coverage | Page |
 |---|---|---|
 | Feature-matrix carry (ADR-15550) | Offline automation: `cargo xtask check-features --carry FILE`; `CARRIED <row> (inputs unchanged since <rev>)`, row summaries and exit status; no runtime method or new protocol error code. `cargo test -p xtask --lib feature_matrix`, `cargo test -p xtask --test feature_carry`. | [Feature-matrix carry (agents)](agents/feature-matrix-carry.md) |
+| Hover drive sound and patch rates (ADR-15952) | `audio.patch_state`, `audio.patch_trigger`, `audio.listener_info`. Data-only hull attachment, signed rate and per-tick shot count, spool attack and release, rendered pass-by and cockpit pitch, external camera. | [Hover drive audio](agents/hover-drive-audio.md) |
 
 ## Design tokens with modes, aliases and contrast gate (ADR-15346)
 
@@ -7026,6 +7243,7 @@ No agent method yet; the world wiring brings them. The types are a library surfa
 |---|---|---|
 | The host's shared index for Lua mods (`regia_script_lua::{SharedRows, SharedStats, DEFAULT_SHARED_CELL}`, `LuaMods::{set_shared_rows, shared_rows, shared_stats}`; Lua `regia.shared_index()`, `index:position`, `index:group_sum`, `regia.query_batch` against it); deprecation log lines for `regia.positions` and `index:build`; `army_bench --script tables` | No new method: `lua.query_stats` gains `shared { rows, placed, builds, last_ms, host_ms }`; trace span `lua_mods.shared_snapshot`. Checks: `cargo test -p regia_script_lua --test shared_index`, `cargo test -p regia_script_lua --lib query_stats`. | [Query batches: the shared index](agents/lua-query-batch.md#the-shared-index) |
 | A server stall is met within a second and inputs resume after it (`regia_net::feedback::CLOCK_BACK_CONFIRM_SYNCS`, `NetClient::{clock_steps_back, due_input_ticks}`; ADR-16146) | No new method: `net.stats` `clock_steps_back` and `net.status` `input_timing` show it. Checks: `cargo test -p regia_net --test clock_stall_recovery` (2 s and 7 s stalls met within 1 s with no missed run; a skip after a stall re-anchors once; a 500 ms freeze, a 2 s burst of 30 % loss and a bufferbloat spell recover without a step back), `cargo test -p regia_net --lib -- feedback::tests::the_clock_steps_back_on_the_confirming_sync_after_a_silence_and_stays`, `cargo test -p regia_net --test prediction_loss prediction_holds_under_heavy_random_loss`, `cargo test -p regia_net --test prediction_loss prediction_holds_under_random_loss_with_large_inputs` (256-byte inputs miss no tick at 1-10 % loss, including at the join, where the join window no longer holds the essential class; the 20 % rows are the ignored known issue `prediction_holds_under_twenty_percent_loss_with_large_inputs`) | [Net input (agents)](agents/net-input.md) |
+| A due input tick says when the game had it before (`NetClient::{due_ticks, ticks_redelivered}`, `DueTick`, `DueTicks`, `ClientConfig::restamp_after_clock_step`, `InputTiming::ticks_redelivered`; ADR-20133) | No new method: a client's `net.status` `input_timing.ticks_redelivered` counts the repeats. Checks: `cargo test -p regia_net --test due_tick_redelivery` (after 2 s and 7 s stalls and a skip each tick is applied once; off, no tick is due twice), `cargo test -p regia_net --lib due::` | [Net input](agents/net-input.md#ticks-due-again-after-a-clock-step-adr-20133) |
 | Large inputs keep their redundancy at 20 % random loss: the connect train's dispersion floors the uplink capacity reading on a wide path (`Connection::path_capacity_bytes_per_second`; ADR-16242) | No new method: `net.status` `input_timing.inputs_missing` shows it. Checks: `cargo test -p regia_net --test prediction_loss prediction_holds_under_twenty_percent_loss_with_large_inputs` (256-byte inputs at 20 % loss each way, RTT 60 and 120 ms, miss no tick of 600), `cargo test -p regia_net --lib -- delivery_probe::tests::a_wide_train`, `cargo test -p regia_net_soak --test thin_links` | [Net input (agents)](agents/net-input.md) |
 | Forty-client dedicated replication soak, wave joins, fresh reconnects, predicted drives, entity bursts and per-client measurements | `cargo test -p regia_net_soak --test forty_clients`; ignored `forty_client_ten_minute_profiles_meet_soak_bars` for four 600-second rows | [Forty-client replication soak](agents/net-soak-forty.md) |
 | ECS-free client-server soak at 40 clients and about 900 entities: `ExternalReplication` with a per-client budget and 30/10/2 Hz tiers, quantized transform records, `PredictionDriver` prediction, item bursts, all-pairs physics overlap, fresh reconnects and per-stage server timings | `cargo test -p regia_net_soak --no-default-features --test nine_hundred_ecs_free` (light run, stale-record and client-drift negative controls); ignored `soak_900_rows` for four 600-second rows | [900-entity ECS-free soak](agents/net-soak-900.md) |
@@ -7085,6 +7303,15 @@ No agent method yet; the world wiring brings them. The types are a library surfa
 | Nine parallel engine services (scheduler, spatial, collision, lua, draw-list, transforms, audio, vfx, snapshot) each run as a serial reference and as the same batch on the compute pool, digests compared every tick, median/p95 reported (`regia_perf_contract::run`, `Service`, `Shape::for_units`, `perf_contract` binary, `cargo xtask perf-contract`). | `cargo test -p regia_perf_contract` (every service bit-identical to its serial reference at the 200 and 400-unit shapes and two chunkings, shape anchors, nearest-rank quantiles, ordered map order, seed sensitivity); `cargo test -p xtask --lib perf_contract` (runner arguments); `cargo xtask perf-contract` (the table, exit 1 on a parity failure) | [Parallel engine services for large matches](agents/parallel-engine-services.md) |
 | `regia_editor` Projects screen: toolbar (New project, Import, Scan folder, search, Sort), compact selectable rows, action column (Open, Run, Rename, Duplicate), New project dialog with inline validation, empty state (`recent_meta::{recent_section, RecentAction, SortOrder, sort_entries, rename_project, duplicate_recent, find_projects, add_scanned}`, `editor.recent_projects_edit { rename, duplicate, scan }`) | `cargo test -p regia_editor --test project_browser` and `cargo test -p regia_editor --lib recent_meta::tests` | [Project browser: tags, thumbnails, search](agents/project-browser.md) |
 | Distance-tiered physics and network prediction (`TieredPredictionConfig`, `PredictionTier`, `World::step_body_subset`, `CorrectionSmoother::correct_in_parent`, `config/net.ron` v6 `prediction.tiered`, `physics.prediction_tiered`, extended `physics.prediction_stats` and `net.prediction`; ADR-16727) | `cargo test -p regia_phys_core --test tiered_prediction` (default off unchanged, island queries, subset step bit-exactness and constraint cut, Mid snap+blend without rewind, Far clamped kinematic extrapolation, whole-island coherence, hysteresis, focus pinning, parent-space smoothing); `cargo test -p regia_physics --test prediction_facade`; `cargo test -p regia_net --test integration_migrations` and `predict::tests::tiered_rollback_skips_resim_for_mid_and_far_only_mismatches`; `cargo test -p regia_agent --lib physics_prediction::tests` | [Physics prediction (agents)](agents/physics-prediction.md), [Net prediction (agents)](agents/net-prediction.md) |
+| Rectangular, off-center, anisotropic and holes-masked count terrain import, cook and level load (`terrain-raster-descriptor` v2 `missing_data`, `TerrainIndex` v3 `source_spacing_z_m` / `source_valid_mask`, `terrain.inspect_source`, `terrain.load_level_terrain`, `terrain.level_terrain`, `editor.terrain_source_start { raster }`, `regia upgrade-project` v1 -> v2; ADR-16594) | `cargo test -p regia_terrain --lib kib_terrain_import_spacing`, `cargo test -p regia_asset_pipeline --lib kib_terrain_import_spacing`, `cargo test -p regia_agent --lib kib_terrain_import_spacing`, `cargo test -p regia_editor --lib kib_terrain_import_spacing`, `cargo test -p regia_project_upgrade --lib kib_terrain_import_spacing`, `cargo test -p regia_cli --test format_corpus_upgrade` | [Terrain sources](agents/terrain-source.md), [Level terrain](agents/level-terrain.md), [Terrain tiles](agents/terrain-tiles.md) |
+
+## Voice lifecycle (ADR-16590, ADR-17200)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| Parked speaker energy sampling for `voice_chat.status` | `cargo test -p regia_audio --lib kib_media_voice_lifecycle` checks promotion, hysteresis, probe reuse and decode budgets. | [Voice chat](agents/voice-chat.md#limits-on-what-a-server-sends) |
+| Source voice event capture and overflow in `editor.audio_debug_get` | `cargo test -p regia_audio --test audio_debug` and `cargo test -p regia_editor --lib audio_debug_panel` exercise source order, short-lived voices, and overflow. | [Audio session analysis](agents/audio-debug.md) |
+| Voice seek outcomes in `net.conversation_state` | `cargo test -p regia_framework --features client,net --test net_conversation` checks seeking and unsupported overrides; `cargo test -p regia_agent --lib net_conversation::tests` checks the JSON response. | [Conversations over the network](agents/net-conversations.md#netconversation_state) |
 
 ## Light tree (ADR-16277)
 
@@ -7384,6 +7611,8 @@ No new agent method: `net.stats` gains a `pacing` list.
 | Format | Extension | What it stores | Page |
 |---|---|---|---|
 | Project history markers (`history-markers`) | `.regia/history/markers.ron` (v1) | Named markers over open levels and asset documents, with the top undo entry, author and UTC time (ADR-16448). | [History markers](agents/history-markers.md) |
+| Gaussian splat capture (`gaussian-splat`) | `.gsplat` (v1; cooked from 3DGS `.ply`, `KHR_gaussian_splatting` `.gltf`/`.glb` and `.spz`) | Oriented Gaussians with opacity and SH through degree three. | [Gaussian splats](agents/gaussian-splats.md) |
+| Geometry node graph (`geometry-graph`) | `.geonodes.json` (v1) | The nodes, links and parameters of a procedural mesh graph. | [Geometry nodes](agents/geometry-nodes.md) |
 
 ## Persistent draws (ADR-16440)
 
@@ -7557,3 +7786,449 @@ No new agent method: `net.stats` gains a `pacing` list.
 | Feature | Surface | Page | Tests |
 |---|---|---|---|
 | Ready queue and shared external snapshots | `net.stats` and `net.external_stats` field `join_wave` | [Tracking simultaneous joins](agents/net-join-wave.md) | `cargo test -p regia_net --test join_wave`, `cargo test -p regia_agent --lib net_stats_reports_join_wave`, `cargo test -p regia_agent --lib net_external_stats` |
+| `math::{atan2_libm_canonical, sqrt_canonical}`: libm `atan2f`/`sqrtf` with zeros and NaNs canonical (ADR-16109) | Pure Rust host-library APIs; no new protocol method. The agent guide documents the contract and test command. | [Lockstep math](agents/lockstep-math.md) | `cargo test -p regia_phys_core --test canonical_libm -- --nocapture` |
+| Rectangular, off-center, anisotropic and holes-masked count terrain import, cook and level load (`terrain-raster-descriptor` v2 `missing_data`, `TerrainIndex` v3 `source_spacing_z_m` / `source_valid_mask`, `terrain.inspect_source`, `terrain.load_level_terrain`, `terrain.level_terrain`, `editor.terrain_source_start { raster }`, `regia upgrade-project` v1 -> v2; ADR-16594) | `cargo test -p regia_terrain --lib kib_terrain_import_spacing`, `cargo test -p regia_asset_pipeline --lib kib_terrain_import_spacing`, `cargo test -p regia_agent --lib kib_terrain_import_spacing`, `cargo test -p regia_editor --lib kib_terrain_import_spacing`, `cargo test -p regia_project_upgrade --lib kib_terrain_import_spacing`, `cargo test -p regia_cli --test format_corpus_upgrade` | [Terrain sources](agents/terrain-source.md), [Level terrain](agents/level-terrain.md), [Terrain tiles](agents/terrain-tiles.md) |
+| `regia_asset`, `regia_asset_pipeline`, `regia_pt`, `regia_render`, `regia_terrain`, `regia_framework`, `regia_agent`, `regia_cli`, `regia_project_upgrade` (`CookedMesh` v4 / `GpuMesh` v4 `stream_uv1`, `validate_authored_uv2`, `lightmap_uv_overlap`, `LightmapLayerChunkKey`, `LayerChunkLightmapKey`, `render.set_lightmaps` / `render.get_lightmaps` `layer_chunk`; ADR-16579) | `cargo test -p regia_asset --lib kib_asset_cooked_lightmap`, `cargo test -p regia_asset_pipeline --lib kib_asset_cooked_lightmap`, `cargo test -p regia_render --lib kib_asset_cooked_lightmap`, `cargo test -p regia_framework --lib kib_asset_cooked_lightmap`, `cargo test -p regia_agent --lib kib_asset_cooked_lightmap`, `cargo test -p regia_cli --lib kib_asset_cooked_lightmap`, `cargo test -p regia_project_upgrade --lib kib_asset_cooked_lightmap` | [Cooked UV2 and terrain mesh-layer chunk lightmaps](agents/kib-asset-cooked-lightmap.md), [Lightmaps](agents/lightmaps.md) |
+| Transactional `Delivery::Install` chunk replacement inside a package (`regia_update::content_replace`: signature/rollback check, `ContentReaderGuard` active-reader refusal, journaled swap rollback, crash recovery), `write_dlc` staging cleanup/rollback (`regia_asset_pipeline::chunks`), and `regia upgrade-project` `.fpak` v1 -> v2 dry-run/current/corrupt/rollback/runtime tests (ADR-16592) | `cargo test -p regia_update --lib kib_asset_pack_upgrade`, `cargo test -p regia_asset_pipeline --test pak_chunks kib_asset_pack_upgrade`, `cargo test -p regia_project_upgrade --lib kib_asset_pack_upgrade` | [Install-chunk replacement and pack upgrades](agents/kib-asset-pack-upgrade.md) |
+
+## Static-mesh attachment points (AST-20, KIF-1994, ADR-16599)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `.meta` v5 `attach_points` schema, validation, v1–v4 migration preserving unrelated settings, and `meta_schema_fingerprint` (`regia_asset::{ATTACH_POINTS_KEY, StaticAttachPoint, static_attach_points, with_static_attach_points}`) | `cargo test -p regia_asset --lib kib_static_attachment_import`; `cargo test -p regia_project_upgrade --lib kib_static_attachment_import`; corpus `meta/v5.ron` | [Static mesh attachment points (agents)](agents/kib-static-attachment-import.md) |
+| Static mesh cook merge into `prefab/sockets` (`PrefabSocketSet`) and duplicate/malformed refusal (`GltfImporterSettings::attach_points`) | `cargo test -p regia_asset_pipeline --lib kib_static_attachment_import` | [Static mesh attachment points (agents)](agents/kib-static-attachment-import.md) |
+| Mesh Asset Viewer attachment point editing, Inspector attach targets (`MeshSource`, child `Transform` snap, reflected `attach_point`/`attach_target`/`socket` fields), per-file preset/reimport preservation, one undo step per edit, and `editor.mesh_attach_points` | `cargo test -p regia_editor --lib kib_static_attachment_import` | [Static mesh attachment points (agents)](agents/kib-static-attachment-import.md) |
+
+## First-person weapon feel kit (ADR-16614)
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| Engine-side first-person weapon feel kit: frame-rate independent look/strafe/walk/breath sway, deterministic fixed-tick `.recoil.ron` patterns with counter-recoil recovery and spring visual kick, sight-aligned ADS with world/view-model FOV and sensitivity blending, `FpsWeaponAnimLayer` additive offset and two-bone hand IK, `MontagePlayer` fire/reload/equip hooks, and `samples/fps_kit`. | `fps_kit.state` (`fps_kit_state`), `fps_kit.set_params` (`fps_kit_set_params`), `fps_kit.action` (`fps_kit_action`); error codes `fps_kit_bad_param`, `fps_kit_bad_pattern`, `fps_kit_no_rig`, `fps_kit_unknown_montage`. Reflected components `FpsWeaponRig`, `FpsWeaponInput`, `FpsWeaponState`, `FpsWeaponRecoil`. | [First-person weapon feel kit](agents/fps-kit.md); [First-person weapon feel kit (guide)](user-guide/fps-kit.md) | `cargo test -p regia_animation --lib fps_layer`; `cargo test -p regia_framework --test fps_kit`; `cargo test -p regia_agent --lib fps_kit`; `cargo test -p fps_kit` |
+
+## Package codec feature evaluation (ADR-16617)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `regia_cli::package_codecs::{project_report_for_triple, PackageTarget::applies}` unified Cargo feature evaluation and Kleene three-valued `cfg(..)` short-circuiting (ADR-16617) | Evaluates real Cargo projects through `cargo tree --edges no-dev,no-build,no-proc-macro` so external path, registry and split `regia_media` unification matches built `video.codecs`, refuses unresolvable external dependencies, and short-circuits decisive `cfg(all/any)` branches containing `target_env` or `target_vendor`. Verified by `cargo test -p regia_cli --lib kib_codec_feature_evaluation` and `cargo test -p regia_cli --bin regia kib_codec_feature_evaluation`. | [Video codecs](agents/video-codecs.md#off-by-default-in-packages) |
+
+## Multi-tile UV sampling and projection gizmo (ADR-16593)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| Runtime 1001-based multi-tile UV sampling (`regia_render::uv_tiles::{UvTileSet, UvTileGrid, UvTileSlot, sample_atlas_linear, sample_atlas_srgb_u8}`, `LabMaterial::uv_tile_grid`), interactive 3D UV projection gizmo handles (`regia_editor::uv_editor::projection_gizmo`, `editor.uv_view` projection gizmo fields, `editor.uv_edit` `projection_gizmo_drag` / framed `project`) and multi-tile editor previews (`editor.preview_material { mode: "multi_tile", tiles?, pattern? }`) (ADR-16593) | `cargo test -p regia_render --lib uv_tiles`, `cargo test -p regia_render --test kib_editor_model_uv_tiles`, `cargo test -p regia_editor --lib kib_editor_model_uv`, `cargo test -p regia_editor --test uv_editor_agent kib_editor_model_uv` | [UV editor](agents/uv-editor.md) |
+
+## Hover drive sound (ADR-15952)
+
+| Surface | Coverage | Page |
+|---|---|---|
+
+## Lava heat haze (ADR-16606)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `render.lava_heat_haze` / `render.set_lava_heat_haze { strength }` (`lava_haze_bad_strength`). Strength 0 records no pass. Desktop High and Ultra default to 1; Low, mobile and Deck default to 0. `RenderSettings::preset` ignores the field. | `cargo test -p regia_agent --lib render_lava_heat_haze`; `cargo test -p regia_render --lib lava_haze`; `cargo test -p regia_terrain --lib water_body::lava::tests::haze_sources_follow_the_body_and_drop_water`; `cargo test -p regia_terrain --test lava_haze_frame` | [Lava heat haze](agents/lava-haze.md) |
+
+## Save game v3 and runtime Saveable parent restoration (ADR-16582, KI-WD-051)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| Save game v3 (`<slot>.save`, `save`, magic `FRTS`, v3; `SaveFileRaw::next_runtime_id`, `RuntimeSaveId`, `RuntimeSaveIds`, `SAVE_ENTITY_HIERARCHY_CYCLE`) and `save.inspect` `next_runtime_id` | `cargo test -p regia_framework --test save_unsaved_children kib_saveable_parent_restore`, `cargo test -p regia_framework --test format_compat`, `cargo test -p regia_framework --test format_corpus`, `cargo test -p regia_agent --lib save_refs::tests`, `cargo test -p regia_project_upgrade --lib save_v3_upgrade_tests` | [Save entity references](agents/save-entity-refs.md) |
+
+## Graph canvas interaction
+
+| Surface | Coverage | Page |
+|---|---|---|
+| Logic wire hover follows the quintic the canvas draws; a pointer on the fold hits, a pointer off the curve does not | `cargo test -p regia_editor --lib kib_editor_graph_interaction_curved_wire_hover_hits_the_bulge` | [Graph canvas interaction](agents/kib-editor-graph-interaction.md) |
+| Alt-drag cut uses that same curve for logic, procedural, material and animation blend graphs (one undo step). DSP and Rig Graph posing are not this stroke. | `cargo test -p regia_editor --lib kib_editor_graph_interaction_cut_stroke_follows_the_drawn_curve` | [Graph canvas interaction](agents/kib-editor-graph-interaction.md) |
+| A procedural note drag carries nodes and folded points inside the frame; a shift box over a note body or folded point selects them | `cargo test -p regia_editor --lib kib_editor_graph_interaction_note_drag_carries_contained_nodes kib_editor_graph_interaction_box_hits_a_note_body_and_a_folded_point` | [Graph canvas interaction](agents/kib-editor-graph-interaction.md) |
+| A logic-graph drop of a mesh is `drop_asset_filter`; a `.seq.ron` still drops. A behavior-tree canvas drag reorders siblings or connects, and `would_cycle` rolls back. An animation transition Alt-click deletes and a Command drag relinks one end (`missing_state`, `same_state`, `duplicate`). | `cargo test -p regia_editor --lib kib_editor_graph_interaction` | [Graph canvas interaction](agents/kib-editor-graph-interaction.md) |
+| DSP mixer pointer cut removes the modulation wires the stroke crosses, one undo labeled `cut wires`. Signal and send wires are not cut. The snarl stays disabled. | `cargo test -p regia_editor --lib kib_editor_graph_interaction_dsp_pointer_cut_is_one_undo` | [Graph canvas interaction](agents/kib-editor-graph-interaction.md) |
+| Splice and relink are one undo step on the logic, material, procedural and animation blend canvases. | `cargo test -p regia_editor --lib kib_editor_graph_interaction_logic_splice_is_one_undo` | [Graph canvas interaction](agents/kib-editor-graph-interaction.md) |
+| A content drop is one undo step: a material texture or `.matfunc.ron`, a procedural mesh, a DSP `.audiopatch.ron` (`patch_unreadable`, `no_parameter`), an animation-blend `.cooked` clip. | `cargo test -p regia_editor --lib kib_editor_graph_interaction_material_drop_is_one_undo` | [Graph canvas interaction](agents/kib-editor-graph-interaction.md) |
+
+## Outdoor composite and fog switches
+
+| Surface | Coverage | Page |
+|---|---|---|
+| Desktop High HDR: an opaque `UnlitFog` card keeps the forward result after the outdoor composite, a sky-layer draw with `fog: false` is issued after the froxel composite, and an airless planet skips that composite. | `cargo test -p regia_render --test kib_unlit_fog_composite` | [Unlit surfaces in fog](user-guide/rendering.md#unlit-surfaces-in-fog), [Fog off](agents/sky-materials.md#fog-off), [Volumetric fog](agents/volumetric-fog.md) |
+| Embedded WGSL comment linting and hard-gate enforcement (`xtask::comment_lint::embedded_wgsl_comments`, `scan_text`, `scan_text_with`; ADR-16633) | `cargo test -p xtask --lib kib_comment_lint_enforcement` (raw and escaped embedded WGSL strings, nested block comments, line continuations, private terms, allowlist suppression and stale-row refusal, `regia_vfx` `shaders.rs` producer-to-consumer contract, preflight/CI `--check` enforcement); `cargo xtask comment-lint --check` | [Comment lint](agents/comment-lint.md) |
+| iOS launch metadata: `editor.launch_profiles` targets `ios-simulator` and `ios-device`, asset push and `editor.fast_iterate_push` into an iOS launch, `regia install-ios --json` `pid` with a device console, `regia package --platform ios --format ipa --json` `build_info` | `cargo test -p regia_editor --lib kib_ios_package_metadata`; `cargo test -p regia_cli --bin regia kib_ios_package_metadata` (fake `regia` and `xcrun`; no device or signing) | [Editor launch](agents/editor-launch.md), [iOS packaging and install (agents)](agents/ios-packaging.md) |
+| iOS under UIKit's scene life cycle with the linked SDK kept, composed text through `UITextInput`, `MobileScreen` applied to open windows (`MobileScreenApplied`, `window.get` / `window.set` `mobile_screen`), every GPU submit counted while suspended, and the agent listener's Bonjour advertisement (`regia_platform::bonjour`, `lifecycle.get` `bonjour`) | `cargo test -p regia_platform --lib kib_ios_lifecycle_platform`; `cargo test -p regia_platform --test vendored_winit`; `cargo test -p regia_render --test kib_ios_lifecycle_platform_submits`; `cargo test -p regia_agent --lib kib_ios_lifecycle_platform`; `cargo xtask ios-sim-pass` on a Mac (`IOS-SCREEN`, `IOS-TEXT` rows) | [iOS scenes, composed text, live screen settings and Bonjour](agents/kib-ios-lifecycle-platform.md) |
+| `editor.anim_dynamics_list` | `regia_editor` (`anim::dynamics_panel`) | [Animation dynamics layer (agents)](agents/anim-dynamics-layer.md) |
+| `editor.anim_dynamics_add_layer` | `regia_editor` (`anim::dynamics_panel`) | [Animation dynamics layer (agents)](agents/anim-dynamics-layer.md) |
+| `editor.anim_dynamics_remove_layer` | `regia_editor` (`anim::dynamics_panel`) | [Animation dynamics layer (agents)](agents/anim-dynamics-layer.md) |
+| `editor.anim_dynamics_set_layer` | `regia_editor` (`anim::dynamics_panel`) | [Animation dynamics layer (agents)](agents/anim-dynamics-layer.md) |
+| `editor.anim_dynamics_add_body` | `regia_editor` (`anim::dynamics_panel`) | [Animation dynamics layer (agents)](agents/anim-dynamics-layer.md) |
+| `editor.anim_dynamics_add_articulation` | `regia_editor` (`anim::dynamics_panel`) | [Animation dynamics layer (agents)](agents/anim-dynamics-layer.md) |
+| `editor.anim_dynamics_add_wind` | `regia_editor` (`anim::dynamics_panel`) | [Animation dynamics layer (agents)](agents/anim-dynamics-layer.md) |
+| `editor.anim_dynamics_add_joint` | `regia_editor` (`anim::dynamics_panel`) | [Animation dynamics layer (agents)](agents/anim-dynamics-layer.md) |
+| `editor.anim_dynamics_edit_shape` | `regia_editor` (`anim::dynamics_panel`) | [Animation dynamics layer (agents)](agents/anim-dynamics-layer.md) |
+| `editor.anim_dynamics_gizmos` | `regia_editor` (`anim::dynamics_panel`) | [Animation dynamics layer (agents)](agents/anim-dynamics-layer.md) |
+| `editor.anim_dynamics_bake` | `regia_editor` (`anim::dynamics_panel`) | [Animation dynamics layer (agents)](agents/anim-dynamics-layer.md) |
+| `editor.anim_dynamics_flatten` | `regia_editor` (`anim::dynamics_panel`) | [Animation dynamics layer (agents)](agents/anim-dynamics-layer.md) |
+
+## 2D physics on `regia_phys_core` (ADR-15739)
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| `regia_physics::physics2d` (`Physics2dPlugin`, `PhysicsWorld2d`, `RigidBody2d`, `Collider2d`, `ColliderShape2d`, `TilemapCollider2d`, `Joint2d`, `Collision2d`, `Trigger2d`, `QueryFilter2d`, `CharacterBody2d`, `move_character_2d`, `capsule_has_headroom_2d`) | Library/ECS behind `physics2d` feature; no new JSON-RPC method (backed by `regia_phys_core` planar mode with Strict `x86_64 == aarch64` snapshots and state hashes) | [Physics backend — 2D physics](agents/physics-backend.md#2d-physics-adr-15739) | `cargo test -p regia_physics --features physics2d --lib physics2d`; `cargo test -p regia_physics --features physics2d --test physics2d_core --test physics2d_determinism`; `cargo test -p regia_phys_core --test phys2_platform_legs` |
+
+## GPU physics tier 1 (ADR-15690, ADR-15740, ADR-15780)
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| Tier-1 GPU physics zero-readback instanced debris draw (`regia_render::pose_instanced`, `pose_instanced.wgsl`), per-platform picker (`regia_phys_gpu::picker`), CPU `Mode::Fast` fallback with awake-set isolation and next-frame handoff (`regia_phys_gpu::fallback`), and lockstep guard (`GpuPhysicsResource`, `play.expect` `"GpuPhysics"`; ADR-15780). Off by default behind `experimental_gpu_physics`. | `gpu_physics.status`, `gpu_physics.set_mode`, `gpu_physics.tag_body`, `gpu_physics.untag_body` (`gpu_physics_status`, `gpu_physics_set_mode`, `gpu_physics_tag_body`, `gpu_physics_untag_body`; codes `bad_params`, `body_cap`, `compute_unavailable`, `lockstep_refused`, `shape_unsupported`, `unknown_body`); `play.expect` resource `GpuPhysics` | [GPU physics tier 1](agents/gpu-physics.md) | `cargo test -p regia_phys_gpu --test picker_contract`; `cargo test -p regia_phys_gpu --features experimental_gpu_physics --test render_fallback_acceptance`; `cargo test -p regia_render --lib pose_instanced`; `cargo test -p regia_agent --test gpu_phys_render_fallback`; `cargo test -p regia_agent --features experimental_gpu_physics --test gpu_phys_render_fallback` |
+
+## High-speed camera capabilities (ADR-15937)
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| Long optical zoom with exposure consistency and DoF focus coupling (`regia_framework::camera::zoom::LensZoom`), tile-reconstructed high-speed motion blur (`regia_render::{MotionBlur, MotionBlurSettings}`), deterministic shock-wave tumble shake (`regia_framework::camera::shock_wave::{ShockWaveProfile, ShockWaveEvent}`), flash veiling glare (`regia_render::LensGlare`), and stabilized gimbal with horizon lock and mechanical stops (`regia_framework::camera::gimbal::CameraGimbal`, `regia_render::CameraFullOrientation`; ADR-15937). | `camera.zoom`, `camera.zoom_state`, `camera.gimbal`, `camera.set_gimbal`, `camera.shock_wave` (`camera_zoom`, `camera_zoom_state`, `camera_gimbal`, `camera_set_gimbal`, `camera_shock_wave`), plus `max_blur_fraction` on `render.set_physical_camera`, `glare_intensity`/`glare_falloff` on `render.set_lens_effects`, and `shock_wave`/`sonic_boom` presets on `camera.shake` | [High-speed camera](agents/camera-highspeed.md) | `cargo test -p regia_render --lib motion_blur --lib post_effects_tests`; `cargo test -p regia_render --test highspeed_camera_frame`; `cargo test -p regia_framework --lib camera::zoom --lib camera::shock_wave --lib camera::gimbal`; `cargo test -p regia_framework --test highspeed_camera_e2e`; `cargo test -p regia_agent --lib camera_highspeed` |
+
+## Multirotor drone flight (ADR-15927)
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| Quad/hex multirotor flight body on narrow `MultirotorBodySeam` (`regia_physics::multirotor`): per-rotor thrust, reaction torque, motor lag, aerodynamic drag, rear boost thruster, stabilized/acro SO(3) controller, flip-and-burn, shock-tumble automatic recovery, exposed per-rotor RPM/load and body velocity; playable drone camera/gimbal/third-person toggle, model visibility, keyboard/mouse + gamepad bindings (`regia_framework::drone`, `regia` example `drone_flight`) | `drone.spawn`, `drone.command`, `drone.apply_impulse`, `drone.state` (`drone_spawn`, `drone_command`, `drone_apply_impulse`, `drone_state`; codes `drone_invalid_config`, `drone_invalid_layout`, `drone_invalid_mode`, `drone_invalid_pose`, `drone_invalid_view`, `drone_no_rotors`, `drone_too_many_rotors`, `drone_singular_mixer`, `drone_chassis_missing`) | [Multirotor drone flight](agents/drone-flight.md) | `cargo test -p regia_physics --lib multirotor`; `cargo test -p regia_physics --test multirotor`; `cargo test -p regia_framework --test drone_flight`; `cargo test -p regia_agent --lib drone`; `cargo test -p regia_agent --test drone_e2e` |
+
+## Simulation-driven sound emitters and event hooks (ADR-15931)
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| `regia_audio::sim_sounds` (`FireSoundModel`, `CoolingTickModel`, `PoissonTicker`, `SimEventAudioBank`); `regia_framework::sim_event_audio` (`SimEventAudioPlugin`, `FireSoundEmitter`, `FireVfxBinding`, `CoolingTickEmitter`, `AirWakeSource`, `AirWakeEvent`, `StartleableCreature`, `StartleStimulator`, `StartleStimulus`, `CreatureStartled`, `LimbBendEvent`); `regia_framework::shock_shake::ShockArrived`; `regia_render::foliage_dynamics::FoliageBendSample` | `audio.sim_events`, `audio.sim_events_set`, `audio.fire_probe`, `audio.cooling_probe`, `audio.trigger_sim_event` (`audio_sim_events`, `audio_sim_events_set`, `audio_fire_probe`, `audio_cooling_probe`, `audio_trigger_sim_event`; codes `F0013`, `sim_sound_bad_param`, `sim_sound_name`, `sim_sound_not_installed`, `sim_sound_parse`, `sim_sound_unknown_kind`, `sim_sound_value`, `sim_sound_version`) | [Simulation event sounds](agents/sim-event-audio.md) | `cargo test -p regia_audio --lib sim_sounds`; `cargo test -p regia_render --lib foliage_dynamics`; `cargo test -p regia_framework --lib sim_event_audio`; `cargo test -p regia_agent --lib sim_event_audio` |
+
+## External foliage forces and blowdown (ADR-15928)
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| External foliage force sources (`FoliageForceSources`, `FoliageForceSource`, `FoliageForceKind::{DownwashCone, ShockFront}`), permanent lean/flattening (`FoliageBlowdownState`), 50k-instance forest blowdown (`BlowdownForest`, `BlowdownForestSnapshot`), radial terrain grass flattening (`TrampleField::stamp_radial_blowdown`), `DebrisBudget`-gated break debris, and fracture audio routing (`FoliageFractureEvent` -> `DestructionFxMessage` / `ImpactBank`). | `foliage.add_force_source`, `foliage.remove_force_source`, `foliage.force_sources`, `foliage.blowdown_state` (`foliage_add_force_source`, `foliage_remove_force_source`, `foliage_force_sources`, `foliage_blowdown_state`; codes `foliage_force_source_limit`, `foliage_unknown_force_source`, `foliage_not_a_plant`) | [External foliage forces and blowdown](agents/foliage-blowdown.md) | `cargo test -p regia_render --lib foliage_dynamics::blowdown --test foliage_blowdown`; `cargo test -p regia_terrain --lib grass::trample`; `cargo test -p regia_framework --features client --test foliage_blowdown_e2e`; `cargo test -p regia_agent --lib foliage_blowdown` |
+
+## Multirotor audio (ADR-15930)
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| Generic multirotor motor whine, blade-pass harmonics, beating, jet-boost, air-wake broadband synthesis, emitter spatialization, and per-voice CPU cost telemetry (`regia_audio::rotor_audio`, `Audio::start_rotor_emitter`, `RotorAudioPlugin`; ADR-15930). | `audio.rotor_audio`, `audio.rotor_audio_set`, `audio.rotor_audio_probe` (`audio_rotor_audio`, `audio_rotor_audio_set`, `audio_rotor_audio_probe`; codes `rotor_audio_bad_config`, `rotor_audio_bad_input`, `rotor_audio_no_plugin`, `rotor_audio_unknown_preset`). | [Multirotor audio](agents/rotor-audio.md) | `cargo test -p regia_audio --lib rotor_audio`; `cargo test -p regia_audio --test rotor_audio --test rotor_audio_alloc`; `cargo test -p regia_agent --lib rotor_audio`; `cargo test -p regia_agent --test audio_rotor` |
+
+## Supersonic and retarded-time audio (ADR-15929)
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| Causal retarded-time propagation, Mach-cone silence and time-reversed approaching branches, N-wave double sonic booms (`SonicBoomEvent`), and ISO 9613-1 kilometer-scale air absorption (`regia_audio::supersonic::{AudioSupersonic, SonicBoomEvent, AtmosphereConditions, MachConeState, SupersonicQuery, AnalyticArrivalInput, RetardedArrival}`; `Audio::{sync_supersonic, shift_supersonic_origin, take_sonic_booms, recent_sonic_booms, supersonic_state, all_supersonic_states, query_analytic_arrival}`; ADR-15929) | `audio.supersonic_state`, `audio.arrival_time`, `audio.set_supersonic` (`audio_supersonic_state`, `audio_arrival_time`, `audio_set_supersonic`; errors `F0003`, `F0013`, `F0002`) | [Supersonic and retarded-time audio](agents/audio-supersonic.md) | `cargo test -p regia_audio --lib supersonic --test supersonic`; `cargo test -p regia_agent --lib audio_supersonic` |
+
+## High-speed and impact VFX (ADR-15935)
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| High-speed velocity-inheriting trails with sub-frame spawning, attached heat haze, range-fitted bright far flash with bloom and exposure stop-down, expanding shock-front ring with radial distortion edge, coordinated impact effect set (ejecta + budgeted debris), and long-running distance-LOD persistent fire/smoke (`regia_vfx::impact_fx`, `VfxInstance::set_subframe_spawning`, `DistortionMode::ShockRing`, `FIRE_LIGHT_PERSISTENT`; ADR-15935). | `vfx.far_flash`, `vfx.attached_trail`, `vfx.shock_ring`, `vfx.impact_set`, `vfx.persistent_fire`, `vfx.impact_state` (`vfx_far_flash`, `vfx_attached_trail`, `vfx_shock_ring`, `vfx_impact_set`, `vfx_persistent_fire`, `vfx_impact_state`; codes `missing_param`, `invalid_param`, `non_finite_value`, `speed_out_of_range`, `radius_out_of_range`, `radiance_out_of_range`, `budget_out_of_range`, `unknown_effect`, `vfx_not_installed`) | [High-speed and impact VFX](agents/impact-vfx.md) | `cargo test -p regia_vfx --test high_speed_impact_vfx`; `cargo test -p regia_agent --lib vfx_impact`; `cargo test -p regia_agent --lib coverage_calls::impact_vfx_methods_dispatch_and_report_state` |
+
+## Off-screen water reflections across every tier (ADR-15932)
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| Culled, lower-detail planar reflections for water (planes, outline lakes, level and gently sloped ribbon streams, mesh water) on every tier including Steam Deck and Android, wave-normal perturbation, oblique clip plane, SSR blending where SSR is valid, zero-lag moving reflections, and RT-water pass-order check (ADR-15932) | `water.reflections`, `water.set_reflections` (`water_reflections`, `water_set_reflections`; codes `water_reflection_invalid_mode`, `water_reflection_out_of_range`); `WaterReflectionPolicy`, `PlanarReflectionDetail`, `WaterOffscreenReflection`, `WaterReflector`, `FrameRenderer::render_planar_reflection_with_detail`, `FrameRenderer::render_water_reflection_for_preset` | [Off-screen water reflections (agents)](agents/water-offscreen-reflections.md) | `cargo test -p regia_render --lib planar_reflection`; `cargo test -p regia_terrain --lib water_body`; `cargo test -p regia_terrain --test water_offscreen_reflection --test water_planar_reflection`; `cargo test -p regia_agent --lib water_reflections` |
+
+## Sequence path-track authoring (Phase B, ADR-15747)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `regia_animation::motion_synthesis::{SpeedProfile, SpeedPoint, VerbTable, VerbEntry, VerbCue, SynthConstraintAsset, SavedPathPoint, SavedKeyPose, SavedKeyPoseTarget, SavedSynthSettings, ConstraintError, segment_speeds, synthesize_with_constraints, SYNTH_CONSTRAINT_FORMAT_VERSION, VERB_TABLE_FORMAT_VERSION}` | `cargo test -p regia_animation --test motion_synthesis kib_sequence_path_authoring` (speed-profile retiming and interior knot splitting, typed verb-table validation and RON roundtrip, `.synth.ron` constraint asset roundtrip, verb-to-tag compilation and runtime synthesis, refusal codes `synth_bad_speed_profile`, `synth_bad_verb_table`, `synth_unknown_verb`, `synth_constraint_version`, `synth_infeasible`). | [Sequence path-track authoring](agents/kib-sequence-path-authoring.md) |
+| `regia_editor::seq_timeline::path_lane` (`SeqPathAuthoring`, `PathLaneConfig`, `SeqPathAuthorEdit`, path-track lane timeline overlay and Path synthesis UI); `editor.seq_track_edit` (`op: "add", kind: "path"`, `op: "path"` actions); `editor.seq_timeline_state` (`rows[].path_lane`, `path_lanes`); `editor.actions` (`seq.path_*`) | `cargo test -p regia_editor --lib kib_sequence_path_authoring`; `cargo test -p regia_editor --test seq_timeline kib_sequence_path_authoring` (path-track lane creation and timeline rendering, speed-profile and verb-table edits with undo/redo, `.synth.ron` and `.ron` verb-table roundtrip, runtime preview and cooked clip write, clip section placement undo, agent parity actions). | [Sequence path-track authoring](agents/kib-sequence-path-authoring.md) |
+
+## Sequence preview UI image and incremental occlusion (ADR-8591, ADR-8940)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `editor.seq_preview` `videos[].{target, frame, pts_ns, publishes, error}` for `ui_image`; `media.occlusion_mirror_patched` beside `occlusion_mirror_builds` | A bound UI image section shows the section frame on the node and restores it on stop, seek, pause and removal. One changed collider patches that occlusion-mirror body. `cargo test -p regia_editor --lib kib_sequence_media_preview` | [Sequence curves panel](agents/seq-curve-panel.md) |
+
+## Prefab contact sounds (ADR-15953)
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| Per-entity impact, scrape, roll and break selection from a prefab's `ImpactSetRef` | `audio.impacts` and `audio.impact_probe` report the selected set, source and asset role | [Contact sounds](agents/physics-audio.md#give-a-prefab-its-own-recordings) | `regia_audio::impacts::tests`, framework `physics_audio` and `physics_audio_alloc`, agent `physics_audio::tests` |
+
+## Matcap viewport mode (ADR-15975)
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| Material-capture viewport mode (`DebugViewMode::Matcap`, `MatcapPreset`, `MatcapImage`, `MatcapSource`, `MatcapSettings`, `FrameRenderer::set_matcap`, `ViewMode::Matcap`, View menu entry and session preference `viewport.matcap`; ADR-15975) | `editor.set_matcap`, `editor.get_matcap`, `editor.set_viewport { view_mode: "matcap" }`, `editor.capture_viewport { debug_view: "matcap" }`, `editor.model_preview { debug_view: "matcap" }`, `render.set_matcap`, `render.get_matcap`, `render.set_debug_view { mode: "matcap" }` | [Matcap viewport mode](agents/matcap-view.md) | `cargo test -p regia_render --test matcap_view`; `cargo test -p regia_render --lib matcap`; `cargo test -p regia_editor --test matcap_view_agent`; `cargo test -p regia_agent --test matcap_agent_e2e` |
+
+## Seek-deterministic spring bones (ADR-15347)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| Seek-deterministic spring bone solver, bounded checkpoint cache and diagnostics (`regia_animation::{SpringBones::{evaluate_at_time, evaluate_clip_at_time, bake_range, bake_report, state_digest, seek_config, set_seek_config, clear_seek_cache, timeline_key, apply_current_state}, SpringSeekConfig, SpringBakeReport, step_index_at, canonical_step_hz}`, `SequencePlayer` scrubbing & render-out wiring, `anim.spring_bake_report`) | `cargo test -p regia_animation --test spring_bones_seek`; `cargo test -p regia_framework --test sequencer_spring_seek`; `cargo test -p regia_agent --lib spring_bake_report` | [Spring bones](agents/spring-bones.md) |
+
+## Lockstep seat frame budget (ADR-16198)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `LockstepConfig::frame_budget_seats`, `frame_budget_bytes`, `LockstepError::FrameBudget` (`lockstep_frame_budget`); `net.lockstep` seat fields `frame_bytes`, `frame_budget_bytes`, `frame_budget_refusals` | `cargo test -p regia_net --lib lockstep::tests::frame_budget` (a 256-frame repeat-bit flood over 4,096 seats is refused whole and the chain continues; the honest maximum at the defaults fits, with exact byte counts; server and sanitized seat counts); `cargo test -p regia_net --lib lockstep::frame_budget` (a decoded frame never costs more than its pre-decode worst case) | [net.lockstep](agents/net-lockstep.md) |
+
+## Agent discovery contracts
+
+The generated agent reference includes the runtime schema and the four editor release methods. Method JSON carries `deprecated` and `experimental`. Sequence parse errors name the `sequence_player` guide topic. `call_tool` of an image tool is an MCP image content block. The MCP HTTP `Authorization` scheme is case-insensitive.
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `release.verify`, `release.diff`, `release.sign_status` and `release.upload_dry_run` each appear once in the generated reference, with their schemas, examples and guide links, and stay out of `schema::METHODS` | `cargo test -p xtask --lib kib_agent_discovery_contracts_release_methods` | [Agent discovery contracts](agents/kib-agent-discovery-contracts.md) |
+| Method JSON `deprecated` and `experimental` booleans, the lifecycle column, and the API reference badge for a flagged method | `cargo test -p xtask --lib kib_agent_discovery_contracts_lifecycle`; `cargo test -p regia_editor --lib kib_agent_discovery_contracts_method_badges` | [Agent discovery contracts](agents/kib-agent-discovery-contracts.md) |
+| `sequence.player` parse errors name guide topic `sequence_player` and do not spawn a player | `cargo test -p xtask --lib kib_agent_discovery_contracts_guide_hints` | [Agent discovery contracts](agents/kib-agent-discovery-contracts.md) |
+| `call_tool` of an image tool is an MCP image content block; an unknown or retired PNG target is refused | `cargo test -p xtask --lib kib_agent_discovery_contracts_image_blocks`; `cargo test -p regia_cli --bin regia kib_agent_discovery_contracts_call_tool_image_wire` | [Agent discovery contracts](agents/kib-agent-discovery-contracts.md) |
+| MCP HTTP `Authorization` scheme is case-insensitive; the token stays exact | `cargo test -p xtask --lib kib_agent_discovery_contracts_bearer_scheme` | [Agent discovery contracts](agents/kib-agent-discovery-contracts.md) |
+
+## Editor layout version 5 (ADR-15815)
+
+Closed-tab slots, the perspective grid, the motion-database window and pinned Inspector places are saved in
+`editor-layout` version 5. `editor.viewport_layout` takes `instance` and allows an orthographic pane 0.
+`editor.screenshot` takes `instance` and `pane_index`; `pane` stays `[width, height]` pixels. A Content Browser
+drop uses the existing `editor.drop_asset` / `editor.place_asset` path and stores file meters on the active level.
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `editor-layout` v5 (`LayoutDoc::{closed_tabs, grid, motion_db, pinned_inspectors}`, `SavedClosedTab`, `SavedCollapsed`, `SavedGrid`, `SavedMotionDb`, `SavedPinnedInspector`; versions 1 to 4 still read; a newer file is `layout_newer`). Closed tabs reopen in the saved leaf. An old file restores the built-in grid and a closed database window. A pinned rectangle off every monitor moves onto the main window's monitor. | `cargo test -p regia_editor --lib kib_editor_layout_state` | [Editor preferences, keymap, layout and project settings](agents/editor-preferences.md), [Editor layouts, workspaces and feature profiles](agents/editor-layouts.md), [Motion Matching](user-guide/editor-guide/motion-matching.md) |
+| `editor.viewport_layout { instance?, preset?, kinds?, active? }`, `editor.pane_view { instance?, pane?, view?, end?, projection?, orbit? }` and `editor.camera_step { step, instance?, pane? }` address the main viewport or one independent viewport, including orthographic pane 0. An unknown instance is not found and changes nothing. | `cargo test -p regia_editor --lib kib_editor_layout_state_ortho_pane_zero kib_editor_layout_state_instance_layout_matches_the_widget kib_editor_layout_state_pane_view_and_camera_step_address_instances` | [Viewport tools](agents/viewport-tools.md), [Viewport axis widget](agents/viewport-axis-widget.md) |
+| `editor.screenshot { pane?, instance?, pane_index? }` and the Screenshot dialog (`dialog_pane_size`) use the addressed/focused pane's size. `pane` is still `[width, height]` pixels. An instance never drawn and not published is not found. | `cargo test -p regia_editor --lib kib_editor_layout_state_screenshot` | [Viewport tools](agents/viewport-tools.md) |
+| Content Browser drop (`editor.drop_asset`, `editor.place_asset`) joins the active beside-open level and stores the viewport point in that level's file meters. A pane switch and undo leave the other level's members unchanged. | `cargo test -p regia_editor --lib kib_editor_layout_state_content_drop_targets_the_active_beside_level` | [Levels: layer locks, layer files and several open levels](agents/levels-layers.md) |
+| `regia upgrade-project` migrates `editor-layout` versions 1 through 4 by rewriting `format_version` and refuses a file with no `root` or a file that is already version 5. | `cargo test -p regia_project_upgrade --lib kib_editor_layout_state` | [Editor preferences, keymap, layout and project settings](agents/editor-preferences.md) |
+
+## Reconciled co-editing session controls (spec 127, ADR-15621)
+
+| Extension method | Registered by | Agent page |
+|---|---|---|
+| `editor.collab_edit_scope` | `regia_editor` (`collab::coedit::agent`) | [Live co-editing](agents/co-editing.md) |
+| `editor.collab_lock` | `regia_editor` (`collab::coedit::agent`) | [Live co-editing](agents/co-editing.md) |
+| `editor.collab_locks` | `regia_editor` (`collab::coedit::agent`) | [Live co-editing](agents/co-editing.md) |
+| `editor.collab_log` | `regia_editor` (`collab::coedit::agent`) | [Live co-editing](agents/co-editing.md) |
+| `editor.collab_resync` | `regia_editor` (`collab::coedit::agent`) | [Live co-editing](agents/co-editing.md) |
+| `editor.collab_export_log` | `regia_editor` (`collab::coedit::agent`) | [Live co-editing](agents/co-editing.md) |
+| `editor.collab_assets` | `regia_editor` (`collab::coedit::agent`) | [Live co-editing](agents/co-editing.md) |
+| `editor.collab_archive` | `regia_editor` (`collab::coedit::archive`) | [Live co-editing](agents/co-editing.md) |
+
+## CJK and Indic optional script font pack (ADR-15348)
+
+| Extension method | Registered by | Agent page |
+|---|---|---|
+| `editor.script_fonts` | `regia_editor` (`loc_panel::agent`) | [Script font coverage (agents)](agents/script-font-coverage.md) |
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `text.font_coverage`, `regia_ui::script_pack`, pack-first per-locale fallback (`TextSystem::load_script_pack_dir`, `ScriptPackFallback`), Indic conjunct shaping (`hi`, `bn`, `ta`), CJK line breaking (`ja`, `zh`, `ko`), missing-pack diagnostic message | `cargo test -p regia_ui --test script_font_coverage`; `cargo test -p regia_ui --lib script_pack`; `cargo test -p regia_agent --lib text::tests` | [Script font coverage (agents)](agents/script-font-coverage.md) |
+| Editor optional script font pack install/uninstall UI (`loc_panel::script_fonts`), `theme::font_definitions_with_script_pack`, `theme::apply_script_pack_fonts`, `editor.script_fonts` | `cargo test -p regia_editor --test script_font_pack` | [Script font coverage (agents)](agents/script-font-coverage.md) |
+| Selective export staging of needed script pack fonts and OFL notices (`regia package` -> `assets/fonts/script-pack/`) | `cargo test -p regia_cli --lib export_pulls_optional_script_pack_fonts_only_for_needed_locales` | [Script font coverage (agents)](agents/script-font-coverage.md) |
+
+## Out-of-process add-on packages (ADR-15361)
+
+| Command | What it does | Page |
+|---|---|---|
+| `regia plugin install <path>`, `uninstall <id>`, `update <id> <path>` | Check an out-of-process add-on, copy it into the user extensions folder, and record its id, version, publisher and package hash. `update` warns when the publisher or the package hash changes. `--user-dir` selects the user directory. A `.tar.gz`, `.tgz` or `.zip` is unpacked first. Codes: `addon_already_installed`, `addon_not_installed`, `addon_id_mismatch`, `addon_check_failed`, `addon_archive`, `manifest_invalid`, `manifest_too_new`, `path_escape`, `io_failed`. Checks: `cargo test -p regia_cli --bin regia -- install_update_and_uninstall`, `cargo test -p regia_framework --lib extension::addons` | [Out-of-process add-on packages](agents/addon-package.md) |
+
+## Out-of-process add-on manager, tool dock tabs and start-on-open allowlist (ADR-15350)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| Extensions panel add-on manager (version, publisher, local version-check state, enable/disable, offline local Update), `Panel::ToolView(id)` dock tab + missing-tool stub + Window ▸ Tools menu, `editor_layout.ron` v4 persistence for `tool:<id>` and `ext:<id>`, and `Regia.toml [extensions] start_on_open` allowlist with project-manifest refusal and safe-mode skip (`editor.addon_list`, `editor.addon_set_enabled`, `editor.addon_update`, `editor.tool_view_open`, `editor.addon_start_on_open_get`, `editor.addon_start_on_open_set`) | `cargo test -p regia_editor --test addon_manager_dock`; `cargo test -p regia_editor --lib addon_manager`; `cargo test -p regia_editor --test editor_method_snapshot` | [Add-on manager and tool dock tabs (agents)](agents/addon-manager.md) |
+
+## Tool grants and provider wake (ADR-15362)
+
+| Extension method | Registered by | Agent page |
+|---|---|---|
+| `editor.tool_grant` | `regia_editor` (`tools::agent`) | [Editor tools](agents/editor-tools.md) |
+| `editor.tool_grants` | `regia_editor` (`tools::agent`) | [Editor tools](agents/editor-tools.md) |
+
+| Surface | Coverage | Page |
+|---|---|---|
+| Project-local yes/no before an out-of-process add-on launches (`editor.tool_grant`, `editor.tool_grants`, `<project>/.regia/tool-grants.toml`; read-only tools do not ask; a wider ask asks again; a tool token cannot record a grant; headless and agent launches refuse instead of waiting) | `cargo test -p regia_editor --lib tools::grants`; `cargo test -p regia_editor --lib tools::host`; `cargo test -p regia_editor --lib tools::agent`; `cargo test -p regia_editor --test tools_schema` | [Editor tools](agents/editor-tools.md) |
+| In-process `editor.tool_call` wakes the editor; a generative provider may answer `{"pending": "<job>"}` and be polled on a later tick (`timeout_ms` 600000, status field `job`) | `cargo test -p regia_editor --lib tools::host::tests::a_proxied_call_wakes_the_host_without_a_keepalive_step`; `cargo test -p regia_editor --lib generative_asset::tests::a_pending_job_is_polled_on_a_later_tick_and_then_stages`; `cargo test -p regia_editor --lib generative_asset::tests::a_pending_reply_with_extra_fields_or_a_bad_job_id_is_not_staged` | [Generative assets](agents/generative-assets.md) |
+
+## Out-of-process add-on view items (ADR-15397)
+
+| Existing surface | Coverage | Page |
+|---|---|---|
+| `editor.tool_set_view`, `editor.tool_change`, `editor.tool_confirm`, `editor.tool_click`, `editor.tool_status`, `editor.tool_poll`; `tools::view::{ViewItem, ViewButton}`, `ToolEvent::Change`, `ToolHost::change` | `cargo test -p regia_editor --lib tools::`; `cargo test -p regia_editor --test tools_schema --test tools_e2e`: parsing, typed events, path confinement, background image cache, confirmation permissions and repeated UI passes. | [Tool view items](agents/tool-view-items.md), [Editor tools](agents/editor-tools.md) |
+
+## Rig Graph panel controls for agents (spec 143 § 5)
+
+| Extension method | Registered by | Agent page |
+|---|---|---|
+| `riggraph.panel` | `regia_editor` (`rig_graph_panel::agent`) | [Rig Graph (agents)](agents/rig-graph.md#riggraphpanel) |
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| Every Rig Graph panel button, toggle and text field (File row, control list and inspector, tool row, clip source row, presets row) pressed by name: the method builds the panel's own `Request` and runs it through the panel's `run`, so a control and the method leave the same document, pose, undo history and panel view; the Procedural Graph biome picker reached through `editor.procgen_tool` `mode.biome` | `rig_graph_panel/panel.rs` (`Request`, `run`, `apply`, `nudge_step`, `stepped_clip_time`), `rig_graph_panel/agent.rs` (`riggraph_panel`, `panel_request`, `panel_state`); `riggraph.panel`, `editor.procgen_tool` | [Rig Graph (agents)](agents/rig-graph.md#riggraphpanel) | `regia_editor --lib riggraph_panel`, `regia_editor --lib procgen_biome_picker_and_method_arm_the_same_tool`, `regia_editor --test agent_parity_scan` |
+
+## WFC global constraints: path, border and count (ADR-15977)
+
+| Crate | Surface | Behavior | Guide |
+|---|---|---|---|
+| `regia_procgen`, `regia_agent` | `regia_procgen::wfc_constraints` (`GlobalConstraints`, `BorderConstraint`, `BorderSides`, `CountConstraint`, `PathConstraint`, `PathConnectivity`, `TileTagMap`, `WfcConstraintError`, `solve_constrained`, `solve_constrained_with_stats`, `solve_constrained_cancellable`, `verify_global_constraints`), `regia_procgen::wfc_block_repair` (`BlockWindow`, `block_windows`, `save_block`, `restore_block`, `modify_block`), `regia_procgen::wfc_tileset::generate_constrained`, `wfc.solve` node constraint settings, `procgen.wfc_solve` / `procgen.wfc_generate` optional `tile_tags`, `border`, `count`, `path`, `max_restarts`, `block_repair_attempts` (`wfc_unsatisfiable`, `wfc_gave_up`) | Solve-request border, count and path constraints with fixed-point AC-4 + global constraint propagation (DeBroglie MIT port), bounded chronological backtracking, deterministic restarts and Model Synthesis sub-block modification fallback (MIT port). Leaves `.wfctiles.ron` v1 unchanged. | [WFC global constraints](agents/wfc-constraints.md), [WFC tile sets](agents/wfc-tiles.md), [WFC tile sets (guide)](user-guide/wfc-tiles.md) |
+
+## Template descriptors (spec 143 § 3.4, ADR-15290)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `template.ron` v1 (`regia_templates::{TemplateDescriptor, descriptors, descriptor, resolve_template_id, parse_template_descriptor, write_template_descriptor}`); `regia new --list-templates --json` keys `dimension`, `gameplay`, `gallery`, `thumbnail`; aliases resolve through descriptors and an unknown id is `template_not_found` (`NewProjectError::reason`); `cargo xtask templates-check` descriptor findings | `cargo test -p regia_templates --lib template_descriptors_parse`; `cargo test -p regia_cli --bin regia list_templates_json_has_dimension`; `cargo test -p regia_cli --lib aliases_create_their_template_and_unknown_ids_are_not_found`; `cargo test -p xtask templates_check`; `cargo test -p regia_cli --test template_descriptor_corpus` | [`regia setup` and `regia licence` (agents)](agents/setup.md), [Command-line reference](reference/cli.md) |
+| `regia_templates::creation` (`CreationOptions`, `resolve_options`, `apply_options`, `AgentSeat`), `regia new --gameplay --starter --platforms --seat` and its terminal questions, the editor New project wizard (`project::{WizardPage, NewProjectChoices, create_project, create_and_open_with}`), `editor.new_project` `gameplay` / `starter` / `platforms` / `seat` and result keys `crate_name`, `id`, `warnings`, `seat` | `cargo test -p regia_templates --lib creation::`; `cargo test -p regia_cli --test new_project_wizard`; `cargo test -p regia_cli --bin regia new_project`; `cargo test -p regia_editor --test new_project_wizard` | [Project creation: template, gameplay, starter, platforms, seat, name](agents/project-creation.md) |
+| Shared project creation (`regia_templates::{NewProjectRequest, CreatedProject, NewProjectError, validate_project_request, create_project}`), compatible CLI re-exports and editor open warnings | `cargo test -p regia_templates --test project_creation`; `cargo test -p regia_cli --test new_project_wizard`; `cargo test -p regia_editor --test new_project_wizard`; `cargo test -p regia_editor --test new_project_wizard_protocol` | [Getting started: create a project](agents/getting-started.md), [Project creation](agents/project-creation.md) |
+
+## Editor library regression repairs (v0.9.4)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| Named material reroutes and shared parameter typed rows (`editor.matgraph_node_fields`, `editor.matgraph_node_set`; `text` and `value_type`) | `regia_editor::matgraph_editor::s2_tests::the_typed_inspector_and_ron_give_identical_nodes_for_every_kind`; `named_reroutes_and_shared_params_have_editable_protocol_rows` covers all four types and refusal without mutation | [Material graph editor](agents/material-graph-editor.md) |
+| Project seat (`regia_agent::seat`), `project.seat`, `project.seat_set`, `editor.seat_client`, `editor.save`, `editor.notifications_post.show_me`, `regia project seat`, setup mode mapping and upgrade defaults | `cargo test -p regia_editor --test agent_seat`; `cargo test -p regia_editor --lib assist_`; `cargo test -p regia_cli --test agent_seat`; `cargo test -p regia_cli --bin regia setup_connect_maps_seat_and_refuses_off` | [Agent seat](agents/agent-seat.md) |
+
+| Extension method | Registered by | Agent page |
+|---|---|---|
+| `editor.seat_client` | `regia_editor` | [Agent seat](agents/agent-seat.md) |
+| `editor.save` | `regia_editor` | [Agent seat](agents/agent-seat.md) |
+
+| Command | What it does | Page |
+|---|---|---|
+| `regia project seat <drive\|assist\|off> [--project DIR]` | Sets the maker's assistant ceiling, including raising it. | [Agent seat](agents/agent-seat.md) |
+
+| Surface | Coverage | Page |
+|---|---|---|
+| Maker run grants (`regia_agent::automation::AutomationTokens`), ordinary-token ceilings on local and WebSocket transports, proposal cancellation after lowering | `cargo test -p regia_editor --test agent_seat_grants`; `cargo test -p regia_editor --test agent_seat`; `cargo test -p regia_project_upgrade --lib` | [Agent seat](agents/agent-seat.md) |
+
+## USD crate export and import report (ADR-15569)
+
+`editor.usd_inspect` stays on the FBX page. These two methods write a binary crate and read the exchange report.
+
+| Extension method | Registered by | Agent page |
+|---|---|---|
+| `editor.usd_export` | `regia_editor` (`usd_agent`) | [USD crate export and import report](agents/usd-export.md) |
+| `editor.usd_import_report` | `regia_editor` (`usd_agent`) | [USD crate export and import report](agents/usd-export.md) |
+
+| Surface | Coverage | Page |
+|---|---|---|
+| Binary crate round trip of a mesh, a translation-only skeleton, skel-animation translations and an xform with two translate samples (`export_usdc`, `import_usd_exchange`) | `cargo test -p regia_asset_pipeline --lib usd_import::exchange` | [USD crate export and import report](agents/usd-export.md) |
+| `editor.usd_export` then `editor.usd_import_report`, and an unmapped MaterialX `info:id` | `cargo test -p regia_editor --lib usd_agent` | [USD crate export and import report](agents/usd-export.md) |
+| Export and import-report paths stay inside the project | `cargo test -p regia_editor --lib doc_path_tests` | [USD crate export and import report](agents/usd-export.md) |
+
+## Deform weight channel (ADR-15400)
+
+| Feature | What it does | Page |
+|---|---|---|
+| Per-vertex deform weights (`_DEFORM`, cooked mesh v4, GPU-ready mesh v4) | The glTF attribute `_DEFORM` is stored as one unorm8 per vertex. `assets.load` reports `mesh.deform_weights` as `{ lod, present, rigid, partial, free }` per LOD. Absent means the runtime reads every vertex as free. A NaN is `deform_weight_invalid`. A fracture source that carries the channel is `fracture_deform_unsupported`. | [Marking rigid zones for dents](user-guide/marking-rigid-zones-for-dents.md), [Assets](agents/assets.md) |
+
+## Mesh boolean core (ADR-15402)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| Plain Rust `regia_mesh_bool::{Mesh, BoolOp, boolean, boolean_many, verify_closed}`, source IDs and seam edges; agent routing is staged separately | `cargo test -p regia_mesh_bool`; 20 analytic fixtures, region containment, batches, invalid input diagnostics, serial/rayon/process digests, structured fuzz corpus; ignored release 200k pair | [Mesh boolean core](agents/mesh-boolean-core.md) |
+
+## Hull-scale mesh booleans (ADR-15413)
+
+| Surface | Verification | Guide |
+|---|---|---|
+| `mesh.boolean` / `mesh_boolean`, `regia_gen::boolean_with_provenance`, `MAX_BOOLEAN_TRIANGLES`, source attributes and cutter fuzz target | Protocol job/result/permission/cancel tests; procedural closure/volume/UV/source tests; core thread digests and release scale profile; sheared cutter mutations | [Closed mesh booleans](agents/mesh-boolean.md) |
+
+## Motion database custom feature channels (ADR-15976)
+
+| Crate | Surface | What it does | Page |
+|---|---|---|---|
+| `regia_animation` | `motion_matching::{CustomChannelSchema, CustomFeatureQuery}`, `FeatureSchema::custom_channels`, `MotionQuery::custom_features`, `MotionMatcher::custom_features`, `MotionDatabase::{build_entries_with_custom_features, frame_custom_feature, search_query_filtered, search_query_detailed, search_top_k_query, cost_query, custom_channel_costs, custom_channel_costs_query, with_custom_channel_weights}` | Cooks `.motiondb.ron` v3 per-clip named scalar and vector custom feature channels with the schema's normalization mode, stores channel descriptors in an additive v4 cooked tail (v2 sources cook byte-identically), and evaluates runtime query values and per-channel weights (weight 0 or no channels equals the v2 baseline bit for bit). | [Motion database custom feature channels](agents/motiondb-custom-features.md) |
+| `regia_agent` | `anim.motion_match` (`custom_features`, `database.custom_channels`, `playback.custom_features`, `candidates[].custom_channels`), `anim.motion_match_set` (`custom_features`), `anim.motion_match_database` (`custom_channels`) | Exposes cooked custom feature channels on motion-matching inspection, probing, and live tuning methods (`[bad_custom_feature]` on invalid channel inputs). | [Motion database custom feature channels](agents/motiondb-custom-features.md) |
+| Editor tool crash containment (ADR-15345): `crashed` status with the reason and last log lines, process group / job object kill, heartbeat, `restart = "on-crash"` backoff 1 s / 5 s / 30 s, `launch.limits`, bounded log on flood, manifest format 2, `editor.tool_health` | `cargo test -p regia_editor --lib tools::`; `cargo test -p regia_editor --lib state_fuzz`; `cargo test -p regia_platform --lib child_bind`; `cargo test -p regia_editor --test tools_schema` | [Editor tools](agents/editor-tools.md#crash-containment) |
+
+## Export round-trip (ADR-15571)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `cargo xtask export-roundtrip [--out FILE] [--work DIR] [--tools-dir DIR] [--no-path] [--keep]` | Sample glTF, OBJ and USDA re-import, plus `gltf-validator`, `f3d` and `usdchecker` as separate processes when installed. A missing program is `tool_missing` (`tool missing`) and does not fail the format. Nightly job `export-roundtrip`; not a merge-gate step. | [Automation](agents/export-roundtrip.md) and [command reference](how-to/export-roundtrip.md) |
+
+## Release trust chain (ADR-15344)
+
+| Command | What it does | Page |
+|---|---|---|
+| `regia update --from DIR --verify-only [--trust-key KEY]... [--artifact NAME] [--json]`; codes `no_pinned_key`, `too_many_keys`, `bad_key`, `bad_signature_file`, `wrong_signer`, `bad_signature`, `bad_sums`, `not_listed`, `hash_mismatch`, `unsupported_host`, `no_artifact`, `ambiguous_artifact` | Checks the minisign signature of `SHA256SUMS` against a pinned or given key, then the archive's SHA-256 against its signed line; writes nothing. `cargo test -p regia_cli --test engine_update_cli` (tampered and truncated archive, untrusted signer, changed sums file) | [Engine update and release verification (agents)](agents/engine-update.md) |
+| `regia update --from DIR [--install-dir DIR] [--json]`; codes `unsupported_artifact`, `unpack_failed`, `binary_missing`, `bad_name`, `swap_failed`, `swap_failed_unrecovered`, `io` | Verifies, unpacks, and swaps `regia` and `regia-editor` with a journal, keeping the old files. `cargo test -p regia_cli --test engine_update_cli` (swap, keep, no engine binary) | [Engine update and release verification (agents)](agents/engine-update.md) |
+| `regia update --rollback`, `regia update --apply-pending`, `regia update` (status); codes `no_previous`, `rollback_failed` | Restores the kept version once, applies a scheduled Windows swap, reports kept and pending files and the number of pinned keys. `cargo test -p regia_cli --test engine_update_cli` (rollback once, then `no_previous`) | [Engine update and release verification (agents)](agents/engine-update.md) |
+| `regia_update::sums::{SignedSums, Signer, SumsError, verify}`, `regia_update::sums::test_signer` (feature `test-support`) | `cargo test -p regia_update --features test-support --lib sums` (tampered file, wrong signer, legacy signature, truncated download, unsafe and repeated names, size caps) | [Release signing](user-guide/release-signing.md) |
+| `regia_update::replace::{Replacer, ReplaceFile, Outcome, ReplaceError, Host, plan, when_refused}` | `cargo test -p regia_update --features test-support --lib replace` (running binary on Unix and Windows host kinds, refused Windows move aside then `apply_pending`, failure part way, cut-off swap recovered from the journal, rollback) | [Engine update and release verification (agents)](agents/engine-update.md) |
+
+## Hot-reload facade (ADR-15801, ADR-15877)
+
+No new agent method. `agent.hot_reload` and `editor.code_status` stay on [Game-code hot reload (agents)](agents/hot-reload.md).
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `regia` features `link-static` (default; also implied by `client` and `server`) and `hot-reload` (off by default). `link-static` re-exports `regia_internal`. `hot-reload` re-exports `regia_dylib` and does not also link the static umbrella. `hot_reload_facade_link` is `"static"` or `"dynamic"`. `hot_reload_runtime_global` is one address, owned by `regia_internal`. | `cargo test -p regia_dylib --lib kib_hot_reload_facade`; `cargo test -p regia --lib kib_hot_reload_facade`; `cargo test -p regia --features hot-reload --lib kib_hot_reload_facade`. | [Hot-reload facade](agents/kib-hot-reload-facade.md) |
+| `ReflectScript: Script + PartialReflect` defaults `reflect_script` / `reflect_script_mut` to `downcast_reflect::<Self>` / `downcast_reflect_mut::<Self>` (ADR-15877), so hand-written `ReflectScript` impls keep their fields across hot reload without manual forwarding, refuse other concrete types, and may still opt out explicitly by returning `None`. | `cargo test -p regia_framework --lib kib_hot_reload_facade`. | [Hot-reload facade](agents/kib-hot-reload-facade.md) |
+
+## Whole-body and live retargeting (ADR-16900)
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| Retarget solver choice, planted feet and the comparison of both solvers (`RetargetSolver`, `RetargetOptions::foot_plant`, `Retargeter::compare_solvers`) | `anim.retarget_check`, `editor.retarget_map_set`, `editor.retarget_preview`, `editor.bvh_inspect`; the Retarget panel's **Solver**, **Hold planted feet** and **Compare solvers** | [Retargeting and crowds](agents/retarget-crowds.md), [Retargeting](agents/retargeting.md), [BVH import](agents/bvh-import.md), [Retarget panel](user-guide/editor-guide/retarget.md) | `cargo test -p regia_animation --test retarget_solver_vectors --test retarget_live` |
+| Live retargeting, one pose in and one pose out (`LiveRetargeter`) | `anim.retarget_live_start`, `anim.retarget_live_push`, `anim.retarget_live_stop` | [Retargeting and crowds](agents/retarget-crowds.md), [Animation](user-guide/animation.md) | `cargo test -p regia_animation --test retarget_live --test retarget_live_alloc`; `cargo test -p regia_agent --lib anim_retarget_live` |
+
+## Skinning decomposition (ADR-15489)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `asset.decompose`, `agent.job_status`, `agent.job_cancel`; `skin_decompose::decompose` | `regia_asset_pipeline --test skin_decompose`: four-bone recovery, independent runtime reconstruction, blended weights, repeatability, sparsity, invalid inputs, irreducible scaling residual; agent backend job tests | [Skinning decomposition](agents/skin-decomposition.md), [Deformation caches to bones](how-to/deformation-to-bones.md) |
+
+## Scattered meshes with authored collision (ADR-17161)
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| Authored collision of scattered meshes: `terrain.scatter_colliders` (`authored` param and result), `regia_terrain::{bake_scenery, MeshSeat, SceneryBake, SceneryProxy, SceneryProxyInstance, SceneryProxyMesh}`, `regia_physics::authored_collision::collider_from_set_scaled` (ADR-17161) | `terrain.scatter_colliders` | [Scatter gameplay colliders](agents/terrain-scatter-colliders.md) | `cargo test -p regia_asset_pipeline --test plant_capsule_colliders`; `cargo test -p regia_agent --lib -- terrain_scatter_colliders::tests` |
+
+## Alembic archives (ADR-17180)
+
+No agent method yet: the import that uses the crate adds one. The crate is called directly.
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `regia_alembic::{ArchiveWriter, ArchiveReader}`, `ObjectId`, `ObjectKind`, `XformSample`, `PolyMeshSample`, `CurvesSample`, `PointsSample`, `GeomParam`, `TimeSampling`: hierarchy, transforms, meshes, curves and points read back equal at every sample | `cargo test -p regia_alembic --test round_trip`; structure against the ported listings: `--test fixtures` | [Alembic archives (library)](agents/alembic.md) |
+| `regia_alembic::{Error, ReadLimits}`: truncated, damaged, cyclic and oversized archives give errors | `cargo test -p regia_alembic --test corrupt`; fuzz target `alembic.read` (`cargo xtask fuzz replay`) | [Alembic archives (library)](agents/alembic.md) |
+
+## Alpha-tested mips from the glTF material (ADR-17182)
+
+| Feature | Surface | Page | Tests |
+|---|---|---|---|
+| The base color image of a glTF `MASK` material cooks with the material's cutoff when its `.meta` sets none; the lowest cutoff wins on a conflict; `alpha_cutoff: Some(0.0)` turns it off (`GltfImportResult::warnings`) | `assets.texture_coverage` (`cutoff_source: "material"`); cook warnings `mask_cutoff_conflict`, `shared_texture_unowned` | [Alpha coverage](agents/texture-coverage.md) | `cargo test -p regia_asset_pipeline --test gltf_mask_coverage`; `cargo test -p regia_agent --lib texture_coverage` |
+
+## Geometry processing (ADR-15488)
+
+| Extension method | Registered by | Agent page |
+|---|---|---|
+| `editor.model_remesh_uniform` | `regia_editor` (`geometry_processing`) | [Geometry processing](agents/geometry-processing.md) |
+| `editor.model_remesh_adaptive` | `regia_editor` (`geometry_processing`) | [Geometry processing](agents/geometry-processing.md) |
+| `editor.model_fair` | `regia_editor` (`geometry_processing`) | [Geometry processing](agents/geometry-processing.md) |
+| `editor.model_fill_holes` | `regia_editor` (`geometry_processing`) | [Geometry processing](agents/geometry-processing.md) |
+| `editor.model_curvature` | `regia_editor` (`geometry_processing`) | [Geometry processing](agents/geometry-processing.md) |
+| `editor.model_geodesic` | `regia_editor` (`geometry_processing`) | [Geometry processing](agents/geometry-processing.md) |
+| `editor.model_decimate` | `regia_editor` (`geometry_processing`) | [Geometry processing](agents/geometry-processing.md) |
+
+## Gaussian splat captures (ADR-15477)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| Gaussian splat captures: asynchronous validated loading, Mobile default, count budget, HDR/depth composition and GPU timing. | `cargo test -p regia_render --test gaussian_splats`; `cargo test -p regia_agent --lib gaussian_agent` (load, inspect, toggle, screenshots, expect and wait). | [Gaussian splats](agents/gaussian-splats.md): `splat.load`, `splat.inspect`, `splat.set`. |
+
+## Gaussian splat import from glTF and SPZ (ADR-16762)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| glTF `KHR_gaussian_splatting` and SPZ sources cooked to the splat asset; `editor.splat_inspect` reports format, count, SH degree and warnings. | `cargo test -p regia_asset_pipeline --test gaussian_import`; `cargo test -p regia_asset_pipeline --lib splat_import`; `cargo test -p regia_editor --lib mesh_image_agent`. | [Gaussian splats](agents/gaussian-splats.md): `editor.splat_inspect`; [Render a Gaussian capture](how-to/create/gaussian-splats.md). |
+
+## Catmull-Clark with creases (ADR-15483, ADR-17268)
+
+| Surface | Coverage | Page |
+|---|---|---|
+| `editor.model_subdivision`, `editor.model_crease`, `editor.model_subdivision_preview`; session modifier, crease sharpness and limit geometry | `regia_gen --test subdivision`: cube masks, fractional and infinite creases, boundaries, face-varying UVs, watertightness, determinism, level-6 limit invariance and independent raw convergence; `regia_editor --test subdivision_agent`: real dispatcher, undo/redo, cache reuse, invalid inputs, discovery and authored-cage isolation | [Subdivision](agents/subdivision.md) |
+
+## Compact agent surface (ADR-15789)
+
+| Crate | Feature | What it does | Page |
+|---|---|---|---|
+| `regia_agent` | `compact-surface` | Four extension methods (`compact.look`, `compact.query`, `compact.act`, `compact.undo`), an act grammar, batch rollback, clearance and a section outline. Off by default. A host calls `install_compact_surface` (ADR-15789). | [Compact agent surface](agents/compact-surface.md), [Compact agent surface (guide)](user-guide/compact-surface.md) |
+
+| Extension method | Registered by | Agent page |
+|---|---|---|
+| `compact.look` | `regia_agent` (`install_compact_surface`) | [Compact agent surface](agents/compact-surface.md) |
+| `compact.query` | `regia_agent` (`install_compact_surface`) | [Compact agent surface](agents/compact-surface.md) |
+| `compact.act` | `regia_agent` (`install_compact_surface`) | [Compact agent surface](agents/compact-surface.md) |
+| `compact.undo` | `regia_agent` (`install_compact_surface`) | [Compact agent surface](agents/compact-surface.md) |

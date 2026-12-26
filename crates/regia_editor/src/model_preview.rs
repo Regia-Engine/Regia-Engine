@@ -373,7 +373,7 @@ fn parse_debug_view(params: &Value) -> Result<(String, DebugViewMode), RpcError>
                 RpcError::invalid_params(format!(
                     "unsupported debug_view `{name}` (lit, uv_checker, texel_density, normals, \
                      material_id, wireframe, unlit, base_color, roughness, metallic, \
-                     ambient_occlusion, overdraw, mip_level)"
+                     ambient_occlusion, overdraw, mip_level, matcap)"
                 )),
                 REASON_DEBUG_VIEW_UNSUPPORTED,
             )

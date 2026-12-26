@@ -83,6 +83,8 @@ Result:
 | `chromatic_aberration` | 0–0.05 of the centre-to-corner radius, 0 off. |
 | `starburst` | 0–10, 0 off: diffraction spikes (six, one per iris blade) from bright pixels. |
 | `after_dof` | `true` runs the pass after the camera's depth of field and motion blur (default `false`: before them). |
+| `glare_intensity` | 0–4, 0 off: multi-scale optical veiling glare (`LensGlare`, ADR-15937; see [High-speed camera](camera-highspeed.md)). |
+| `glare_falloff` | 0–1 (default 0.65): optical veiling glare tail breadth across the bright mip pyramid. |
 | `remove` | `true` removes the component (no other strength may be given with it). |
 
 Fields left out keep their value (or the default for a new component). Result:

@@ -1969,8 +1969,17 @@ fn apply_tracks(world: &mut World, players: &mut QueryState<(Entity, &SequencePl
         target: Entity,
         blends: Vec<(Arc<AnimationClip>, f32, f32)>,
     }
+    struct SpringSeekJob {
+        player: Entity,
+        target_name: String,
+        rig: Entity,
+        time: f64,
+        content_gen: u64,
+        library_revision: u64,
+    }
     let mut jobs: Vec<Job> = Vec::new();
     let mut clip_jobs: Vec<ClipJob> = Vec::new();
+    let mut spring_jobs: Vec<SpringSeekJob> = Vec::new();
     let mut posed: Vec<Entity> = Vec::new();
     let mut unknown: Vec<(Entity, SequenceIssue)> = Vec::new();
     let mut reflect_jobs: Vec<(Entity, String, Entity, String, ChannelValue)> = Vec::new();
@@ -2063,6 +2072,30 @@ fn apply_tracks(world: &mut World, players: &mut QueryState<(Entity, &SequencePl
                     });
                 }
             }
+            for (target_name, &target) in &player.target_entities {
+                if world.get::<SkinnedMesh>(target).is_some()
+                    && world
+                        .get::<regia_animation::SpringBones>(target)
+                        .is_some_and(|s| s.enabled)
+                {
+                    if let Some(existing) = spring_jobs.iter_mut().find(|j| j.rig == target) {
+                        existing.player = entity;
+                        existing.target_name.clone_from(target_name);
+                        existing.time = player.time();
+                        existing.content_gen = player.content_gen;
+                        existing.library_revision = player.library_revision.unwrap_or(0);
+                    } else {
+                        spring_jobs.push(SpringSeekJob {
+                            player: entity,
+                            target_name: target_name.clone(),
+                            rig: target,
+                            time: player.time(),
+                            content_gen: player.content_gen,
+                            library_revision: player.library_revision.unwrap_or(0),
+                        });
+                    }
+                }
+            }
         }
     }
     capture_first_writes(world, first_writes);
@@ -2096,6 +2129,24 @@ fn apply_tracks(world: &mut World, players: &mut QueryState<(Entity, &SequencePl
             rigs.end(world, rig);
         }
     });
+    if !spring_jobs.is_empty() {
+        apply_spring_seek_jobs(
+            world,
+            &spring_jobs
+                .into_iter()
+                .map(|j| {
+                    (
+                        j.player,
+                        j.target_name,
+                        j.rig,
+                        j.time,
+                        j.content_gen,
+                        j.library_revision,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
     for entity in done {
         if let Some(mut player) = world.get_mut::<SequencePlayer>(entity) {
             player.apply_now = false;
@@ -2379,17 +2430,29 @@ impl ClipRigs {
 #[derive(Resource, Debug, Clone, Default)]
 pub struct SequenceClips {
     clips: BTreeMap<String, Arc<AnimationClip>>,
+    revision: u64,
 }
 
 impl SequenceClips {
     /// Adds or replaces a clip under `name`.
     pub fn insert(&mut self, name: impl Into<String>, clip: AnimationClip) {
         self.clips.insert(name.into(), Arc::new(clip));
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Removes a clip; `true` when it was there.
     pub fn remove(&mut self, name: &str) -> bool {
-        self.clips.remove(name).is_some()
+        let removed = self.clips.remove(name).is_some();
+        if removed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        removed
+    }
+
+    /// Monotonic revision bumped whenever clips are inserted or removed.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// The clip under `name`.
@@ -2621,6 +2684,204 @@ fn copy_pose(dst: &mut regia_animation::pose::Pose, src: &regia_animation::pose:
     dst.translations.copy_from_slice(&src.translations);
     dst.rotations.copy_from_slice(&src.rotations);
     dst.scales.copy_from_slice(&src.scales);
+}
+
+/// Evaluates seek-deterministic [`regia_animation::SpringBones`] for every rig targeted by an
+/// active [`SequencePlayer`] (timeline playback, scrubbing and render-out, ADR-15347).
+fn apply_spring_seek_jobs(world: &mut World, jobs: &[(Entity, String, Entity, f64, u64, u64)]) {
+    let _span = tracing::debug_span!(target: "regia_framework", "sequencer_spring_seek").entered();
+    let clips_rev = world
+        .get_resource::<SequenceClips>()
+        .map_or(0, SequenceClips::revision);
+    let clips_snapshot = world.get_resource::<SequenceClips>().cloned().unwrap_or_default();
+
+    for (player_entity, target_name, rig, time, content_gen, library_revision) in jobs {
+        let Some((sequence, library)) = world
+            .get::<SequencePlayer>(*player_entity)
+            .map(|p| (p.sequence.clone(), p.library.clone()))
+        else {
+            continue;
+        };
+        let Some((skeleton, joint_entities)) = world
+            .get::<SkinnedMesh>(*rig)
+            .map(|b| (Arc::clone(&b.skeleton), b.joints.clone()))
+        else {
+            continue;
+        };
+        let has_animator = world.get::<regia_animation::Animator>(*rig).is_some();
+        let single_clip = world
+            .get::<regia_animation::Animator>(*rig)
+            .and_then(|anim| match &anim.source {
+                regia_animation::AnimatorSource::SingleClip { clip, looping } => {
+                    Some((Arc::clone(clip), *looping))
+                }
+                regia_animation::AnimatorSource::Graph { .. } => None,
+            });
+        let origin_offset = if world.get::<ChildOf>(*rig).is_none() {
+            world.get_resource::<OriginOffset>().map(|o| o.0)
+        } else {
+            None
+        };
+        let mut base_transform = world.get::<Transform>(*rig).copied().unwrap_or_default();
+        if let Some(restore) = world.get_resource::<SequenceRestore>() {
+            for (saved_target, prop, value) in restore.saved(*player_entity) {
+                if saved_target != rig {
+                    continue;
+                }
+                if let Some(val) = value {
+                    apply_transform_value(&mut base_transform, prop, *val, origin_offset);
+                }
+            }
+        }
+
+        let mut salt = *content_gen;
+        salt = salt.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ *library_revision;
+        salt = salt.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ clips_rev;
+        let timeline_id = regia_animation::SpringBones::timeline_key(target_name, salt);
+
+        let n = skeleton.len();
+        let mut sample_buf = regia_animation::pose::Pose::default();
+        let mut mixed_buf = regia_animation::pose::Pose::default();
+        let mut result_buf = regia_animation::pose::Pose::default();
+        let mut animated_buf = vec![false; n];
+        let mut out_pose = regia_animation::pose::Pose::default();
+
+        let Some(mut springs) = world.get_mut::<regia_animation::SpringBones>(*rig) else {
+            continue;
+        };
+        springs.evaluate_at_time(&skeleton, timeline_id, *time, &mut out_pose, |sim_t, pose| {
+            if let Some((clip, looping)) = &single_clip {
+                let clip_t = wrap_clip_time(sim_t, clip.duration, *looping);
+                clip.sample_pose(clip_t, pose);
+            }
+            let frame = match library.as_deref() {
+                Some(lib) => sequence.sample_with(sim_t, lib),
+                None => sequence.sample(sim_t),
+            };
+            let mut rig_transform = base_transform;
+            for val in &frame.values {
+                if val.target == target_name.as_str() {
+                    apply_transform_value(&mut rig_transform, val.property, val.value, origin_offset);
+                }
+            }
+            for clip_sample in &frame.clips {
+                if clip_sample.target != target_name.as_str() {
+                    continue;
+                }
+                let blends = clip_blends(clip_sample, Some(&clips_snapshot), |_| {});
+                if blends.is_empty() {
+                    continue;
+                }
+                blend_sequence_clips_into_pose(
+                    pose,
+                    &blends,
+                    &mut sample_buf,
+                    &mut mixed_buf,
+                    &mut result_buf,
+                    &mut animated_buf,
+                );
+            }
+            rig_transform
+        });
+        if has_animator {
+            springs.set_seek_override(true);
+        }
+
+        if !has_animator {
+            for (i, &joint_entity) in joint_entities.iter().enumerate() {
+                if i >= out_pose.len() {
+                    break;
+                }
+                if let Some(mut transform) = world.get_mut::<Transform>(joint_entity) {
+                    transform.translation = out_pose.translations[i];
+                    transform.rotation = out_pose.rotations[i].normalize();
+                    transform.scale = out_pose.scales[i];
+                }
+            }
+        }
+    }
+}
+
+/// Overlay a sequence transform property onto `transform` using the same deterministic rules as
+/// the built-in property appliers.
+fn apply_transform_value(
+    transform: &mut Transform,
+    property: &str,
+    value: ChannelValue,
+    origin_offset: Option<[f64; 3]>,
+) {
+    match (property, value) {
+        ("transform.position", ChannelValue::Vec3(v)) => {
+            transform.translation = origin_offset.map_or(Vec3::from_array(v), |o| {
+                Vec3::from_array(v) - Vec3::from_array(o.map(|axis| axis as f32))
+            });
+        }
+        ("transform.rotation", ChannelValue::Vec3([pitch, yaw, roll])) => {
+            transform.rotation =
+                det_quat_from_yaw_pitch_roll(yaw.to_radians(), pitch.to_radians(), roll.to_radians());
+        }
+        ("transform.scale", ChannelValue::Vec3(v)) => {
+            transform.scale = Vec3::from_array(v);
+        }
+        ("transform.scale", ChannelValue::Float(s)) => {
+            transform.scale = Vec3::splat(s);
+        }
+        _ => {}
+    }
+}
+
+/// Blend `blends` into `pose` in place using the same normalized blend order as
+/// `blend_clips_into_with`, leaving joints untouched by any clip unchanged.
+fn blend_sequence_clips_into_pose(
+    pose: &mut regia_animation::pose::Pose,
+    blends: &[(Arc<AnimationClip>, f32, f32)],
+    sample_buf: &mut regia_animation::pose::Pose,
+    mixed_buf: &mut regia_animation::pose::Pose,
+    result_buf: &mut regia_animation::pose::Pose,
+    animated: &mut Vec<bool>,
+) {
+    let n = pose.len();
+    if animated.len() != n {
+        animated.resize(n, false);
+    }
+    animated.fill(false);
+    ensure_pose(sample_buf, n);
+    ensure_pose(mixed_buf, n);
+    ensure_pose(result_buf, n);
+    let mut total = 0.0_f32;
+    let mut have_mixed = false;
+    for (clip, clip_time, weight) in blends {
+        if *weight <= 0.0 {
+            continue;
+        }
+        copy_pose(sample_buf, pose);
+        clip.sample_pose(*clip_time, sample_buf);
+        for track in &clip.tracks {
+            if let Some(flag) = animated.get_mut(track.joint as usize) {
+                *flag = true;
+            }
+        }
+        total += *weight;
+        if !have_mixed {
+            copy_pose(mixed_buf, sample_buf);
+            have_mixed = true;
+        } else {
+            mixed_buf.blend_from(sample_buf, *weight / total);
+        }
+    }
+    if !have_mixed {
+        return;
+    }
+    let mix = total.min(1.0);
+    copy_pose(result_buf, pose);
+    result_buf.blend_from(mixed_buf, mix);
+    for (i, &was_animated) in animated.iter().enumerate().take(n) {
+        if was_animated {
+            pose.translations[i] = result_buf.translations[i];
+            pose.rotations[i] = result_buf.rotations[i];
+            pose.scales[i] = result_buf.scales[i];
+        }
+    }
 }
 
 /// An owned [`super::sample::SequenceFrame`], so a later `&self` read can borrow it.

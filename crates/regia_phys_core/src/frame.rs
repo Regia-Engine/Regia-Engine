@@ -173,6 +173,7 @@ impl World {
             self.wake_body(id);
         }
         if self.bodies[id.index()].set_index == AWAKE_SET {
+            self.solver_scratch.no_applied_force = false;
             self.bodies[id.index()].torque += torque;
         }
     }

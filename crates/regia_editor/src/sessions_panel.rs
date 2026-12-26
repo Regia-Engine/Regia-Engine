@@ -163,7 +163,7 @@ pub fn show(ui: &mut egui::Ui, world: &mut World) {
     }
 
     ui.horizontal(|ui| {
-        let address_edit = egui::TextEdit::singleline(&mut draft.address);
+        let address_edit = crate::controls::floor_singleline(ui, &mut draft.address);
         let width = ui.spacing().interact_size.x * 8.0;
         ui.add(
             address_edit

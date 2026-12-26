@@ -37,10 +37,12 @@ The new model changes every lit pixel, so it is opt-in. Nothing changes until yo
   of the light no probe reflection covers keep the whole diffuse, as in `legacy`. Without that
   rule, a white sphere under a flat ambient lost the whole Fresnel share at its rim and nothing
   came back as a reflection. The raster furnace test checks that these frames match `legacy`.
-- **Lite (Mobile) shader.** `forward_mobile.wgsl` has a cheap form. Every diffuse term that has
-  a reflection beside it is multiplied by 1 − (F0·scale + bias) from its analytic split-sum fit.
-  The floor, the flat ambient and an interior lightmap keep the whole diffuse. There is no table
-  fetch and no cost per light. This form is not reciprocal.
+- **Lite (Mobile) shader.** `forward_mobile.wgsl` has a cheap form. Image-light diffuse that has
+  a reflection beside it is multiplied by 1 − (F0·scale + bias) from the analytic split-sum fit
+  at the view cosine. A direct light evaluates that fit at the view cosine and at the light
+  cosine and keeps the minimum of the two leaves. The minimum equals the view leave when the
+  cosines match, so a head-on fragment stays one partition. The floor, the flat ambient and an
+  interior lightmap keep the whole diffuse. There is no table fetch.
 - **Path tracer.** `PtScene::brdf_energy` sets it (`PtScene::new` takes the process-wide model), and the
   kernel reads it from `globals.dfg.z`.
   The tracer runs the same `pbr_brdf.wgsl::with_compensation` as the forward pass.
@@ -65,9 +67,14 @@ The new model changes every lit pixel, so it is opt-in. Nothing changes until yo
 {"method": "render.brdf_energy", "params": {}}
 ```
 
-A change reaches every forward module composed after it. Pipelines a renderer has already built
-keep their model until they are rebuilt. To render a whole session with the new model, set it
-before the first frame with `REGIA_BRDF_ENERGY=compensated`.
+`render_into` latches the process model when it opens the frame recording context, and `prewarm`
+latches at its start. An open frame keeps the model
+it began with. A second begin while the frame is open is refused and does not change the latch.
+A mid-frame `render.set_brdf_energy` stays in the process model and applies on the next begin.
+The frame pipeline key, the GPU-driven colour key and every forward colour module cache include
+the latched model, so opaque, transparent and prewarm draws in one frame use one model. Pipelines
+already built keep their model until they are rebuilt. `REGIA_BRDF_ENERGY=compensated` sets the
+process model before the first frame.
 
 ## Errors
 
@@ -92,14 +99,7 @@ scene.brdf_energy = BrdfEnergy::Compensated; // the path tracer, per scene
 
 ## Known limits
 
-- The renderer's own pipeline key does not follow the profile field yet. The profile is read once
-  at startup, the model is process-wide, and a change mid-session reaches only modules composed
-  after it (ADR-2632 lists the hookup). Until then, a mid-session change can mix the two models in
-  one frame: opaque surfaces keep the model their pipeline was built with, while variants composed
-  later (subsurface, thin film, decals, the visibility-buffer resolve) take the new one. The lite
-  tier's module cache does not key on the model, so a lite renderer keeps its first one. Set the
-  model before the first frame.
-- Clearcoat, sheen, area emitters and the glass front layer keep their own energy terms.
-- A thin-film material's diffuse coupling uses the film's Schlick F0 at the view angle, not the
-  film's Fresnel at each light, so a thin-film material is not reciprocal under `compensated`.
-- The lite form scales by the view only, so it is not reciprocal.
+- Clearcoat, sheen, area emitters and the glass front layer keep their own energy terms. The glass
+  module is still keyed by the latched model, so the two models do not share one `GLASS` module.
+- Image-light diffuse, probe diffuse and lightmap diffuse stay view-weighted. Only the direct
+  thin-film coupling and the lite direct weight evaluate both directions.

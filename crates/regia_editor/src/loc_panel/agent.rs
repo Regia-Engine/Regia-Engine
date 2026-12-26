@@ -1104,5 +1104,19 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             },
             super::text_pick::loc_text_pick as Handler,
         ),
+        (
+            MethodSchema {
+                name: "editor.script_fonts",
+                tool: "script_fonts",
+                description: "Inspect, install, or uninstall the optional CJK and Indic OFL script font pack \
+                    (ADR-15348). Installed fonts load into the editor's egui fallback chain and the viewport's \
+                    TextSystem; missing-pack checks report a clear install message.",
+                params: super::script_fonts::SCRIPT_FONTS_PARAMS,
+                result: "{ action, pack_id, installed, install_dir, version, installed_fonts, missing_files?, message?, locale_check?, installed_files?, total_bytes?, removed? }",
+                mutating: true,
+                permission: Permission::Assets,
+            },
+            super::script_fonts::script_fonts_method as Handler,
+        ),
     ]
 }

@@ -207,9 +207,11 @@ pub(crate) fn load(world: &mut World, params: &Value) -> Result<Value, RpcError>
             RpcError::internal("cannot read the cooked file")
         })?
     };
-    let mesh = regia_asset::load_mesh_bytes(&bytes)
-        .ok()
-        .map(|loaded| mesh_summary(&loaded.mesh));
+    let mesh = regia_asset::load_mesh_bytes(&bytes).ok().map(|loaded| {
+        let mut summary = mesh_summary(&loaded.mesh);
+        summary["deform_weights"] = deform_summary(&bytes);
+        summary
+    });
     let kind = if mesh.is_some() {
         "mesh"
     } else if regia_asset::load_texture_bytes(&bytes).is_ok() {
@@ -247,6 +249,7 @@ pub(crate) fn load(world: &mut World, params: &Value) -> Result<Value, RpcError>
 
 /// What a loaded mesh carries (cooked mesh format v2): vertex and triangle counts, the skin
 /// (joint count, influences per vertex), whether it has `COLOR_0`, and its morph target names.
+/// [`load`] adds the per-LOD `deform_weights` rows from the cooked bytes.
 fn mesh_summary(mesh: &regia_asset::CpuMesh) -> Value {
     json!({
         "vertices": mesh.positions.len(),
@@ -258,6 +261,41 @@ fn mesh_summary(mesh: &regia_asset::CpuMesh) -> Value {
         "colors": !mesh.colors.is_empty(),
         "morph_targets": mesh.morph_targets.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
     })
+}
+
+/// The `_DEFORM` dent weights of a cooked mesh file (compact or GPU-ready, ADR-15400), one row
+/// per LOD: `{ lod, present, rigid, partial, free }`, the counts over the vertices the LOD's
+/// triangles reference. A mesh without the channel reports `present: false` and zero counts on
+/// every LOD (the runtime reads it as free everywhere).
+fn deform_summary(bytes: &[u8]) -> Value {
+    let rows = |lods: usize, counts: &dyn Fn(usize) -> Option<regia_asset::DeformWeightCounts>| {
+        (0..lods.max(1))
+            .map(|lod| {
+                let c = counts(lod);
+                let c_or = c.unwrap_or_default();
+                json!({
+                    "lod": lod,
+                    "present": c.is_some(),
+                    "rigid": c_or.rigid,
+                    "partial": c_or.partial,
+                    "free": c_or.free,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let Ok((header, payload)) = regia_asset::decode_cooked_file(bytes) else {
+        return json!([]);
+    };
+    if header.type_tag == regia_asset::AssetTypeTag::gpu_mesh().0 {
+        return match regia_asset::GpuMeshView::parse(payload) {
+            Ok(view) => json!(rows(view.info.lods.len(), &|lod| view.deform_weight_counts(lod))),
+            Err(_) => json!([]),
+        };
+    }
+    match regia_asset::CookedMesh::from_postcard(payload) {
+        Ok(mesh) => json!(rows(mesh.lods.len(), &|lod| mesh.deform_weight_counts(lod))),
+        Err(_) => json!([]),
+    }
 }
 
 /// Cooked bytes of the asset named by `params[key]` (a project-relative path or asset id).
@@ -896,6 +934,9 @@ mod tests {
             stream_color0: Vec::new(),
             morph_targets: Vec::new(),
             skin_influences: regia_asset::DEFAULT_SKIN_INFLUENCES,
+            stream_curvature: Vec::new(),
+            stream_uv1: Vec::new(),
+            deform_weights: Vec::new(),
         };
         write(ids[0], AssetTypeTag::mesh().0, &mesh.to_postcard().expect("mesh"));
 
@@ -1115,6 +1156,88 @@ mod tests {
         assert_eq!(summary["skin"]["influences"], 8);
         assert_eq!(summary["colors"], true);
         assert_eq!(summary["morph_targets"], json!(["smile"]));
+    }
+
+    /// ADR-15400: `deform_weights` rows per LOD, from a compact file and from its GPU-ready form;
+    /// a mesh without the channel reports `present: false`.
+    #[test]
+    fn deform_summary_reports_rigid_partial_free_per_lod() {
+        let positions: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let mut mesh = regia_asset::CookedMesh {
+            aabb_min: [0.0; 3],
+            aabb_max: [1.0, 1.0, 0.0],
+            bounding_sphere: [0.5, 0.5, 0.0, 1.0],
+            stream_positions: positions,
+            stream_normals_tangents: vec![0u8; 4 * 8],
+            stream_uv0: vec![0u8; 4 * 4],
+            indices: [0u16, 1, 2, 0, 2, 3, 0, 1, 2]
+                .iter()
+                .flat_map(|i| i.to_le_bytes())
+                .collect(),
+            index_width: regia_asset::CookedIndexWidth::U16,
+            vertex_count: 4,
+            lods: vec![
+                regia_asset::CookedMeshLod {
+                    screen_relative_size: 1.0,
+                    index_byte_offset: 0,
+                    index_byte_length: 12,
+                },
+                regia_asset::CookedMeshLod {
+                    screen_relative_size: 0.5,
+                    index_byte_offset: 12,
+                    index_byte_length: 6,
+                },
+            ],
+            submeshes: vec![],
+            lod_metric: regia_asset::LOD_METRIC_ERROR,
+            format_version: regia_asset::COOKED_MESH_FORMAT_VERSION,
+            skin: None,
+            stream_color0: Vec::new(),
+            morph_targets: Vec::new(),
+            skin_influences: regia_asset::DEFAULT_SKIN_INFLUENCES,
+            stream_uv1: Vec::new(),
+            deform_weights: Vec::new(),
+            stream_curvature: Vec::new(),
+        };
+        let file = |mesh: &regia_asset::CookedMesh| {
+            let payload = mesh.to_postcard().expect("mesh");
+            let header = regia_asset::CookedHeader {
+                format_version: regia_asset::COOKED_FORMAT_VERSION,
+                type_tag: AssetTypeTag::mesh().0,
+                asset_id: AssetId::new_random(),
+                importer_version: 1,
+                dependencies: vec![],
+                payload_len: payload.len() as u64,
+            };
+            regia_asset::encode_cooked_file(&header, &payload).expect("encode")
+        };
+        let absent = deform_summary(&file(&mesh));
+        assert_eq!(absent.as_array().map(Vec::len), Some(2));
+        assert_eq!(absent[0]["present"], false);
+        assert_eq!(absent[1]["free"], 0);
+
+        mesh.deform_weights = vec![0, 128, 255, 255];
+        let compact = file(&mesh);
+        let rows = deform_summary(&compact);
+        assert_eq!(
+            rows[0],
+            json!({ "lod": 0, "present": true, "rigid": 1, "partial": 1, "free": 2 })
+        );
+        assert_eq!(
+            rows[1],
+            json!({ "lod": 1, "present": true, "rigid": 1, "partial": 1, "free": 1 })
+        );
+        let gpu = regia_render::cooked_model::gpu_mesh_file_from_cooked(&compact)
+            .expect("convert")
+            .expect("a mesh");
+        assert_eq!(
+            deform_summary(&gpu),
+            rows,
+            "the GPU-ready entry reports the same rows"
+        );
     }
 
     #[test]

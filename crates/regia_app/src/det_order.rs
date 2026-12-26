@@ -111,24 +111,6 @@ pub enum UpdateAnchor {
     ApplyGlassBreach,
     /// `expire_breach_sounds`.
     ExpireBreachSounds,
-    /// `blend_weather_volumes`.
-    BlendWeatherVolumes,
-    /// `drive_cloud_weather`.
-    DriveCloudWeather,
-    /// `drive_scene_wind`.
-    DriveSceneWind,
-    /// `drive_surface_weather`.
-    DriveSurfaceWeather,
-    /// `drive_weather_air`.
-    DriveWeatherAir,
-    /// `step_precipitation`.
-    StepPrecipitation,
-    /// `step_ambient_life`.
-    StepAmbientLife,
-    /// `step_ambient_birds`.
-    StepAmbientBirds,
-    /// `follow_ambient_birds`.
-    FollowAmbientBirds,
 }
 
 /// `PostUpdate` anchors for systems that are not already in a shared set.
@@ -152,8 +134,12 @@ pub enum PostAnchor {
     AudioSession,
     /// `audio_propagation_sync`.
     AudioPropagation,
+    /// `audio_supersonic_sync`.
+    AudioSupersonic,
     /// `audio_sync`.
     AudioSync,
+    /// `send_sonic_booms`.
+    SendSonicBooms,
     /// `send_music_beats`.
     SendMusicBeats,
     /// `audio_output_gate`.
@@ -164,6 +150,24 @@ pub enum PostAnchor {
     AudioResume,
     /// `ground_haptics`.
     GroundHaptics,
+    /// `blend_weather_volumes`.
+    BlendWeatherVolumes,
+    /// `drive_cloud_weather`.
+    DriveCloudWeather,
+    /// `drive_scene_wind`.
+    DriveSceneWind,
+    /// `drive_surface_weather`.
+    DriveSurfaceWeather,
+    /// `drive_weather_air`.
+    DriveWeatherAir,
+    /// `step_precipitation`.
+    StepPrecipitation,
+    /// `step_ambient_life`.
+    StepAmbientLife,
+    /// `step_ambient_birds`.
+    StepAmbientBirds,
+    /// `follow_ambient_birds`.
+    FollowAmbientBirds,
 }
 
 /// `Startup` anchors, one system each.

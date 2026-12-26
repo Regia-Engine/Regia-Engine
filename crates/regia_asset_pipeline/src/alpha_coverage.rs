@@ -15,7 +15,8 @@
 //! cutoff on their side, so a block encoder's alpha error does not flip them. The scaling runs on the RGBA8 chain before any
 //! encoder sees it, so BC7, BC3, ASTC and ETC2 / EAC all compress the same corrected levels.
 //!
-//! Off by default: without the setting the chain is untouched, byte for byte.
+//! Without a cutoff the chain is untouched, byte for byte. The `.meta` sets it, or, for a base
+//! color image whose `.meta` sets none, the glTF `MASK` materials that read it do (ADR-17182).
 
 use regia_asset::TextureCookUsage;
 

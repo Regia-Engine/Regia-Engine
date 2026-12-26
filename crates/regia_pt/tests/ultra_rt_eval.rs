@@ -118,7 +118,6 @@ fn tracer() -> &'static PathTracer {
 fn ray_queries(device: &RenderDevice) -> bool {
     let features = device.device.features();
     features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-        && features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN)
 }
 
 fn describe(device: &RenderDevice) -> String {

@@ -1739,6 +1739,153 @@ pub fn search_add(
     })
 }
 
+/// Splices `kind` into the wire from `source` into `slot` of `target` ([`search::splice_wired`]);
+/// one undo step. `target` `None` is the surface sink. Returns the new node's name.
+///
+/// # Errors
+///
+/// As [`search::splice_wired`].
+pub fn splice_add(
+    world: &mut World,
+    kind: &str,
+    pos: [f32; 2],
+    source: &str,
+    target: Option<&str>,
+    slot: &str,
+) -> Result<String, String> {
+    let kind = kind.to_string();
+    let source = source.to_string();
+    let target = target.map(str::to_string);
+    let slot = slot.to_string();
+    edit(world, "splice node", None, move |d| {
+        search::splice_wired(d, &kind, pos, &source, target.as_deref(), &slot)
+    })
+}
+
+/// Moves one wire onto another pin ([`search::relink_wired`]); one undo step.
+/// `None` is the surface sink.
+///
+/// # Errors
+///
+/// As [`search::relink_wired`].
+pub fn relink_wire(
+    world: &mut World,
+    old_target: Option<&str>,
+    old_slot: &str,
+    new_source: &str,
+    new_target: Option<&str>,
+    new_slot: &str,
+) -> Result<(), String> {
+    let old_target = old_target.map(str::to_string);
+    let old_slot = old_slot.to_string();
+    let new_source = new_source.to_string();
+    let new_target = new_target.map(str::to_string);
+    let new_slot = new_slot.to_string();
+    edit(world, "relink wire", None, move |d| {
+        search::relink_wired(
+            d,
+            old_target.as_deref(),
+            &old_slot,
+            &new_source,
+            new_target.as_deref(),
+            &new_slot,
+        )
+    })
+}
+
+/// Drops a texture or a `.matfunc.ron` onto the open graph as one undo step.
+///
+/// A texture adds a texture declaration, a `TexCoord` and a `Sample`. A material function adds
+/// a file function and a `Call`. An instance refuses: its graph belongs to the parent.
+///
+/// # Errors
+///
+/// [`model::READ_ONLY`] on an instance, or a name the graph cannot store.
+pub fn apply_content_drop(world: &mut World, path: &str) -> Result<(), String> {
+    let path = path.to_string();
+    edit(world, "drop asset", None, move |d| drop_asset(d, &path))
+}
+
+/// The document change behind [`apply_content_drop`].
+pub(crate) fn drop_asset(doc: &mut MatGraphDoc, path: &str) -> Result<(), String> {
+    if matches!(doc.mode, DocMode::Instance(_)) {
+        return Err(format!(
+            "{}this is an instance: the graph belongs to its parent; open the parent to edit it, or override its parameters, textures and switches",
+            model::READ_ONLY
+        ));
+    }
+    if path.to_ascii_lowercase().ends_with(".matfunc.ron") {
+        let key = unique_drop_token(doc, &drop_stem(path));
+        doc.graph
+            .functions
+            .insert(key.clone(), FunctionSource::File(path.to_string()));
+        doc.add_node(
+            None,
+            regia_matgraph::Node::Call {
+                function: key,
+                args: BTreeMap::new(),
+                output: None,
+            },
+            Some([0.0, 0.0]),
+        )?;
+    } else {
+        let name = unique_drop_token(doc, &drop_stem(path));
+        doc.graph.textures.push(regia_matgraph::TextureDecl {
+            name: name.clone(),
+            path: path.to_string(),
+            color_space: regia_matgraph::ColorSpace::Srgb,
+        });
+        let uv = doc.add_node(None, regia_matgraph::Node::TexCoord, Some([0.0, 0.0]))?;
+        doc.add_node(
+            None,
+            regia_matgraph::Node::Sample {
+                texture: name,
+                uv,
+                lod: None,
+            },
+            Some([220.0, 0.0]),
+        )?;
+    }
+    Ok(())
+}
+
+fn drop_stem(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.split('.').next().unwrap_or(name).to_string()
+}
+
+fn unique_drop_token(doc: &MatGraphDoc, raw: &str) -> String {
+    let mut base: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if base.is_empty() || base.starts_with(|c: char| c.is_ascii_digit()) {
+        base = format!("tex_{base}");
+    }
+    base.truncate(48);
+    if base.is_empty() {
+        base = "tex".into();
+    }
+    let taken = |name: &str| {
+        doc.graph.nodes.contains_key(name)
+            || doc.graph.textures.iter().any(|texture| texture.name == name)
+            || doc.graph.functions.contains_key(name)
+    };
+    if !taken(&base) && model::valid_node_name(&base) {
+        return base;
+    }
+    for n in 2..1000 {
+        let suffix = format!("_{n}");
+        let room = 48usize.saturating_sub(suffix.len());
+        let mut candidate: String = base.chars().take(room).collect();
+        candidate.push_str(&suffix);
+        if !taken(&candidate) && model::valid_node_name(&candidate) {
+            return candidate;
+        }
+    }
+    doc.fresh_name("tex")
+}
+
 /// What [`apply_to_selection`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplyReport {
@@ -2324,5 +2471,133 @@ mod tests {
         editor.path = Some(PathBuf::from("elsewhere/g.matgraph.ron"));
         let _ = editor.diagnostics();
         assert_eq!(regia_matgraph::thread_compile_count(), before + 3);
+    }
+
+    #[test]
+    fn kib_editor_graph_interaction_material_splice_is_one_undo() {
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        world
+            .get_resource_or_insert_with(MatGraphEditor::default)
+            .new_graph(None);
+        edit(&mut world, "fixture", None, |d| {
+            d.add_node(Some("k"), regia_matgraph::Node::Float(0.5), Some([0.0, 0.0]))?;
+            d.add_node(
+                Some("s"),
+                regia_matgraph::Node::Saturate(String::new()),
+                Some([220.0, 0.0]),
+            )?;
+            d.connect("k", "s", "x")?;
+            Ok(())
+        })
+        .expect("fixture");
+        let depth = world.resource::<UndoStack>().undo_depth();
+        let name = splice_add(&mut world, "Mul", [100.0, 0.0], "k", Some("s"), "x").expect("splice");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+        let doc = &world.resource::<MatGraphEditor>().doc;
+        assert_eq!(
+            doc.graph.nodes[&name],
+            regia_matgraph::Node::Mul("k".into(), String::new())
+        );
+        assert_eq!(doc.graph.nodes["s"], regia_matgraph::Node::Saturate(name.clone()));
+        assert!(crate::command::undo_world(&mut world));
+        let doc = &world.resource::<MatGraphEditor>().doc;
+        assert_eq!(doc.graph.nodes["s"], regia_matgraph::Node::Saturate("k".into()));
+        assert!(!doc.graph.nodes.contains_key(&name));
+    }
+
+    #[test]
+    fn kib_editor_graph_interaction_material_drop_is_one_undo() {
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        world
+            .get_resource_or_insert_with(MatGraphEditor::default)
+            .new_graph(None);
+        let depth = world.resource::<UndoStack>().undo_depth();
+        apply_content_drop(&mut world, "assets/stone.png").expect("texture");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+        let doc = &world.resource::<MatGraphEditor>().doc;
+        assert!(
+            doc.graph
+                .textures
+                .iter()
+                .any(|texture| { texture.name == "stone" && texture.path == "assets/stone.png" })
+        );
+        let sample = doc.graph.nodes.values().find_map(|node| match node {
+            regia_matgraph::Node::Sample { texture, uv, lod } => Some((texture, uv, lod)),
+            _ => None,
+        });
+        let (texture, uv, lod) = sample.expect("sample");
+        assert_eq!(texture, "stone");
+        assert!(lod.is_none());
+        assert!(matches!(
+            doc.graph.nodes.get(uv),
+            Some(regia_matgraph::Node::TexCoord)
+        ));
+        assert!(crate::command::undo_world(&mut world));
+        assert!(world.resource::<MatGraphEditor>().doc.graph.textures.is_empty());
+
+        let depth = world.resource::<UndoStack>().undo_depth();
+        apply_content_drop(&mut world, "assets/lib/uv.matfunc.ron").expect("function");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+        let doc = &world.resource::<MatGraphEditor>().doc;
+        assert!(matches!(
+            doc.graph.functions.get("uv"),
+            Some(regia_matgraph::FunctionSource::File(path)) if path == "assets/lib/uv.matfunc.ron"
+        ));
+        assert!(doc.graph.nodes.values().any(|node| matches!(
+            node,
+            regia_matgraph::Node::Call { function, args, output }
+                if function == "uv" && args.is_empty() && output.is_none()
+        )));
+        assert!(crate::command::undo_world(&mut world));
+
+        world.resource_mut::<MatGraphEditor>().doc.mode =
+            DocMode::Instance(regia_matgraph::MaterialInstance::new("parent.matgraph.ron"));
+        let depth = world.resource::<UndoStack>().undo_depth();
+        let err = apply_content_drop(&mut world, "assets/stone.png").expect_err("instance");
+        assert!(err.starts_with(model::READ_ONLY), "{err}");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), depth);
+    }
+
+    #[test]
+    fn kib_editor_graph_interaction_material_relink_is_one_undo() {
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        world
+            .get_resource_or_insert_with(MatGraphEditor::default)
+            .new_graph(None);
+        edit(&mut world, "fixture", None, |d| {
+            d.add_node(Some("k"), regia_matgraph::Node::Float(0.5), Some([0.0, 0.0]))?;
+            d.add_node(
+                Some("s"),
+                regia_matgraph::Node::Saturate(String::new()),
+                Some([220.0, 0.0]),
+            )?;
+            d.add_node(
+                Some("t"),
+                regia_matgraph::Node::Saturate(String::new()),
+                Some([220.0, 80.0]),
+            )?;
+            d.connect("k", "s", "x")?;
+            Ok(())
+        })
+        .expect("fixture");
+        let depth = world.resource::<UndoStack>().undo_depth();
+        relink_wire(&mut world, Some("s"), "x", "k", Some("t"), "x").expect("relink");
+        assert_eq!(world.resource::<UndoStack>().undo_depth(), depth + 1);
+        let doc = &world.resource::<MatGraphEditor>().doc;
+        assert_eq!(
+            doc.graph.nodes["s"],
+            regia_matgraph::Node::Saturate(String::new())
+        );
+        assert_eq!(doc.graph.nodes["t"], regia_matgraph::Node::Saturate("k".into()));
+        assert!(crate::command::undo_world(&mut world));
+        let doc = &world.resource::<MatGraphEditor>().doc;
+        assert_eq!(doc.graph.nodes["s"], regia_matgraph::Node::Saturate("k".into()));
+        assert_eq!(
+            doc.graph.nodes["t"],
+            regia_matgraph::Node::Saturate(String::new())
+        );
     }
 }

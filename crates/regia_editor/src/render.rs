@@ -869,6 +869,35 @@ pub(crate) fn extract(world: &mut World) -> ExtractedFrame {
     world.resource::<ExtractedFrame>().clone()
 }
 
+/// Extracts `world` for a render-out job (`crate::path_shot`): the frame a game would draw, on the
+/// world's own [`RuntimeRenderer`]. Transforms and mesh sources are current already. Hides that
+/// exist only in the editor (H, isolate) do not apply to meshes; the scene's own
+/// `Visibility::Hidden` and parked layers do.
+pub(crate) fn extract_for_render_out(world: &mut World) {
+    let mut extracted = extract(world);
+    // A model's drawn parts are separate entities: the owner's hide and mask decals count for them.
+    extracted.meshes.retain(|mesh| {
+        let owner = pick_owner(world, mesh.entity);
+        world.get::<regia_scene::layers::LayerParked>(owner).is_none()
+            && !matches!(
+                world.get::<regia_scene::prelude::Visibility>(owner),
+                Some(regia_scene::prelude::Visibility::Hidden)
+            )
+    });
+    extracted.mask_decals = regia_render::mask_decals::collect_mask_decals(&extracted.meshes, |entity| {
+        world
+            .get::<regia_render::MaskDecals>(entity)
+            .or_else(|| world.get::<regia_render::MaskDecals>(pick_owner(world, entity)))
+            .cloned()
+    });
+    world.insert_resource(extracted);
+    if world.contains_resource::<RenderDevice>() && world.contains_resource::<RuntimeRenderer>() {
+        world.resource_scope(|world, mut runtime: bevy_ecs::prelude::Mut<RuntimeRenderer>| {
+            sync_terrain(world, world.resource::<RenderDevice>(), &mut runtime.0, false);
+        });
+    }
+}
+
 /// The post settings an editor-camera view of a non-editor preset uses: the preset's post
 /// stack, the level's look and LUT, exposure pinned (the band centre, else
 /// [`VIEWPORT_EXPOSURE_EV`]).
@@ -949,6 +978,7 @@ pub fn capture_instance_pane(
         Some(&instance.layout),
         request.pane,
     );
+    crate::volume_overlay::paint_capture_weather_volumes_for_pane(&mut frame, world, Some(&instance.layout));
     Some(frame)
 }
 
@@ -1258,6 +1288,7 @@ pub(crate) fn editor_look_frame(
         camera: ExtractedCamera {
             eye: view.eye.to_array(),
             target: view.target.to_array(),
+            up: [0.0, 1.0, 0.0],
             fov_y: view.fov_y,
             near: view.near,
             far: view.far,
@@ -1628,6 +1659,7 @@ fn render_pane_core(
             camera: ExtractedCamera {
                 eye: view.eye.to_array(),
                 target: view.target.to_array(),
+                up: [0.0, 1.0, 0.0],
                 fov_y: view.fov_y,
                 near: view.near,
                 far: view.far,
@@ -1751,7 +1783,9 @@ fn render_pane_core(
     let grey = proxy_material();
     let sky_mat = sky_material();
     let sky = sky_sphere();
-    let backdrop = !quality.physical_atmosphere && !suppress_editor_look;
+    let backdrop = !quality.physical_atmosphere
+        && !suppress_editor_look
+        && request.debug_view != regia_render::DebugViewMode::Matcap;
 
     // Terrain tool: while sculpting, the terrain draws as the tool's preview mesh (live heights,
     // painted-layer colours) instead of the game's terrain draw, which rebuilds from the edited
@@ -1915,6 +1949,11 @@ fn render_pane_core(
             renderer.set_image_light_view(request.debug_view);
             // Extra directional lights, ambient volumes and the shader debug view (ADR-7211).
             renderer.set_lights_views(&extracted.lights_views);
+            let matcap_source = world_ref
+                .get_resource::<regia_render::MatcapSettings>()
+                .map(|m| m.source.clone())
+                .unwrap_or_default();
+            renderer.set_matcap_source_deferred(&matcap_source);
             // Wireframe: the extracted meshes' edges ride the gizmo pass (exact colour, over the
             // lit frame); every other mode leaves the renderer's gizmos alone.
             let wireframe = request.debug_view == regia_render::DebugViewMode::Wireframe;
@@ -1937,7 +1976,9 @@ fn render_pane_core(
             }
             sync_terrain(world_ref, device, renderer, sculpting);
             renderer.set_mask_decals(&mask_decals);
+            let view_up = extracted.view_up(0);
             for _ in 0..request.warm_frames {
+                renderer.set_next_view_up(view_up);
                 if let Err(err) = renderer.render_offscreen(device, &scene) {
                     tracing::warn!(target: "regia_editor", "viewport warm frame failed: {err}");
                 }
@@ -1970,10 +2011,12 @@ fn render_pane_core(
                 // The pane image only feeds the screen: draw like the window path, without
                 // the capture overrides (ordered cull stays default-on; emissive fits keep
                 // their wall-clock budget; DDGI bakes stay async).
+                renderer.set_next_view_up(view_up);
                 renderer
                     .begin_offscreen_live(device, &scene, wgpu::TextureFormat::Rgba8Unorm)
                     .map(PaneImage::Target)
             } else {
+                renderer.set_next_view_up(view_up);
                 renderer
                     .render_offscreen(device, &scene)
                     .map(|result| PaneImage::Pixels(result.pixels))
@@ -2150,6 +2193,7 @@ pub(crate) fn render_split_views(
             pre_cleared || index > 0,
         )
         .with_color(Some(&target.texture));
+        renderer.set_next_view_up(extracted.view_up(index));
         renderer.render_into(device, &scene, frame_target)?;
     }
     Ok(target)
@@ -2291,6 +2335,7 @@ pub fn capture_pane(device: &RenderDevice, world: &mut World, request: &PaneRequ
         Some(&layout),
         request.pane,
     );
+    crate::volume_overlay::paint_capture_weather_volumes_for_pane(&mut frame, world, Some(&layout));
     Some(frame)
 }
 
@@ -2617,6 +2662,7 @@ pub(crate) fn prepare_tiled_job(
         camera: ExtractedCamera {
             eye: view.eye.to_array(),
             target: view.target.to_array(),
+            up: [0.0, 1.0, 0.0],
             fov_y: view.fov_y,
             near: view.near,
             far: view.far,
@@ -2647,13 +2693,19 @@ pub(crate) fn prepare_tiled_job(
         ));
     }
     extracted.lights_views.shading_view = request.debug_view;
+    extracted.matcap_source = world
+        .get_resource::<regia_render::MatcapSettings>()
+        .map(|m| m.source.clone())
+        .unwrap_or_default();
     // The live pane's editor additions (`render_pane_core`), so a stitch draws what one window does.
     let proxies = if show.proxies {
         proxy_entities(world)
     } else {
         Vec::new()
     };
-    let backdrop = (!quality.physical_atmosphere && !suppress)
+    let backdrop = (!quality.physical_atmosphere
+        && !suppress
+        && request.debug_view != regia_render::DebugViewMode::Matcap)
         .then_some((view.eye, view.far - (view.far - view.near) * 0.02));
     let studio = (settings.is_none() && !suppress).then(|| {
         (
@@ -2729,6 +2781,7 @@ pub(crate) fn run_tiled_job(job: TiledJob) -> Result<TiledPixels, TiledCaptureEr
     renderer.set_interior_scene(job.frame.enclosure.clone());
     renderer.set_morph_instances(&job.frame.morphs);
     renderer.set_lights_views(&job.frame.lights_views);
+    renderer.set_matcap_source_deferred(&job.frame.matcap_source);
     renderer.set_mask_decals(&job.frame.mask_decals);
     renderer.set_image_light_view(job.debug_view);
     let grey = proxy_material();
@@ -2836,6 +2889,7 @@ pub(crate) fn paint_stitched_helpers(
     let pane = layout.pane_index_for_kind(kind);
     crate::overlays::paint_capture_overlays_for_pane(&mut frame, world, kind, layout, pane, audio);
     crate::volume_overlay::paint_capture_post_volumes_for_pane(&mut frame, world, Some(layout), pane);
+    crate::volume_overlay::paint_capture_weather_volumes_for_pane(&mut frame, world, Some(layout));
     *image = frame.image;
 }
 

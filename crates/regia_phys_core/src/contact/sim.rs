@@ -54,7 +54,7 @@ use crate::narrow::vec_math::{
     inv_mul_quat, inv_mul_transforms, length_squared, make_matrix_from_quat, max_f, max_v, min_f, mul_mv,
     mul_quat, mul_transforms, rotate_vector, sqrt_f,
 };
-use crate::narrow::{convex, half_space};
+use crate::narrow::{convex, half_space, planar};
 use crate::state::{DetReader, DetState, DetStateError, DetWriter};
 
 /// Contact flag: the solid shapes touch (`b3_simTouchingFlag`).
@@ -126,6 +126,143 @@ static COLLIDE_TABLE: [[Option<PairEntry>; ShapeKind::COUNT]; ShapeKind::COUNT] 
     t[ShapeKind::HeightField as usize][ShapeKind::Hull as usize] = Some(PairEntry::TriangleSource);
     t
 };
+
+/// Planar (2D XY) pair dispatch table for worlds with [`crate::WorldDef::planar`] enabled
+/// (ADR-15433, Design 2). Every convex and half-space pair emits at most 2 points with exact
+/// `normal.z == 0.0` and `point.z == 0.0`.
+static PLANAR_COLLIDE_TABLE: [[Option<PairEntry>; ShapeKind::COUNT]; ShapeKind::COUNT] = {
+    let mut t: [[Option<PairEntry>; ShapeKind::COUNT]; ShapeKind::COUNT] =
+        [[None; ShapeKind::COUNT]; ShapeKind::COUNT];
+    t[ShapeKind::Sphere as usize][ShapeKind::Sphere as usize] =
+        Some(PairEntry::Convex(collide_planar_sphere_sphere));
+    t[ShapeKind::Capsule as usize][ShapeKind::Sphere as usize] =
+        Some(PairEntry::Convex(collide_planar_capsule_sphere));
+    t[ShapeKind::Capsule as usize][ShapeKind::Capsule as usize] =
+        Some(PairEntry::Convex(collide_planar_capsule_capsule));
+    t[ShapeKind::Hull as usize][ShapeKind::Sphere as usize] =
+        Some(PairEntry::Convex(collide_planar_hull_sphere));
+    t[ShapeKind::Hull as usize][ShapeKind::Capsule as usize] =
+        Some(PairEntry::Convex(collide_planar_hull_capsule));
+    t[ShapeKind::Hull as usize][ShapeKind::Hull as usize] = Some(PairEntry::Convex(collide_planar_hull_hull));
+    t[ShapeKind::HalfSpace as usize][ShapeKind::Sphere as usize] =
+        Some(PairEntry::Convex(collide_planar_half_space_sphere));
+    t[ShapeKind::HalfSpace as usize][ShapeKind::Capsule as usize] =
+        Some(PairEntry::Convex(collide_planar_half_space_capsule));
+    t[ShapeKind::HalfSpace as usize][ShapeKind::Hull as usize] =
+        Some(PairEntry::Convex(collide_planar_half_space_hull));
+    t[ShapeKind::Mesh as usize][ShapeKind::Sphere as usize] = Some(PairEntry::TriangleSource);
+    t[ShapeKind::Mesh as usize][ShapeKind::Capsule as usize] = Some(PairEntry::TriangleSource);
+    t[ShapeKind::Mesh as usize][ShapeKind::Hull as usize] = Some(PairEntry::TriangleSource);
+    t
+};
+
+fn collide_planar_sphere_sphere(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::Sphere(a), Shape::Sphere(b)) = (a, b) {
+        planar::collide_planar_circles(m, a, b, xf);
+    }
+}
+
+fn collide_planar_capsule_sphere(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::Capsule(a), Shape::Sphere(b)) = (a, b) {
+        planar::collide_planar_capsule_and_circle(m, a, b, xf);
+    }
+}
+
+fn collide_planar_capsule_capsule(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::Capsule(a), Shape::Capsule(b)) = (a, b) {
+        planar::collide_planar_capsules(m, a, b, xf);
+    }
+}
+
+fn collide_planar_hull_sphere(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::Hull(a), Shape::Sphere(b)) = (a, b) {
+        planar::collide_planar_polygon_and_circle(m, a, b, xf);
+    }
+}
+
+fn collide_planar_hull_capsule(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::Hull(a), Shape::Capsule(b)) = (a, b) {
+        planar::collide_planar_polygon_and_capsule(m, a, b, xf);
+    }
+}
+
+fn collide_planar_hull_hull(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::Hull(a), Shape::Hull(b)) = (a, b) {
+        planar::collide_planar_polygons(m, a, b, xf);
+    }
+}
+
+fn collide_planar_half_space_sphere(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::HalfSpace(a), Shape::Sphere(b)) = (a, b) {
+        planar::collide_planar_half_space_and_circle(m, a, b, xf);
+    }
+}
+
+fn collide_planar_half_space_capsule(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::HalfSpace(a), Shape::Capsule(b)) = (a, b) {
+        planar::collide_planar_half_space_and_capsule(m, a, b, xf);
+    }
+}
+
+fn collide_planar_half_space_hull(
+    m: &mut LocalManifold,
+    a: &Shape,
+    b: &Shape,
+    xf: Transform,
+    _: &mut ContactCache,
+) {
+    if let (Shape::HalfSpace(a), Shape::Hull(b)) = (a, b) {
+        planar::collide_planar_half_space_and_polygon(m, a, b, xf);
+    }
+}
 
 /// Returns true when the pair table has a narrowphase function for `(kind_a, kind_b)` in either
 /// order.
@@ -601,9 +738,10 @@ impl ContactSim {
         shape_b: &Shape,
         xf_b: Transform,
     ) -> bool {
-        self.compute_convex_manifold_inner(shape_a, xf_a, shape_b, xf_b, None, false)
+        self.compute_convex_manifold_inner(shape_a, xf_a, shape_b, xf_b, None, false, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compute_convex_manifold_inner(
         &mut self,
         shape_a: &Shape,
@@ -612,11 +750,25 @@ impl ContactSim {
         xf_b: Transform,
         precomputed_b_to_a: Option<Transform>,
         use_wide_sat: bool,
+        planar: bool,
     ) -> bool {
         let mut geom = LocalManifold::default();
         let transform_b_to_a = precomputed_b_to_a.unwrap_or_else(|| inv_mul_transforms(xf_a, xf_b));
 
-        if use_wide_sat && let (Shape::Hull(a), Shape::Hull(b)) = (shape_a, shape_b) {
+        if planar {
+            match PLANAR_COLLIDE_TABLE[shape_a.kind().index()][shape_b.kind().index()] {
+                Some(PairEntry::Convex(collide)) => {
+                    collide(&mut geom, shape_a, shape_b, transform_b_to_a, &mut self.cache)
+                }
+                _ => {
+                    debug_assert!(
+                        false,
+                        "planar contact shapes out of order or without a convex manifold"
+                    );
+                    geom.point_count = 0;
+                }
+            }
+        } else if use_wide_sat && let (Shape::Hull(a), Shape::Hull(b)) = (shape_a, shape_b) {
             crate::narrow::wide::collide_hulls_wide(&mut geom, a, b, transform_b_to_a, &mut self.cache.sat);
         } else {
             match COLLIDE_TABLE[shape_a.kind().index()][shape_b.kind().index()] {
@@ -653,12 +805,19 @@ impl ContactSim {
 
         let matrix_a = make_matrix_from_quat(xf_a.q);
         manifold.normal = mul_mv(matrix_a, geom.normal);
+        if planar {
+            manifold.normal.z = 0.0;
+        }
 
         let offset_ab = xf_a.p - xf_b.p;
         for (source, target) in geom.points().iter().zip(manifold.points.iter_mut()) {
             // Points are computed in frame A.
             target.anchor_a = mul_mv(matrix_a, source.point);
             target.anchor_b = target.anchor_a + offset_ab;
+            if planar {
+                target.anchor_a.z = 0.0;
+                target.anchor_b.z = 0.0;
+            }
             target.separation = source.separation;
             target.feature_id = make_feature_id(source.pair);
             target.triangle_index = -1;
@@ -699,7 +858,7 @@ impl ContactSim {
         xf_b: Transform,
         flip: bool,
     ) -> bool {
-        self.update_convex_contact_inner(a, xf_a, b, xf_b, None, flip, false)
+        self.update_convex_contact_inner(a, xf_a, b, xf_b, None, flip, false, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -712,6 +871,7 @@ impl ContactSim {
         precomputed_b_to_a: Option<Transform>,
         flip: bool,
         use_wide_sat: bool,
+        planar: bool,
     ) -> bool {
         let touching = self.compute_convex_manifold_inner(
             a.shape,
@@ -720,6 +880,7 @@ impl ContactSim {
             xf_b,
             precomputed_b_to_a,
             use_wide_sat,
+            planar,
         );
         if !touching {
             debug_assert_eq!(self.manifold_count, 0);
@@ -730,6 +891,9 @@ impl ContactSim {
             // The feature ids are not flipped: they only need to match from step to step.
             let manifold = &mut self.manifold;
             manifold.normal = -manifold.normal;
+            if planar {
+                manifold.normal.z = 0.0;
+            }
             for mp in manifold.points.iter_mut().take(manifold.point_count) {
                 core::mem::swap(&mut mp.anchor_a, &mut mp.anchor_b);
             }
@@ -751,6 +915,9 @@ impl ContactSim {
         let tangent_velocity_a = rotate_vector(xf_a.q, material_a.tangent_velocity);
         let tangent_velocity_b = rotate_vector(xf_b.q, material_b.tangent_velocity);
         self.tangent_velocity = tangent_velocity_a - tangent_velocity_b;
+        if planar {
+            self.tangent_velocity.z = 0.0;
+        }
 
         if a.enable_hit_events || b.enable_hit_events {
             self.flags |= SIM_ENABLE_HIT_EVENT;
@@ -783,7 +950,7 @@ impl ContactSim {
         body_b: &ContactBody,
         local_xf_b: Option<Transform>,
     ) -> bool {
-        self.update_inner(a, body_a, local_xf_a, b, body_b, local_xf_b, None, false)
+        self.update_inner(a, body_a, local_xf_a, b, body_b, local_xf_b, None, false, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -797,6 +964,7 @@ impl ContactSim {
         local_xf_b: Option<Transform>,
         precomputed_body_rel: Option<Transform>,
         use_wide_sat: bool,
+        planar: bool,
     ) -> bool {
         let xf_a = match local_xf_a {
             Some(t) => mul_transforms(body_a.transform, t),
@@ -812,11 +980,24 @@ impl ContactSim {
             None
         };
 
-        let touching = match COLLIDE_TABLE[a.shape.kind().index()][b.shape.kind().index()] {
-            Some(PairEntry::Convex(_)) => {
-                self.update_convex_contact_inner(a, xf_a, b, xf_b, precomputed_b_to_a, false, use_wide_sat)
-            }
+        let table = if planar {
+            &PLANAR_COLLIDE_TABLE
+        } else {
+            &COLLIDE_TABLE
+        };
+        let touching = match table[a.shape.kind().index()][b.shape.kind().index()] {
+            Some(PairEntry::Convex(_)) => self.update_convex_contact_inner(
+                a,
+                xf_a,
+                b,
+                xf_b,
+                precomputed_b_to_a,
+                false,
+                use_wide_sat,
+                planar,
+            ),
             Some(PairEntry::TriangleSource) => {
+                let world_bounds_b = b.shape.compute_aabb(xf_b).inflate(SPECULATIVE_DISTANCE);
                 let source_a: &dyn TriangleSource = match a.shape {
                     Shape::Mesh(m) => m,
                     Shape::HeightField(hf) => hf,
@@ -825,7 +1006,6 @@ impl ContactSim {
                         return false;
                     }
                 };
-                let world_bounds_b = b.shape.compute_aabb(xf_b).inflate(SPECULATIVE_DISTANCE);
                 let is_fast = body_a.is_fast || body_b.is_fast;
                 // Reuse the contact's own list for the old and new manifolds, or a spare one.
                 let mut spare = None;
@@ -846,22 +1026,39 @@ impl ContactSim {
                         list.push(self.manifold);
                     }
                 }
-                let mesh_cache = self.mesh_cache.get_or_insert_with(take_spare_mesh_cache);
                 let mut mix = MeshMaterialMix::default();
-                let hit = compute_mesh_manifolds(
-                    source_a,
-                    a.material,
-                    xf_a,
-                    b.shape,
-                    b.material,
-                    xf_b,
-                    world_bounds_b,
-                    self.flags,
-                    is_fast,
-                    mesh_cache,
-                    &mut list,
-                    &mut mix,
-                );
+                let hit = if planar {
+                    match a.shape {
+                        Shape::Mesh(m) => planar::compute_planar_mesh_manifolds(
+                            m,
+                            a.material,
+                            xf_a,
+                            b.shape,
+                            b.material,
+                            xf_b,
+                            world_bounds_b,
+                            &mut list,
+                            &mut mix,
+                        ),
+                        _ => false,
+                    }
+                } else {
+                    let mesh_cache = self.mesh_cache.get_or_insert_with(take_spare_mesh_cache);
+                    compute_mesh_manifolds(
+                        source_a,
+                        a.material,
+                        xf_a,
+                        b.shape,
+                        b.material,
+                        xf_b,
+                        world_bounds_b,
+                        self.flags,
+                        is_fast,
+                        mesh_cache,
+                        &mut list,
+                        &mut mix,
+                    )
+                };
                 if hit {
                     self.manifold_count = list.len();
                     self.manifold = list[0];
@@ -920,6 +1117,10 @@ impl ContactSim {
                 for mp in manifold.points.iter_mut().take(manifold.point_count) {
                     mp.anchor_a -= center_a;
                     mp.anchor_b -= center_b;
+                    if planar {
+                        mp.anchor_a.z = 0.0;
+                        mp.anchor_b.z = 0.0;
+                    }
                 }
             }
             if self.manifold_count > 1
@@ -977,6 +1178,7 @@ impl ContactSim {
             bounds_overlap,
             settings,
             false,
+            false,
         )
     }
 
@@ -1004,11 +1206,41 @@ impl ContactSim {
             bounds_overlap,
             settings,
             true,
+            false,
+        )
+    }
+
+    /// Like [`ContactSim::collide_with_local_transforms`], dispatching to the planar (2D XY)
+    /// narrowphase table and planar static-outline manifold generator (ADR-15433).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn collide_with_local_transforms_planar(
+        &mut self,
+        a: ContactShape<'_>,
+        body_a: &ContactBody,
+        local_xf_a: Option<Transform>,
+        b: ContactShape<'_>,
+        body_b: &ContactBody,
+        local_xf_b: Option<Transform>,
+        bounds_overlap: bool,
+        settings: &CollideSettings,
+    ) -> bool {
+        self.collide_inner(
+            a,
+            body_a,
+            local_xf_a,
+            b,
+            body_b,
+            local_xf_b,
+            bounds_overlap,
+            settings,
+            false,
+            true,
         )
     }
 
     /// Narrowphase step that defers reading `ContactShape` (material, geometry, hit flags) until
     /// bounds overlap and recycling misses, avoiding cold shape cache-line reads on recycled pairs.
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn collide_deferred_shapes<'a, 'b>(
         &mut self,
@@ -1017,6 +1249,7 @@ impl ContactSim {
         bounds_overlap: bool,
         settings: &CollideSettings,
         use_wide_sat: bool,
+        planar: bool,
         make_shapes: impl FnOnce() -> (
             ContactShape<'a>,
             Option<Transform>,
@@ -1112,6 +1345,7 @@ impl ContactSim {
             local_xf_b,
             Some(rel_xf),
             use_wide_sat,
+            planar,
         );
 
         let mut changed = false;
@@ -1157,10 +1391,17 @@ impl ContactSim {
         bounds_overlap: bool,
         settings: &CollideSettings,
         use_wide_sat: bool,
+        planar: bool,
     ) -> bool {
-        self.collide_deferred_shapes(body_a, body_b, bounds_overlap, settings, use_wide_sat, || {
-            (a, local_xf_a, b, local_xf_b)
-        })
+        self.collide_deferred_shapes(
+            body_a,
+            body_b,
+            bounds_overlap,
+            settings,
+            use_wide_sat,
+            planar,
+            || (a, local_xf_a, b, local_xf_b),
+        )
     }
 }
 

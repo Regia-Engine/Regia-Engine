@@ -50,6 +50,11 @@ AppExit impl Message	derive(Message)
 AppExit impl PartialEq	derive(PartialEq)
 DEFAULT_THROTTLED_FPS	pub const DEFAULT_THROTTLED_FPS: f32
 DISCONTINUITY_GAP	pub const DISCONTINUITY_GAP: Duration
+DetAmbiguousPair	pub struct DetAmbiguousPair { pub a: String, pub b: String, pub exclusive: bool, pub conflicts: Vec<String> }
+DetAmbiguousPair impl Clone	derive(Clone)
+DetAmbiguousPair impl Debug	derive(Debug)
+DetAmbiguousPair impl Eq	derive(Eq)
+DetAmbiguousPair impl PartialEq	derive(PartialEq)
 DetJobReport	pub struct DetJobReport { pub schedule: String, pub name: String, pub work_ns: u64, pub wait_ns: u64, pub pooled: bool }
 DetJobReport impl Clone	derive(Clone)
 DetJobReport impl Debug	derive(Debug)
@@ -63,7 +68,7 @@ DetMode impl Default	derive(Default)
 DetMode impl Eq	derive(Eq)
 DetMode impl PartialEq	derive(PartialEq)
 DetMode::as_str	pub fn as_str(self) -> &'static str
-DetRejection	pub struct DetRejection { pub schedule: String, pub reason: String, pub pairs: Vec<(String, String)> }
+DetRejection	pub struct DetRejection { pub schedule: String, pub reason: String, pub pairs: Vec<DetAmbiguousPair> }
 DetRejection impl Clone	derive(Clone)
 DetRejection impl Debug	derive(Debug)
 DetRejection impl Eq	derive(Eq)
@@ -313,7 +318,7 @@ Plugin::name	fn name(&self) -> &str { .. }
 PluginWrapper	pub type PluginWrapper = Box<dyn FnOnce(Box<dyn Plugin>) -> Box<dyn Plugin> + Send + Sync>
 Plugins	pub trait Plugins { fn add_to(self, _: &mut App); .. }
 Plugins impl Plugins	impl<P: Plugin> Plugins for P
-PostAnchor	pub enum PostAnchor { WarnParented, CollectDebug, AmbientSpot, AmbienceBed, PatchBinding, AmbienceFile, AmbienceCleanup, AudioSession, AudioPropagation, AudioSync, SendMusicBeats, AudioOutputGate, AudioStall, AudioResume, GroundHaptics }
+PostAnchor	pub enum PostAnchor { WarnParented, CollectDebug, AmbientSpot, AmbienceBed, PatchBinding, AmbienceFile, AmbienceCleanup, AudioSession, AudioPropagation, AudioSupersonic, AudioSync, SendSonicBooms, SendMusicBeats, AudioOutputGate, AudioStall, AudioResume, GroundHaptics, BlendWeatherVolumes, DriveCloudWeather, DriveSceneWind, DriveSurfaceWeather, DriveWeatherAir, StepPrecipitation, StepAmbientLife, StepAmbientBirds, FollowAmbientBirds }
 PostAnchor impl Clone	derive(Clone)
 PostAnchor impl Copy	derive(Copy)
 PostAnchor impl Debug	derive(Debug)
@@ -512,7 +517,7 @@ Update impl Eq	derive(Eq)
 Update impl Hash	derive(Hash)
 Update impl PartialEq	derive(PartialEq)
 Update impl ScheduleLabel	derive(ScheduleLabel)
-UpdateAnchor	pub enum UpdateAnchor { TickCameraShake, SyncVfxMedium, GatherVfxLights, ReloadSoundFiles, AttachMediaFeeds, DriveFireLights, DrainOneShots, StartLevelWeather, UpdateDecals, FollowAnchoredDecals, ReloadVfxFiles, ApplyEffectRequests, DriveHoverWashes, DriveThrusterPlumes, DriveCrashSequences, PublishBlastGusts, SyncVfxSignificance, ApplyDecalRequests, ApplyShakeRequests, CollectHiddenDecals, RegisterGlassEffects, TickVfxScene, GlassLevelEffects, ApplyGlassBreach, ExpireBreachSounds, BlendWeatherVolumes, DriveCloudWeather, DriveSceneWind, DriveSurfaceWeather, DriveWeatherAir, StepPrecipitation, StepAmbientLife, StepAmbientBirds, FollowAmbientBirds }
+UpdateAnchor	pub enum UpdateAnchor { TickCameraShake, SyncVfxMedium, GatherVfxLights, ReloadSoundFiles, AttachMediaFeeds, DriveFireLights, DrainOneShots, StartLevelWeather, UpdateDecals, FollowAnchoredDecals, ReloadVfxFiles, ApplyEffectRequests, DriveHoverWashes, DriveThrusterPlumes, DriveCrashSequences, PublishBlastGusts, SyncVfxSignificance, ApplyDecalRequests, ApplyShakeRequests, CollectHiddenDecals, RegisterGlassEffects, TickVfxScene, GlassLevelEffects, ApplyGlassBreach, ExpireBreachSounds }
 UpdateAnchor impl Clone	derive(Clone)
 UpdateAnchor impl Copy	derive(Copy)
 UpdateAnchor impl Debug	derive(Debug)
@@ -611,6 +616,9 @@ det_order::StartupAnchor	pub use StartupAnchor
 det_order::UpdateAnchor	pub use UpdateAnchor
 enable_fixed_step	pub fn enable_fixed_step(_: &mut crate::App, _: f64)
 note_resource_name	pub fn note_resource_name<R: 'static>()
+pin_deterministic_order	pub fn pin_deterministic_order(_: &mut Schedule, _: &'static[&'static str])
+pin_deterministic_order_recorded	pub fn pin_deterministic_order_recorded(_: &mut Schedule, _: &'static[&'static[&'static str]], _: &'static[&'static str])
+pin_deterministic_order_with_optional	pub fn pin_deterministic_order_with_optional(_: &mut Schedule, _: &'static[&'static str], _: &'static[&'static str])
 prelude	pub mod prelude
 prelude::*	pub use regia_ecs::prelude::*
 prelude::App	pub use App

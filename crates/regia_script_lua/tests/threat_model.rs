@@ -2,8 +2,11 @@
 //! The sandbox's environment functions (`docs/security/threat-model.md`, ADR-3206). `getfenv` and
 //! `setfenv` stay available for mods, so what they can reach is the whole of the question.
 
-use regia_script_lua::{LuaLimits, LuaMods, NoWorld, ScriptValue};
+#[cfg(not(feature = "luau"))]
+use regia_script_lua::ScriptValue;
+use regia_script_lua::{LuaLimits, LuaMods, NoWorld};
 
+#[cfg(not(feature = "luau"))]
 fn eval(chunk: &str) -> ScriptValue {
     let outcome = LuaMods::new(1234, LuaLimits::default())
         .run_chunk(&mut NoWorld, None, chunk)
@@ -13,7 +16,11 @@ fn eval(chunk: &str) -> ScriptValue {
 }
 
 /// No environment a mod can name holds a library the sandbox removed, whichever way it asks.
+///
+/// Lua 5.1 only: the probes call `getfenv`, which Luau does not provide. The Luau sandbox's
+/// read-only libraries are covered by `tests/luau.rs`.
 #[test]
+#[cfg(not(feature = "luau"))]
 fn no_environment_a_mod_can_reach_holds_a_removed_library() {
     for name in ["os", "io", "debug", "package", "dofile", "loadfile", "newproxy"] {
         for how in [

@@ -712,7 +712,10 @@ fn object_block(
             ui.weak(definition);
             if definition.ends_with(crate::smart_object_def_panel::SUFFIX)
                 && ui
-                    .small_button(tr!("ed-smart-object-panel-open-definition", "Open definition"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-smart-object-panel-open-definition", "Open definition"),
+                    ))
                     .clicked()
             {
                 let path = if definition.starts_with("assets/") {
@@ -726,7 +729,10 @@ fn object_block(
         if object.entity.is_some()
             && source == LiveSource::Edit
             && ui
-                .small_button(tr!("ed-smart-object-panel-add-slot", "Add slot"))
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-smart-object-panel-add-slot", "Add slot"),
+                ))
                 .on_hover_text(tr!(
                     "ed-smart-object-panel-a-new-slot-one-metre",
                     "A new slot one metre in front, selected for the move gizmo (one undo step)"
@@ -737,13 +743,14 @@ fn object_block(
         }
     });
     if let Some(error) = &object.definition_error {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 90, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 90, 90),
-            ),
-            error,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, error),
         );
     }
     for slot in &object.slots {
@@ -777,7 +784,10 @@ fn object_block(
                     priority = slot.priority
                 ));
                 if ui
-                    .small_button(tr!("ed-smart-object-panel-release", "Release"))
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-smart-object-panel-release", "Release"),
+                    ))
                     .clicked()
                 {
                     calls.push(release_call(slot.entity, holder));

@@ -4,7 +4,7 @@ Spec: `docs/specs/85-retarget-crowds.md` § 2.5 (ADR-7801). The Retarget panel (
 panel id `retarget`) maps one rig's bones onto another's by body chain, aligns chains to a reference pose, previews a source
 clip on both rigs side by side and bakes clips for the target. The panel and these methods edit the same state.
 
-The map is saved as an ordinary `.retarget.ron` setup (format v2, `docs/formats/retarget-ron.md`): both sides as
+The map is saved as an ordinary `.retarget.ron` setup (format v3, `docs/formats/retarget-ron.md`): both sides as
 `Explicit` role → joint maps, each chain's alignment as the `rest_offset_deg` of every role in the chain, and the IK
 goals list. The
 preview and the batch use the runtime `Retargeter` built from that setup, so a game that loads the file plays what
@@ -107,14 +107,38 @@ result gives the aim bone direction on both rigs (the source's turned by the fac
 them: near 0 for a chain without an offset, the offset's angle for an aligned chain. `playing: true` plays the
 panel's preview; the panel draws both rigs side by side, the source turned to face the same way as the target.
 
+## Solver and planted feet
+
+```json
+{"method": "editor.retarget_map_set", "params": {"solver": "WholeBody", "foot_plant": true}}
+→ { ...state..., "solver": "WholeBody", "foot_plant": true, "changed": ["solver", "foot_plant"] }
+{"method": "editor.retarget_preview", "params": {"clip": "Stride", "time": 0.3, "compare": true}}
+→ { ..., "solver": "WholeBody", "foot_plant": true,
+    "comparison": { "transfer": { "foot_slide": ..., "joint_limit_hits": ..., "hand_reach_error_max": ...,
+                                  "hand_reach_error_mean": ..., "planted_frames": ... },
+                    "whole_body": { ... } } }
+```
+
+- `solver` is `Transfer` (default: bone directions, joint by joint) or `WholeBody` (hips and joints solved together so
+  that hands and feet reach their scaled places and no joint leaves its range).
+- `foot_plant` holds each foot where it lands and eases it back after it lifts.
+- Both are saved in the map. The batch, a BVH import that names the file, and `RetargetSetup::build` use them. With
+  either one on, the preview shows a frame of the bake.
+- `compare: true` measures both solvers on the preview clip. The fields are explained in
+  [Compare the solvers](retarget-crowds.md#compare-the-solvers).
+
+In the panel, these are the **Solver** list, the **Hold planted feet** checkbox and the **Compare solvers** button.
+
 ## Save
 
 ```json
 {"method": "editor.retarget_save", "params": {"path": "assets/anim/mixamo-to-guard.retarget.ron"}}
-→ { "path": "...", "text": "(\n    format_version: 2, ..." }
+→ { "path": "...", "text": "(\n    format_version: 3, ..." }
 ```
 
 The file is written atomically. Without `path` the map goes back to the file it was opened from or last saved to.
+A BVH import that names the file (see [Write the map into a BVH import](#write-the-map-into-a-bvh-import)) follows it:
+the next cook bakes the saved map.
 
 ## Retarget clips (batch)
 
@@ -147,11 +171,13 @@ tolerances (`CompressionSettings::default()`: 0.005 rad, 5 mm). The test
 
 ```json
 {"method": "editor.retarget_open", "params": {"source": "assets/anim/legs.bvh", "target": "rigs/guard.glb"}}
+{"method": "editor.retarget_save", "params": {"path": "assets/retarget/legs.retarget.ron"}}
 {"method": "editor.retarget_write_bvh", "params": {}}
-→ { "path": "assets/anim/legs.bvh", "settings": "(retarget: Some((target: \"rigs/guard.glb\", skin: 0, bone_map: {...})))",
+→ { "path": "assets/anim/legs.bvh", "settings": "(retarget: Some((target: \"rigs/guard.glb\", skin: 0, bone_map: {...}, setup: Some(...))))",
     "cooked": 3, "skipped": 0, "errors": [],
     "target": "rigs/guard.glb", "skin": 0,
-    "bone_map": { "Hips": "Pelvis", "LegA": "Right", "LegB": "Left" }, "skipped_roles": ["spare"] }
+    "bone_map": { "Hips": "Pelvis", "LegA": "Right", "LegB": "Left" }, "skipped_roles": ["spare"],
+    "setup": "assets/retarget/legs.retarget.ron", "unsaved_edits": false }
 ```
 
 A BVH clip has no skin of its own. The cook retargets it onto the skin named by the `retarget` field of its
@@ -165,12 +191,24 @@ exactly the joints the panel pairs:
 - `skin` is the target file's skin index (default 0).
 - Every map row with both a source and a target joint becomes one pair (source joint → target joint). Rows with
   one side unmapped are left out and listed in `skipped_roles`.
+- `setup` is the `.retarget.ron` file the cook bakes under: chain rest offsets, skipped roles, scales and IK goals.
+  By default it is the file the panel's map was opened from or last saved to, when that file is in the project, else the
+  one the settings already name. `null` writes the joint pairs alone.
+- Save the map first. The cook reads the file, not the panel, so `unsaved_edits: true` means the panel holds edits the
+  bake does not have. Unsaved edits of the joint pairs are refused (`retarget_bvh_bad_setup`), because the pairs and the
+  file would disagree.
+- A setup the settings already name, and the panel does not own, is kept without a check; the cook reports a bad one
+  in `errors`.
 - The other import settings are kept. The BVH is checked with its current settings, as the cook imports it.
 - The write is one undo entry: undo puts the `.meta` back, redo writes it again. The project is cooked after
   the write; `cooked`, `skipped` and `errors` are the cook's counts and failures, as in `editor.set_import_settings`.
 
 In the panel, **Write to BVH import** sits next to **Save map** and is enabled when the source rig is a `.bvh`
-file. The status line reports the pair count, or the refusal.
+file. The status line reports the pair count, or the refusal, and says when the panel has unsaved edits.
+
+After the write the cook follows the files: an edit of the setup, the target or the BVH bakes `retarget/<clip>` again,
+and a target or setup that no longer fits is a cook error that leaves the last good clip in place
+([BVH import](bvh-import.md#playing-it-on-a-project-character-retarget)).
 
 ### BVH write errors
 
@@ -184,6 +222,7 @@ Errors are `invalid_params` with `data.reason`:
 | `retarget_bvh_not_bvh` | `bvh` is missing (the source rig is not a file), is not a `.bvh` under `assets/`, or does not import. |
 | `retarget_bvh_bad_target` | `target` is missing, is not a `.glb`/`.gltf` in the project, does not import, has no skin `skin`, or `skin` is not a non-negative integer. |
 | `retarget_bvh_joint_missing` | A mapped joint is not in the BVH (source) or in the target skin. |
+| `retarget_bvh_bad_setup` | `setup` is not a path or `null`, or the setup file cannot be read, does not parse, does not fit the BVH or the target skin, or pairs other joints than the panel. |
 | `retarget_bvh_io` | The `.meta` cannot be written; nothing changed. |
 | `asset_not_imported` | The BVH has no `.meta` yet (cook the project first). |
 | `asset_settings_invalid` | The BVH's current settings do not parse, or the written settings would not. |
@@ -204,7 +243,9 @@ Errors are `invalid_params` with `data.reason`:
 | `retarget_bad_offset` | `rest_offset_deg` is not three finite numbers. |
 | `retarget_bad_pose` | `align` is not `t_pose` or `a_pose`. |
 | `retarget_cannot_align` | The root, or a chain whose aim bones are not mapped on both rigs (an arm also needs the target's left and right legs or arms). |
-| `retarget_nothing_to_set` | `editor.retarget_map_set` got neither a role edit nor a chain edit. |
+| `retarget_nothing_to_set` | `editor.retarget_map_set` got no role edit, chain edit, `solver` or `foot_plant`. |
+| `retarget_bad_solver` | `solver` is not `Transfer` or `WholeBody`. |
+| `retarget_bad_foot_plant` | `foot_plant` is not true or false. |
 | `retarget_build_failed` | The map does not build a retargeter (no shared role, or a joint that is gone). |
 | `retarget_unknown_clip` | The source rig has no such clip, or no clips at all. |
 | `retarget_io` | A file cannot be read or written, or `path`/`out_dir` is missing. |
@@ -218,11 +259,9 @@ same rule and show the refusal in the panel's status line.
 
 ## Limits
 
-- `editor.retarget_write_bvh` writes only the joint pairs: the BVH import's `bone_map` cannot carry chain rest
-  offsets, alignment or IK goals. `BvhRetarget.setup` (`Option<String>`, naming a `.retarget.ron` file; `.meta` v4,
-  ADR-14068) exists in the format and is preserved across panel writes, but the panel does not write it and the cook
-  does not read it yet. For a map that needs those, bake clips with the batch, or load the `.retarget.ron` at runtime
-  with `RetargetSetup::from_ron_str` and `RetargetSetup::build`.
+- Only a BVH import retargets in the cook. The clips of a `.glb`/`.gltf` source have no retarget import setting: bake
+  them with the batch, or load the `.retarget.ron` at runtime with `RetargetSetup::from_ron_str` and
+  `RetargetSetup::build`.
 - Crowds are out of scope for the panel (see spec 85 § 3).
 
 ## IK goals

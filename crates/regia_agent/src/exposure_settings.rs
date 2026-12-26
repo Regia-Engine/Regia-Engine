@@ -55,6 +55,18 @@ fn parse_tonemap(name: &str) -> Option<TonemapOperator> {
     TonemapOperator::from_name(name)
 }
 
+/// The world's [`RenderSettings`] to change. A world that draws without the resource (the editor's edit
+/// world) is extracted with the default settings, so the first change starts from those. `None` in an
+/// app without a renderer.
+pub(crate) fn settings_mut(world: &mut World) -> Option<Mut<'_, RenderSettings>> {
+    if !world.contains_resource::<RenderSettings>()
+        && world.contains_resource::<regia_render::runtime::RuntimeRenderer>()
+    {
+        world.insert_resource(RenderSettings::default());
+    }
+    world.get_resource_mut::<RenderSettings>()
+}
+
 fn no_renderer() -> RpcError {
     RpcError::not_found(
         "no RenderSettings resource in this app",
@@ -94,8 +106,13 @@ fn post_json(post: &PostSettings) -> Value {
 /// `render.get_exposure_settings`: the live exposure and tonemap settings, the tonemap names accepted and
 /// the EV100 the physical camera triple gives.
 pub(crate) fn get(world: &mut World) -> Result<Value, RpcError> {
-    let settings = world.get_resource::<RenderSettings>().ok_or_else(no_renderer)?;
-    let post = &settings.post;
+    let drawn_with_defaults = world.contains_resource::<regia_render::runtime::RuntimeRenderer>();
+    let post = match world.get_resource::<RenderSettings>() {
+        Some(settings) => settings.post.clone(),
+        None if drawn_with_defaults => RenderSettings::default().post,
+        None => return Err(no_renderer()),
+    };
+    let post = &post;
     let mut out = post_json(post);
     out["tonemaps"] = json!(TONEMAPS);
     out["camera_ev100"] = json!(regia_render::ev100_from_camera(
@@ -190,9 +207,7 @@ pub(crate) fn set(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         Some(_) => return Err(RpcError::invalid_params("`meter` must be an object")),
     };
 
-    let mut settings = world
-        .get_resource_mut::<RenderSettings>()
-        .ok_or_else(no_renderer)?;
+    let mut settings = settings_mut(world).ok_or_else(no_renderer)?;
     let post = &mut settings.post;
     let before = post_json(post);
     let (lo, hi) = (
@@ -385,6 +400,7 @@ mod tests {
             ao_intensity: _,   // a PostVolume's overrides (render.set_post_volume)
             fog_tint: _,       // a PostVolume's overrides (render.set_post_volume)
             lens_effects: _,   // render.set_lens_effects and PostVolume overrides (ADR-1863)
+            lens_glare: _,     // render.set_lens_effects glare_* and LensGlare component (ADR-15937)
             // set_exposure band_bounds_final_exposure (ADR-7969)
             band_bounds_final_exposure: _,
             clear_color: _,  // the camera's ClearMode::Color (ADR-14510)

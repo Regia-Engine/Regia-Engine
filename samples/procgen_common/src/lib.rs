@@ -382,6 +382,16 @@ pub fn flag_value(args: &[String], name: &str) -> Option<String> {
         .and_then(|i| args.get(i + 1).cloned())
 }
 
+/// Gives the agent the drive seat in `project`, a folder a headless sample run made for itself. The run
+/// edits that project through a client, which the default seat refuses outside the editor.
+///
+/// # Errors
+///
+/// When the manifest cannot be written.
+pub fn write_drive_seat(project: &Path) -> std::io::Result<()> {
+    std::fs::write(project.join("Regia.toml"), "[agent]\nseat = \"drive\"\n")
+}
+
 /// Steps `app` while `script` drives it through the agent protocol; returns the script's result.
 ///
 /// # Panics

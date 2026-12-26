@@ -124,22 +124,6 @@ fn install_update(app: &mut regia_app::App) {
         )
             .chain_weak(),
     );
-    app.configure_sets(
-        Update,
-        (
-            UpdateAnchor::ExpireBreachSounds,
-            UpdateAnchor::BlendWeatherVolumes,
-            UpdateAnchor::DriveCloudWeather,
-            UpdateAnchor::DriveSceneWind,
-            UpdateAnchor::DriveSurfaceWeather,
-            UpdateAnchor::DriveWeatherAir,
-            UpdateAnchor::StepPrecipitation,
-            UpdateAnchor::StepAmbientLife,
-            UpdateAnchor::StepAmbientBirds,
-            UpdateAnchor::FollowAmbientBirds,
-        )
-            .chain_weak(),
-    );
 }
 
 fn install_post(app: &mut regia_app::App) {
@@ -158,13 +142,38 @@ fn install_post(app: &mut regia_app::App) {
             PostUpdateSet::PhysicsSync,
             PostUpdateSet::TransformPropagate,
             PostAnchor::AudioSession,
+        )
+            .chain_weak(),
+    );
+    app.configure_sets(
+        PostUpdate,
+        (
+            PostAnchor::AudioSession,
             PostAnchor::AudioPropagation,
+            PostAnchor::AudioSupersonic,
             PostAnchor::AudioSync,
+            PostAnchor::SendSonicBooms,
             PostAnchor::SendMusicBeats,
             PostAnchor::AudioOutputGate,
             PostAnchor::AudioStall,
             PostAnchor::AudioResume,
             PostAnchor::GroundHaptics,
+        )
+            .chain_weak(),
+    );
+    app.configure_sets(
+        PostUpdate,
+        (
+            PostAnchor::GroundHaptics,
+            PostAnchor::BlendWeatherVolumes,
+            PostAnchor::DriveCloudWeather,
+            PostAnchor::DriveSceneWind,
+            PostAnchor::DriveSurfaceWeather,
+            PostAnchor::DriveWeatherAir,
+            PostAnchor::StepPrecipitation,
+            PostAnchor::StepAmbientLife,
+            PostAnchor::StepAmbientBirds,
+            PostAnchor::FollowAmbientBirds,
         )
             .chain_weak(),
     );

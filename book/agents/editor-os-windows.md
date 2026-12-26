@@ -17,7 +17,7 @@ so the agent route and the person's route run one code path. Queued changes appl
 
 | Method | Params | Does |
 |---|---|---|
-| `editor.panel_float` | `panel`, `os_window?`, `dock?` | floats `panel` in a window of its own, or with `dock: true` docks it back into the main window. `os_window: true` (or `false`) requires an OS window (or a window inside the main one) and fails with `float_mode_mismatch` when the mode differs. Reply: the status below plus `queued: { panel, action }` and `os_window` (whether the float is its own OS window) |
+| `editor.panel_float` | `panel`, `os_window?`, `dock?`, `target?` | floats `panel` in a window of its own, or with `dock: true` docks it back into the main window. `os_window: true` (or `false`) requires an OS window (or a window inside the main one) and fails with `float_mode_mismatch` when the mode differs. Reply: the status below plus `queued: { panel, action }` and `os_window` (whether the float is its own OS window) |
 | `editor.panel_instances` | none | `{ mode, os_mode, supported, windows: [{ window, tabs, os_window }], pending_requests, panels: [{ panel, instance, floating, os_window, window }] }` for every open panel |
 
 `mode` is the preference (`os` or `in_window`); `os_mode` says whether floated panels are OS windows now (the preference
@@ -49,6 +49,7 @@ and a runner that opens windows); `supported` says whether the editor has such a
 | `unknown_panel` | no panel has that id |
 | `panel_not_open` | the panel has no tab |
 | `float_mode_mismatch` | `os_window` asks for the other kind of window than the current mode gives |
+| `dock_target_invalid` | `target` is not a panel id, names the moved panel, or is supplied without `dock: true` |
 
 ## Tests
 
@@ -57,3 +58,39 @@ its window's pass, is saved relative to the main window and docks back; the clos
 back and the palette floats the focused one; single-window mode and a runner without windows keep floats inside; a
 restored layout reopens its windows where they were; an OS window never renders the viewport twice, on lavapipe).
 `cargo test -p regia_editor --lib os_windows`.
+
+## Docking to a group and restoring windows (ADR-13202)
+
+`editor.panel_float` also accepts `target`, the id of an open panel whose group
+receives the moved panel. Use it with `dock: true`. The target may be in the main
+window or another floated OS window. The queued reply includes `queued.target`;
+poll `editor.panel_instances` after the next frame to see the resulting group.
+This is the same operation used by dropping a tab onto another window's panel
+body or tab. No document undo entry is created.
+
+```json
+{"method":"editor.panel_float","params":{"panel":"content","dock":true,"target":"inspector"}}
+```
+
+`dock_target_invalid` means `target` is not a panel id, names the moved panel, or
+was supplied without `dock: true`. `panel_not_open` also covers a closed target.
+A target that closes before the queued operation runs leaves the source intact.
+
+Applying a layout replaces old OS-window identities. Signed desktop-relative
+positions remain signed, including windows on a monitor left of the main window.
+A restored window with no sufficient visible monitor area docks back. Escape or
+a fresh primary press cancels a pending cross-window drop; unrelated secondary
+releases cannot carry it. Payload delivery occurs in the destination UI pass.
+
+The real-server smoke `floating_window_and_overflow_controls_agent_smoke` runs the
+same overlay operation and target-dock request through the JSON-RPC transport,
+then `play.wait_until`, `play.expect` and `seeing.screenshot`. Its headless screenshot
+checks the capture path; paint ordering and tab placement are asserted separately
+by the UI tests above.
+
+Desktop origins are stored in main-window points, including when a child uses a
+different monitor scale; inner sizes stay in the child's logical points. The
+native runner places the outer origin in physical pixels. A compositor that omits
+positions still saves the explicit inner size, keeping the previous origin.
+Minimizing does not overwrite the usable size. For `target`, the queued reply's
+`os_window` reflects the published destination group's mode.

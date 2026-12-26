@@ -2718,7 +2718,7 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
         );
     });
     let prefab_label = ui.label(tr!("ed-terrain-spline-mesh-prefab", "Mesh prefab id"));
-    ui.text_edit_singleline(&mut state.prefab)
+    ui.add(crate::controls::floor_text_line(ui, &mut state.prefab))
         .labelled_by(prefab_label.id);
     ui.horizontal_wrapped(|ui| {
         number_field(

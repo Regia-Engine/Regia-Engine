@@ -596,18 +596,114 @@ pub struct MeshPartOf {
     pub part: u32,
 }
 
+/// Stable lightmap identity of a streamed terrain mesh-layer chunk (`meshlayer:<layer>/<x>_<z>`,
+/// spec 26 § 2a.13, ADR-16579).
+///
+/// Inserted by `regia_terrain::drive_layer_stream` beside `TerrainLayerChunk` on every spawned
+/// chunk entity. Only `lod == 0` chunks match the baked LOD-0 lightmap entry; coarser LODs keep
+/// the probe light instead of aliasing LOD-0's UV2 or raising a layout error.
+#[derive(Component, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LayerChunkLightmapKey {
+    /// Stable layer id (`CookedLayer::id`), independent of document-order indices.
+    pub layer: String,
+    /// Chunk column.
+    pub x: u32,
+    /// Chunk row.
+    pub z: u32,
+    /// Chunk LOD level currently drawn by this entity (only `0` matches the baked lightmap).
+    pub lod: u8,
+}
+
+impl LayerChunkLightmapKey {
+    /// Canonical `.flmap` entry name (`meshlayer:<layer>/<x>_<z>`).
+    #[must_use]
+    pub fn entry_name(&self) -> String {
+        regia_asset::lightmap::LightmapLayerChunkKey::new(&self.layer, self.x, self.z).entry_name()
+    }
+}
+
+/// One terrain mesh-layer chunk receiver [`match_layer_chunk_receivers`] found (ADR-16579).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerChunkReceiver {
+    /// The drawn chunk entity.
+    pub entity: Entity,
+    /// Stable layer id.
+    pub layer: String,
+    /// Chunk column.
+    pub x: u32,
+    /// Chunk row.
+    pub z: u32,
+    /// The matching `.flmap` entry name (`meshlayer:<layer>/<x>_<z>`).
+    pub entry: String,
+}
+
 /// The receivers a level's own `.flmap` names (format version 3, `regia bake-lightmaps --scene`,
-/// ADR-2024): every [`crate::MeshRenderer`] entity whose [`regia_scene::prelude::EntityGuid`] an
-/// entry was baked for (its mesh's part 0, which is what a `MeshRenderer` on the guid entity
-/// draws), and every `MeshRenderer` entity with a [`MeshPartOf`] whose owner's guid and part an
-/// entry was baked for (ADR-2313: every part of a multi-part mesh), with that entry's name, sorted
-/// by entity. A host inserts a [`LightmapReceiver`] for each; a lightmap with no keys names none.
+/// ADR-2024; layer-chunk keys, spec 26 § 2a.13, ADR-16579): every [`crate::MeshRenderer`] entity
+/// whose [`regia_scene::prelude::EntityGuid`] or [`MeshPartOf`] an entry was baked for, plus every
+/// LOD-0 [`LayerChunkLightmapKey`] entity whose `meshlayer:<layer>/<x>_<z>` entry is in `map`,
+/// with that entry's name, sorted by entity. A host inserts a [`LightmapReceiver`] for each; a
+/// lightmap with no entity or layer-chunk keys names none.
 #[must_use]
 pub fn receivers_by_key(world: &mut World, map: &Lightmap) -> Vec<(Entity, String)> {
-    receivers_by_key_with_parts(world, map)
+    let mut found: Vec<(Entity, String)> = receivers_by_key_with_parts(world, map)
         .into_iter()
         .map(|r| (r.entity, r.entry))
-        .collect()
+        .collect();
+    found.extend(
+        layer_chunk_receivers_by_key(world, map)
+            .into_iter()
+            .map(|r| (r.entity, r.entry)),
+    );
+    found.sort_by_key(|(entity, _)| *entity);
+    found.dedup_by_key(|(entity, _)| *entity);
+    found
+}
+
+/// Whether any entry of `map` carries a stable terrain mesh-layer chunk key
+/// (`meshlayer:<layer>/<x>_<z>`, spec 26 § 2a.13, ADR-16579).
+#[must_use]
+pub fn has_layer_chunk_keys(map: &Lightmap) -> bool {
+    map.entries.iter().any(|e| e.layer_chunk_key().is_some())
+}
+
+/// Matches LOD-0 [`LayerChunkLightmapKey`] candidates against `map` by stable
+/// `meshlayer:<layer>/<x>_<z>` key, sorted by entity (ADR-16579). Coarser LODs (`lod > 0`),
+/// renamed layers and missing chunk entries return no match and never alias another chunk.
+#[must_use]
+pub fn match_layer_chunk_receivers<'a>(
+    map: &Lightmap,
+    candidates: impl IntoIterator<Item = (Entity, &'a LayerChunkLightmapKey)>,
+) -> Vec<LayerChunkReceiver> {
+    let mut found: Vec<LayerChunkReceiver> = candidates
+        .into_iter()
+        .filter(|(_, key)| key.lod == 0)
+        .filter_map(|(entity, key)| {
+            let entry_idx = map.entry_for_layer_chunk(&key.layer, key.x, key.z)?;
+            let entry = map.entries.get(entry_idx)?;
+            Some(LayerChunkReceiver {
+                entity,
+                layer: key.layer.clone(),
+                x: key.x,
+                z: key.z,
+                entry: entry.name.clone(),
+            })
+        })
+        .collect();
+    found.sort_by_key(|r| r.entity);
+    found
+}
+
+/// Every [`crate::MeshRenderer`] entity in `world` carrying a LOD-0 [`LayerChunkLightmapKey`]
+/// that `map` holds a `meshlayer:<layer>/<x>_<z>` entry for, sorted by entity (ADR-16579).
+#[must_use]
+pub fn layer_chunk_receivers_by_key(world: &mut World, map: &Lightmap) -> Vec<LayerChunkReceiver> {
+    if !has_layer_chunk_keys(map) {
+        return Vec::new();
+    }
+    let mut query = world.query_filtered::<(Entity, &LayerChunkLightmapKey), With<crate::MeshRenderer>>();
+    let candidates: Vec<(Entity, LayerChunkLightmapKey)> =
+        query.iter(world).map(|(e, k)| (e, k.clone())).collect();
+    match_layer_chunk_receivers(map, candidates.iter().map(|(e, k)| (*e, k)))
 }
 
 /// One receiver [`receivers_by_key_with_parts`] found.
@@ -4623,5 +4719,84 @@ mod tests {
             .map(|(id, r)| (id.0, r.entry.clone()))
             .collect();
         assert_eq!(got, vec![(g, format!("entity_{g}_0"))]);
+    }
+
+    #[test]
+    fn kib_asset_cooked_lightmap_layer_chunk_keys_match_without_aliasing() {
+        let mut map = seamed_receiver();
+        map.entries[0].name = "meshlayer:tunnels/2_3".into();
+        let mut world = World::new();
+        let renderer = || {
+            crate::MeshRenderer::new(
+                Arc::new(crate::CpuMesh {
+                    vertices: Vec::new(),
+                    indices: Vec::new(),
+                }),
+                Arc::new(crate::LabMaterial::default()),
+            )
+        };
+        // Reordered spawn order, renamed layer, missing chunk, and coarser LOD must never alias.
+        let missing_chunk = world
+            .spawn((
+                renderer(),
+                LayerChunkLightmapKey {
+                    layer: "tunnels".into(),
+                    x: 0,
+                    z: 0,
+                    lod: 0,
+                },
+            ))
+            .id();
+        let renamed_layer = world
+            .spawn((
+                renderer(),
+                LayerChunkLightmapKey {
+                    layer: "caverns".into(),
+                    x: 2,
+                    z: 3,
+                    lod: 0,
+                },
+            ))
+            .id();
+        let coarse_lod = world
+            .spawn((
+                renderer(),
+                LayerChunkLightmapKey {
+                    layer: "tunnels".into(),
+                    x: 2,
+                    z: 3,
+                    lod: 1,
+                },
+            ))
+            .id();
+        let exact_match = world
+            .spawn((
+                renderer(),
+                LayerChunkLightmapKey {
+                    layer: "tunnels".into(),
+                    x: 2,
+                    z: 3,
+                    lod: 0,
+                },
+            ))
+            .id();
+
+        assert!(has_layer_chunk_keys(&map));
+        let found = layer_chunk_receivers_by_key(&mut world, &map);
+        assert_eq!(
+            found,
+            vec![LayerChunkReceiver {
+                entity: exact_match,
+                layer: "tunnels".into(),
+                x: 2,
+                z: 3,
+                entry: "meshlayer:tunnels/2_3".into(),
+            }]
+        );
+        assert_eq!(
+            receivers_by_key(&mut world, &map),
+            vec![(exact_match, "meshlayer:tunnels/2_3".into())]
+        );
+        let _ = (missing_chunk, renamed_layer, coarse_lod);
     }
 }

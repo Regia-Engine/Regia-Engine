@@ -241,7 +241,7 @@ mod enabled {
                         world.get_resource::<regia_render::RenderDevice>(),
                         world.get_resource::<regia_render::runtime::ExtractedFrame>(),
                     ) {
-                        (Some(device), Some(extracted)) if extracted.is_renderable() => {
+                        (Some(device), Some(extracted)) if extracted.is_renderable_by(&runtime.0) => {
                             let view = extracted.window_views().first().map_or(0, |(i, _)| *i);
                             // Every side table the window frame hands over, the outdoor portals
                             // among them, so the export records the frame the window would draw.
@@ -1597,6 +1597,7 @@ mod tests {
             camera: ExtractedCamera {
                 eye: [0.0, 0.0, 4.0],
                 target: [0.0; 3],
+                up: [0.0, 1.0, 0.0],
                 fov_y: 0.8,
                 near: 0.1,
                 far: 100.0,

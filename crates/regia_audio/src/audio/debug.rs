@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use super::Audio;
 use crate::voices::{SoundInstanceId, VoiceKind};
+pub use crate::voices::{VOICE_EVENT_LOG_CAP, VoiceEventBatch, VoiceLifecycleEvent, VoiceLifecycleKind};
 
 /// One live voice as tools see it ([`Audio::voice_list`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -145,6 +146,34 @@ impl Audio {
     /// overflow and the batch reports it in `dropped_samples`.
     pub fn drain_analysis_tap(&self, out: &mut Vec<f32>) -> Option<crate::EchoTapBatch> {
         self.backend.drain_analysis_tap(out)
+    }
+
+    /// Turns source-side voice lifecycle event capture on or off. Off by default (zero per-voice
+    /// cost for shipped games); enabling prunes already-finished voices first and starts a fresh
+    /// bounded FIFO ring ([`VOICE_EVENT_LOG_CAP`]); disabling clears the ring.
+    pub fn set_voice_event_log(&mut self, enabled: bool) {
+        if enabled {
+            self.voices.prune_finished();
+        }
+        self.voices.set_event_log(enabled);
+    }
+
+    /// True while source-side voice lifecycle event capture is active.
+    #[must_use]
+    pub fn voice_event_log_enabled(&self) -> bool {
+        self.voices.event_log_enabled()
+    }
+
+    /// Sets the bounded capacity of the source-side voice lifecycle event ring (at least 1).
+    pub fn set_voice_event_log_capacity(&mut self, cap: usize) {
+        self.voices.set_event_log_capacity(cap);
+    }
+
+    /// Prunes finished voices and drains source-captured voice lifecycle events into `out` in
+    /// exact causal order. Returns the number of events dropped by ring overflow since the
+    /// previous drain.
+    pub fn drain_voice_events(&mut self, out: &mut Vec<VoiceLifecycleEvent>) -> VoiceEventBatch {
+        self.voices.drain_events(out)
     }
 }
 

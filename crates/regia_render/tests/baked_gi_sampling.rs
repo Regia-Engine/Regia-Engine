@@ -548,8 +548,14 @@ fn a_v6_volume_with_extra_suns_lights_the_gpu_like_its_folded_sum() {
                 "{cpu:?} {a:?}"
             );
         }
-        assert_eq!(a.components[4], [0.0; 3], "{a:?}");
-        assert_eq!(cpu.components[4], [0.0; 3], "{cpu:?}");
+        assert!(a.components[4][2] > 0.5, "{a:?}");
+        assert!(cpu.components[4][2] > 0.5, "{cpu:?}");
+        for ch in 0..3 {
+            assert!(
+                (cpu.components[4][ch] - a.components[4][ch]).abs() <= 0.01 * a.components[4][ch].max(1e-3),
+                "{cpu:?} {a:?}"
+            );
+        }
     }
 }
 
@@ -576,4 +582,136 @@ fn the_gpu_lookup_matches_with_walls_and_the_quality_switches() {
         ..BakedGiSettings::default()
     };
     check(&device, &vol, &off, &qs);
+}
+
+/// KI-GI-004: GPU lookup (`baked_gi.wgsl`) keeps extra-sun bounce separate from primary sun bounce
+/// after `.fgiv` v6 roundtrip; colored directions remain distinct and `follow_sun` scales only
+/// primary sun light.
+#[test]
+fn kib_render_gi_probe_updates_gpu_lookup_separates_extra_suns_under_follow_sun() {
+    use regia_asset::baked_gi::{BakeSun, GiComponent};
+    use regia_render::baked_gi::{BakedGiFrameLights, component_scales};
+
+    let Some((_gpu, device)) = device() else {
+        return;
+    };
+    let layout = {
+        let mut l = VolumeLayout {
+            terrain: Some(TerrainLayer {
+                origin: [0.0, 0.0],
+                spacing: [4.0, 4.0],
+                counts: [4, 4],
+                levels: vec![1.0, 2.0, 4.0],
+                ground: vec![10.0; 16],
+            }),
+            bricks: Vec::new(),
+            moment_resolution: 4,
+            max_distance: 16.0,
+        };
+        l.assign_brick_offsets();
+        l
+    };
+    let k = 4.0 * std::f32::consts::PI * SH_Y00;
+    let lobe = |l: [f32; 3], dx: f32| -> ShRgb {
+        std::array::from_fn(|ch| [l[ch] * k, dx * l[ch] * k, -0.3 * l[ch] * k, 0.0])
+    };
+    let build = |sun: [f32; 3], extra: [f32; 3]| {
+        let probes: Vec<ProbeData> = (0..layout.probe_count())
+            .map(|_| ProbeData {
+                sh: [
+                    lobe(sun, -0.35),
+                    [[0.0; 4]; 3],
+                    [[0.0; 4]; 3],
+                    [[0.0; 4]; 3],
+                    lobe(extra, 0.35),
+                ],
+                moments: vec![[16.0, 256.0]; 16],
+                meta: ProbeMeta {
+                    offset: [0.0; 3],
+                    flags: ProbeFlags::VALID,
+                },
+            })
+            .collect();
+        let mut lights = BakeLights {
+            sun_illuminance: 100_000.0,
+            sun_color: [1.0; 3],
+            sun_direction: [0.0, 1.0, 0.0],
+            sky_scale: 0.0,
+            ..BakeLights::default()
+        };
+        if extra != [0.0; 3] {
+            assert!(lights.extra_suns.push(BakeSun {
+                illuminance: 40_000.0,
+                color: [0.2, 0.4, 1.0],
+                direction: [0.6, 0.8, 0.0],
+            }));
+        }
+        let v = BakedGiVolume::from_probes(&layout, lights, BakeInfo::default(), &probes).expect("volume");
+        BakedGiVolume::from_bytes(&v.to_bytes().expect("encode")).expect("roundtrip")
+    };
+    let primary_rgb = [2.0, 0.3, 0.1];
+    let extra_rgb = [0.1, 0.4, 2.0];
+    let both = build(primary_rgb, extra_rgb);
+    let only_primary = build(primary_rgb, [0.0; 3]);
+    let only_extra = build([0.0; 3], extra_rgb);
+
+    let s = BakedGiSettings::default();
+    let frame_half = BakedGiFrameLights {
+        sun: Some([50_000.0; 3]),
+        to_sun: Some([0.0, 1.0, 0.0]),
+        fill: None,
+    };
+    let k_half = component_scales(&both, &s, &frame_half);
+    let k_full_extra = [[0.0; 3], [1.0; 3], [0.0; 3], [1.0; 3], [1.0; 3]];
+    assert_eq!(
+        k_half[GiComponent::ExtraSuns as usize],
+        [1.0; 3],
+        "follow_sun must not rescale extra suns: {k_half:?}"
+    );
+
+    let up = [0.0, 1.0, 0.0];
+    let qs = [
+        StaticGiQuery {
+            p: [6.0, 11.5, 6.0],
+            n: up,
+            v: up,
+        },
+        StaticGiQuery {
+            p: [6.0, 11.5, 6.0],
+            n: [1.0, 0.0, 0.0],
+            v: up,
+        },
+        StaticGiQuery {
+            p: [6.0, 11.5, 6.0],
+            n: [-1.0, 0.0, 0.0],
+            v: up,
+        },
+    ];
+    let gpu_both = gpu_sample_static_gi(&device, &both, &s, &k_half, &qs).expect("both");
+    let gpu_primary = gpu_sample_static_gi(&device, &only_primary, &s, &k_half, &qs).expect("primary");
+    let gpu_extra = gpu_sample_static_gi(&device, &only_extra, &s, &k_full_extra, &qs).expect("extra");
+    for (q, ((got, p_only), x_only)) in qs.iter().zip(gpu_both.iter().zip(&gpu_primary).zip(&gpu_extra)) {
+        let cpu = sample_static_gi(&both, &s, &k_half, q.p, q.n, q.v);
+        assert!(
+            got.components[GiComponent::ExtraSuns as usize][2] > 0.1,
+            "extra suns component must stay separate on GPU: {got:?}"
+        );
+        for ch in 0..3 {
+            let want = p_only.irradiance_over_pi[ch] + x_only.irradiance_over_pi[ch];
+            assert!(
+                (got.irradiance_over_pi[ch] - want).abs() <= 0.02 * want + 1e-4,
+                "normal {:?} ch {ch}: gpu {} vs want {want} (primary {}, extra {})",
+                q.n,
+                got.irradiance_over_pi[ch],
+                p_only.irradiance_over_pi[ch],
+                x_only.irradiance_over_pi[ch]
+            );
+            assert!(
+                (cpu.irradiance_over_pi[ch] - got.irradiance_over_pi[ch]).abs() <= 0.02 * want + 1e-4,
+                "cpu {:?} vs gpu {:?}",
+                cpu.irradiance_over_pi,
+                got.irradiance_over_pi
+            );
+        }
+    }
 }

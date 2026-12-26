@@ -13,7 +13,8 @@ mod ui;
 
 pub(crate) use agent::copy_participant_camera;
 pub use agent::methods;
-pub use indicators::{outliner_indicator, paint};
+pub(crate) use indicators::slot_color;
+pub use indicators::{inspector_lock_notice, outliner_indicator, paint};
 pub use ui::{show_window, toggle_window};
 
 use std::collections::BTreeMap;

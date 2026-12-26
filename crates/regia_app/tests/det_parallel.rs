@@ -517,16 +517,49 @@ fn an_ambiguous_schedule_is_refused_with_its_pairs_and_still_runs() {
         .find(|r| r.schedule == "Update")
         .expect("Update is refused");
     assert_eq!(refused.reason, "ambiguous");
-    assert_eq!(
-        refused.pairs,
-        vec![("bump_one".to_owned(), "bump_two".to_owned())]
-    );
+    assert_eq!(refused.pairs.len(), 1, "{:?}", refused.pairs);
+    let pair = &refused.pairs[0];
+    assert_eq!(pair.a, "bump_one");
+    assert_eq!(pair.b, "bump_two");
+    assert!(!pair.exclusive);
+    assert!(pair.conflicts.iter().any(|c| c.contains("Shared")), "{pair:?}");
     assert!(
         setting
             .deterministic_schedules()
             .iter()
             .all(|r| r.schedule != "Update")
     );
+}
+
+fn take_world(world: &mut World) {
+    let _ = world.resource::<Shared>().0;
+}
+
+fn read_shared(shared: Res<Shared>) {
+    let _ = shared.0;
+}
+
+#[test]
+fn an_exclusive_ambiguous_pair_names_the_whole_world() {
+    let mut app = App::new();
+    app.init_resource::<Shared>();
+    app.add_systems(Update, (take_world, read_shared));
+    use_executor(&mut app, Some(2));
+    app.update();
+    let refused = app
+        .world()
+        .resource::<ScheduleExecutorSetting>()
+        .deterministic_rejections()
+        .into_iter()
+        .find(|r| r.schedule == "Update")
+        .expect("Update is refused");
+    let pair = refused
+        .pairs
+        .iter()
+        .find(|p| p.a == "read_shared" && p.b == "take_world")
+        .expect("the exclusive pair is listed");
+    assert!(pair.exclusive, "{pair:?}");
+    assert!(pair.conflicts.is_empty(), "{pair:?}");
 }
 
 #[test]

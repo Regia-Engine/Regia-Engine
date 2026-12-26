@@ -27,7 +27,7 @@ use super::*;
 const HOST_ID: u64 = 1;
 const EPOCH: u64 = 7;
 
-fn document() -> Document {
+pub(super) fn document() -> Document {
     Document {
         project: "proj-a".into(),
         level: "level-main".into(),
@@ -61,7 +61,7 @@ fn frames(bytes: &[u8]) -> Vec<Frame> {
 /// A small edit world for the protocol tests that do not need the ECS: entities hold a map of
 /// `component.path` → value; every apply is one undo entry.
 #[derive(Default)]
-struct MapWorld {
+pub(super) struct MapWorld {
     document: Option<Document>,
     entities: BTreeMap<Guid, BTreeMap<String, Value>>,
     parents: BTreeMap<Guid, Guid>,
@@ -81,6 +81,12 @@ impl EditWorld for MapWorld {
             }
         }
         match command {
+            EditCommand::Subtrees { .. } => {
+                return Err(Refusal::new(
+                    SCHEMA_MISMATCH,
+                    "This map has no serialized scene records.",
+                ));
+            }
             EditCommand::Spawn { guid, parent, .. } => {
                 self.entities.insert(*guid, BTreeMap::new());
                 if let Some(p) = parent {
@@ -191,6 +197,11 @@ impl<W: EditWorld> Loop<W> {
     /// Admits participant `id` in presence (accepted from 127.0.0.`id`) and connects its edit
     /// channel.
     fn join(&mut self, id: u64, world: W) -> usize {
+        self.host.set_scope(id, vec![Capability::Edit]).unwrap();
+        self.join_observer(id, world)
+    }
+
+    fn join_observer(&mut self, id: u64, world: W) -> usize {
         let nonce = Guid::from_u128(0xabc0_0000 + u128::from(id));
         let endpoint = addr(id as u8, 40_000);
         self.admissions.0.push((
@@ -502,6 +513,12 @@ fn two_loopback_peers_converge() {
     ];
     let mut digests = vec![];
     for (n, (who, method, params, affected)) in script.into_iter().enumerate() {
+        // Release the prior authors' leases before a different author edits the same entities.
+        for holder in [HOST_ID, 2, 3] {
+            if holder != (who as u64 + 1) {
+                lp.host.holds.release_all(holder);
+            }
+        }
         let id = rid(1_000 + n as u128);
         if who == 0 {
             let result = lp.host_edit(1_000 + n as u128, method, params, affected);
@@ -646,6 +663,7 @@ fn every_frame_kind_round_trips() {
             entity: Some(guid(1)),
             path: None,
             ttl_steps: Some(300),
+            gesture: false,
         },
         Frame::Scope {
             participant: 2,
@@ -1061,6 +1079,7 @@ fn a_forced_gap_replays_from_the_buffer() {
     let mut lp = joined();
     let cube = guid(1);
     lp.host_edit(1, "editor.spawn", spawn_params(cube, "cube"), vec![]);
+    lp.host.holds.release_all(HOST_ID);
     lp.steps(2);
     assert!(lp.converged());
     lp.peers[0].deaf = true;
@@ -1184,6 +1203,7 @@ fn a_full_send_buffer_closes_slow_consumer() {
     let mut lp = joined();
     let cube = guid(1);
     lp.host_edit(1, "editor.spawn", spawn_params(cube, "cube"), vec![]);
+    lp.host.holds.release_all(HOST_ID);
     lp.steps(2);
     let channel = lp.peers[0].channel;
     let big = "x".repeat(400_000);
@@ -1279,6 +1299,7 @@ fn a_gesture_replicates_once_at_its_end() {
     let mut lp = joined();
     let cube = guid(1);
     lp.host_edit(1, "editor.spawn", spawn_params(cube, "cube"), vec![]);
+    lp.host.holds.release_all(HOST_ID);
     lp.steps(2);
     let mut gesture = gesture::GestureCoalescer::new();
     gesture.begin();
@@ -1381,8 +1402,24 @@ fn the_edit_channel_runs_over_loopback_tcp() {
         &document(),
         "the session's document came with welcome"
     );
+    assert_eq!(
+        client.scope(),
+        &[Capability::Observe],
+        "admitted peers default to observe"
+    );
     assert!(!client.syncing());
     assert_eq!(host_link.connections(), 1);
+
+    host.set_scope(2, vec![Capability::Edit]).expect("grant edit");
+    round(
+        &mut host,
+        &mut host_world,
+        &mut client,
+        &mut world,
+        &mut link,
+        &mut host_link,
+    );
+    assert!(client.scope().contains(&Capability::Edit));
 
     client.submit_with_id(rid(1), "editor.spawn", spawn_params(guid(1), "cube"), vec![]);
     for _ in 0..20 {
@@ -1458,6 +1495,8 @@ fn client_queued_edits_during_syncing_rebase_after_snapshot_and_commit() {
     );
     assert_eq!(lp.host.level_revision(), 1);
     assert_eq!(lp.host.revisions().get(&cube), Some(&2));
+    // Release the host's lease so the joining peer's rebased edit tests revision rebasing.
+    lp.host.holds.release_all(HOST_ID);
 
     let g = lp.join(2, MapWorld::default());
     assert!(lp.peers[g].client.syncing());
@@ -1578,4 +1617,366 @@ fn client_queued_edit_from_replaced_document_is_dropped_on_snapshot() {
     assert_eq!(lp.peers[g].client.document(), &doc_b);
     assert_eq!(lp.peers[g].world.document.as_ref(), Some(&doc_b));
     assert!(lp.converged());
+}
+
+#[test]
+fn reconcile_observe_is_the_default_on_admission() {
+    let mut lp = Loop::new(MapWorld::default());
+    lp.join_observer(2, MapWorld::default());
+    lp.steps(3);
+    assert_eq!(lp.peers[0].client.scope(), &[Capability::Observe]);
+    lp.peers[0]
+        .client
+        .submit_with_id(rid(1), "editor.spawn", spawn_params(guid(1), "observer"), vec![]);
+    lp.steps(2);
+    assert_eq!(result(&lp, 1).code.as_deref(), Some(SCOPE));
+    assert_eq!(lp.host.sequence(), 0);
+}
+
+#[test]
+fn reconcile_oversized_commit_leaves_the_world_and_history_untouched() {
+    let mut lp = Loop::new(MapWorld::default());
+    let cube = guid(1);
+    assert_eq!(
+        lp.host_edit(1, "editor.spawn", spawn_params(cube, "cube"), vec![])
+            .code,
+        None
+    );
+    let before = lp.host_world.digest();
+    let answer = lp.host_edit(
+        2,
+        "editor.set_property",
+        set_params(cube, json!("a".repeat(frame::MAX_FRAME))),
+        vec![cube],
+    );
+    assert_eq!(answer.code.as_deref(), Some(frame::FRAME_TOO_LARGE));
+    assert_eq!(lp.host.sequence(), 1);
+    assert_eq!(lp.host_world.digest(), before);
+}
+
+#[test]
+fn reconcile_session_methods_share_the_presence_registry() {
+    let methods = crate::collab::methods();
+    for name in [
+        "editor.collab_edit_scope",
+        "editor.collab_lock",
+        "editor.collab_locks",
+        "editor.collab_log",
+        "editor.collab_resync",
+        "editor.collab_export_log",
+        "editor.collab_assets",
+        "editor.collab_archive",
+    ] {
+        assert_eq!(
+            methods.iter().filter(|(schema, _)| schema.name == name).count(),
+            1,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn reconcile_noise_nx_pins_host_key_and_refuses_changed_key_and_plaintext() {
+    use super::link::{ClientLink, HostLink};
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(5);
+    let dir = regia_test_utils::unique_temp_dir("coedit-noise-pin");
+    let host_dir = dir.join("host");
+    let client_dir = dir.join("client");
+    std::fs::create_dir_all(&host_dir).expect("host dir");
+    std::fs::create_dir_all(&client_dir).expect("client dir");
+
+    let listener = TcpListener::bind(addr(1, 0)).expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let id1 = super::noise::identity(Some(&host_dir)).expect("id1");
+    let fp1 = super::noise::fingerprint(id1.public());
+    let mut host_link = HostLink::with_identity(listener, id1).expect("host link");
+    let accepted = Guid::from_u128(0x51a7_0001);
+    let admissions = AdmissionList(vec![(
+        accepted,
+        AdmissionRow {
+            endpoint: addr(1, 41_000),
+            state: AdmissionState::Accepted,
+            participant: 2,
+        },
+    )]);
+    let mut host = EditHost::new(EPOCH, HOST_ID, document());
+    let mut host_world = MapWorld::default();
+
+    // First connect pins the host's static Noise NX key under `.regia/collab/known_hosts.ron`.
+    let mut client_link = ClientLink::connect_project(address, Some(client_dir.clone())).expect("connect");
+    let mut client = EditClient::new(accepted, None);
+    let mut client_world = MapWorld::default();
+    for step in 1..=12 {
+        client_link.pump(&mut client, step, &mut client_world);
+        host_link.wait_readable(WAIT);
+        host_link.pump(&mut host, step, &admissions, &mut host_world);
+        client_link.wait_readable(WAIT);
+        client_link.pump(&mut client, step, &mut client_world);
+        if client.participant().is_some() && !client.syncing() {
+            break;
+        }
+    }
+    assert_eq!(client.participant(), Some(2));
+    assert!(client_link.pinned(), "TOFU pin saved on first handshake");
+    assert_eq!(client_link.fingerprint().as_deref(), Some(fp1.as_str()));
+    assert!(client_dir.join(".regia/collab/known_hosts.ron").exists());
+
+    // Raw plaintext frame sent without a Noise NX handshake is rejected and dropped.
+    let mut raw = TcpStream::connect(address).expect("raw tcp");
+    let bogus = frame::encode_frame(&Frame::Keepalive {}).expect("frame");
+    raw.write_all(&bogus).expect("write bogus");
+    drop(raw);
+    for step in 13..=16 {
+        host_link.pump(&mut host, step, &admissions, &mut host_world);
+    }
+    assert_eq!(host_link.connections(), 1, "plaintext peer was dropped");
+
+    // Rebind the same address with a DIFFERENT static key: the pinned client refuses it.
+    host_link.end(&mut host);
+    drop(host_link);
+    let listener2 = TcpListener::bind(address).expect("rebind same address");
+    let id2 = regia_net::ServerIdentity::generate().expect("id2");
+    assert_ne!(super::noise::fingerprint(id2.public()), fp1);
+    let mut host_link2 = HostLink::with_identity(listener2, id2).expect("host link 2");
+    let mut host2 = EditHost::new(EPOCH + 1, HOST_ID, document());
+    let mut bad_link = ClientLink::connect_project(address, Some(client_dir)).expect("connect 2");
+    let mut bad_client = EditClient::new(accepted, None);
+    let mut bad_world = MapWorld::default();
+    for step in 1..=10 {
+        bad_link.pump(&mut bad_client, step, &mut bad_world);
+        host_link2.wait_readable(WAIT);
+        host_link2.pump(&mut host2, step, &admissions, &mut host_world);
+        bad_link.wait_readable(WAIT);
+        bad_link.pump(&mut bad_client, step, &mut bad_world);
+        if bad_client.closed().is_some() {
+            break;
+        }
+    }
+    assert_eq!(bad_client.closed(), Some("collab_host_key_changed"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reconcile_leases_acquire_upgrade_ttl_grace_and_conflict() {
+    use super::leases::{DISCONNECT_GRACE_STEPS, GESTURE_IDLE_STEPS, LEASE_TTL_STEPS, LeaseKey};
+    let mut lp = Loop::new(MapWorld::default());
+    let a = lp.join(2, MapWorld::default());
+    let b = lp.join(3, MapWorld::default());
+    lp.steps(3);
+    let cube = guid(77);
+    assert_eq!(
+        lp.host_edit(1, "editor.spawn", spawn_params(cube, "cube"), vec![])
+            .code,
+        None
+    );
+    lp.steps(2);
+
+    // Host holds the spawn lease, so peer A is refused `collab_locked`.
+    lp.peers[a].client.submit_with_id(
+        rid(2),
+        "editor.set_property",
+        set_params(cube, json!([1, 0, 0])),
+        vec![cube],
+    );
+    lp.steps(2);
+    let conflict = lp.peers[a].client.result(&rid(2)).expect("result").clone();
+    assert_eq!(conflict.code.as_deref(), Some("collab_locked"));
+    assert_eq!(conflict.data["holder"], json!(HOST_ID));
+
+    // Releasing an unheld lease returns `collab_not_held`.
+    let err = lp
+        .host
+        .lock(2, "release", &[cube], &mut lp.host_world)
+        .expect_err("not held");
+    assert_eq!(err.code, "collab_not_held");
+
+    // Host releases its lease; peer A takes a gesture lease, then upgrades it to a plain lease.
+    lp.host
+        .lock(HOST_ID, "release_all", &[], &mut lp.host_world)
+        .expect("release");
+    lp.host
+        .lock(2, "gesture", &[cube], &mut lp.host_world)
+        .expect("gesture");
+    assert!(lp.host.holds.get(&LeaseKey::Entity(cube)).expect("lease").gesture);
+    lp.host
+        .lock(2, "acquire", &[cube], &mut lp.host_world)
+        .expect("upgrade");
+    assert!(!lp.host.holds.get(&LeaseKey::Entity(cube)).expect("lease").gesture);
+    // Keepalives keep the upgraded plain lease alive past GESTURE_IDLE_STEPS.
+    lp.steps((GESTURE_IDLE_STEPS + 5) as usize);
+    assert_eq!(lp.host.holds.holder(&LeaseKey::Entity(cube)), Some(2));
+
+    // Closing peer A's channel starts disconnect grace, and the lease expires after DISCONNECT_GRACE_STEPS.
+    let ch_a = lp.peers[a].channel;
+    lp.host.close_channel(ch_a, "collab_gone");
+    lp.host.drop_channel(ch_a);
+    lp.steps((DISCONNECT_GRACE_STEPS + 2) as usize);
+    assert_eq!(lp.host.holds.holder(&LeaseKey::Entity(cube)), None);
+
+    // Peer B acquires a gesture lease directly and lets it expire after GESTURE_IDLE_STEPS.
+    lp.host
+        .lock(3, "gesture", &[cube], &mut lp.host_world)
+        .expect("gesture b");
+    lp.steps((GESTURE_IDLE_STEPS + 2) as usize);
+    assert_eq!(lp.host.holds.holder(&LeaseKey::Entity(cube)), None);
+    let _ = (b, LEASE_TTL_STEPS);
+}
+
+#[test]
+fn reconcile_scopes_staged_at_admission_live_downgrade_and_asset_scope_required() {
+    let mut lp = Loop::new(MapWorld::default());
+    // Stage [Observe, Edit] before peer 2 connects.
+    lp.host.set_scope(2, vec![Capability::Edit]).expect("stage");
+    let g = lp.join_observer(2, MapWorld::default());
+    lp.steps(3);
+    assert_eq!(
+        lp.peers[g].client.scope(),
+        &[Capability::Observe, Capability::Edit]
+    );
+
+    // Downgrade peer 2 back to Observe: edit is refused `collab_scope`.
+    lp.host
+        .set_scope(2, vec![Capability::Observe])
+        .expect("downgrade");
+    lp.steps(2);
+    assert_eq!(lp.peers[g].client.scope(), &[Capability::Observe]);
+    lp.peers[g]
+        .client
+        .submit_with_id(rid(10), "editor.spawn", spawn_params(guid(10), "x"), vec![]);
+    lp.steps(2);
+    assert_eq!(
+        lp.peers[g]
+            .client
+            .result(&rid(10))
+            .expect("result")
+            .code
+            .as_deref(),
+        Some(SCOPE)
+    );
+
+    // Sending an AssetChunk without `assets_write` returns `collab_scope` with `data.required`.
+    let ch = lp.peers[g].channel;
+    let chunk = frame::encode_frame(&Frame::AssetChunk {
+        path: "assets/tex.png".into(),
+        offset: 0,
+        total: 4,
+        hash: "0".repeat(64),
+        bytes_b64: "AAAA".into(),
+    })
+    .expect("chunk");
+    lp.host.receive(ch, &chunk);
+    lp.host.pump(lp.step + 1, &lp.admissions, &mut lp.host_world);
+    let out = frames(&lp.host.take_output(ch));
+    assert!(
+        out.iter().any(|f| matches!(
+            f,
+            Frame::Result(r) if r.code.as_deref() == Some(SCOPE) && r.data["required"] == json!("assets_write")
+        )),
+        "expected collab_scope with required=assets_write, got {out:?}"
+    );
+
+    // Request for editor.collab_assets without `assets_read` / `assets_write` carries `data.required`.
+    lp.peers[g].client.submit_with_id(
+        rid(11),
+        "editor.collab_assets",
+        json!({"action": "pull", "path": "assets/tex.png"}),
+        vec![],
+    );
+    lp.steps(2);
+    let res = lp.peers[g].client.result(&rid(11)).expect("pull result");
+    assert_eq!(res.code.as_deref(), Some(SCOPE));
+    assert_eq!(res.data["required"], json!("assets_read"));
+}
+
+#[test]
+fn reconcile_per_author_undo_supersession_and_not_held() {
+    let mut apps: Vec<regia_app::App> = (0..3).map(|_| editor_world()).collect();
+    let mut worlds = apps.iter_mut();
+    let mut lp = Loop::new(EcsEditWorld(worlds.next().unwrap().world_mut()));
+    let a = lp.join(2, EcsEditWorld(worlds.next().unwrap().world_mut()));
+    let b = lp.join(3, EcsEditWorld(worlds.next().unwrap().world_mut()));
+    lp.steps(3);
+
+    let cube = guid(55);
+    assert_eq!(
+        lp.host_edit(1, "editor.spawn", spawn_params(cube, "Cube"), vec![])
+            .code,
+        None
+    );
+    lp.host.holds.release_all(HOST_ID);
+    lp.steps(3);
+    let initial_digest = lp.host_world.digest();
+
+    // Peer A moves cube to [5, 0, 0].
+    lp.peers[a].client.submit_with_id(
+        rid(2),
+        "editor.set_property",
+        set_params(cube, json!([5.0, 0.0, 0.0])),
+        vec![cube],
+    );
+    lp.steps(3);
+    assert_eq!(lp.peers[a].client.result(&rid(2)).expect("res").code, None);
+    assert!(lp.converged());
+
+    // Peer B cannot undo Peer A's commit (`collab_not_held`).
+    lp.peers[b]
+        .client
+        .submit_with_id(rid(3), "editor.undo", json!({"request_id": rid(2)}), vec![]);
+    lp.steps(3);
+    assert_eq!(
+        lp.peers[b].client.result(&rid(3)).expect("res").code.as_deref(),
+        Some("collab_not_held")
+    );
+
+    // Peer A undoes its own commit: world returns to initial state and log records `undo_of`.
+    lp.peers[a]
+        .client
+        .submit_with_id(rid(4), "editor.undo", json!({"request_id": rid(2)}), vec![]);
+    lp.steps(3);
+    assert_eq!(lp.peers[a].client.result(&rid(4)).expect("res").code, None);
+    assert_eq!(lp.host_world.digest(), initial_digest);
+    assert!(lp.converged());
+    assert!(
+        lp.host
+            .log()
+            .any(|r| r.undo_of.as_deref() == Some(rid(2).as_str()))
+    );
+
+    // Peer A edits again, releases lease, Peer B edits the same entity: Peer A's commit is superseded.
+    lp.peers[a].client.submit_with_id(
+        rid(5),
+        "editor.set_property",
+        set_params(cube, json!([8.0, 0.0, 0.0])),
+        vec![cube],
+    );
+    lp.steps(3);
+    assert_eq!(lp.peers[a].client.result(&rid(5)).expect("res").code, None);
+    lp.host.holds.release_all(2);
+    lp.peers[b].client.submit_with_id(
+        rid(6),
+        "editor.set_property",
+        set_params(cube, json!([9.0, 0.0, 0.0])),
+        vec![cube],
+    );
+    lp.steps(3);
+    assert_eq!(lp.peers[b].client.result(&rid(6)).expect("res").code, None);
+    lp.host.holds.release_all(3);
+    lp.peers[a]
+        .client
+        .submit_with_id(rid(7), "editor.undo", json!({"request_id": rid(5)}), vec![]);
+    lp.steps(3);
+    let superseded = lp.peers[a].client.result(&rid(7)).expect("superseded");
+    assert_eq!(superseded.code.as_deref(), Some("collab_undo_conflict"));
+    assert!(
+        superseded.data["entities"].is_object(),
+        "carries revision data: {superseded:?}"
+    );
+    assert!(
+        superseded.data["level"].is_u64(),
+        "carries level revision: {superseded:?}"
+    );
 }

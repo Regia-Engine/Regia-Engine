@@ -9,10 +9,12 @@ preset, default frame or golden changes when the switch is off (ADR-3349).
 ## Enable it before creating the device
 
 Set the profile switch before the first window/headless device is created. Device creation then
-requests `EXPERIMENTAL_RAY_QUERY` and, where offered,
-`EXPERIMENTAL_RAY_HIT_VERTEX_RETURN` and `SHADER_F16` (the packed reservoir stores its normals
-and radiance as f16). Enabling after device creation cannot add any of these features;
-the frame keeps the probe tier and reports the reason.
+requests `EXPERIMENTAL_RAY_QUERY` and `SHADER_F16` (the packed reservoir stores its normals and
+radiance as f16). Hit attributes (normals and UVs) are fetched from global vertex and index
+buffers via `instance_custom_data`, `primitive_index`, and hit barycentrics (ADR-16043,
+ADR-16679), so `EXPERIMENTAL_RAY_HIT_VERTEX_RETURN` is no longer required. Enabling after device
+creation cannot add `EXPERIMENTAL_RAY_QUERY` or `SHADER_F16`; the frame keeps the probe tier and
+reports the reason. (The Metal default-on hold of ADR-8896 remains in place until verified on Mac.)
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"render.set_restir_gi","params":{"enabled":true}}
@@ -86,7 +88,7 @@ and are shared with the traced sun and the probe tier.
 |---|---|
 | `off` | The profile switch is off. |
 | `no_ray_query` | The device has no hardware ray queries. |
-| `no_vertex_return` | The device cannot return hit triangle vertices. |
+| `no_vertex_return` | Legacy code retained for protocol compatibility; no longer emitted since global-buffer hit attributes removed the `vertex_return` requirement (ADR-16043, ADR-16679). |
 | `secondary_view` | `restir_gi_fallback` returns this when asked with `main_view: false`. The frame recorder returns before that on a texture view and does not write it: the report stays the last main view (or the default `off` when no main view has run). |
 | `multisampled` | The depth buffer has more than one sample, or the depth prepass is off. A one-sample frame with the prepass off is reported as `multisampled`: the frame sets `single_sample` only when `msaa_samples == 1` and the prepass ran. |
 | `not_linear_hdr` | The pass needs the linear HDR target. |
@@ -131,7 +133,8 @@ There is no `restir_gi_unavailable` error: unsupported hardware reports `frame.f
 ## Verify a frame
 
 1. Enable before device creation and call `render.restir_gi`.
-2. Confirm `device.ray_query` and `device.vertex_return` are true and `frame.active` is true.
+2. Confirm `device.ray_query` is true and `frame.active` is true (`device.vertex_return` is no
+   longer required since ADR-16043 / ADR-16679).
 3. Wait for several active frames; do not use wall-clock sleeps. A host test can render a fixed
    number of frames and then read the method again.
 4. Check `history.valid`, counters and `fallback == null`. Wait for `work != null` when measured
@@ -201,7 +204,8 @@ image acceptance remains a separate frame-0/frame-1 comparison.
 
 Measured on an RTX 5080 (Vulkan, Gen5 x8 link, interleaved off/on frames, GPU timestamps;
 ADR-10164). Delta is the frame's GPU time with ReSTIR GI on minus off. Held MiB reflects the packed
-80-byte reservoir (ADR-15173).
+80-byte reservoir (ADR-15173). The table predates the denoiser's third accumulation slot, which adds
+16 bytes per output pixel: 32 MiB at 1920×1080, 56 MiB at 2560×1440 and 127 MiB at 3840×2160.
 
 | Preset | Output | Internal size | Delta ms | Held MiB |
 |---|---|---|---|---|

@@ -1,8 +1,52 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Ordered card layout derived from the behavior tree's original node IDs.
 
+use regia_ai::bt_edit::BtOp;
 use regia_ai::{BehaviorTreeDef, DefKind, bt_edit::is_decorator};
 use serde::Serialize;
+
+/// The one [`BtOp`] a drag of `child` onto `target` emits.
+///
+/// Siblings reorder inside their parent. Any other pair connects `child` under `target`. A cycle
+/// is refused by [`regia_ai::bt_edit::apply_op`] (`would_cycle`), which rolls the tree back.
+///
+/// # Errors
+///
+/// `same_node`, `bad_node` (an index past the arena), `not_a_child` (`child` is the root or is
+/// not in any parent's list).
+pub(super) fn drag_tree_edit(
+    def: &BehaviorTreeDef,
+    child: usize,
+    target: usize,
+) -> Result<BtOp, &'static str> {
+    if child == target {
+        return Err("same_node");
+    }
+    if child >= def.nodes.len() || target >= def.nodes.len() {
+        return Err("bad_node");
+    }
+    let parent_of = |index: usize| def.nodes.iter().position(|node| node.children.contains(&index));
+    let Some(parent) = parent_of(child) else {
+        return Err("not_a_child");
+    };
+    if parent_of(target) == Some(parent) {
+        let siblings = &def.nodes[parent].children;
+        let from = siblings
+            .iter()
+            .position(|index| *index == child)
+            .ok_or("not_a_child")?;
+        let to = siblings
+            .iter()
+            .position(|index| *index == target)
+            .ok_or("bad_node")?;
+        return Ok(BtOp::Reorder { parent, from, to });
+    }
+    Ok(BtOp::Connect {
+        parent: target,
+        child,
+        index: None,
+    })
+}
 
 /// Retains the projection until the document changes.
 #[derive(Default)]
@@ -321,5 +365,61 @@ mod tests {
         for (index, row) in card.modifiers.iter().enumerate() {
             assert_eq!((row.node, row.order), (index, Some(index + 1)));
         }
+    }
+
+    #[test]
+    fn kib_editor_graph_interaction_drag_reorders_connects_and_refuses_cycles() {
+        let mut def = BehaviorTreeDef {
+            root: 0,
+            nodes: vec![
+                node(DefKind::Sequence, vec![1, 2]),
+                node(DefKind::Sequence, vec![3]),
+                node(DefKind::Sequence, vec![]),
+                node(DefKind::Leaf, vec![]),
+            ],
+            ..BehaviorTreeDef::default()
+        };
+        assert_eq!(drag_tree_edit(&def, 1, 1), Err("same_node"));
+        assert_eq!(drag_tree_edit(&def, 1, 9), Err("bad_node"));
+        assert_eq!(drag_tree_edit(&def, 0, 2), Err("not_a_child"));
+
+        let cycle = drag_tree_edit(&def, 1, 3).expect("connect under a descendant");
+        assert!(matches!(
+            cycle,
+            BtOp::Connect {
+                parent: 3,
+                child: 1,
+                index: None
+            }
+        ));
+        let err = regia_ai::bt_edit::apply_op(&mut def, &cycle).expect_err("cycle");
+        assert_eq!(err.code, "would_cycle");
+        assert_eq!(def.nodes[0].children, vec![1, 2]);
+        assert_eq!(def.nodes[1].children, vec![3]);
+
+        let reorder = drag_tree_edit(&def, 2, 1).expect("sibling reorder");
+        assert!(matches!(
+            reorder,
+            BtOp::Reorder {
+                parent: 0,
+                from: 1,
+                to: 0
+            }
+        ));
+        regia_ai::bt_edit::apply_op(&mut def, &reorder).expect("reorder");
+        assert_eq!(def.nodes[0].children, vec![2, 1]);
+
+        let connect = drag_tree_edit(&def, 3, 2).expect("connect");
+        assert!(matches!(
+            connect,
+            BtOp::Connect {
+                parent: 2,
+                child: 3,
+                index: None
+            }
+        ));
+        regia_ai::bt_edit::apply_op(&mut def, &connect).expect("connect");
+        assert_eq!(def.nodes[1].children, Vec::<usize>::new());
+        assert_eq!(def.nodes[2].children, vec![3]);
     }
 }

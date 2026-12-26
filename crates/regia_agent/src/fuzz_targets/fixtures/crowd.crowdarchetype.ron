@@ -1,0 +1,31 @@
+// Measured and fixed gait speeds, a named take, an additive clip and every bake setting.
+(
+    format_version: 1,
+    name: "trooper",
+    skeleton: "chars/trooper.glb",
+    meshes: [
+        (mesh: "chars/trooper.glb", screen_size: 0.35),
+        (mesh: "chars/trooper_lod1.glb", screen_size: 0.12),
+        (mesh: "chars/trooper_lod2.glb", screen_size: 0.0),
+    ],
+    clips: [
+        (name: "idle_a", source: (path: "anim/idle.glb"), impostor_frames: Some(4)),
+        (name: "walk", source: (path: "anim/moves.glb", take: Some("walk")), impostor_frames: Some(12)),
+        (name: "run", source: (path: "anim/moves.glb", take: Some("run")), impostor_frames: Some(12)),
+        (name: "fire_burst", source: (path: "anim/fire.glb"), loop: false),
+        (name: "aim_offset", source: (path: "anim/aim.glb"), additive: true),
+    ],
+    gaits: [
+        (clip: "idle_a", speed_mps: Fixed(0.0)),
+        (clip: "walk"),
+        (clip: "run", speed_mps: Auto),
+    ],
+    sync_markers: [
+        (clip: "walk", markers: [(name: "left_foot", phase: 0.0), (name: "right_foot", phase: 0.5)]),
+    ],
+    motion_tree: Some("anim/humanoid.motiontree.ron"),
+    brain: Some("ai/troop.crowdbrain.ron"),
+    tint_mask: Some("chars/trooper_tint.png"),
+    bake: (clip_tex_format: Rgba32Float, impostor: true, impostor_views: 12),
+    tags: ["troop", "infantry"],
+)

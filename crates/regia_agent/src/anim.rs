@@ -948,6 +948,61 @@ pub fn spring_limits_set(world: &mut World, params: &Value) -> Result<Value, Rpc
     }))
 }
 
+fn spring_bake_report_json(entity: Entity, springs: &SpringBones) -> Value {
+    let report = springs.bake_report();
+    json!({
+        "entity": entity.to_bits(),
+        "enabled": springs.enabled,
+        "step_hz": report.step_hz,
+        "checkpoint_interval": report.checkpoint_interval,
+        "max_cache_bytes": report.max_cache_bytes,
+        "cached_bytes": report.cached_bytes,
+        "timeline_count": report.timeline_count,
+        "checkpoint_count": report.checkpoint_count,
+        "evictions": report.evictions,
+        "active_timeline": report.active_timeline,
+        "current_step": report.current_step,
+        "current_sim_time": report.current_sim_time,
+        "last_restored_step": report.last_restored_step,
+        "last_resim_steps": report.last_resim_steps,
+        "total_evaluations": report.total_evaluations,
+        "cache_hits": report.cache_hits,
+        "cache_misses": report.cache_misses,
+        "state_digest": format!("{:016x}", report.state_digest),
+    })
+}
+
+/// `anim.spring_bake_report`: checkpoint cache occupancy, hit/miss/eviction counters, last seek
+/// resimulation stats and deterministic state digest for one rig's [`SpringBones`], or (when
+/// `entity` is omitted) every rig with [`SpringBones`] sorted by entity id (ADR-15347).
+pub fn spring_bake_report(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    if let Some(bits) = crate::params::opt_u64(params, "entity")? {
+        let entity = Entity::try_from_bits(bits)
+            .ok_or_else(|| RpcError::invalid_params("`entity` id is not valid"))?;
+        if world.get_entity(entity).is_err() {
+            return Err(RpcError::not_found(
+                format!("entity {} does not exist", entity.to_bits()),
+                "list spring rigs with anim.spring_list",
+            ));
+        }
+        let springs = world.get::<SpringBones>(entity).ok_or_else(|| {
+            RpcError::not_found(
+                format!("entity {} has no SpringBones", entity.to_bits()),
+                "list spring rigs with anim.spring_list",
+            )
+        })?;
+        return Ok(spring_bake_report_json(entity, springs));
+    }
+    let mut query = world.query::<(Entity, &SpringBones)>();
+    let mut rows: Vec<(u64, Value)> = query
+        .iter(world)
+        .map(|(entity, springs)| (entity.to_bits(), spring_bake_report_json(entity, springs)))
+        .collect();
+    rows.sort_by_key(|(bits, _)| *bits);
+    let rigs: Vec<Value> = rows.into_iter().map(|(_, v)| v).collect();
+    Ok(json!({ "count": rigs.len(), "rigs": rigs }))
+}
+
 /// `anim.gaze_get`: the eye angles, limits state, channels and target of a rig's [`Gaze`].
 pub fn gaze_get(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let entity = crate::scene::entity_from(params)?;
@@ -1821,6 +1876,80 @@ mod tests {
         .expect("clear all");
         assert_eq!(cleared_all["cone_half_angle"], Value::Null);
         assert_eq!(cleared_all["joint_limits"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn spring_bake_report_lists_single_and_all_rigs_and_reports_cache_stats() {
+        use regia_animation::skeleton::LocalBind;
+        use regia_animation::spring::{SpringBoneSetup, SpringChain, SpringSeekConfig};
+        let skeleton = regia_animation::Skeleton::from_local_bind(
+            vec!["root".into(), "c0".into(), "c1".into()],
+            vec![None, Some(0), Some(1)],
+            vec![
+                LocalBind::default(),
+                LocalBind {
+                    translation: Vec3::X,
+                    ..LocalBind::default()
+                },
+                LocalBind {
+                    translation: Vec3::X,
+                    ..LocalBind::default()
+                },
+            ],
+        )
+        .expect("skeleton");
+        let setup = SpringBoneSetup {
+            chains: vec![SpringChain {
+                name: "tail".into(),
+                joints: vec!["c0".into(), "c1".into()],
+                gravity_power: 9.81,
+                ..SpringChain::default()
+            }],
+            ..SpringBoneSetup::default()
+        };
+        let mut springs = SpringBones::new(setup);
+        springs.set_seek_config(SpringSeekConfig {
+            checkpoint_interval: 15,
+            max_cache_bytes: 64 * 1024,
+            ..SpringSeekConfig::default()
+        });
+        let mut pose = regia_animation::Pose::default();
+        springs.evaluate_at_time(&skeleton, 42, 1.0, &mut pose, |_, _| {
+            regia_scene::Transform::default()
+        });
+        springs.evaluate_at_time(&skeleton, 42, 0.6, &mut pose, |_, _| {
+            regia_scene::Transform::default()
+        });
+
+        let mut app = App::new();
+        let rig = app.world_mut().spawn(springs).id();
+        let plain = app.world_mut().spawn_empty().id();
+        let world = app.world_mut();
+
+        let all = spring_bake_report(world, &json!({})).expect("list all");
+        assert_eq!(all["count"], json!(1));
+        assert_eq!(all["rigs"][0]["entity"], json!(rig.to_bits()));
+
+        let one = spring_bake_report(world, &json!({ "entity": rig.to_bits() })).expect("single");
+        assert_eq!(one["checkpoint_interval"], json!(15));
+        assert_eq!(one["active_timeline"], json!(42));
+        assert_eq!(one["current_step"], json!(36));
+        assert_eq!(one["last_restored_step"], json!(30));
+        assert_eq!(one["last_resim_steps"], json!(6));
+        assert!(one["cached_bytes"].as_u64().unwrap_or(0) > 0);
+        assert!(one["cached_bytes"].as_u64().unwrap_or(u64::MAX) <= 64 * 1024);
+        assert_eq!(
+            one["state_digest"].as_str().map(str::len),
+            Some(16),
+            "16-hex-char state digest: {one}"
+        );
+
+        let no_spring = spring_bake_report(world, &json!({ "entity": plain.to_bits() }));
+        assert!(no_spring.is_err(), "entity without SpringBones is not found");
+        let missing = spring_bake_report(world, &json!({ "entity": 4294967310_u64 }));
+        assert!(missing.is_err(), "missing entity is not found");
+        let bad_type = spring_bake_report(world, &json!({ "entity": "not-an-int" }));
+        assert!(bad_type.is_err(), "wrong-typed entity is invalid_params");
     }
 
     fn world_with_face() -> (App, Entity) {

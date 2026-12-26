@@ -5,7 +5,7 @@
 //! instance. No golden; the look is checked from `cargo run -p procgen_biomes -- --out <dir>`.
 
 use procgen_common::{call, drive, generator, shot};
-use regia_test_utils::unique_temp_dir;
+use regia_test_utils::unique_drive_project;
 use serde_json::{Value, json};
 
 fn owner(client: &mut regia_agent::client::Client, e: u64, point: [f32; 3]) -> String {
@@ -19,7 +19,7 @@ fn counter(entry: &Value, name: &str) -> u64 {
 
 #[test]
 fn three_biomes_place_filter_and_clear_the_road_through_the_agent() {
-    let project = unique_temp_dir("procgen-biomes");
+    let project = unique_drive_project("procgen-biomes");
     let Some(app) = procgen_biomes::app(&project) else {
         return; // no Vulkan device at all
     };

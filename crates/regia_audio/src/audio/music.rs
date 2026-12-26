@@ -47,6 +47,9 @@ fn start_voice(
         PlayData::Streaming(inner) => Ok(SoundInstance::from_streaming(
             track.play(MusicVoiceData { inner, link }).map_err(play_error)?,
         )),
+        PlayData::RotorSynth(inner) => Ok(SoundInstance::from_rotor(
+            track.play(MusicVoiceData { inner, link }).map_err(play_error)?,
+        )),
     }
 }
 

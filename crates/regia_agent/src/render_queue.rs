@@ -534,6 +534,9 @@ fn resolve_sequence_entry(
         shots: None,
         sequence: Some(job_sequence),
         bindings,
+        camera: None,
+        exposure_ev: None,
+        setup: Vec::new(),
         out,
         path: path_pattern,
         output: OutputSettings {

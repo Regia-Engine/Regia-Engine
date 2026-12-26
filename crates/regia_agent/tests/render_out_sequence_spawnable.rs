@@ -84,7 +84,7 @@ fn record(
 
 /// One run: (frames written, frame hashes, events).
 fn run(tag: &str) -> (u64, Vec<String>, Vec<String>) {
-    let project = regia_test_utils::unique_temp_dir(&format!("render-out-spawnable-{tag}"));
+    let project = regia_test_utils::unique_drive_project(&format!("render-out-spawnable-{tag}"));
     std::fs::create_dir_all(project.join("cine")).expect("cine dir");
     std::fs::create_dir_all(project.join("actors")).expect("actors dir");
     std::fs::write(project.join("cine/main.seq.ron"), MAIN).expect("main");

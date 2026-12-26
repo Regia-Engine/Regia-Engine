@@ -1,0 +1,11 @@
+(
+    format: "crowd-archetype",
+    entries: [
+        (
+            version: 1,
+            file: "v1.crowdarchetype.ron",
+            origin: "handwritten for format version 1 (format batch 4, ADR-16641)",
+            exercises: "measured and fixed gait speeds, a named take, an additive clip, sync markers and every bake setting",
+        ),
+    ],
+)

@@ -13,6 +13,12 @@ use crate::coupling::{AudioInteriorVolume, AudioPropagation, InteriorFrame, List
 use crate::medium::AudioMedium;
 use crate::spatial::AudioListener;
 
+type CameraView<'w> = (
+    Option<Res<'w, crate::AudioListenerFollow>>,
+    Option<Res<'w, crate::AudioActiveCamera>>,
+    Option<Res<'w, crate::AudioCameraView>>,
+);
+
 /// `PostUpdate`/`AudioSync` system (before `audio_sync`): derives the medium from
 /// `LevelSettings` whenever it changes, and copies the listener's [`ListenerCoupling`], the
 /// [`AudioInteriorVolume`]s and every emitter's [`AudioPropagation`] into [`Audio`].
@@ -21,6 +27,7 @@ pub fn audio_propagation_sync(
     level: Option<Res<LevelSettings>>,
     mut audio: ResMut<Audio>,
     listeners: Query<(Entity, Option<&ListenerCoupling>), With<AudioListener>>,
+    view: CameraView,
     interiors: Query<(
         Entity,
         &AudioInteriorVolume,
@@ -28,6 +35,7 @@ pub fn audio_propagation_sync(
         Option<&Transform>,
     )>,
     emitters: Query<(Entity, &AudioPropagation)>,
+    mut managed_contact: Local<bool>,
 ) {
     let _span = tracing::debug_span!("audio_propagation_sync").entered();
     if let Some(level) = level.as_ref()
@@ -39,14 +47,56 @@ pub fn audio_propagation_sync(
         ));
     }
     // Player 0 (the lowest listener entity, as in `audio_sync`) carries the contact.
-    if let Some((_, coupling)) = listeners.iter().min_by_key(|(entity, _)| *entity) {
-        match coupling {
-            Some(coupling) if coupling == audio.listener_coupling() => {}
-            Some(coupling) => audio.set_listener_coupling(coupling.clone()),
-            None if *audio.listener_coupling() == ListenerCoupling::default() => {}
-            None => audio.set_listener_coupling(ListenerCoupling::default()),
+    let (follow, camera, view) = view;
+    let follow = follow.as_deref().copied().unwrap_or_default();
+    let camera = camera.as_deref().and_then(|c| c.0);
+    let listener = listeners.iter().min_by_key(|(entity, _)| *entity);
+    let single_listener = listeners.iter().nth(1).is_none();
+    let matches_body = |body| {
+        single_listener
+            && listener.is_none_or(|(entity, coupling)| {
+                camera.is_some_and(|c| c.entity == entity)
+                    || coupling.is_some_and(|c| c.vehicle == Some(body))
+            })
+    };
+    let view = view.as_deref().copied().unwrap_or_default();
+    let exterior = camera.is_some()
+        && (follow == crate::AudioListenerFollow::ExteriorCamera
+            || (follow == crate::AudioListenerFollow::ActiveCamera
+                && matches!(view, crate::AudioCameraView::Exterior(body) if matches_body(body))));
+    let vehicle = match view {
+        crate::AudioCameraView::Cockpit(body)
+            if camera.is_some()
+                && follow == crate::AudioListenerFollow::ActiveCamera
+                && matches_body(body) =>
+        {
+            Some(body)
+        }
+        _ => None,
+    };
+    audio.exterior_listener = exterior;
+    let fallback = ListenerCoupling {
+        vehicle,
+        contact: if exterior {
+            crate::ListenerContact::None
+        } else if vehicle.is_some() {
+            crate::ListenerContact::Vehicle
+        } else {
+            crate::ListenerContact::default()
+        },
+        ..Default::default()
+    };
+    let managed = exterior || vehicle.is_some() || listener.is_some();
+    if managed || *managed_contact {
+        let coupling = listener
+            .filter(|_| !exterior)
+            .and_then(|(_, c)| c)
+            .unwrap_or(&fallback);
+        if coupling != audio.listener_coupling() {
+            audio.set_listener_coupling(coupling.clone());
         }
     }
+    *managed_contact = managed;
     let mut interior_count = 0usize;
     let mut interiors_differ = false;
     for (entity, volume, global, local) in interiors.iter() {

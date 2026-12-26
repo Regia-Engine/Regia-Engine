@@ -426,7 +426,9 @@ editor.procgen_tool { "mode": "off" }
 ```
 
 `mode` is `{ tool, preset, biome?, brush? }` (arming the same tool and preset again only updates the biome and
-brush; another one cancels the open session first) or `"off"`. `gesture.kind` is `press`, `move`, `release`
+brush; another one cancels the open session first) or `"off"`. `mode.biome` is the tool row's Area biome picker:
+the picker and the call arm the tool through the same function and leave the same armed mode (test
+`regia_editor --lib procgen_biome_picker_and_method_arm_the_same_tool`). `gesture.kind` is `press`, `move`, `release`
 (a pointer ray: `at: [x, y, z]` is a ray straight down onto that point, or `origin` and `direction`),
 `backspace`, `close`, `enter`, `escape`, or `brush` (`radius_m`, `layer`, `erase`: the `[` / `]`, digit and
 Shift keys). The result reports the armed mode (with its last error), the open session's entity, what the
@@ -472,11 +474,12 @@ editor.plant_preview { "asset": "starter/plant_bush.pgraph.ron", "lit": true }
                                              "mean_rgb": [61.0, 83.5, 40.2] } }, …], "lit_renders": 6 }
 ```
 
-**Lit thumbnails (ADR-7275).** When the editor has a render device and the shown node makes a mesh, each variant
-also gets a lit thumbnail: the mesh drawn by the batch thumbnail renderer on the asset viewer's stage (three-quarter
-view, key light, sky), bark and leaves in flat colors (leaf cards from both sides). The panel draws one per editor
-frame after the variants are built and shows it in the viewport and the strip; without a device, or for a skeleton
-node, the skeleton strokes are drawn as before. `lit: true` draws every missing one now and needs a device
+**Lit thumbnails (ADR-7275).** When the editor has a render device, each variant also gets a lit thumbnail:
+the plant mesh, or a bark stand-in built from the skeleton when that node has no mesh triangles, drawn by the
+batch thumbnail renderer on the asset viewer's stage (three-quarter view, key light, sky), bark and leaves in
+flat colors (leaf cards from both sides). The panel draws one per editor frame after the variants are built
+and shows it in the viewport and the strip. Without a device the skeleton strokes are drawn as before.
+`lit: true` draws every missing one now and needs a device
 (`editor_headless` on a headless editor without an adapter). `lit` in a variant is `{ width, height, coverage,
 mean_rgb }`: the share of pixels that differ from the backdrop of their row, and their mean color (0-255), or `null`
 when there is no picture.
@@ -528,9 +531,11 @@ editor.procgen_view_set { "generate_around_view": true, "tiles_overlay": true, "
   (spec 65 § 7), each on its own:
   - tint: the claim raster over the areas (at most 16 384 square cells, each resolved at its center
     with the generator's claim rule), each cell crossed in its owning biome's `color`, alpha by the
-    owner's weight. Each cell drapes on the terrain under it (its center and corners take the ground height plus
-    5 cm, ADR-7275); a cell with no terrain under it is drawn at the owning area's height (a shape area's center).
-    Editing a terrain redrapes the cells.
+    owner's weight. Each cell drapes on the highest terrain under it that the holes do not cut there (its center
+    and corners take that ground height plus 5 cm, ADR-7275). A sample inside an open hole skips that terrain:
+    a lower terrain shows through, and with no other ground the cell stays at the owning area's height (a shape
+    area's center). A closed named hole does not cut. Editing a terrain, or the mask the terrain draw has applied,
+    redrapes the cells.
   - bands: the cells a second claim shares (the blend band) outlined in white.
   - footprints: each placed point's core and spread circles, from the last node of the preview run
     whose points carry `core_m` and `spread_m` (at most 4 096 drawn, a uniform subsample beyond).

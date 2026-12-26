@@ -63,9 +63,8 @@ pub struct AudioListener {
     pub hrtf: bool,
 }
 
-/// Where the ears go when no entity has an [`AudioListener`] (spec § 3). Any `AudioListener` in
-/// the world takes over from this, whatever its value. Insert this resource before or after adding
-/// the plugin to override the default; it is read every frame.
+/// Selects the listener pose each frame (spec § 3). Explicit listeners take precedence in
+/// `ActiveCamera` and `Off`. In `ExteriorCamera`, an available camera takes precedence.
 #[derive(Resource, Reflect, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[reflect(Resource, Default, Debug)]
 pub enum AudioListenerFollow {
@@ -74,6 +73,9 @@ pub enum AudioListenerFollow {
     ActiveCamera,
     /// Stay at the origin facing −Z.
     Off,
+    /// Prefer the active camera even with an explicit seated listener. It hears as an
+    /// exterior observer at its own position and velocity while a camera pose is available.
+    ExteriorCamera,
 }
 
 /// A camera's place in the world, as the audio sync reads it.
@@ -93,6 +95,18 @@ pub struct AudioCameraPose {
 /// write it too.
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq)]
 pub struct AudioActiveCamera(pub Option<AudioCameraPose>);
+
+/// Relationship between the active camera and its target body, published with the camera pose.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioCameraView {
+    /// The camera has no authored relationship to a sounding body.
+    #[default]
+    Independent,
+    /// A pilot camera inside this body.
+    Cockpit(Entity),
+    /// A camera viewing this body from outside.
+    Exterior(Entity),
+}
 
 /// An entity that emits sound (spec § 3). With a `sound` (or a `sound_name` registered in
 /// [`crate::SoundAssets`]) and `autoplay`, spawning the entity plays it — no code needed — and
@@ -634,6 +648,11 @@ impl MotionTracker {
         for entry in self.entries.values_mut() {
             entry.position -= shift;
         }
+    }
+
+    /// Starts velocity estimation again after a camera cut.
+    pub(crate) fn reset(&mut self) {
+        self.entries.clear();
     }
 
     /// Forgets entities not updated since the last call (despawned).

@@ -312,7 +312,27 @@ Each input packet repeats the inputs the server has not acknowledged yet, up to 
 measured loss raises a lower setting to the copies 0.1 % residual loss needs (ADR-8312).
 
 `due_input_ticks(now)` hands out each tick once (after a server stall some come again, see below), up to
-`estimated_server_tick(now) + input_lead_ticks()`. The server
+`estimated_server_tick(now) + input_lead_ticks()`. If your loop does anything once per tick, such as a local step, use
+`due_ticks(now)` and skip that work when `redelivered` is set (ADR-20133); send the input either way:
+
+```rust
+# fn frame<G: regia_net::NetGame, S: regia_net::DatagramSocket>(
+#     client: &mut regia_net::NetClient<G, S>,
+#     now: u64,
+#     step_local: impl Fn(u64),
+#     read_controls: impl Fn() -> G::Input,
+# ) -> Result<(), regia_net::SendError> {
+for due in client.due_ticks(now) {
+    if !due.redelivered {
+        step_local(due.tick);
+    }
+    client.send_input(due.tick, read_controls())?;
+}
+# Ok(())
+# }
+```
+
+The server
 reports how early or late each player's inputs arrive (a `LinkFeedback` with every tick sync and at once after a late or
 missing input), and the client sets its lead from that: enough that 95 % of inputs arrive at least a tick before they
 are needed, raised at once when they arrive late and lowered a tick after five calm seconds (ADR-8077). This keeps

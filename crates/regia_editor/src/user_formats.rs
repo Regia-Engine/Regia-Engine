@@ -32,6 +32,14 @@ pub struct LiveEditorFormat {
 pub fn user_format_fingerprints() -> Vec<LiveEditorFormat> {
     let mut all = vec![
         LiveEditorFormat {
+            name: "collab-session-log",
+            files: &["/.regia/collab/sessions/*.jsonl"],
+            version_const: "COLLAB_SESSION_LOG_FORMAT_VERSION",
+            version: crate::collab::coedit::files::COLLAB_SESSION_LOG_FORMAT_VERSION,
+            migration_sources: crate::collab::coedit::files::session_log_migration_sources(),
+            fingerprint: crate::collab::coedit::files::session_log_schema_fingerprint(),
+        },
+        LiveEditorFormat {
             name: "editor-keymap",
             files: &["/editor_keymap.ron"],
             version_const: "EDITOR_KEYMAP_FORMAT_VERSION",

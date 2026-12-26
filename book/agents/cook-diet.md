@@ -32,16 +32,23 @@ matches a whole `props` folder at any depth, never `myprops`).
 cap, after the texture's own `.meta` `max_size` (the smaller wins). A glTF's material maps take the
 glTF's cap, so a damage-stage model's maps can be smaller than the intact model's. The cook cache
 keys on each source's cap, so changing a cap re-cooks only the sources it covers. A profile's
-texture keys are reported but do not re-cook: the cook has no profile.
+texture keys rewrite that profile's pak: an over-cap cooked texture or image is replaced there,
+and the shared cook cache stays at the content cap. DDS, SVG and channel-pack sources include the
+active cap in their settings hash, so a cap change recooks them when their import runs. A texture
+the pak cannot shrink is reported `diet_texture_over_cap`.
 
 ## The triangle ceiling (in the profile's pak)
 
-`regia package --profile <name>` counts each mesh of the profile's closure at its finest LOD. While
-the total is over `max_triangles`, the mesh with the most triangles at its current level (ties: the
-smaller path, then the smaller id) loses that level, and the pak ships it rewritten: its coarser
-levels only, its index buffer compacted, its submesh moved to the new finest level. A mesh's last LOD
-is never dropped, and a mesh with more than one submesh is never touched (`diet_mesh_pinned`). When
-no mesh can lose a level the total stays over the ceiling (`diet_ceiling_unreached`).
+`regia package --profile <name>` counts each mesh asset of the profile's closure at its finest
+level: compact `CookedMesh`, GPU-ready `GpuMesh`, standalone `MeshletMesh` cluster hierarchies, and
+legacy `CpuMesh`. A meshlet sub-asset paired with a shipped `CookedMesh` or `GpuMesh` is not
+double-counted; when its parent mesh loses finest LODs, the paired meshlet sub-asset is rebuilt
+from the parent's new finest level. While the total is over `max_triangles`, the mesh with the most
+triangles at its current level (ties: the smaller path, then the smaller id) loses that level, and
+the pak ships it rewritten: its coarser levels only, its index buffer (or cluster arrays) compacted,
+and its submesh moved to the new finest level. A mesh's last LOD is never dropped, and a mesh with
+more than one submesh is never touched (`diet_mesh_pinned`). When no mesh can lose a level the total
+stays over the ceiling (`diet_ceiling_unreached`).
 
 ## Variant picks (in the profile's pak)
 
@@ -81,7 +88,7 @@ assets.diet_report { "profile": "release", "platform": "linux" }
 ```
 
 Warnings start with their code: `diet_ceiling_unreached`, `diet_mesh_pinned`,
-`diet_variant_referenced`, `diet_texture_over_cap` (a cooked texture above its cap: re-cook).
+`diet_variant_referenced`, `diet_texture_over_cap` (a cooked texture the profile pak could not shrink to its cap).
 
 ### Errors
 

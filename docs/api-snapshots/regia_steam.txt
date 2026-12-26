@@ -949,6 +949,44 @@ deck_prep::poll_deck_sensors	pub fn poll_deck_sensors(_: Res<SteamDeck>, _: Res<
 deck_prep::reset_on_resume	pub fn reset_on_resume(_: Res<AppLifecycle>, _: Res<Steam>, _: ResMut<KeyboardState>, _: ResMut<ThermalGovernor>, _: ResMut<DeckFrameCapSetting>)
 deck_prep::track_active_glyphs	pub fn track_active_glyphs(_: Res<SteamDeck>, _: MessageReader<GamepadConnected>, _: ResMut<ActiveGlyphs>)
 decode_steam_auth_ticket	pub fn decode_steam_auth_ticket(_: &[u8]) -> Option<(u64, &[u8])>
+depot_upload	pub mod depot_upload
+depot_upload::STEAM_UPLOAD_RETRY_MAX	pub const STEAM_UPLOAD_RETRY_MAX: u32
+depot_upload::SteamUploadBackend	pub trait SteamUploadBackend { fn attempt(&mut self) -> SteamUploadOutcome; fn commit(&mut self); fn rollback(&mut self); .. }
+depot_upload::SteamUploadOutcome	pub enum SteamUploadOutcome { Accepted, Transient { detail: String }, Permanent { detail: String }, Cancelled }
+depot_upload::SteamUploadOutcome impl Clone	derive(Clone)
+depot_upload::SteamUploadOutcome impl Debug	derive(Debug)
+depot_upload::SteamUploadOutcome impl Eq	derive(Eq)
+depot_upload::SteamUploadOutcome impl PartialEq	derive(PartialEq)
+depot_upload::SteamUploadReceipt	pub struct SteamUploadReceipt { pub attempts: u32 }
+depot_upload::SteamUploadReceipt impl Clone	derive(Clone)
+depot_upload::SteamUploadReceipt impl Copy	derive(Copy)
+depot_upload::SteamUploadReceipt impl Debug	derive(Debug)
+depot_upload::SteamUploadReceipt impl Eq	derive(Eq)
+depot_upload::SteamUploadReceipt impl PartialEq	derive(PartialEq)
+depot_upload::SteamUploadRetries	pub struct SteamUploadRetries { .. }
+depot_upload::SteamUploadRetries impl Clone	derive(Clone)
+depot_upload::SteamUploadRetries impl Copy	derive(Copy)
+depot_upload::SteamUploadRetries impl Debug	derive(Debug)
+depot_upload::SteamUploadRetries impl Eq	derive(Eq)
+depot_upload::SteamUploadRetries impl PartialEq	derive(PartialEq)
+depot_upload::SteamUploadRetries::DEFAULT_ATTEMPTS	pub const DEFAULT_ATTEMPTS: u32
+depot_upload::SteamUploadRetries::attempts	pub fn attempts(self) -> u32
+depot_upload::SteamUploadRetries::try_new	pub fn try_new(_: u32) -> Result<Self, SteamUploadRetryError>
+depot_upload::SteamUploadRetryError	pub enum SteamUploadRetryError { InvalidBound { requested: u32, max: u32 }, Permanent { attempts: u32, detail: String }, Cancelled { attempts: u32 }, RetryLimit { attempts: u32, detail: String } }
+depot_upload::SteamUploadRetryError impl Clone	derive(Clone)
+depot_upload::SteamUploadRetryError impl Debug	derive(Debug)
+depot_upload::SteamUploadRetryError impl Eq	derive(Eq)
+depot_upload::SteamUploadRetryError impl Error	derive(Error)
+depot_upload::SteamUploadRetryError impl PartialEq	derive(PartialEq)
+depot_upload::SteamUploadRetryError::code	pub fn code(&self) -> &'static str
+depot_upload::SteamcmdExit	pub struct SteamcmdExit { pub success: bool, pub code: Option<i32>, pub signal: Option<i32> }
+depot_upload::SteamcmdExit impl Clone	derive(Clone)
+depot_upload::SteamcmdExit impl Copy	derive(Copy)
+depot_upload::SteamcmdExit impl Debug	derive(Debug)
+depot_upload::SteamcmdExit impl Eq	derive(Eq)
+depot_upload::SteamcmdExit impl PartialEq	derive(PartialEq)
+depot_upload::classify_steamcmd_exit	pub fn classify_steamcmd_exit(_: SteamcmdExit) -> SteamUploadOutcome
+depot_upload::run_steam_upload	pub fn run_steam_upload<B: SteamUploadBackend>(_: SteamUploadRetries, _: &mut B) -> Result<SteamUploadReceipt, SteamUploadRetryError>
 encode_steam_auth_ticket	pub fn encode_steam_auth_ticket(_: u64, _: &[u8]) -> Vec<u8>
 glyph_set_keys	pub fn glyph_set_keys(_: GlyphFamily) -> Vec<String>
 input	pub mod input

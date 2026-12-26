@@ -794,26 +794,36 @@ impl FrameRenderer {
         );
         let aux_compressed = mat.compressed.as_ref().and_then(|maps| maps.aux.as_ref());
         let aux_usable = aux_compressed.is_some_and(|map| map.supported(features));
-        let aux_image = if mat.images.aux.is_some() || aux_usable {
-            None
+        let aux_view = if mat.images.aux.is_none()
+            && !aux_usable
+            && let Some(h16) = mat.height_map_16.as_ref()
+            && let Some((w, h, rg16)) = crate::hard_surface::pack_aux_16(h16, mat.curvature_map.as_ref())
+        {
+            let (tex, view) = crate::frame::gpu_upload::upload_aux_rg16(d, q, w, h, &rg16, features);
+            textures.push(("aux", tex));
+            view
         } else {
-            crate::hard_surface::pack_aux(mat.height_map.as_ref(), mat.curvature_map.as_ref())
+            let aux_image = if mat.images.aux.is_some() || aux_usable {
+                None
+            } else {
+                crate::hard_surface::pack_aux(mat.height_map.as_ref(), mat.curvature_map.as_ref())
+            };
+            keep_slot(
+                crate::texture_residency::bind_packed_slot(
+                    &mut self.shared_textures,
+                    &env,
+                    crate::texture_residency::PackedSource {
+                        image: mat.images.aux.as_ref(),
+                        compressed: aux_compressed,
+                        rgba: aux_image.as_ref(),
+                        slot: "aux",
+                        fallback: &pipes.aux_view,
+                    },
+                ),
+                &mut textures,
+                &mut shares,
+            )
         };
-        let aux_view = keep_slot(
-            crate::texture_residency::bind_packed_slot(
-                &mut self.shared_textures,
-                &env,
-                crate::texture_residency::PackedSource {
-                    image: mat.images.aux.as_ref(),
-                    compressed: aux_compressed,
-                    rgba: aux_image.as_ref(),
-                    slot: "aux",
-                    fallback: &pipes.aux_view,
-                },
-            ),
-            &mut textures,
-            &mut shares,
-        );
         let mut views = [
             albedo_view,
             normal_view,

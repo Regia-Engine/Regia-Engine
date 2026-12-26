@@ -18,8 +18,10 @@
 //! materials with texture inputs, cameras, and lights where glTF has them. Stage `metersPerUnit`
 //! and `upAxis` are converted to meters, +Y up. References, payloads, sublayers, variant sets at
 //! their selection, and instances (each instance becomes its own nodes, sharing converted
-//! meshes) are flattened by composition. Skinning (UsdSkel) is not imported: skinned meshes
-//! come in rigid in their bind pose, with a warning.
+//! meshes) are flattened by composition. The glTF conversion still emits a skinned mesh rigid
+//! in its bind pose (glTF has no UsdSkel binding here). `import_usd_exchange` reads the
+//! skeleton, joint weights and skel animation into skeleton and clip assets, and
+//! `export_usdc` writes meshes, transforms and preview-surface materials as a binary crate.
 //!
 //! The reader is the `usd_import` feature (on by default, ADR-7972). Without it the settings,
 //! limits, errors and report types stay, `convert_usd_to_glb` is not compiled, and
@@ -28,7 +30,16 @@
 #[cfg(feature = "usd_import")]
 mod convert;
 #[cfg(feature = "usd_import")]
+mod exchange;
+#[cfg(feature = "usd_import")]
 mod vfs;
+
+#[cfg(feature = "usd_import")]
+pub use exchange::{
+    USD_EXCHANGE_TOLERANCE, UsdExchange, UsdExchangeReport, UsdJoint, UsdMaterialXShader, UsdMesh,
+    UsdPreviewMaterial, UsdSkelSample, UsdSkeletonPrim, UsdSkin, UsdTranslateSample, UsdXform, export_usdc,
+    import_usd_exchange,
+};
 
 use std::path::Path;
 
@@ -208,6 +219,9 @@ pub enum UsdError {
     /// The reader stopped on an internal error (caught; the input is refused).
     #[error("USD reader failed on this input: {0}")]
     Reader(String),
+    /// Authoring or writing a binary crate failed.
+    #[error("USD export failed: {0}")]
+    Export(String),
 }
 
 impl UsdError {
@@ -224,6 +238,7 @@ impl UsdError {
             UsdError::Settings(_) => "usd_bad_settings",
             UsdError::NoMesh => "usd_no_mesh",
             UsdError::Reader(_) => "usd_reader_failed",
+            UsdError::Export(_) => "usd_export_failed",
         }
     }
 }
@@ -311,6 +326,29 @@ pub fn convert_usd_to_glb(
     settings: &UsdImportSettings,
 ) -> Result<UsdConversion, UsdError> {
     let _span = tracing::info_span!("usd_convert").entered();
+    let (set, (glb, mut report)) = read_layers(source, settings, |set| convert::convert(set, settings))?;
+    let mut warnings = set.warnings.clone();
+    warnings.append(&mut report.warnings);
+    report.warnings = warnings;
+    report.layers = set.layers.clone();
+    report.format = set.format.to_string();
+    for warning in &report.warnings {
+        tracing::warn!(target: "regia_asset_pipeline", "USD import: {warning}");
+    }
+    Ok(UsdConversion {
+        glb,
+        inputs: set.inputs_digest(),
+        report,
+    })
+}
+
+/// Use the same bounded layer walk and panic boundary for both import paths.
+#[cfg(feature = "usd_import")]
+fn read_layers<T>(
+    source: UsdSource<'_>,
+    settings: &UsdImportSettings,
+    read: impl FnOnce(&vfs::LayerSet) -> Result<T, UsdError>,
+) -> Result<(vfs::LayerSet, T), UsdError> {
     settings.validate()?;
     // The reader is a large third-party parser fed untrusted bytes: a panic in it refuses the
     // input instead of taking the editor or the cook down (where panics unwind). The layer walk
@@ -325,27 +363,15 @@ pub fn convert_usd_to_glb(
             .unwrap_or_else(|| "panic".into());
         UsdError::Reader(message)
     };
-    let walked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match source {
-        UsdSource::File(path) => vfs::LayerSet::walk_file(path, &settings.limits),
-        UsdSource::Bytes { name, bytes } => vfs::LayerSet::walk_bytes(name, bytes, &settings.limits),
-    }));
-    let set = walked.map_err(reader_panic)??;
-    let converted =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| convert::convert(&set, settings)));
-    let (glb, mut report) = converted.map_err(reader_panic)??;
-    let mut warnings = set.warnings.clone();
-    warnings.append(&mut report.warnings);
-    report.warnings = warnings;
-    report.layers = set.layers.clone();
-    report.format = set.format.to_string();
-    for warning in &report.warnings {
-        tracing::warn!(target: "regia_asset_pipeline", "USD import: {warning}");
-    }
-    Ok(UsdConversion {
-        glb,
-        inputs: set.inputs_digest(),
-        report,
-    })
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let set = match source {
+            UsdSource::File(path) => vfs::LayerSet::walk_file(path, &settings.limits)?,
+            UsdSource::Bytes { name, bytes } => vfs::LayerSet::walk_bytes(name, bytes, &settings.limits)?,
+        };
+        let result = read(&set)?;
+        Ok((set, result))
+    }))
+    .map_err(reader_panic)?
 }
 
 /// A USD file imported through the glTF importer.

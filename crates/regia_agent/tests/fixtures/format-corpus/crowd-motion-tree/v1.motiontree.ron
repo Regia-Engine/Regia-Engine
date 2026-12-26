@@ -1,0 +1,36 @@
+// Locomotion, a looping action, a one-shot action that returns by itself, and both layer modes.
+(
+    format_version: 1,
+    name: "humanoid-troop-motion",
+    terrain: (max_slope_lean_deg: 15.0),
+    sync_markers: [
+        (clip: "walk", markers: [(name: "left_foot", phase: 0.0), (name: "right_foot", phase: 0.5)]),
+        (clip: "run", markers: [(name: "left_foot", phase: 0.05), (name: "right_foot", phase: 0.55)]),
+    ],
+    states: [
+        (name: "locomotion", kind: Locomotion),
+        (
+            name: "idle_relaxed",
+            kind: Action(variants: [(clip: "idle_a", weight: 2.0), (clip: "idle_b")]),
+        ),
+        (
+            name: "fire_burst",
+            kind: Action(
+                variants: [(clip: "fire_burst")],
+                looping: false,
+                speed: 1.2,
+                on_finish: TransitionTo("locomotion"),
+            ),
+        ),
+        (name: "sit", kind: Action(variants: [(clip: "sit_loop")]), allow_foot_lock: false, ground_pin: None),
+    ],
+    transitions: [
+        (from: State("locomotion"), to: "fire_burst", duration_s: 0.18, curve: Linear),
+        (from: Any, to: "locomotion", duration_s: 0.22, sync: Marker("left_foot")),
+        (from: State("idle_relaxed"), to: "sit", sync: NormalizedPhase, exit_time: Some(0.8)),
+    ],
+    additive_layers: [
+        (name: "aim_upper", slot: 0, clip: "aim_offset", mask_roots: ["spine"]),
+        (name: "carry", slot: 1, clip: "carry_pose", mode: Override, reference: FrameZero, looping: false),
+    ],
+)

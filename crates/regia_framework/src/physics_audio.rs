@@ -24,6 +24,9 @@
 //!   make the footstep system pick the surface from the physics material of the collider under the
 //!   foot (a downward ray), mapped through [`PhysicsFootstepSurfaces::surfaces`].
 //!
+//! [`ImpactSetRef`] on a collider or its body supplies per-kind recordings before the material
+//! fallback (ADR-15953). A placed destructible can supply its break recordings the same way.
+//!
 //! Materials are the colliders' `PhysicsMaterialRef` names (none: the other material, then the
 //! bank's default). The faster body's material comes first. Everything is inert without an
 //! [`ImpactBank`] resource, and the plugin is opt-in (not in `regia::DefaultPlugins`), so no
@@ -39,11 +42,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
 use regia_app::{App, FixedTime, FixedUpdate, Plugin, Update};
-use regia_audio::{Audio, ContactLoop, ImpactBank, ImpactContact, SoundAssets, SoundInstanceId};
+use regia_audio::{
+    Audio, ContactLoop, ImpactBank, ImpactContact, ImpactSetName, ImpactSetRef, ImpactSource, SoundAssets,
+    SoundInstanceId,
+};
 use regia_core::math::Vec3;
 use regia_ecs::prelude::*;
 use regia_physics::contact_query::{BodyMotion, collider_body_motion, contact_sample, normal_impulse};
-use regia_physics::destruction::DestructionFxMessage;
+use regia_physics::destruction::{DestructibleRoot, DestructibleSourceStatus, DestructionFxMessage};
 use regia_physics::{
     Collider, ContactForce, PhysicsLayers, PhysicsMaterialRef, PhysicsStep, PhysicsWorld, QueryFilter,
     RigidBodyHandle, WorldQueries,
@@ -101,6 +107,10 @@ pub struct PairVoice {
     pub a_first: bool,
     /// Scrape or roll.
     pub kind: ContactLoop,
+    /// Collider and owning body for each side, struck side first.
+    pub asset_entities: [(Entity, Option<Entity>); 2],
+    /// Set and resolution rule for the current loop, when within budget and resolved.
+    pub selection: Option<(ImpactSource, ImpactSetName)>,
     /// Curve level while active, dB relative to the set.
     pub level_db: f32,
     /// Loop pitch relative to the set.
@@ -131,6 +141,7 @@ struct Candidate {
     a: Entity,
     b: Entity,
     a_first: bool,
+    asset_entities: [(Entity, Option<Entity>); 2],
     body_a: Option<Entity>,
     body_b: Option<Entity>,
     impulse_ns: f32,
@@ -242,6 +253,36 @@ type ContactInput<'w, 's> = (
     MessageReader<'w, 's, DestructionFxMessage>,
 );
 
+/// Authored contact references and the two ways to identify a destructible instance.
+type AssetQueries<'w, 's> = (
+    Query<'w, 's, &'static ImpactSetRef>,
+    Query<'w, 's, (&'static DestructibleSourceStatus, &'static ImpactSetRef)>,
+    Query<'w, 's, (&'static DestructibleRoot, &'static ImpactSetRef)>,
+);
+
+fn ordered_assets(
+    [(a, body_a, speed_a), (b, body_b, speed_b)]: [(Entity, Option<Entity>, f32); 2],
+) -> [(Entity, Option<Entity>); 2] {
+    if speed_a > speed_b || (speed_a == speed_b && a.to_bits() > b.to_bits()) {
+        [(b, body_b), (a, body_a)]
+    } else {
+        [(a, body_a), (b, body_b)]
+    }
+}
+
+fn asset_names<'a>(
+    assets: &'a Query<&ImpactSetRef>,
+    sides: [(Entity, Option<Entity>); 2],
+) -> [Option<&'a str>; 2] {
+    sides.map(|(collider, body)| {
+        assets
+            .get(collider)
+            .ok()
+            .or_else(|| body.filter(|&b| b != collider).and_then(|b| assets.get(b).ok()))
+            .map(|r| r.set.as_str())
+    })
+}
+
 /// `FixedUpdate` after `PhysicsStep`: impacts, pair loops and breaks for this step (inert without
 /// an [`ImpactBank`]).
 pub fn physics_audio_step(
@@ -250,8 +291,8 @@ pub fn physics_audio_step(
     fixed: Option<Res<FixedTime>>,
     (bank, audio, sounds): ContactOutput<'_>,
     mut state: ResMut<PhysicsAudioState>,
-    materials: Query<&PhysicsMaterialRef>,
-    colliders: Query<Entity, With<Collider>>,
+    (materials, colliders): (Query<&PhysicsMaterialRef>, Query<Entity, With<Collider>>),
+    (assets, sources, roots): AssetQueries,
 ) {
     if bank.is_none() || audio.is_none() || physics.is_none() {
         contacts.clear();
@@ -307,7 +348,13 @@ pub fn physics_audio_step(
         };
         let before_a = previous(a, sample.motion_a);
         let before_b = previous(b, sample.motion_b);
-        let a_first = before_a.linear.length_squared() >= before_b.linear.length_squared();
+        let speed_a = before_a.linear.length_squared();
+        let speed_b = before_b.linear.length_squared();
+        let a_first = speed_a >= speed_b;
+        let asset_entities = ordered_assets([
+            (a, sample.motion_a.body, speed_a),
+            (b, sample.motion_b.body, speed_b),
+        ]);
         let n = sample.normal;
         let approach = (before_a.velocity_at(sample.point) - before_b.velocity_at(sample.point)).dot(n);
         let (ma, mb) = (sample.motion_a, sample.motion_b);
@@ -336,6 +383,7 @@ pub fn physics_audio_step(
                     a,
                     b,
                     a_first,
+                    asset_entities,
                     body_a: dynamic(&sample.motion_a),
                     body_b: dynamic(&sample.motion_b),
                     impulse_ns: impulse,
@@ -366,6 +414,7 @@ pub fn physics_audio_step(
                     }
                     pair.failed_step = None;
                 }
+                pair.asset_entities = asset_entities;
                 pair.kind = level.kind;
                 pair.level_db = level.db;
                 pair.pitch = level.pitch;
@@ -378,6 +427,8 @@ pub fn physics_audio_step(
                 state.pairs.insert(
                     i,
                     PairVoice {
+                        asset_entities,
+                        selection: None,
                         a: lo,
                         b: hi,
                         a_first: a_first == a_low,
@@ -447,7 +498,12 @@ pub fn physics_audio_step(
             normal_speed_m_s: c.normal_speed_m_s,
             position: c.position,
         };
-        match bank.play_impact(&mut audio, sounds.as_deref(), &contact) {
+        match bank.play_contact(
+            &mut audio,
+            sounds.as_deref(),
+            &contact,
+            asset_names(&assets, c.asset_entities),
+        ) {
             Ok(Some(play)) => {
                 // A play that started no voice (out of emitter range, an unregistered sound)
                 // does not charge the per-step cap, so it never pushes an audible impact out of
@@ -509,6 +565,7 @@ pub fn physics_audio_step(
     let mut stopped = 0u64;
     let mut started = 0u64;
     for pair in &mut state.pairs {
+        pair.selection = None;
         let wants = pair.voiced && pair.gain > 0.0;
         if !wants {
             if let Some(voice) = pair.voice.take() {
@@ -519,7 +576,12 @@ pub fn physics_audio_step(
         }
         let (ma, mb) = (material(&materials, pair.a), material(&materials, pair.b));
         let (first, second) = if pair.a_first { (ma, mb) } else { (mb, ma) };
-        let Some((sound, set_db, set_pitch)) = bank.loop_sound(first, second, pair.kind) else {
+        let Some(selected) = bank.loop_with_assets(
+            first,
+            second,
+            asset_names(&assets, pair.asset_entities),
+            pair.kind,
+        ) else {
             // Nothing to play for this pair now (a material changed or went away): stop, not freeze.
             if let Some(voice) = pair.voice.take() {
                 audio.stop_voice(voice, std::time::Duration::from_millis(30));
@@ -527,8 +589,10 @@ pub fn physics_audio_step(
             }
             continue;
         };
-        let db = set_db + 20.0 * pair.gain.max(1e-6).log10();
-        let pitch = set_pitch * pair.pitch;
+        pair.selection = Some((selected.source, selected.set));
+        let sound = selected.sound;
+        let db = selected.volume_db + 20.0 * pair.gain.max(1e-6).log10();
+        let pitch = selected.pitch * pair.pitch;
         // The resolved clip changed under a playing voice (a bank edit, a material change):
         // stop it so it restarts on the new clip below, like the kind-change path above.
         if pair.sound.as_deref() != Some(sound)
@@ -607,16 +671,23 @@ pub fn physics_audio_step(
             continue;
         }
         state.last_break.insert(id, step);
-        match bank.play_break(
-            &mut audio,
-            sounds.as_deref(),
+        let asset = sources
+            .iter()
+            .find_map(|(status, r)| {
+                matches!(status, DestructibleSourceStatus::Defined(d) if d.0 == id).then_some(r)
+            })
+            .or_else(|| roots.iter().find_map(|(root, r)| (root.0.0 == id).then_some(r)));
+        let Some(plan) = bank.plan_break_with_asset(
             &entry.fx_tag,
             entry.magnitude,
             entry.position,
             entry.seed,
-        ) {
-            Ok(Some(_)) => state.stats.breaks += 1,
-            Ok(None) => {}
+            asset.map(|r| r.set.as_str()),
+        ) else {
+            continue;
+        };
+        match bank.play(&mut audio, sounds.as_deref(), plan) {
+            Ok(_) => state.stats.breaks += 1,
             Err(error) => tracing::warn!(target: "regia_framework", "break not played: {error}"),
         }
     }
@@ -828,5 +899,35 @@ impl Plugin for PhysicsAudioPlugin {
             .add_message::<DestructionFxMessage>()
             .add_systems(FixedUpdate, physics_audio_step.after(PhysicsStep))
             .add_systems(Update, refresh_physics_footstep_surfaces.before(play_footsteps));
+    }
+}
+
+#[cfg(test)]
+mod asset_tests {
+    use super::*;
+    use regia_ecs::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn equal_speed_uses_collider_bits_in_either_order_and_colliders_shadow_their_body() {
+        let mut world = World::new();
+        let body = world.spawn(ImpactSetRef { set: "body".into() }).id();
+        let bare = world.spawn_empty().id();
+        let specific = world.spawn(ImpactSetRef { set: "panel".into() }).id();
+        world
+            .run_system_once(move |assets: Query<&ImpactSetRef>| {
+                let bare_side = (bare, Some(body), 2.0);
+                let panel_side = (specific, Some(body), 2.0);
+                let forward = ordered_assets([bare_side, panel_side]);
+                let reverse = ordered_assets([panel_side, bare_side]);
+                assert_eq!(forward, reverse);
+                let names = asset_names(&assets, forward);
+                let expected = if bare.to_bits() < specific.to_bits() {
+                    [Some("body"), Some("panel")]
+                } else {
+                    [Some("panel"), Some("body")]
+                };
+                assert_eq!(names, expected);
+            })
+            .expect("query runs");
     }
 }

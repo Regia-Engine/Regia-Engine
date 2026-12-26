@@ -200,7 +200,16 @@ The lobby methods and events are on [net lobbies](../agents/net-lobbies.md); the
 ## Staging and upload
 
 The owner creates the Steam app and does the partner-site steps. This CLI stages depots and
-invokes steamcmd. It does not log in to partner tools, and it has no `--retries` field.
+invokes steamcmd. It does not log in to partner tools.
+
+`regia steam upload --retries N` is how many steamcmd runs to allow, including the first.
+The default is 1, so an upload that omits the flag still runs steamcmd once. The maximum is 8.
+`0` and any larger value fail with `steam_upload_retries_invalid` before Regia reads the project
+or starts steamcmd. A transient steamcmd failure (any non-zero status other than the ones below)
+is tried again until the bound is spent, then the command fails with `steam_upload_retry_limit`.
+Exit 1 is a rejected build: `steam_upload_permanent`, and it is not retried. An interrupt
+(signal 2 or 15, exit 130 or 143, or Windows status `0xC000013A`) is `steam_upload_cancelled`,
+and it is not retried. `regia release upload --retries` is a different command.
 
 ```console
 $ regia package --platform linux --steam

@@ -358,7 +358,7 @@ fn drive<T: Send + 'static>(
 }
 
 fn run(run_id: u32) -> Outcome {
-    let project = regia_test_utils::unique_temp_dir(&format!("render-out-{run_id}"));
+    let project = regia_test_utils::unique_drive_project(&format!("render-out-{run_id}"));
     let out = project.join("out");
     let mut app = scene_app(&project, deterministic_settings(), Some(14.0));
     app.add_systems(FixedUpdate, spin_mesh);
@@ -483,7 +483,7 @@ fn clocked_job(client: &mut Client, out: &Path, extra: Value) -> (Value, Value) 
 /// Two jobs in one app, with the app stepped on between them, on a scene posed from the clocks, with
 /// TAA, auto exposure, bloom and motion blur on.
 fn two_jobs_in_one_app(extra: Value) {
-    let project = regia_test_utils::unique_temp_dir("render-out-two-jobs");
+    let project = regia_test_utils::unique_drive_project("render-out-two-jobs");
     let out = project.join("out");
     let mut settings = RenderSettings::from_profile(RenderProfilePreset::DesktopHigh);
     settings.profile.anti_aliasing = AntiAliasing::Taa;
@@ -589,7 +589,7 @@ fn a_poll_during_a_long_step_is_answered_while_the_app_thread_is_held() {
     }
     use std::sync::Mutex;
     use std::sync::mpsc;
-    let project = regia_test_utils::unique_temp_dir("render-out-busy-poll");
+    let project = regia_test_utils::unique_drive_project("render-out-busy-poll");
     let out = project.join("out");
     let mut app = scene_app(&project, deterministic_settings(), Some(14.0));
     let (entered_tx, entered_rx) = mpsc::channel::<()>();
@@ -687,7 +687,7 @@ fn two_jobs_draw_a_material_graph_alike_from_its_first_frame() {
     if !adapter_available() {
         return;
     }
-    let project = regia_test_utils::unique_temp_dir("render-out-graph-repeat");
+    let project = regia_test_utils::unique_drive_project("render-out-graph-repeat");
     let out = project.join("out");
     let mut app = scene_app(&project, deterministic_settings(), Some(14.0));
     let quad = Transform::from_translation(regia_core::math::Vec3::new(0.0, 0.0, 0.5));

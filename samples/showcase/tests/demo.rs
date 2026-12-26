@@ -24,7 +24,7 @@ use regia_platform::{
 use regia_render::{Camera, DirectionalLight, QualityTier, RenderSettings};
 use regia_scene::level::LevelSettings;
 use regia_scene::{GlobalTransform, Transform};
-use regia_test_utils::unique_temp_dir;
+use regia_test_utils::{unique_drive_project, unique_temp_dir};
 use regia_vfx::Weather;
 use serde_json::{Value, json};
 use showcase::app::{Options, ShowcaseScene, StartOptions, look_rotation};
@@ -741,7 +741,7 @@ fn the_panel_widgets_drive_the_same_controls() {
 
 #[test]
 fn every_demo_method_answers_through_the_agent_server() {
-    let project = unique_temp_dir("showcase-demo-agent");
+    let project = unique_drive_project("showcase-demo-agent");
     let out = project.join("demo-out");
     let options = Options {
         size: (160, 90),

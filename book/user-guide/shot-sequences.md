@@ -20,7 +20,7 @@ wall clock is read.
 
 ```ron
 (
-    version: 1,
+    version: 4,
     name: "intro",
     fps: 30.0,
     shots: [
@@ -71,7 +71,8 @@ wall clock is read.
 
 `ShotSequence::from_ron` validates the file and the message names the shot and the field. Saving
 with `to_ron` is canonical, so an unchanged file re-saves byte for byte. The format is versioned
-(v2; v1 files load and migrate); `cargo xtask check-formats` tracks its shape and `regia upgrade-project` migrates older files.
+(the engine writes v4). Files at versions 1 and 2 keep loading through the alpha, and so do v3 files; they
+migrate as they load, and `regia upgrade-project` rewrites them on disk. `cargo xtask check-formats` tracks the shape.
 
 ## Playing it in a game
 

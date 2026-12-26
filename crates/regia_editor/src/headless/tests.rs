@@ -473,6 +473,7 @@ fn a_headless_frame_keys_a_move_with_auto_key_on() {
         window,
         host: None,
         pie: None,
+        render: None,
     };
     editor.frame();
     assert_eq!(

@@ -30,6 +30,16 @@ the **next** tick, so two rules that emit each other's events advance one hop pe
 | `local/x` | the graph's locals (declared with defaults in `locals:`) |
 | `entity/x` or `x` | the entity's `Blackboard` |
 | `world/<name>/x` | the world blackboard `<name>` (`LogicWorldBlackboards`), shared by every graph that declares `<name>` in its `world:` list |
+| `event/x` | the payload of the event the rule fired on, read-only: `event/other` (the other party, an entity), `event/amount`, `event/name` (the event's name), `event/value` |
+
+The `event/` scope is filled for each firing from the payload the sender attached
+(`LogicInbox::push_with`, `LogicGraph::send_event_with`, both taking a `LogicEventPayload`); a key the
+payload does not carry reads as unset. A rule's chain copies the board when it starts, so an action
+that runs over several ticks keeps reading the event that started it. Only the four keys exist
+(`event/other` … `event/value`; anything else is `unknown_scope`); `logic::SetBlackboard` on an `event/`
+key and a `BlackboardChanged` watch of one are `bad_value`. Actions act on the graph's own entity when
+`target` is unset; `{ "BbRef": "event/other" }` names the event's other party instead, for example the
+unit a match-rules event scored for.
 
 A key with any other `/` prefix, or a `world/` key whose board the graph does not declare, is
 `unknown_scope`. There is no shadowing: `local/x` and `x` are two stores.
@@ -326,8 +336,43 @@ The open graph: `nodes` (`id`, `kind`: `event | condition | action` with their f
 `next_id`, `valid`, `issues`, `selected`, the play-world `agents`, `watch`, `live` (`entity`,
 `running`, `ticks`, `activity_tick`, `events`, `activity` per rule, `actions_started`, `fires`,
 `locals`, `entity_vars`, `world_vars`, `matches_document`) and `reload` (`save`, `queued`, `kept`,
-`restarted`, `rejected`, `reason`). `palette: true` adds the event arms, condition kinds, modes and
-action tasks; `ron: true` the text a save would write.
+`restarted`, `rejected`, `reason`). Each rule also carries its `sentence`, the rule read as text with
+task labels from the task docs (bold for the event and the actions, code for keys and values):
+
+```json
+"rules": [{ "name": "door", "event": 1, "conditions": [2], "actions": [3, 4],
+  "sentence": "When **trigger_enter** and `entity/has_key`, then **Open door**, then **Play cue** `door_open`" }]
+```
+
+`palette: true` adds the event arms, condition kinds, modes and action `tasks`, the tasks by doc
+category as `groups` (`[{ "category": "Audio", "tasks": [{ "task": "logic::PlayCue", "label": "Play cue" }] }]`,
+categories in name order, the undocumented tasks last under `Other` with their path as label), each
+documented task's `docs` entry (`category`, `label`, `summary`, `params`: `key`, `kind` = `int` /
+`number` / `text` / `bool` / `entity` / `asset` / `key`, `default`, `help`, `asset_kind`;
+`presentation`), and the `event_keys` of the `event/` scope; `ron: true` the text a save would write.
+
+### Task docs
+
+A task documents itself for the editor with `BtTaskRegistry::register_doc(path, TaskDoc)`:
+
+```rust,wrap
+# use regia_ai::state_tree::Literal;
+# use regia_ai::{BtTaskRegistry, ParamDoc, ParamKind, TaskDoc};
+# let mut registry = BtTaskRegistry::default();
+registry.register_doc(
+    "game::OpenDoor",
+    TaskDoc::new("Doors", "Open door", "Swing a door open")
+        .param(ParamDoc::new("speed", ParamKind::Number, "How fast it swings").with_default(Literal::Float(1.0)))
+        .param(ParamDoc::new("target", ParamKind::Entity, "The door; empty means this entity")),
+);
+```
+
+The palette groups actions by `category` and shows the `label`; the Inspector shows the `summary` and a
+typed field per documented number, text and on/off parameter (entity, asset and key parameters use
+the binding pickers). The engine's own tasks are documented in `regia_ai::logic::engine_task_docs`
+and `BtTaskRegistry::doc` falls back to them. `cargo xtask book-check` fails when a task registered
+under `logic::`, `kit::` or `rules::` has no doc or is named on no page under `book/agents/`.
+
 
 ### `editor.logic_edit { ops?, select?, watch?, control?, label? }`
 
@@ -354,9 +399,16 @@ the file's spelling):
   { "op": "set_entity_var", "name": "hp", "default": { "Int": 100 } },
   { "op": "set_world_var", "board": "gatehouse", "name": "raised", "default": { "Int": 0 } },
   { "op": "set_graph", "description": "Gatehouse", "seed": 7, "world": ["gatehouse"] },
-  { "op": "move_rule", "node": 1, "index": 0 }
+  { "op": "move_rule", "node": 1, "index": 0 },
+  { "op": "set_action_param", "rule": "open", "action": 0, "key": "event", "value": { "String": "opened" } }
 ]
 ```
+
+`set_action_param` sets a documented parameter of a rule's action by rule name and action index (in
+wire order) to a literal of the parameter's kind; an op can also be sent in the single-key shape
+`{ "set_action_param": { "rule": "collect", "action": 0, "key": "amount", "value": { "Int": 5 } } }`. A key the
+task's doc does not list is `unknown_param`, a literal of the wrong kind `param_type` (an entity
+parameter takes no literal: bind it with `set_binding` and a `BbRef` such as `event/other`).
 
 `id` (add ops) picks the new node's id so later ops in the same batch can wire it; without it the
 document's `next_id` is used. `set_binding`, `set_local`, `set_entity_var` and `set_world_var` without
@@ -365,6 +417,25 @@ variables (ADR-8900): the default's kind is the type, and the runtime writes the
 `Blackboard` or the world board when the graph starts and the key is missing. `select` (node id, 0 clears) and `watch` (play-world entity bits, 0 picks automatically) can be
 sent with or without ops. `control` (`pause`, `resume` or `step`) acts on the watched play-world graph as the
 live view's Pause, Resume and Step buttons do (applied at the next pump; not an undo step; ADR-7774).
+
+### `editor.logic_attach { entity, event?, discard? }`
+
+Gives a scene entity logic, as the Inspector's **+ Rule** button does on a component that raises
+entity events: when the entity has no `LogicGraphRef`, writes an empty graph to
+`assets/logic/<entity name>.logic.ron` (a free name: `_2`, `_3` … when taken) and adds a `LogicGraphRef`
+to it (one undo step), then opens the entity's graph on the canvas. With `event`, also adds a rule on
+`EntityEvent(event)` (a second undo step) named after the event. Returns
+`{ entity, path, file, created, rule, discarded_unsaved }`; `created` is false when the entity already
+had a graph, which is opened instead. Opening a different graph with unsaved edits is refused unless
+`discard: true`.
+
+```json
+{ "method": "editor.logic_attach", "params": { "entity": 4294967301, "event": "trigger_enter" } }
+→ { "entity": 4294967301, "path": "assets/logic/front_door.logic.ron", "created": true, "rule": "trigger_enter", "discarded_unsaved": false, "file": "/…/assets/logic/front_door.logic.ron" }
+```
+
+Components declare their events with `register_event_source(world, "<component type path>", &["trigger_enter", "trigger_exit"])`
+(`regia_editor::logic_graph_editor::attach::LogicEventSources`); the **+ Rule** button offers the first.
 
 ### `editor.logic_save { path? }`
 
@@ -398,7 +469,7 @@ Each rule is checked on its own, so one bad rule does not hide another's problem
 | Reason | Methods | Meaning |
 |---|---|---|
 | `no_graph_open` | state, edit, save, validate (no args) | nothing is open: call `editor.logic_open` first |
-| `missing_param` | open, edit | `path` without `create`; `edit` with no `ops`, `select`, `watch` or `control` |
+| `missing_param` | open, edit, attach | `path` without `create`; `edit` with no `ops`, `select`, `watch` or `control`; `attach` without `entity` |
 | `bad_control` | edit | `control` is not `pause`, `resume`, `step` or `step_to_fire` |
 | `bad_path` | open, save, validate | the path does not end in `.logic.ron` (or no path to save to) |
 | `path_outside_project` | open, save, validate | the path leaves the project, temp and working directories |
@@ -411,7 +482,13 @@ Each rule is checked on its own, so one bad rule does not hide another's problem
 | `pin_busy` | edit | the output or input already has a wire (disconnect it first; the panel does that for a drag) |
 | `cycle` | edit | the wire would close a loop |
 | `no_wire` | edit | `disconnect` of a wire that does not exist |
-| `bad_value` | edit | a non-finite position, node id 0, an empty parameter name |
+| `bad_value` | edit, attach | a non-finite position, node id 0, an empty parameter name; an empty `event` |
+| `unknown_rule`, `unknown_action` | edit | `set_action_param` names no rule, or an action index past the rule's chain |
+| `unknown_param`, `param_type` | edit | `set_action_param` names a key the task's doc does not list, or a literal of the wrong kind |
+| `logic_attach_no_entity` | attach | `entity` is not a live entity |
+| `logic_attach_unsaved` | attach | another graph with unsaved edits is open; save it or pass `discard: true` |
+| `logic_attach_io` | attach | the new graph file could not be written |
+| `logic_attach_open_failed` | attach | the entity's graph file could not be opened |
 | `invalid_graph` | save | the graph has errors; nothing was written |
 | `save_failed` | save | the write failed |
 | `bad_params` | validate | both `text` and `path` |

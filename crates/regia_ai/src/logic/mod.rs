@@ -19,6 +19,9 @@
 mod debug_tests;
 mod def;
 #[cfg(test)]
+#[path = "event_scope/tests.rs"]
+mod event_scope_tests;
+#[cfg(test)]
 mod p3_tests;
 #[cfg(test)]
 mod release_debug_tests;
@@ -39,7 +42,8 @@ pub use def::{
 };
 pub use reload::{LogicReloadRecord, LogicReloads, MAX_LOGIC_RELOAD_LOG};
 pub use runtime::{
-    BUILTIN_TASKS, LogicGraph, LogicReloadOutcome, MAX_PENDING_EVENTS, MAX_STATUS_LOCALS, MAX_TRACE_ENTRIES,
+    BUILTIN_TASKS, EVENT_KEYS, LogicGraph, LogicReloadOutcome, MAX_PENDING_EVENTS, MAX_STATUS_LOCALS,
+    MAX_TRACE_ENTRIES,
 };
 // The debugger's scope reads (ADR-8021).
 pub use runtime::LogicScopeView;
@@ -55,12 +59,39 @@ mod integrations;
 pub(crate) use graph_ref::{attach_logic_graph_refs, reload_changed_logic_files};
 pub use integrations::{ENGINE_TASKS, INTEGRATION_ACTIONS, LogicActionTemplate, integration_action};
 pub(crate) use integrations::{integration_stub_registry, known_task_registry};
+// Node docs and rule sentences (spec 143 § 4.3).
+mod docs;
+pub use docs::{
+    UNDOCUMENTED_CATEGORY, check_param, engine_task_doc, engine_task_docs, rule_sentence, task_category,
+    task_label,
+};
 // The scene entity reference action (ADR-14363).
 mod resolve_entity;
 pub use resolve_entity::{
     MAX_RESOLVE_WARNINGS, RESOLVE_ENTITY_TASK, ResolveEntity, ResolveEntityWarnings, entity_by_guid,
     register_resolve_entity,
 };
+// Ejected graphs: compiled metadata and the program seam (spec 143 § 4.5, ADR-15407).
+#[cfg(feature = "logic-eject")]
+pub use runtime::compiled;
+pub use runtime::{
+    LogicKey, LogicProgram, LogicProgramDef, LogicScope, LogicScopes, LogicSetOp, LogicStep, LogicTasks,
+    StepResult,
+};
+
+/// Everything a module written by `regia logic eject` names (spec 143 § 4.5): the generated module
+/// imports this module whole, so its own item names never meet any other engine name.
+pub mod ejected {
+    pub use super::runtime::{
+        LogicKey, LogicProgram, LogicProgramDef, LogicScope, LogicScopes, LogicSetOp, LogicStep, LogicTasks,
+        StepResult, status, text_is,
+    };
+    pub use super::{LogicGraph, LogicGraphError};
+    pub use crate::blackboard::BbValue;
+    pub use crate::state_tree::Literal;
+    pub use crate::task::{BtContext, BtStatus, BtTask};
+    pub use crate::tree::BtTaskRegistry;
+}
 
 use regia_app::prelude::*;
 use regia_scene::layers::LayerParked;
@@ -79,12 +110,54 @@ use crate::task::BtContext;
 pub struct LogicInbox {
     /// Event names, oldest first.
     pub events: Vec<String>,
+    /// The payloads of the events that carry one, as `(index into events, payload)` pairs in index
+    /// order; an event without a pair has an empty payload. Rules read a payload through the
+    /// read-only `event/` scope (`event/other`, `event/amount`, `event/value`, `event/name`).
+    #[reflect(default)]
+    pub payloads: Vec<(usize, LogicEventPayload)>,
 }
 
 impl LogicInbox {
     /// Appends an event.
     pub fn push(&mut self, name: impl Into<String>) {
         self.events.push(name.into());
+    }
+
+    /// Appends an event with a payload (a trigger's `other` party, a pickup's `amount`, ...).
+    pub fn push_with(&mut self, name: impl Into<String>, payload: LogicEventPayload) {
+        self.payloads.push((self.events.len(), payload));
+        self.events.push(name.into());
+    }
+
+    /// The payload of event `index`, if it has one.
+    pub fn payload(&self, index: usize) -> Option<&LogicEventPayload> {
+        self.payloads.iter().find(|(i, _)| *i == index).map(|(_, p)| p)
+    }
+}
+
+/// What an event carries besides its name, read by rules through the `event/` scope (spec 143
+/// § 4.3): `event/other` is `other` (the event's other party: the entity that entered a trigger,
+/// picked up an item, dealt the damage), `event/amount` is `amount`, `event/value` is `value`, and
+/// `event/name` is the event's name. A key whose field is `None` is unset.
+#[derive(Reflect, Debug, Clone, Default, PartialEq)]
+#[reflect(Default)]
+pub struct LogicEventPayload {
+    /// The event's other party.
+    pub other: Option<Entity>,
+    /// A quantity (score, damage, items).
+    pub amount: Option<BbValue>,
+    /// Any other value the event names.
+    pub value: Option<BbValue>,
+}
+
+impl LogicEventPayload {
+    /// A payload naming only the other party.
+    #[must_use]
+    pub fn other(entity: Entity) -> Self {
+        Self {
+            other: Some(entity),
+            ..Self::default()
+        }
     }
 }
 
@@ -426,8 +499,16 @@ fn tick_logic_graphs_with(
         if (!graph.is_paused() || graph.is_stepping())
             && let Some(mut inbox) = host.get_mut::<LogicInbox>()
         {
-            for event in inbox.events.drain(..) {
-                graph.send_event(event);
+            let mut payloads = std::mem::take(&mut inbox.payloads);
+            payloads.sort_by_key(|(i, _)| *i);
+            let mut payloads = payloads.into_iter().peekable();
+            for (index, event) in inbox.events.drain(..).enumerate() {
+                // Pairs that point past `events` (a hand-edited inbox) are dropped with the rest.
+                while payloads.next_if(|(i, _)| *i < index).is_some() {}
+                match payloads.next_if(|(i, _)| *i == index) {
+                    Some((_, payload)) => graph.send_event_with(event, payload),
+                    None => graph.send_event(event),
+                }
             }
         }
         let reload = if reloads_waiting {

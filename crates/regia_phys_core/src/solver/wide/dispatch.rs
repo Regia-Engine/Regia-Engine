@@ -237,6 +237,9 @@ pub(crate) struct SolverScratch {
     finalize_blocks: Vec<FinalizeBlockOut>,
     static_convex_bits: BitSet,
     wide: WideScratch,
+    /// Non-state hint: true after `finalize_body` zeroes all awake bodies' `force`/`torque` until
+    /// an external force or torque write occurs. Defaults to `false` (including after restore).
+    pub(crate) no_applied_force: bool,
 }
 
 impl Clone for SolverScratch {
@@ -1334,6 +1337,8 @@ struct CommonSession<'a> {
     states: SyncSlice<'a, BodyState>,
     contacts: SyncSlice<'a, Contact>,
     small_islands: &'a [i32],
+    /// No awake body holds a force or torque ([`super::super::support::IslandScratch`] skips its scan).
+    no_applied_force: bool,
     external: SyncSlice<'a, Option<(Vec3, Vec3)>>,
     initial_velocity: SyncSlice<'a, Option<(Vec3, Vec3)>>,
     corrections: SyncSlice<'a, (Vec3, Vec3)>,
@@ -1412,6 +1417,7 @@ impl CommonSession<'_> {
                         &mut target,
                         self.ctx,
                         self.math_sync,
+                        self.no_applied_force,
                     ) {
                         held += 1;
                     }
@@ -1595,7 +1601,7 @@ impl CommonSession<'_> {
             let bodies_ref = self.bodies.subslice_ref(0..self.bodies.len());
             giant_scratch.with_mut(|gs| {
                 let mut target = self.island_target();
-                gs.try_hold_giant(island, bodies_ref, &mut target, self.ctx)
+                gs.try_hold_giant(island, bodies_ref, &mut target, self.ctx, self.no_applied_force)
             })
         }
     }
@@ -2380,6 +2386,7 @@ fn solve_and_finalize_dispatch<W: WideScratchSlot>(
         enable_sleep: world.def.enable_sleep,
         enable_continuous: world.def.enable_continuous,
         proxies_synced: world.step_scratch.proxies_synced,
+        planar: world.def.planar.is_some(),
     };
 
     let (wrote_initial, wrote_corrections, held_islands) = {
@@ -2396,6 +2403,7 @@ fn solve_and_finalize_dispatch<W: WideScratchSlot>(
                     states: SyncSlice::from_slice(&mut scratch.states),
                     contacts: SyncSlice::from_slice(&mut world.contacts),
                     small_islands: &scratch.support.small_islands,
+                    no_applied_force: scratch.no_applied_force,
                     external: SyncSlice::from_slice(&mut scratch.support.external),
                     initial_velocity: SyncSlice::from_slice(&mut scratch.support.initial_velocity),
                     corrections: SyncSlice::from_slice(&mut scratch.support.corrections),

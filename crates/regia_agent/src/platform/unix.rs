@@ -160,6 +160,14 @@ impl Drop for Guard {
 pub(crate) struct LocalStream(pub(crate) UnixStream);
 
 impl LocalStream {
+    /// Keeps a shutdown handle so a maker can close an idle connection from another thread.
+    pub(crate) fn disconnect_handle(&self) -> io::Result<Arc<dyn Fn() + Send + Sync>> {
+        let socket = self.0.try_clone()?;
+        Ok(Arc::new(move || {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }))
+    }
+
     pub(crate) fn connect(address: &str) -> io::Result<Self> {
         Ok(Self(UnixStream::connect(address)?))
     }
@@ -201,7 +209,7 @@ pub(crate) fn start_with_policy(
     token: String,
     dir: &Path,
     board: Option<RenderOutBoard>,
-    allow_fast_quit: bool,
+    allow_fast_quit: crate::local::ConnectionPolicy,
 ) -> io::Result<Option<LocalServer>> {
     crate::endpoint::prepare_dir(dir)?;
     let dir = std::path::absolute(dir)?;
@@ -280,7 +288,7 @@ fn accept_loop(
     tx: crossbeam_channel::Sender<Inbound>,
     live: Arc<AtomicUsize>,
     board: Option<RenderOutBoard>,
-    allow_fast_quit: bool,
+    allow_fast_quit: crate::local::ConnectionPolicy,
 ) {
     for stream in listener.incoming() {
         match stream {

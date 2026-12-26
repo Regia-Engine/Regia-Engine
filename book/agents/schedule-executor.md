@@ -57,7 +57,10 @@ on a machine with at least 5 hardware threads). `0` appears only when a host ask
   `pending`, `parallel`, `serial_conditions`, `serial_unknown_system` or `serial_stepping`; `systems`,
   `waves`, `widest_wave`, `pool_systems`, `work_us`, `wait_us`, `commit_us`, `parallel_jobs`),
   `jobs` (each system's `work_us`, `wait_us` and `pooled` on the latest run), and `rejected` the
-  schedules it refused with their ambiguous `pairs`. See [Deterministic parallel schedules](deterministic-parallel.md).
+  schedules it refused. Each refused entry's `pairs` are objects `{ "a", "b", "conflicts", "exclusive" }`:
+  short system names sorted so `a` <= `b`, the conflicting component or resource short names, and
+  `exclusive: true` with an empty `conflicts` list when one system takes the whole world.
+  See [Deterministic parallel schedules](deterministic-parallel.md).
 
 ## A/B on a device
 

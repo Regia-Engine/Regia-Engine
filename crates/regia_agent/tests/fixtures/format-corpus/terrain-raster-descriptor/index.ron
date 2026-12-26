@@ -5,7 +5,13 @@
             version: 1,
             file: "v1.json",
             origin: "hand-copied from the example of docs/formats/terrain.md § 14 (the schema example; equal to the fuzz-target registry fixture terrain.raster_descriptor), ADR-8639",
-            exercises: "the current version: what the loader writes today must stay readable",
+            exercises: "the v1 raster descriptor before missing_data existed: migrates to v2 with missing_data = refuse",
+        ),
+        (
+            version: 2,
+            file: "v2.json",
+            origin: "hand-copied from the example of docs/formats/terrain.md § 14 (equal to the fuzz-target registry fixture terrain.raster_descriptor), ADR-16594",
+            exercises: "the current v2 raster descriptor with anisotropic spacing, valid_mask and missing_data = holes",
         ),
     ],
 )

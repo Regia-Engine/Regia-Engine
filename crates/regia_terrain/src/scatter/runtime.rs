@@ -92,14 +92,7 @@ pub fn scatter_view_of(frame: &ExtractedFrame, width: u32, height: u32) -> Optio
     let view = frame.primary_view()?;
     let camera = view.camera;
     let aspect = width.max(1) as f32 / height.max(1) as f32;
-    let mut out = ScatterView::look_at(
-        camera.eye,
-        camera.target,
-        camera.fov_y,
-        aspect,
-        camera.near,
-        camera.far,
-    );
+    let mut out = ScatterView::of_camera(&camera, aspect);
     if let Some(sun) = frame.directional.as_ref() {
         // The uniform holds the light's travel direction; the field wants the way to the sun.
         let d = sun.direction;
@@ -107,6 +100,26 @@ pub fn scatter_view_of(frame: &ExtractedFrame, width: u32, height: u32) -> Optio
         if len > 1e-6 {
             out = out.with_sun([-d[0] / len, -d[1] / len, -d[2] / len]);
         }
+    }
+    let mut extra_dirs = Vec::new();
+    for (slot, light) in frame
+        .lights_views
+        .extra_directional
+        .iter()
+        .enumerate()
+        .take(regia_render::MAX_EXTRA_DIRECTIONAL)
+    {
+        if !frame.lights_views.extra_shadows[slot] {
+            continue;
+        }
+        let d = light.direction;
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len > 1e-6 {
+            extra_dirs.push([-d[0] / len, -d[1] / len, -d[2] / len]);
+        }
+    }
+    if !extra_dirs.is_empty() {
+        out = out.with_extra_lights(&extra_dirs);
     }
     Some(out)
 }

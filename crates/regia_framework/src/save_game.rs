@@ -25,13 +25,14 @@
 //! # Loading
 //!
 //! Loading despawns the current [`Saveable`] entities, spawns the saved ones, and replaces each
-//! registered saveable resource. A load removes only what a save records (ADR-7601): a
+//! registered saveable resource. A load removes only what a save records (ADR-7601, ADR-16582): a
 //! non-`Saveable` child of a `Saveable` entity (an emitter, a camera rig) is detached before its
 //! parent goes and re-parented, with its local transform, to the respawned entity of the same
-//! stable id (`EntityGuid` and `LevelMember` level, the key of `SaveEntityId::Level`); a child of
-//! a runtime parent (no `EntityGuid`) or of a parent the save does not hold stays alive at the
-//! root, at the world pose it had. Component payloads missing fields take defaults and unknown
-//! fields are skipped, per the engine-wide binary loading rules (`regia_ecs::serialize`).
+//! stable id — either `(LevelMember level or 0, EntityGuid)` (`SaveEntityId::Level`) or its
+//! monotonic [`RuntimeSaveId`] (`SaveEntityId::Runtime`); a child of a parent the save does not
+//! hold stays alive at the root, at the world pose it had. Component payloads missing fields take
+//! defaults and unknown fields are skipped, per the engine-wide binary loading rules
+//! (`regia_ecs::serialize`).
 //!
 //! `Entity`-typed *fields inside* components (a pawn's target, a carried item, a seat) are written
 //! as stable save ids and remapped on load ([`crate::save_entity_refs`], ADR-3239): such a
@@ -66,7 +67,11 @@ pub const SAVE_MAGIC: &[u8; 4] = b"FRTS";
 
 /// Current save-file format version. Increment when the on-disk layout changes incompatibly.
 /// Version 2 adds [`SaveFileRaw::entity_ids`] (stable entity references, ADR-3239).
-pub const SAVE_FORMAT_VERSION: u32 = 2;
+/// Version 3 adds [`SaveFileRaw::next_runtime_id`] (monotonic stable ids for runtime-spawned
+/// [`Saveable`] parents, ADR-16582).
+pub const SAVE_FORMAT_VERSION: u32 = 3;
+
+pub use crate::save_entity_refs::{RuntimeSaveId, RuntimeSaveIds};
 
 /// The largest save file the engine reads (1 GiB). A larger file is refused before any of it is
 /// read, so one oversized `.save` in the saves folder cannot exhaust memory while slots are listed.
@@ -391,6 +396,11 @@ pub struct SaveFileRaw {
     /// references were never converted (format 1); the loader converts them.
     #[serde(default)]
     pub entity_ids: Vec<crate::save_entity_refs::SaveEntityId>,
+    /// Next unallocated [`RuntimeSaveId`] (format 3, ADR-16582). Strictly greater than every
+    /// `SaveEntityId::Runtime` id written in this save or in earlier saves of the same world, so a
+    /// despawned runtime parent's id is never reused across saves or restarts.
+    #[serde(default)]
+    pub next_runtime_id: u32,
 }
 
 /// The serde field-list fingerprint of the save-file payload (hashed by `cargo xtask check-formats`).
@@ -405,10 +415,10 @@ pub fn save_schema_fingerprint() -> String {
 }
 
 /// The built-in migration sources reported to `cargo xtask check-formats`: the engine converts
-/// format 1 itself (entity references, ADR-3239). Game data migrations are registered by the game
-/// at runtime ([`SaveMigrations`]).
+/// format 1 (entity references, ADR-3239) and format 2 (`next_runtime_id`, ADR-16582) itself.
+/// Game data migrations are registered by the game at runtime ([`SaveMigrations`]).
 pub fn save_migration_sources() -> Vec<u32> {
-    vec![1]
+    vec![1, 2]
 }
 
 impl SaveFileRaw {
@@ -1095,9 +1105,12 @@ fn serialize_world(
     // Sections first: one may still change the world the entities below are read from.
     let sections = write_sections(world, spec)?;
 
-    // Entities in save-id order, `Entity` fields as save ids (ADR-3239).
-    let crate::save_entity_refs::SavedEntities { entities, entity_ids } =
-        crate::save_entity_refs::serialize_entities(world, registry, spec);
+    // Entities in save-id order, `Entity` fields as save ids (ADR-3239, ADR-16582).
+    let crate::save_entity_refs::SavedEntities {
+        entities,
+        entity_ids,
+        next_runtime_id,
+    } = crate::save_entity_refs::serialize_entities(world, registry, spec)?;
 
     // Resources: every registered saveable type present in the world, filtered by the spec.
     let mut resources: Vec<SavedResource> = Vec::new();
@@ -1144,6 +1157,7 @@ fn serialize_world(
         entities,
         resources,
         entity_ids,
+        next_runtime_id,
     })
 }
 
@@ -1284,14 +1298,66 @@ fn deserialize_world(
         }
     }
     // All saved entities exist before any reference is remapped or any component inserted.
-    let spawned: Vec<Entity> = staged.iter().map(|_| world.spawn(Saveable).id()).collect();
+    // Restore each runtime entity's stable `RuntimeSaveId` from the id table (ADR-16582) and
+    // advance the world's monotonic allocator so despawned ids are never reused.
+    let restore_runtime_ids = raw.version >= crate::save_entity_refs::ENTITY_IDS_SINCE;
+    let spawned: Vec<Entity> = (0..staged.len())
+        .map(|i| {
+            let mut entity = world.spawn(Saveable);
+            if restore_runtime_ids
+                && let Some(crate::save_entity_refs::SaveEntityId::Runtime(id)) = raw.entity_ids.get(i)
+            {
+                entity.insert(RuntimeSaveId(*id));
+            }
+            entity.id()
+        })
+        .collect();
+    {
+        let mut alloc = world.get_resource_or_insert_with::<RuntimeSaveIds>(Default::default);
+        alloc.advance_to(raw.next_runtime_id);
+        if restore_runtime_ids {
+            for id in raw.entity_ids.iter().take(spawned.len()) {
+                if let crate::save_entity_refs::SaveEntityId::Runtime(runtime_id) = id {
+                    alloc.observe(*runtime_id);
+                }
+            }
+        }
+    }
     refs.remap(world, &spawned, &mut staged, registry);
-    for (entity, components) in spawned.iter().copied().zip(staged) {
-        let Ok(mut entity_cmd) = world.get_entity_mut(entity) else {
-            continue;
-        };
-        for (reflect_component, value) in components {
+    for (save_id, (entity, components)) in spawned.iter().copied().zip(staged).enumerate() {
+        for (reflect_component, mut value) in components {
+            if let Some(parent) = crate::save_entity_refs::child_of_target(value.as_mut())
+                && regia_scene::hierarchy::would_create_cycle(world, entity, parent)
+            {
+                tracing::warn!(
+                    target: "regia_framework",
+                    "{}: saved entity {save_id} ({entity:?}) skipped ChildOf({parent:?}) that would close a loop",
+                    crate::save_entity_refs::SAVE_ENTITY_HIERARCHY_CYCLE
+                );
+                if let Some(mut report) =
+                    world.get_resource_mut::<crate::save_entity_refs::SaveEntityRefReport>()
+                {
+                    report.notes.push(crate::save_entity_refs::SaveEntityRefNote {
+                        code: crate::save_entity_refs::SAVE_ENTITY_HIERARCHY_CYCLE,
+                        entity: u32::try_from(save_id).unwrap_or(u32::MAX),
+                        component: "ChildOf".into(),
+                        field: "0".into(),
+                    });
+                }
+                continue;
+            }
+            let Ok(mut entity_cmd) = world.get_entity_mut(entity) else {
+                break;
+            };
             reflect_component.insert(&mut entity_cmd, value.as_partial_reflect(), registry);
+        }
+        // A hand-crafted save carrying an `EntityGuid` alongside a `Runtime` table entry uses
+        // its `EntityGuid` as its authoritative stable identity.
+        if world.get::<regia_scene::components::EntityGuid>(entity).is_some()
+            && world.get::<RuntimeSaveId>(entity).is_some()
+            && let Ok(mut entity_cmd) = world.get_entity_mut(entity)
+        {
+            entity_cmd.remove::<RuntimeSaveId>();
         }
     }
     reattach_unsaved_children(world, &spawned, survivors);
@@ -1311,21 +1377,35 @@ fn deserialize_world(
     Ok(())
 }
 
-/// The stable id a load matches a parent by: `(LevelMember level or 0, EntityGuid)`, the key of
-/// `SaveEntityId::Level`. Runtime entities (no `EntityGuid`) have none.
-fn stable_key(world: &World, entity: Entity) -> Option<(u128, u128)> {
-    let guid = world.get::<regia_scene::components::EntityGuid>(entity)?;
-    let level = world
-        .get::<regia_scene::level::LevelMember>(entity)
-        .map_or(0, |member| member.0);
-    Some((level, guid.0.as_u128()))
+/// Stable parent key matched across save/load: authored level entities match by
+/// `(LevelMember level or 0, EntityGuid)`, and runtime-spawned `Saveable` entities match by their
+/// monotonic [`RuntimeSaveId`] (ADR-7601, ADR-16582).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ParentKey {
+    Level(u128, u128),
+    Runtime(u32),
 }
 
-/// A non-`Saveable` child a load detached from a `Saveable` parent (ADR-7601).
+/// The stable id a load matches a parent by: `(LevelMember level or 0, EntityGuid)` for authored
+/// level entities (`SaveEntityId::Level`), or [`RuntimeSaveId`] for runtime-spawned `Saveable`
+/// entities (`SaveEntityId::Runtime`).
+fn stable_key(world: &World, entity: Entity) -> Option<ParentKey> {
+    if let Some(guid) = world.get::<regia_scene::components::EntityGuid>(entity) {
+        let level = world
+            .get::<regia_scene::level::LevelMember>(entity)
+            .map_or(0, |member| member.0);
+        return Some(ParentKey::Level(level, guid.0.as_u128()));
+    }
+    world
+        .get::<RuntimeSaveId>(entity)
+        .map(|id| ParentKey::Runtime(id.id()))
+}
+
+/// A non-`Saveable` child a load detached from a `Saveable` parent (ADR-7601, ADR-16582).
 struct UnsavedChild {
     entity: Entity,
     /// The old parent's stable id, if it had one.
-    parent_key: Option<(u128, u128)>,
+    parent_key: Option<ParentKey>,
     /// The child's local `Transform` under the old parent, restored when it is re-parented.
     local: Option<regia_scene::transform::Transform>,
 }
@@ -1375,14 +1455,15 @@ fn reattach_unsaved_children(world: &mut World, spawned: &[Entity], survivors: V
     if survivors.is_empty() {
         return;
     }
-    let mut by_key: std::collections::HashMap<(u128, u128), Entity> = std::collections::HashMap::new();
-    for entity in spawned {
-        if let Some(key) = stable_key(world, *entity) {
-            by_key.entry(key).or_insert(*entity);
+    let mut by_key: std::collections::HashMap<ParentKey, (usize, Entity)> = std::collections::HashMap::new();
+    for (save_id, entity) in spawned.iter().copied().enumerate() {
+        if let Some(key) = stable_key(world, entity) {
+            by_key.entry(key).or_insert((save_id, entity));
         }
     }
     for child in survivors {
-        let Some(parent) = child.parent_key.and_then(|key| by_key.get(&key).copied()) else {
+        let Some((parent_save_id, parent)) = child.parent_key.and_then(|key| by_key.get(&key).copied())
+        else {
             continue;
         };
         if world.get_entity(child.entity).is_err() {
@@ -1391,9 +1472,19 @@ fn reattach_unsaved_children(world: &mut World, spawned: &[Entity], survivors: V
         if regia_scene::hierarchy::would_create_cycle(world, child.entity, parent) {
             tracing::warn!(
                 target: "regia_framework",
-                "load: {:?} stays a root; re-parenting it under {parent:?} would close a loop",
+                "{}: {:?} stays a root; re-parenting it under {parent:?} would close a loop",
+                crate::save_entity_refs::SAVE_ENTITY_HIERARCHY_CYCLE,
                 child.entity
             );
+            if let Some(mut report) = world.get_resource_mut::<crate::save_entity_refs::SaveEntityRefReport>()
+            {
+                report.notes.push(crate::save_entity_refs::SaveEntityRefNote {
+                    code: crate::save_entity_refs::SAVE_ENTITY_HIERARCHY_CYCLE,
+                    entity: u32::try_from(parent_save_id).unwrap_or(u32::MAX),
+                    component: "ChildOf".into(),
+                    field: "reattach".into(),
+                });
+            }
             continue;
         }
         let Ok(mut entity_mut) = world.get_entity_mut(child.entity) else {
@@ -1807,6 +1898,7 @@ impl Plugin for SavePlugin {
             .init_resource::<SaveableResources>()
             .init_resource::<SaveSections>()
             .init_resource::<SaveMigrations>()
+            .init_resource::<RuntimeSaveIds>()
             .init_resource::<AutosaveLatch>()
             .register_type::<Saveable>()
             .insert_resource(AutosaveSlot(self.autosave_slot.clone()))
@@ -2118,6 +2210,7 @@ mod tests {
             }],
             resources: vec![],
             entity_ids: Vec::new(),
+            next_runtime_id: 0,
         };
         let mut bytes = Vec::new();
         bytes.extend_from_slice(SAVE_MAGIC);
@@ -2181,6 +2274,7 @@ mod tests {
             }],
             resources: vec![],
             entity_ids: Vec::new(),
+            next_runtime_id: 0,
         };
         let slot = SaveSlot {
             name: "Old".into(),
@@ -2245,6 +2339,7 @@ mod tests {
             entities: vec![],
             resources: vec![],
             entity_ids,
+            next_runtime_id: 0,
         };
         let ids = vec![crate::save_entity_refs::SaveEntityId::Lost];
         match frame_save_file(&raw(ids)) {
@@ -2282,6 +2377,7 @@ mod tests {
                 data,
             }],
             entity_ids: Vec::new(),
+            next_runtime_id: 0,
         };
         let bytes = frame_save_file(&raw).expect("frame");
         app.insert_resource(Score(0));
@@ -2397,6 +2493,7 @@ mod tests {
             entities: vec![],
             resources: vec![],
             entity_ids: Vec::new(),
+            next_runtime_id: 0,
         };
         let bytes = frame_save_file(&empty).expect("frame");
         SaveGame::decode(app.world_mut(), &bytes, &SaveSpec::default()).expect("decode");
@@ -2470,6 +2567,7 @@ mod tests {
                 data: vec![42, 0, 0, 0],
             }],
             entity_ids: Vec::new(),
+            next_runtime_id: 0,
         };
 
         let saved = SaveGame::save_raw(&slot, &raw).expect("save works");
@@ -2542,6 +2640,7 @@ mod tests {
                 entities: vec![],
                 resources: vec![],
                 entity_ids: Vec::new(),
+                next_runtime_id: 0,
             };
             let mut bytes = Vec::new();
             bytes.extend_from_slice(SAVE_MAGIC);
@@ -2627,6 +2726,7 @@ mod tests {
             entities,
             resources,
             entity_ids: Vec::new(),
+            next_runtime_id: 0,
         }
     }
 
@@ -2882,6 +2982,7 @@ mod tests {
             entities: vec![],
             resources: vec![],
             entity_ids: Vec::new(),
+            next_runtime_id: 0,
         };
         let mut bytes = Vec::new();
         bytes.extend_from_slice(SAVE_MAGIC);
@@ -2990,6 +3091,7 @@ mod tests {
                 entities,
                 resources: vec![],
                 entity_ids: Vec::new(),
+                next_runtime_id: 0,
             };
             let bytes = frame_save_file(&raw).expect("frame");
             let path = dir.join(format!("s{n}.save"));

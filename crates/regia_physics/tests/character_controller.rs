@@ -135,6 +135,51 @@ fn free_fall_is_not_grounded() {
 }
 
 #[test]
+fn a_falling_character_is_not_snapped_to_a_floor_below_it() {
+    let mut app = physics_app();
+    ground(&mut app);
+    settle(&mut app);
+
+    // The floor is nearer than the snap distance, but the character does not stand on it yet.
+    let result = step_character(
+        &mut app,
+        Vec3::new(0.0, REST_Y + 0.3, 0.0),
+        Vec3::new(0.02, -0.01, 0.0),
+        0.3,
+        0.5,
+    );
+    assert!(!result.grounded, "0.3 m above the floor is not on it");
+    assert_eq!(result.ground_entity, Entity::PLACEHOLDER);
+    assert!(
+        (result.translation - Vec3::new(0.02, -0.01, 0.0)).length() < 1.0e-4,
+        "{:?}",
+        result.translation
+    );
+}
+
+#[test]
+fn a_character_just_above_the_floor_is_snapped_down_to_it() {
+    let mut app = physics_app();
+    let floor = ground(&mut app);
+    settle(&mut app);
+
+    let result = step_character(
+        &mut app,
+        Vec3::new(0.0, REST_Y + 0.04, 0.0),
+        Vec3::new(0.02, -0.01, 0.0),
+        0.3,
+        0.5,
+    );
+    assert!(result.grounded, "4 cm above the floor counts as standing on it");
+    assert_eq!(result.ground_entity, floor);
+    assert!(
+        (result.translation.y + 0.04).abs() < 2.0e-3,
+        "{:?}",
+        result.translation
+    );
+}
+
+#[test]
 fn a_wall_stops_forward_motion_and_is_reported_as_a_hit() {
     let mut app = physics_app();
     ground(&mut app);

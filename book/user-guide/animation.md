@@ -301,11 +301,22 @@ fn planted_walks(source: &Skeleton, target: &Skeleton, clips: &[AnimationClip]) 
 }
 ```
 
-A `.retarget.ron` setup saves the goals in its `ik_goals` list (format v2; see
+A `.retarget.ron` setup saves the goals in its `ik_goals` list (see
 `docs/formats/retarget-ron.md`). The editor's Retarget panel has a goals list with role pickers and
 a toggle that previews the bake with its goals. `Retargeter::check` and `anim.retarget_check`
 report each goal's residual and the planted slide. See
 [Retargeting in the editor](../agents/retargeting.md).
+
+Two more options change how a clip is retargeted:
+
+- `RetargetOptions::solver`: `RetargetSolver::WholeBody` solves the hips and the joints together, so that the hands
+  and feet reach the source's places, scaled to the target. The default, `Transfer`, copies bone directions.
+- `RetargetOptions::foot_plant`: hold each foot where it lands. A clip without foot marks gets its contacts from the
+  height and speed of the feet.
+
+The result is an ordinary clip. For poses that arrive while the game runs, use `LiveRetargeter`: push a source pose
+each frame and get the target's pose back. It lags by one frame with foot planting and by none without. See
+[Retarget live poses](../agents/retarget-crowds.md#retarget-live-poses).
 
 ## Root motion on characters
 

@@ -73,16 +73,16 @@ Since format v3 (ADR-7818) a description lists its suns, up to four:
 - The first sun is the scene's sun: `sky_atmosphere` follows it, and the volume records it as the baked sun.
   The others are the scene's extra suns (`PtScene::extra_suns`), the same lights the frame's extra
   `DirectionalLight`s become ([Render lights](render-lights.md)).
-- Every bake takes every sun: the GPU and CPU probe bakes put each sun's bounce in the sun component, and the
+- Every bake takes every sun: the GPU and CPU probe bakes store the primary sun's bounce in `sun_bounce` and
+  the extra suns' bounce in their own `extra_suns` component (`.fgiv` v6, ADR-10494, ADR-15791), and the
   CPU and GPU lightmap bakes also bake each one's direct light with `direct_sun`. The energies add: a bake of
-  both suns is the bake of each alone, summed (`crates/regia_pt/tests/multi_sun_bake.rs`).
+  both suns equals the bake of each alone, summed (`crates/regia_pt/tests/multi_sun_bake.rs`).
 - A fifth sun is refused (`bake_desc_invalid` at `suns`). A v3 file with the old `sun` key, or a v0-v2 file
   with `suns`, is refused with `bake_desc_invalid` naming the key.
 - Older files keep loading: their one `sun` reads as a one-element `suns`, and `regia upgrade-project --write`
   rewrites `sun: Some(s)` to `suns: [s]` on disk. A one-sun file bakes the same bytes before and after.
-- With `follow_sun`, the runtime scales the whole sun component by the frame's sun over the first baked sun,
-  so the other suns' bounce follows the first sun's level. Bake several suns for a scene that keeps them
-  at the baked levels.
+- With `follow_sun`, the runtime scales only `sun_bounce` by the frame's primary sun over the first baked sun;
+  `extra_suns` stays separate and scales by `BakedGiSettings::extra_sun_scale` (default 1.0, ADR-15791).
 - The level export (`level.export_bake`, `regia bake-gi --from-scene`) and the editor's bake panel write the
   suns the frame draws, in the frame's order (ADR-10204): the lowest-entity drawn directional light is the sun,
   the next three are extra suns (authored illuminance and color, angular radius 0, as the frame draws them).

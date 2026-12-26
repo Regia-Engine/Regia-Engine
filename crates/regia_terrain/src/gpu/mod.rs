@@ -82,11 +82,13 @@ pub use warm::{TerrainWarm, terrain_warm_formats, terrain_warm_job, warm_terrain
 ///
 /// `(name, source)` pairs for `cargo xtask check-shaders`. The same files are
 /// created through `regia_render::wgsl_source` when the pipelines are built.
+///
+/// `world_displacement.wgsl` is not listed: it has no entry point, so it is no valid Vulkan module
+/// by itself, and every shader that uses it carries (and is checked with) the same text.
 #[must_use]
-pub fn shader_sources() -> [(&'static str, &'static str); 10] {
+pub fn shader_sources() -> [(&'static str, &'static str); 9] {
     [
         ("terrain.wgsl", include_str!("terrain.wgsl")),
-        ("world_displacement.wgsl", include_str!("world_displacement.wgsl")),
         ("vt.wgsl", include_str!("vt.wgsl")),
         ("scatter.wgsl", include_str!("scatter.wgsl")),
         ("water.wgsl", include_str!("water.wgsl")),
@@ -1006,6 +1008,11 @@ pub(crate) const ENGINE_CLOUD_BINDING: u32 = 17;
 pub(crate) const ENGINE_LIGHT_PROFILES_BINDING: u32 = 19;
 /// The shadow slot past the cascades that draws into the precipitation occlusion tile.
 pub(crate) const PRECIP_SHADOW_SLOT: u32 = 4;
+/// First shadow slot for extra directional shadow cascades (`5..5 + MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES`, ADR-16567).
+pub(crate) const EXTRA_SHADOW_SLOT_BASE: u32 = 5;
+/// Total cascade uniform slots on [`TerrainGpu`] (4 sun + 1 precip + extra directional cascades).
+pub(crate) const TOTAL_CASCADE_SLOTS: usize =
+    EXTRA_SHADOW_SLOT_BASE as usize + regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES;
 
 /// First `vertex_index` of a mouth-band draw (ADR-8569): `terrain.wgsl`'s `displaced` reads a
 /// vertex at or past it from the band words, not from the node grid (a dense node grid has at
@@ -1504,11 +1511,21 @@ pub struct TerrainGpu {
     underside_states: HashMap<QuadNode, bool>,
     /// Per node of the selection being staged: it touches the underside mask.
     slot_underside: Vec<bool>,
-    /// The front-face-culled pipelines (depth prepass, color, velocity), built once an underside
-    /// mask is set and the shared pipelines exist.
+    /// The front-face-culled pipelines (depth prepass, color, velocity, decal receiver, local
+    /// shadow), built once an underside mask is set and the shared pipelines exist.
     shared_underside: Option<UndersidePipelines>,
-    /// Index into `draw_lists` of the underside's list (the camera list's nodes under the mask).
+    /// Index into `draw_lists` of the underside's camera list (nodes in the view frustum under the mask).
     underside_list: Option<usize>,
+    /// Index into `draw_lists` of all selected nodes touching the underside mask (for local-light shadows).
+    underside_shadow_list: Option<usize>,
+    /// Per-tile uniform buffers for local-light underside shadows, grown on demand while underside is set.
+    local_shadow_bufs: Vec<wgpu::Buffer>,
+    /// Bind groups matching [`Self::local_shadow_bufs`].
+    local_shadow_binds: Vec<wgpu::BindGroup>,
+    /// Cached uploaded bytes matching [`Self::local_shadow_bufs`].
+    local_shadow_bytes: Vec<Vec<u8>>,
+    /// Active dirty local-light tiles `(tile_index, slot_in_local_shadow_binds)` for this frame.
+    local_shadow_tiles: Vec<(u32, usize)>,
     /// Hole-culled index lists the last node upload built ([`crate::holes::build_node_indices`]).
     hole_index_builds_last: u32,
 
@@ -2687,10 +2704,10 @@ impl TerrainGpu {
             label: Some("terrain cascade layout"),
             entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX, false)],
         });
-        // Four cascades, then the precipitation occlusion tile (`PRECIP_SHADOW_SLOT`).
-        let mut cascade_bufs = Vec::with_capacity(5);
-        let mut cascade_binds = Vec::with_capacity(5);
-        for i in 0..5 {
+        // Four sun cascades, precipitation occlusion (`PRECIP_SHADOW_SLOT`), and extra directional cascades.
+        let mut cascade_bufs = Vec::with_capacity(TOTAL_CASCADE_SLOTS);
+        let mut cascade_binds = Vec::with_capacity(TOTAL_CASCADE_SLOTS);
+        for i in 0..TOTAL_CASCADE_SLOTS {
             let buf = make_uniform_buffer(
                 &format!("terrain cascade {i}"),
                 size_of::<CascadeUniform>() as u64,
@@ -2849,6 +2866,11 @@ impl TerrainGpu {
             slot_underside: Vec::new(),
             shared_underside: None,
             underside_list: None,
+            underside_shadow_list: None,
+            local_shadow_bufs: Vec::new(),
+            local_shadow_binds: Vec::new(),
+            local_shadow_bytes: Vec::new(),
+            local_shadow_tiles: Vec::new(),
             hole_index_builds_last: 0,
             scatter_params_buffer,
             scatter_bind,
@@ -5628,6 +5650,60 @@ impl TerrainGpu {
         self.hole_lattice.as_deref()
     }
 
+    /// Replaces the node grid and root after a lod-height change.
+    ///
+    /// Index buffers are rebuilt when the cell count changes. Hole, dense and steep caches are
+    /// dropped either way, and the terrain uniform's grid and root are written so the next
+    /// prepare draws the new mesh.
+    pub(crate) fn replace_grid(&mut self, grid_size: u32, root_level: u32) {
+        let grid_changed = self.config.grid_size != grid_size;
+        if !grid_changed && self.root_level == root_level {
+            return;
+        }
+        self.config.grid_size = grid_size;
+        self.root_level = root_level;
+        if grid_changed {
+            let g = grid_size;
+            let (grid_index_buffer, grid_index_count) =
+                grid_indices(&self.device, "terrain grid indices", g, 1);
+            let (shadow_index_buffer, shadow_index_count) = grid_indices(
+                &self.device,
+                "terrain shadow grid indices",
+                g,
+                (g / SHADOW_GRID_SIZE).max(1),
+            );
+            let (dense_index_buffer, dense_index_count) =
+                grid_indices(&self.device, "terrain dense grid indices", g * 2, 1);
+            let (dense_shadow_index_buffer, dense_shadow_index_count) = grid_indices(
+                &self.device,
+                "terrain dense shadow grid indices",
+                g * 2,
+                (g * 2 / SHADOW_GRID_SIZE).max(1),
+            );
+            self.grid_index_buffer = grid_index_buffer;
+            self.grid_index_count = grid_index_count;
+            self.shadow_index_buffer = shadow_index_buffer;
+            self.shadow_index_count = shadow_index_count;
+            self.dense_index_buffer = dense_index_buffer;
+            self.dense_index_count = dense_index_count;
+            self.dense_shadow_index_buffer = dense_shadow_index_buffer;
+            self.dense_shadow_index_count = dense_shadow_index_count;
+        }
+        self.hole_index_buffers.clear();
+        self.hole_states.clear();
+        self.hole_cut_nodes.clear();
+        self.underside_states.clear();
+        self.dense_cpu.clear();
+        self.steep_nodes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.terrain_uniform.grid_size = grid_size as f32;
+        self.terrain_uniform.root_level = root_level as f32;
+        self.queue
+            .write_buffer(&self.terrain_buffer, 0, bytemuck::bytes_of(&self.terrain_uniform));
+    }
+
     /// Rebuilds the hole words (and the GI's coverage-only copy) and drops the node caches.
     fn upload_holes(&mut self) {
         self.hole_index_buffers.clear();
@@ -5827,6 +5903,8 @@ impl TerrainGpu {
         self.underside_states.clear();
         if self.underside.is_none() {
             self.shared_underside = None;
+            self.local_shadow_tiles.clear();
+            self.underside_shadow_list = None;
         }
         self.write_hole_words();
         self.ensure_shared_underside();
@@ -5883,56 +5961,179 @@ impl TerrainGpu {
         }
     }
 
-    /// Appends the underside's draw list to the staged lists: the nodes of the camera list
-    /// (`lists[UNDERSIDE_SOURCE_LIST]`) that touch the underside mask, regular grid first, then
-    /// the fine grid. A node a hole covers entirely is left out; the underside's fragment cut
-    /// discards the rest of every hole.
-    fn stage_underside_list(&mut self, selection: &LodSelection, lists: &[&[u32]]) {
-        self.underside_list = None;
-        let Some(camera) = lists
-            .get(UNDERSIDE_SOURCE_LIST)
-            .filter(|_| self.underside.is_some())
-        else {
-            return;
-        };
-        let start = self.slot_scratch.len() as u32;
-        self.list_dense.clear();
-        for &slot in *camera {
-            let i = slot as usize;
-            if !self.slot_underside.get(i).copied().unwrap_or(false) {
-                continue;
+    /// Uploads the extra directional shadow cascades' uniforms into `cascade_bufs` slots
+    /// `EXTRA_SHADOW_SLOT_BASE..` (ADR-16567).
+    pub(crate) fn upload_extra_cascades(
+        &mut self,
+        cascades: &[regia_render::SharedExtraCascade],
+        shadow_eyes: &[Option<[f32; 2]>],
+        upload: &mut regia_render::SharedUpload<'_>,
+    ) {
+        self.cascade_bytes.resize(self.cascade_bufs.len(), Vec::new());
+        for (i, cascade) in cascades
+            .iter()
+            .enumerate()
+            .take(regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES)
+        {
+            let slot = EXTRA_SHADOW_SLOT_BASE as usize + i;
+            if slot >= self.cascade_bufs.len() {
+                break;
             }
-            let Some(draw) = selection.nodes.get(i) else {
-                continue;
+            let eye = shadow_eyes.get(i).copied().flatten();
+            let uniform = CascadeUniform {
+                light_view_proj: cascade.view_proj,
+                morph_eye: eye.map_or([0.0; 4], |e| [e[0], 0.0, e[1], 1.0]),
             };
-            if self.hole_cut_nodes.contains(&draw.node)
-                || self.slot_holes.get(i).copied() == Some(NodeHoleState::Full)
-            {
-                continue;
-            }
-            if self.dense_cpu.get(i).copied().unwrap_or(false) {
-                self.list_dense.push(slot);
-            } else {
-                self.slot_scratch.push(slot);
-            }
+            upload.write_if_changed(
+                &mut self.cascade_bytes[slot],
+                &self.cascade_bufs[slot],
+                bytemuck::bytes_of(&uniform),
+            );
         }
-        let plain = self.slot_scratch.len() as u32 - start;
-        let dense = std::mem::take(&mut self.list_dense);
-        self.slot_scratch.extend_from_slice(&dense);
-        let dense_n = dense.len() as u32;
-        self.list_dense = dense;
-        self.draw_lists.push(DrawList {
-            start,
-            plain,
-            dense: dense_n,
-            len: plain + dense_n,
-        });
-        self.underside_list = Some(self.draw_lists.len() - 1);
     }
 
-    /// Draws the underside's list into a camera pass (depth prepass, color, velocity) with the
-    /// underside pipelines; returns whether it drew. Nothing without an underside mask, in the
-    /// shadow and decal-receiver passes, or before [`Self::ensure_shared`].
+    /// Uploads the dirty local-light shadow tile matrices for terrain underside casting
+    /// (ADR-16567). Does nothing when no underside mask is set or `tiles` is empty.
+    pub(crate) fn upload_local_shadows(
+        &mut self,
+        tiles: &[regia_render::SharedLocalShadowTile],
+        upload: &mut regia_render::SharedUpload<'_>,
+    ) {
+        self.local_shadow_tiles.clear();
+        if self.underside.is_none() || tiles.is_empty() {
+            return;
+        }
+        while self.local_shadow_bufs.len() < tiles.len() {
+            let idx = self.local_shadow_bufs.len();
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("terrain underside local shadow vp"),
+                size: std::mem::size_of::<CascadeUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("terrain underside local shadow bind"),
+                layout: &self.cascade_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buf.as_entire_binding(),
+                }],
+            });
+            self.local_shadow_bufs.push(buf);
+            self.local_shadow_binds.push(bind);
+            self.local_shadow_bytes.push(Vec::new());
+            let _ = idx;
+        }
+        for (slot, tile) in tiles.iter().enumerate() {
+            let uniform = CascadeUniform {
+                light_view_proj: tile.view_proj,
+                morph_eye: [0.0; 4],
+            };
+            upload.write_if_changed(
+                &mut self.local_shadow_bytes[slot],
+                &self.local_shadow_bufs[slot],
+                bytemuck::bytes_of(&uniform),
+            );
+            self.local_shadow_tiles.push((tile.tile_index, slot));
+        }
+    }
+
+    /// Draws the terrain underside as a local-light shadow caster into `tile_index`'s atlas pass
+    /// (front faces culled, masked to `underside_kept`). Returns whether it drew.
+    pub(crate) fn draw_underside_local_shadow<'a>(
+        &'a self,
+        pass: &mut wgpu::RenderPass<'a>,
+        selection: &LodSelection,
+        tile_index: u32,
+    ) -> bool {
+        let Some(pipeline) = self.shared_underside.as_ref().and_then(|set| set.shadow.as_ref()) else {
+            return false;
+        };
+        let Some(list) = self.underside_shadow_list else {
+            return false;
+        };
+        if self.draw_lists.get(list).is_none_or(|l| l.len == 0) {
+            return false;
+        }
+        let Some(&(_, slot)) = self
+            .local_shadow_tiles
+            .iter()
+            .find(|&&(idx, _)| idx == tile_index)
+        else {
+            return false;
+        };
+        let Some(vp_bind) = self.local_shadow_binds.get(slot) else {
+            return false;
+        };
+        let _span = tracing::trace_span!("terrain_draw_underside_local_shadow", tile_index).entered();
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.frame_bind, &[]);
+        pass.set_bind_group(1, &self.terrain_bind, &[]);
+        pass.set_bind_group(2, &self.node_bind, &[]);
+        pass.set_bind_group(4, vp_bind, &[]);
+        self.draw_list(pass, selection, list, true, None);
+        true
+    }
+
+    /// Appends the underside's draw lists to the staged lists: the camera-visible nodes under
+    /// the underside mask (depth, color, velocity, decal receiver) and all selected nodes under
+    /// the underside mask (local-light shadows, including roof nodes behind the camera).
+    fn stage_underside_list(&mut self, selection: &LodSelection, lists: &[&[u32]]) {
+        self.underside_list = None;
+        self.underside_shadow_list = None;
+        if self.underside.is_none() {
+            return;
+        }
+        let mut push_filtered = |source: &[u32]| -> Option<usize> {
+            let start = self.slot_scratch.len() as u32;
+            self.list_dense.clear();
+            for &slot in source {
+                let i = slot as usize;
+                if !self.slot_underside.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                let Some(draw) = selection.nodes.get(i) else {
+                    continue;
+                };
+                if self.hole_cut_nodes.contains(&draw.node)
+                    || self.slot_holes.get(i).copied() == Some(NodeHoleState::Full)
+                {
+                    continue;
+                }
+                if self.dense_cpu.get(i).copied().unwrap_or(false) {
+                    self.list_dense.push(slot);
+                } else {
+                    self.slot_scratch.push(slot);
+                }
+            }
+            let plain = self.slot_scratch.len() as u32 - start;
+            let dense = std::mem::take(&mut self.list_dense);
+            self.slot_scratch.extend_from_slice(&dense);
+            let dense_n = dense.len() as u32;
+            self.list_dense = dense;
+            self.draw_lists.push(DrawList {
+                start,
+                plain,
+                dense: dense_n,
+                len: plain + dense_n,
+            });
+            Some(self.draw_lists.len() - 1)
+        };
+        if let Some(camera) = lists.get(UNDERSIDE_SOURCE_LIST) {
+            self.underside_list = push_filtered(camera);
+        }
+        // Build the local-light shadow list over all nodes in the camera selection (which may
+        // sit behind the camera) from the last list when provided, else fall back to camera.
+        if let Some(shadow_source) = lists.get(UNDERSIDE_SHADOW_SOURCE_LIST) {
+            self.underside_shadow_list = push_filtered(shadow_source);
+        } else {
+            self.underside_shadow_list = self.underside_list;
+        }
+    }
+
+    /// Draws the underside's list into a camera pass (depth prepass, color, velocity, decal
+    /// receiver) with the underside pipelines; returns whether it drew. Nothing without an
+    /// underside mask, in the shadow pass, or before [`Self::ensure_shared`].
     pub fn draw_underside<'a>(
         &'a self,
         pass: &mut wgpu::RenderPass<'a>,
@@ -5946,7 +6147,8 @@ impl TerrainGpu {
             regia_render::SharedPass::Depth => &set.depth,
             regia_render::SharedPass::Color => &set.color,
             regia_render::SharedPass::Velocity => &set.velocity,
-            regia_render::SharedPass::Shadow { .. } | regia_render::SharedPass::Receiver => return false,
+            regia_render::SharedPass::Receiver => &set.receiver,
+            regia_render::SharedPass::Shadow { .. } => return false,
         };
         if self.draw_lists.get(list).is_none_or(|l| l.len == 0) {
             return false;
@@ -6090,10 +6292,93 @@ impl TerrainGpu {
                 multiview_mask: None,
                 cache: regia_render::pipeline_cache::cache_for(&self.device).as_deref(),
             });
+        let receiver = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("terrain shared receiver (underside)"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_receiver"),
+                    compilation_options: underside_options(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive,
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: self.depth_format,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: -1,
+                        slope_scale: 0.0,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: regia_render::pipeline_cache::cache_for(&self.device).as_deref(),
+            });
+        let shadow =
+            (self.device.limits().max_bind_groups >= regia_render::TERRAIN_SHARED_BIND_GROUPS).then(|| {
+                let shadow_layout = self
+                    .device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("terrain shared underside shadow layout"),
+                        bind_group_layouts: &[
+                            Some(&self.frame_layout),
+                            Some(&self.terrain_layout),
+                            Some(&self.node_layout),
+                            None,
+                            Some(&self.cascade_layout),
+                        ],
+                        immediate_size: 0,
+                    });
+                self.device
+                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("terrain shared shadow (underside)"),
+                        layout: Some(&shadow_layout),
+                        vertex: wgpu::VertexState {
+                            module: shader,
+                            entry_point: Some("vs_shadow_holes"),
+                            compilation_options: Default::default(),
+                            buffers: &[],
+                        },
+                        fragment: Some(wgpu::FragmentState {
+                            module: shader,
+                            entry_point: Some("fs_underside"),
+                            compilation_options: Default::default(),
+                            targets: &[],
+                        }),
+                        primitive,
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: self.depth_format,
+                            depth_write_enabled: Some(true),
+                            depth_compare: Some(wgpu::CompareFunction::Less),
+                            stencil: Default::default(),
+                            bias: Default::default(),
+                        }),
+                        multisample: Default::default(),
+                        multiview_mask: None,
+                        cache: regia_render::pipeline_cache::cache_for(&self.device).as_deref(),
+                    })
+            });
         UndersidePipelines {
             depth,
             color: self.shared_color_pipeline(shader, format, false, false, true),
             velocity,
+            receiver,
+            shadow,
         }
     }
 
@@ -9697,9 +9982,14 @@ fn append_band_words(words: &mut Vec<u32>, bands: Option<&crate::mesh_layer::Mou
     at
 }
 
-/// The list of [`TerrainGpu::upload_shared`] the underside's draw list is taken from: the
-/// camera's (the depth prepass, color and velocity passes draw it).
+/// The list of [`TerrainGpu::upload_shared`] the underside's camera draw list is taken from:
+/// the camera's (the depth prepass, color, velocity and decal-receiver passes draw it).
 const UNDERSIDE_SOURCE_LIST: usize = 4;
+
+/// Optional list index holding every selected node of the camera selection (including nodes
+/// behind the camera) for underside local-light shadow casting (ADR-16567).
+pub(crate) const UNDERSIDE_SHADOW_SOURCE_LIST: usize =
+    10 + 2 * regia_render::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES;
 
 /// Appends the underside mask ([`TerrainGpu::set_underside`]) to the hole words: its
 /// [`HolesMask::gpu_words`], then one word holding the index of their first word, which
@@ -9727,13 +10017,15 @@ fn holes_storage(device: &wgpu::Device, mask: Option<&HolesMask>) -> wgpu::Buffe
     )
 }
 
-/// The underside's pipelines ([`TerrainGpu::set_underside`]): the camera passes with front
-/// faces culled and the underside cut (`terrain.wgsl`'s `underside_kept`).
+/// The underside's pipelines ([`TerrainGpu::set_underside`]): the camera passes and local-light
+/// shadow caster with front faces culled and the underside cut (`terrain.wgsl`'s `underside_kept`).
 #[derive(Clone)]
 struct UndersidePipelines {
     depth: wgpu::RenderPipeline,
     color: wgpu::RenderPipeline,
     velocity: wgpu::RenderPipeline,
+    receiver: wgpu::RenderPipeline,
+    shadow: Option<wgpu::RenderPipeline>,
 }
 
 /// One shared pass's pipelines ([`TerrainGpu::ensure_shared`]).

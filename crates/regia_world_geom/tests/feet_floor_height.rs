@@ -3,7 +3,7 @@
 //! `resolve_feet` uses for its step and drop limits, so routing through the generic helper keeps
 //! every reachable support a direct `resolve_feet` call finds.
 
-use regia_phys_core::geom::height::{GridFrame, HeightGrid, HeightInterp};
+use regia_phys_core::geom::height::{GridFrame, HeightGrid, HeightInterp, Scale};
 use regia_phys_core::geom::tris::{LayeredGroundParams, StaticTriSet};
 use regia_phys_core::query::floor::{FloorQuery, GroundRule};
 use regia_phys_core::query::layered::LayeredGround;
@@ -86,7 +86,7 @@ fn layered_column_transition_under_a_bridge_matches_direct_resolution() {
     let frame = GridFrame {
         origin: [0.0, 0.0],
         spacing: 1.0,
-        height_scale: 1.0,
+        height_scale: Scale::IDENTITY,
         ..GridFrame::default()
     };
     let terrain = HeightGrid::new(frame, HeightInterp::Bilinear, 16, 16, vec![0.0; 256]).expect("flat grid");

@@ -298,7 +298,7 @@ pub fn find_project(start: &Path) -> PathBuf {
 /// file that needs a recook is an error. A level with neither file adds nothing. The headless
 /// export carries the chunks only: the loaded mouths have no band, collar, throat or body
 /// geometry of their own (the cooked sections hold it).
-fn spawn_level_mesh_layers(
+pub(crate) fn spawn_level_mesh_layers(
     world: &mut regia_app::prelude::World,
     project: &Path,
     level: &Path,

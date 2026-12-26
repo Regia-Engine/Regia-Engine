@@ -111,6 +111,7 @@ fn proc_state(pid: u32) -> Option<u8> {
 mod posix_alive {
     #![allow(unsafe_code)] // `kill` with signal 0 has no wrapper in std.
 
+    // SAFETY: the POSIX signature of `kill(2)`; `pid_t` and `int` are 32-bit on every Unix target.
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }

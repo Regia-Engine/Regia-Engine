@@ -213,8 +213,11 @@ WorldStreaming::pin_wait_scans	pub fn pin_wait_scans(&self) -> u64
 WorldStreaming::pins	pub fn pins(&self) -> impl Iterator<Item = &Pin> + '_
 WorldStreaming::plan_cell_visits	pub fn plan_cell_visits(&self) -> u64
 WorldStreaming::prepare_teleport	pub fn prepare_teleport(&mut self, _: [f64; 3]) -> Result<PinId, StreamRuntimeError>
+WorldStreaming::prepare_teleport_in_level	pub fn prepare_teleport_in_level(&mut self, _: LevelId, _: [f64; 3]) -> Result<PinId, StreamRuntimeError>
 WorldStreaming::queue_move	pub fn queue_move(&mut self, _: PinId, _: Entity, _: [f64; 3], _: Readiness, _: f64)
+WorldStreaming::queue_move_for_level	pub fn queue_move_for_level(&mut self, _: PinId, _: LevelId, _: Entity, _: [f64; 3], _: Readiness, _: f64) -> Result<(), StreamRuntimeError>
 WorldStreaming::queued_move_level	pub fn queued_move_level(&self, _: PinId) -> Option<Option<LevelId>>
+WorldStreaming::queued_move_levels	pub fn queued_move_levels(&self, _: PinId) -> Option<&[LevelId]>
 WorldStreaming::queued_moves	pub fn queued_moves(&self) -> usize
 WorldStreaming::ready_near	pub fn ready_near(&self, _: &StreamGates, _: [f64; 3], _: f64, _: Readiness) -> bool
 WorldStreaming::record	pub fn record(&self, _: LevelId, _: CellCoord) -> Option<&CellRecord>

@@ -400,11 +400,26 @@ pub(crate) fn require_hardware_adapter(info: &wgpu::AdapterInfo, selection: &cra
     check_hardware_adapter_with(require_adapter_mode(), requested_name.as_deref(), info, selection);
 }
 
+/// Counts every queue submission of the process for the suspended-submit audit (spec 140 § 4
+/// rule 1): bakes, readbacks and other one-off work submit on the `wgpu::Queue` directly.
+fn observe_submits() {
+    #[cfg(regia_submit_observer)]
+    wgpu::hal::submit_observer::install(regia_platform::note_gpu_submit);
+}
+
+/// The count of a [`TrackedQueue`] submit in a build whose wgpu-hal has no submit observer
+/// (upstream wgpu-hal, the browser): there the frame path is all that can be counted.
+fn note_untracked_backend_submit() {
+    #[cfg(not(regia_submit_observer))]
+    regia_platform::note_gpu_submit();
+}
+
 /// Creates a new instance under the loader-list lock (the body of [`create_instance`]), with the
 /// vendor upscalers' creation hooks when `vendor_hooks` is set and the build has one.
 fn new_instance(descriptor: wgpu::InstanceDescriptor, vendor_hooks: bool) -> wgpu::Instance {
     let _mem = regia_core::memory::enter_owner(&crate::heap_owners::DEVICE);
     INSTANCE_CREATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    observe_submits();
     ensure_driver_shader_cache_dir();
     let _guard = loader_list_lock();
     let vulkan = descriptor.backends.contains(wgpu::Backends::VULKAN);
@@ -717,6 +732,9 @@ pub fn baseline_optional_features(adapter_features: wgpu::Features) -> wgpu::Fea
         // One pass over a two-layer target: the XR multiview strategy (ADR-1918). Costs nothing
         // on a device that does not use it.
         wgpu::Features::MULTIVIEW,
+        // 16-bit normalized textures (`R16Unorm` / `Rg16Unorm`) for lossless 16-bit material
+        // height maps (ADR-15974); falls back to `Rg16Float` when the adapter lacks it.
+        wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
     ] {
         if adapter_features.contains(feature) {
             features |= feature;
@@ -911,6 +929,30 @@ impl RenderDevice {
         )
     }
 
+    /// A headless ray-query device that withholds `withheld` even where the adapter offers it
+    /// (for example withholding `EXPERIMENTAL_RAY_HIT_VERTEX_RETURN` to verify global-buffer hit
+    /// attributes without hit-vertex return, ADR-16043 / ADR-16679).
+    ///
+    /// # Errors
+    ///
+    /// No adapter, or the request cannot be satisfied (see [`Self::new`]).
+    pub fn headless_with_ray_queries_withholding(withheld: wgpu::Features) -> Result<Self, RenderError> {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = instance_backends();
+        descriptor.flags = instance_flags();
+        let instance = create_instance(descriptor);
+        crate::boot::mark_named("instance");
+        Self::new_with_request(
+            instance,
+            None,
+            None,
+            crate::hwrt::HwrtRequest::On,
+            withheld,
+            0,
+            false,
+        )
+    }
+
     fn new_with_request(
         instance: wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
@@ -1068,6 +1110,7 @@ impl RenderDevice {
         let (hwrt_request, hwrt_probe, hwrt) =
             crate::hwrt::probe::plan_device_request(&adapter, profile.is_some(), hwrt_request);
         features |= hwrt.features;
+        features &= !withheld;
         let device_descriptor = wgpu::DeviceDescriptor {
             label: Some("regia device"),
             required_limits,
@@ -1232,6 +1275,8 @@ impl RenderDevice {
         queue: wgpu::Queue,
         capabilities: RenderCapabilities,
     ) -> Self {
+        // The device may come from an instance this crate did not make (an XR runtime's).
+        observe_submits();
         let compiler = dx12_compiler_in_use(capabilities.backend);
         let dxil_cache_warm = crate::pipeline_cache::dxil_cache_warm_on_start(capabilities.backend);
         let notices = crate::backend_policy::select_render_notices(
@@ -1647,8 +1692,7 @@ impl TrackedQueue {
     {
         crate::frame_stats::note_submit();
         crate::staging_flush::note_submit();
-        // Spec 140 § 4 rule 1: a submit while the app is suspended is counted by the surface audit.
-        regia_platform::note_gpu_submit();
+        note_untracked_backend_submit();
         let index = self.inner.submit(command_buffers);
         // Spec 54: the frame thread's pass markers become this submission's record, and the
         // GPU's completion of it is counted.
@@ -1697,7 +1741,7 @@ impl TrackedQueue {
         let _span = tracing::info_span!("staging_flush").entered();
         let bytes = crate::staging_flush::take_pending();
         crate::frame_stats::note_submit();
-        regia_platform::note_gpu_submit();
+        note_untracked_backend_submit();
         let index = self.inner.submit(std::iter::empty());
         let mut waited = false;
         if let Some(wait) = &self.flush_wait {
@@ -2511,7 +2555,8 @@ mod baseline_feature_tests {
             | wgpu::Features::FLOAT32_FILTERABLE
             | wgpu::Features::FLOAT32_BLENDABLE
             | wgpu::Features::SHADER_EARLY_DEPTH_TEST
-            | wgpu::Features::SHADER_F16;
+            | wgpu::Features::SHADER_F16
+            | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
         assert_eq!(
             baseline_optional_features(offered | wgpu::Features::PIPELINE_CACHE),
             offered

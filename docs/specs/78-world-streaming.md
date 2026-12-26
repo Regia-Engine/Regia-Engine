@@ -506,15 +506,17 @@ game pattern is `prepare_teleport(target)`, wait for `ready_near(target, r, SimR
 move the player. Level open of a streamed level waits for the cells around the start sources to reach `SimReady`
 (`wait_on_open: true` by default), counted in the level load report, so the player never spawns over a hole.
 
-As built (ADR-8813): a queued teleport move (`queue_move`, `stream.teleport` with `move_source`) belongs to the first open
-level (by id) whose cooked cell bounds hold its target. Closing that level drops the move and its pin while other levels
-stay open, so it never fires against another level's grid; a target outside every open level is dropped when the last
-level closes.
+As built (ADR-8813, ADR-16585): a queued teleport move (`queue_move`, `stream.teleport` with `move_source`) belongs to
+every open level whose cooked cell bounds hold its target at queue time (`WorldStreaming::queued_move_levels` lists
+them; `queued_move_level` reports the first remaining owner). Closing an owning level removes it from the move's owner
+set; the move and its pin survive symmetrically as long as at least one owning level remains open (independent of level
+id order), and drop when the last owning level closes while other non-overlapping levels stay open. Levels opened after
+the move is queued do not inherit it. A target outside every open level is dropped when the last level closes.
 
-Overlapping levels: when the cooked cell bounds of two open levels both hold the target, the move belongs to the
-level with the lower id (the runtime's level map order, `WorldStreaming::queued_move_level` reports it). Closing that
-level drops the move and its pin even though the other level still covers the target; closing the other level leaves
-the move queued. A game that wants the move to survive re-queues it after the close.
+Explicit level targeting: when two open levels overlap at the target and a caller wants the move bound to one specific
+level, `WorldStreaming::prepare_teleport_in_level` and `WorldStreaming::queue_move_for_level` bind the move exclusively
+to that open level (refusing a closed level or unknown pin without storing a move). Closing any other overlapping level
+leaves it queued; closing the bound level drops it and releases its pin.
 
 ## 9. Async IO and cancellation
 
@@ -551,9 +553,11 @@ A cell stops being wanted (beyond `unload_radius` for every source, or dropped b
 - `Applying`: spawning stops at the next batch; what was spawned despawns (the cell goes `Unloading`).
 - `Spawned` and later: an ordinary unload.
 
-`PakStreamer` has no cancellation today. The runtime lane adds an optional cancel token to its request (a new field
-on `StreamRequest` is a struct-literal break: listed under Upgrade in that change's fragment) or wraps it with the
-generation check alone; the change's ADR records which. Either way, a cancelled cell never appears in the world.
+`PakStreamer` supports cooperative per-request cancellation via `StreamCancel` and `PakStreamer::request_cancellable`
+(counted by `PakStreamer::cancelled`, keeping `StreamRequest` and `StreamProgress` struct layouts unchanged, ADR-16585):
+cancelled requests are skipped before prefetch/read or dropped before delivery, never publish stale bytes, and never
+bypass FPAK v2 first-read integrity verification. `WorldStreaming` cells additionally enforce generation checks and
+`CancelToken` checks before decode and before publish, so a cancelled cell never appears in the world.
 
 ### 9.4 Rules
 

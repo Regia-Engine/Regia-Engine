@@ -151,6 +151,8 @@ fn host_load(p: &Project, level: &Path) -> LevelTerrainLoad {
                 .expect("density"),
         ),
         source_mapping: None,
+        source_spacing_z_m: None,
+        source_valid_mask: None,
         mesh_layers: None,
     }
 }

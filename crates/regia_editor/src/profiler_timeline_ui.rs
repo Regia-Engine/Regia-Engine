@@ -391,7 +391,7 @@ fn show_search_fields(ui: &mut egui::Ui, state: &mut ProfilerRangeState, focus_s
     let mut enter_next = false;
     let mut enter_prev = false;
     ui.horizontal_wrapped(|ui| {
-        let search_edit = egui::TextEdit::singleline(&mut state.search.query).id(search_id);
+        let search_edit = crate::controls::floor_singleline(ui, &mut state.search.query).id(search_id);
         let search_resp =
             ui.add(search_edit.hint_text(tr!("ed-profiler-timeline-ui-search-hint", "Find spans")));
         name_widget(
@@ -408,8 +408,8 @@ fn show_search_fields(ui: &mut egui::Ui, state: &mut ProfilerRangeState, focus_s
         }
 
         let mut filter = state.table_options.filter.clone().unwrap_or_default();
-        let filter_edit =
-            egui::TextEdit::singleline(&mut filter).id(ui.make_persistent_id("profiler_row_filter"));
+        let filter_edit = crate::controls::floor_singleline(ui, &mut filter)
+            .id(ui.make_persistent_id("profiler_row_filter"));
         let filter_resp = ui.add(filter_edit.hint_text(tr!("ed-profiler-timeline-ui-filter", "Filter rows")));
         name_widget(
             ui,
@@ -421,7 +421,7 @@ fn show_search_fields(ui: &mut egui::Ui, state: &mut ProfilerRangeState, focus_s
         }
 
         let mut thread_filter = state.search.thread.clone().unwrap_or_default();
-        let thread_edit = egui::TextEdit::singleline(&mut thread_filter)
+        let thread_edit = crate::controls::floor_singleline(ui, &mut thread_filter)
             .id(ui.make_persistent_id("profiler_search_thread"));
         let thread_resp = ui.add(thread_edit.hint_text(tr!("ed-profiler-timeline-ui-thread", "Thread")));
         name_widget(

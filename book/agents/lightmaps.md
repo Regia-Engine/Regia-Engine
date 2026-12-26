@@ -227,16 +227,23 @@ regia bake-lightmaps <file.flmap> --inspect
   the scene. Emissive meshes are lights.
 - `--unwrap atlas` (the default) lays UV2 out with the UV atlas generator ([Lightmap UV atlas](atlas.md)): low-stretch
   charts on curved meshes, packed by footprint so no space goes to a chart's empty corners. `--unwrap charts` is the
-  planar generator (`--chart-angle` applies only to it). `--unwrap uv2` uses each receiving glTF mesh's authored
-  `TEXCOORD_1` second UV set without re-unwrapping (ADR-12171): for a single receiver (or an `--instance K` that
-  selects one) it calls `regia_pt::lightmap::mesh_layout` directly (matching `bake_mesh_lightmap`, with optional
-  `--atlas-size N` in texels gutters included); for multiple receivers it gives each receiver its own tile on one atlas,
-  fitted to the bounding box of its authored coordinates (a layout that leaves part of the `[0, 1]^2` square empty spends
-  no texels there; the box keeps its aspect ratio so texels stay square; a box with no area gets the square tile), sized
-  from the receiver's area and `--density`, with tile-local UV2 and the entry's `scale_offset` (as the generated modes).
+  planar generator (`--chart-angle` applies only to it). `--unwrap uv2` uses each receiving mesh's authored
+  `TEXCOORD_1` second UV set without re-unwrapping (ADR-12171, ADR-16579), both on glTF scenes and on cooked levels
+  (`CookedMesh` v4 / `GpuMesh` v4 `stream_uv1`). Authored coordinates are validated for `[0, 1]` bounds
+  (`lightmap_uv_invalid_mesh`) and interior triangle overlaps (`lightmap_uv_overlap`, 2D SAT after U-axis
+  sweep-and-prune; shared edges and zero-area degenerate triangles are allowed). For a single receiver (or an
+  `--instance K` that selects one) it calls `regia_pt::lightmap::mesh_layout` directly (matching `bake_mesh_lightmap`,
+  with optional `--atlas-size N` in texels gutters included); for multiple receivers it gives each receiver its own
+  tile on one atlas, fitted to the bounding box of its authored coordinates (a layout that leaves part of the `[0, 1]^2`
+  square empty spends no texels there; the box keeps its aspect ratio so texels stay square; a box with no area gets
+  the square tile), sized from the receiver's area and `--density`, with tile-local UV2 and the entry's `scale_offset`
+  (as the generated modes).
   `--inspect`, `--dry-run` and bake output report each entry's `uv2_hash` (16-hex-char BLAKE3 digest of its UV2
-  coordinates). All three modes follow the density rules (a level's `density_scale` and `--auto-density`) unless
-  `--atlas-size` fixes the one receiver's atlas; the fit reports `fit_scale` and `attempts` as the generated modes do.
+  coordinates). Terrain mesh-layer chunks receive stable entries named `meshlayer:<layer>/<x>_<z>` (with
+  `layer_chunk: { layer, x, z }` in JSON output) so reordered chunks, reordered layers, renamed layers, missing
+  entries and coarser LODs (`lod > 0`) cannot alias lightmap data (ADR-16579). All three modes follow the density
+  rules (a level's `density_scale` and `--auto-density`) unless `--atlas-size` fixes the one receiver's atlas; the fit
+  reports `fit_scale` and `attempts` as the generated modes do.
 - `--seam-budget F` fails with `lightmap_seam_budget` when an entry's seam `p95` passes `F`, after writing the file so
   you can look at it. Without it the seams are only reported.
 - `--gpu` bakes on the GPU: the same light up to float rounding, the same file format. It needs a CLI built with
@@ -384,7 +391,8 @@ A failure prints `{"ok": false, "code", "path", "message"}` and exits with statu
 | `lightmap_compare_empty` | `--compare`: no texel is baked in both maps |
 | `lightmap_bake_settings` | `--samples` (1..=65536), `--max-samples` (0 or `--samples`..=65536), `--bounces` (<= 64), `--noise-target` (>= 0), `--gpu-tile-rays` (0 or 4096..=67108864), `--gpu-memory-mib` (>= 0) or `--gpu-yield-ms` (<= 1000) is out of range (`path` names it) |
 | `lightmap_uv_settings` | `--density`, `--padding` (1..=16), `--max-atlas` (16..=8192), `--chart-angle` (1..=80), `--min-area` (>= 0), or `--atlas-size` (requires `--unwrap uv2`, 1..=8192, > 2×padding, single receiver) is out of range |
-| `lightmap_uv_missing` | `--unwrap uv2`: a receiving mesh has no authored `TEXCOORD_1` second UV set (ADR-12171); a level's cooked meshes never have one, so there the message points at `--unwrap atlas` or `charts` |
+| `lightmap_uv_missing` | `--unwrap uv2`: a receiving mesh has no authored `TEXCOORD_1` second UV set (ADR-12171, ADR-16579); on a cooked level, recook the mesh from a source with `TEXCOORD_1` or switch to `--unwrap atlas` or `charts` |
+| `lightmap_uv_overlap` | `--unwrap uv2`: two triangles in a receiving mesh's authored `TEXCOORD_1` have overlapping interiors (ADR-16579); fix the authored unwrap so triangles do not overlap in UV2 |
 | `lightmap_uv_invalid_mesh` | A mesh has a bad index, a non-finite position, a `TEXCOORD_1` outside `0..=1`, or a duplicate name |
 | `lightmap_uv_empty` | Nothing to unwrap (no receiving mesh, or a mesh with no triangles) |
 | `lightmap_uv_atlas_full` | The charts do not fit `--max-atlas` even at a much lower density, or `--padding` leaves no room inside it; with `--unwrap uv2` and several receivers, the authored tiles no longer shrink below one interior texel inside `--max-atlas` |
@@ -549,8 +557,10 @@ one-entry atlas of a given size and gutter, with the whole scene lighting it.
   that the device-lost callback sets. The CLI installs that callback on its own device. A host that bakes in-process
   with `bake_lightmap_gpu_with` gets the engine's callback (`regia_render::gpu_health::install_device_hooks`).
 - In the CLI, UV2 defaults to automatic unwrapping at bake time (`--unwrap atlas|charts`); authored `TEXCOORD_1` from
-  glTF sources is exposed via `--unwrap uv2` (ADR-12171) without adding UV2 to cooked mesh assets (the `.flmap` holds
-  the unwrap and `--inspect` reports each entry's `uv2_hash`).
+  glTF sources and cooked levels (`CookedMesh` v4 / `GpuMesh` v4 `stream_uv1`) is exposed via `--unwrap uv2`
+  (ADR-12171, ADR-16579), validated for `[0, 1]` bounds and non-overlapping triangle interiors (`lightmap_uv_overlap`),
+  and `--inspect` reports each entry's `uv2_hash`. Terrain mesh-layer chunks bind via stable `meshlayer:<layer>/<x>_<z>`
+  keys (ADR-16579). See [Cooked UV2 and terrain mesh-layer chunk lightmaps](kib-asset-cooked-lightmap.md).
 - Resolution per tier is the bake's `--density`, one bake per package tier (ADR-3001): ULTRA 16, HIGH 8 (the default),
   LOW 4, ULTRA_LOW 2 texels/m with `--no-directional` and a block encoding, or no lightmap. The runtime tier then lowers the
   lookup (`forward.tier`), not the texel count. For a device with a small 2D texture limit, also bake with a smaller

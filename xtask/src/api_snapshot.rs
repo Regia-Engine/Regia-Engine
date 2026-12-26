@@ -66,11 +66,11 @@ pub const STABLE_CRATES: &[&str] = &[
     "regia_xr",
 ];
 
-/// Modules that moved out of a stable crate into their own workspace crate behind a whole-crate
-/// re-export: `(crate, sibling)`. The scan reads the sibling in place of `pub use <sibling> as <name>;`
-/// in that crate, so the move lists the same lines (ADR-8877). Every other whole-crate re-export (the
-/// `regia` facade's) stays one `pub use` line.
-pub const MOVED_MODULES: &[(&str, &str)] = &[("regia_nav", "regia_nav_det")];
+/// Modules or umbrella bodies that moved out of a stable crate into their own workspace crate
+/// behind a whole-crate re-export: `(crate, sibling)`. The scan reads the sibling in place of
+/// `pub use <sibling> as <name>;` (ADR-8877) or `pub use <sibling>::*;` (ADR-15801) in that crate,
+/// so the move lists the same lines. Every other whole-crate re-export stays one `pub use` line.
+pub const MOVED_MODULES: &[(&str, &str)] = &[("regia", "regia_internal"), ("regia_nav", "regia_nav_det")];
 
 /// Module-scoped surfaces of crates that are otherwise internal: `(crate, module)`. The snapshot
 /// is `<crate>.<module>.txt` and lists the items whose public path starts with the module.

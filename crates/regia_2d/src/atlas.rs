@@ -11,7 +11,7 @@
 //! use regia_2d::atlas::AtlasSource;
 //!
 //! let source = AtlasSource::from_ron(r#"(
-//!     version: 1,
+//!     version: 2,
 //!     sprites: [
 //!         (name: "hero", image: "hero.png", pivot: (0.5, 0.0)),
 //!         (name: "button", image: "button.png", nine_slice: Some((4, 4, 4, 4))),
@@ -26,8 +26,9 @@ use serde::{Deserialize, Serialize};
 
 use regia_core::version::{self, VersionStep};
 
-/// Current `.atlas.ron` version.
-pub const ATLAS_FORMAT_VERSION: u32 = 1;
+/// Current `.atlas.ron` version (v2 adds [`AtlasSource::filter`] and
+/// [`AtlasSpriteSource::normal`], both optional).
+pub const ATLAS_FORMAT_VERSION: u32 = 2;
 
 /// Current cooked [`SpriteAtlas`] payload version.
 pub const COOKED_ATLAS_VERSION: u32 = 1;
@@ -70,6 +71,46 @@ fn default_pivot() -> [f32; 2] {
     [0.5, 0.5]
 }
 
+/// How a cooked atlas is sampled (spec 86 § 19.3).
+///
+/// Local to the atlas source so the cook does not depend on the project-config module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AtlasFilter {
+    /// Nearest sampling. Pages are not mipmapped.
+    #[default]
+    Nearest,
+    /// Linear sampling. The cook builds a mip chain and repeats at least one edge pixel.
+    Linear,
+}
+
+impl AtlasFilter {
+    /// Protocol text.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nearest => "nearest",
+            Self::Linear => "linear",
+        }
+    }
+}
+
+/// Largest atlas page on Android and iOS (spec 86 § 19.4). A sprite that does not fit spills
+/// onto another page; it is never scaled down.
+pub const ATLAS_PAGE_CAP_MOBILE: u32 = 4096;
+
+/// Largest atlas page on desktop.
+pub const ATLAS_PAGE_CAP_DESKTOP: u32 = 8192;
+
+/// Page cap for a `std::env::consts::OS` name (`"android"`, `"ios"`, or anything else).
+#[must_use]
+pub fn atlas_page_cap_for(platform: &str) -> u32 {
+    match platform {
+        "android" | "ios" => ATLAS_PAGE_CAP_MOBILE,
+        _ => ATLAS_PAGE_CAP_DESKTOP,
+    }
+}
+
 /// The `.atlas.ron` source document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AtlasSource {
@@ -87,6 +128,9 @@ pub struct AtlasSource {
     /// Trim fully transparent borders (the original size and offset are kept for drawing).
     #[serde(default)]
     pub trim: bool,
+    /// Sampler the cook should prepare this atlas for. Absent means nearest.
+    #[serde(default)]
+    pub filter: AtlasFilter,
     /// The sprites.
     pub sprites: Vec<AtlasSpriteSource>,
 }
@@ -107,6 +151,10 @@ pub struct AtlasSpriteSource {
     /// Cut the image into cells of `(width, height)` pixels.
     #[serde(default)]
     pub grid: Option<[u32; 2]>,
+    /// Normal-map image, relative to the `.atlas.ron`. Absent: the cook looks for `name_n`
+    /// beside the color image (`hero.png` → `hero_n.png`).
+    #[serde(default)]
+    pub normal: Option<String>,
 }
 
 impl AtlasSource {
@@ -175,6 +223,14 @@ impl AtlasSource {
                     s.name, s.image
                 ));
             }
+            if let Some(normal) = &s.normal
+                && !is_relative_path(normal)
+            {
+                return invalid(format!(
+                    "sprite `{}` normal `{}` must be a relative path without `..`",
+                    s.name, normal
+                ));
+            }
             if let Some([w, h]) = s.grid
                 && (w == 0 || h == 0)
             {
@@ -210,10 +266,15 @@ fn is_relative_path(path: &str) -> bool {
         && !path.split(['/', '\\']).any(|part| part == "..")
 }
 
-/// The `.atlas.ron` migration chain (v1 is the first version: no steps yet). A future v2 adds its
-/// `VersionStep { from: 1, .. }` here and in `regia upgrade-project`.
+/// The `.atlas.ron` migration chain. v1 → v2 only adds the optional `AtlasSource::filter` and
+/// `AtlasSpriteSource::normal`, so a v1 file already reads as a v2 atlas and the step changes
+/// nothing but the version (`regia upgrade-project` rewrites the number).
 fn atlas_migrations() -> &'static [VersionStep<AtlasSource>] {
-    &[]
+    &[VersionStep {
+        from: 1,
+        to: 2,
+        migrate: |_atlas| Ok(()),
+    }]
 }
 
 /// The `from` versions of the `.atlas.ron` migration steps (for `cargo xtask check-formats`).
@@ -290,6 +351,200 @@ impl RgbaImage {
         }
         Ok(())
     }
+}
+
+/// `{ pages, occupancy, largest_free_rect }` for one cook (spec 86 § 19.4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtlasPackReport {
+    /// How many pages the cook wrote.
+    pub pages: u32,
+    /// Sum of sprite rectangle areas divided by the sum of page areas, in `0..=1`.
+    pub occupancy: f32,
+    /// Largest empty axis-aligned rectangle on any page, `[x, y, width, height]` (origin top-left).
+    /// `[0, 0, 0, 0]` when every page is full or there is no page.
+    pub largest_free_rect: [u32; 4],
+}
+
+/// Occupancy and the largest empty rectangle of `page_sizes` (`[width, height]` per page) given
+/// the packed sprite rectangles `(page, [x, y, width, height])`.
+#[must_use]
+pub fn pack_report(page_sizes: &[[u32; 2]], sprite_rects: &[(u32, [u32; 4])]) -> AtlasPackReport {
+    let pages = page_sizes.len() as u32;
+    let mut page_area: u64 = 0;
+    let mut used: u64 = 0;
+    for size in page_sizes {
+        page_area = page_area.saturating_add(u64::from(size[0]).saturating_mul(u64::from(size[1])));
+    }
+    for &(page, rect) in sprite_rects {
+        if page_sizes.get(page as usize).is_some() {
+            used = used.saturating_add(u64::from(rect[2]).saturating_mul(u64::from(rect[3])));
+        }
+    }
+    let occupancy = if page_area == 0 {
+        0.0
+    } else {
+        (used as f32 / page_area as f32).clamp(0.0, 1.0)
+    };
+    let mut largest = [0u32; 4];
+    let mut largest_area = 0u32;
+    for (index, size) in page_sizes.iter().enumerate() {
+        let occupied: Vec<[u32; 4]> = sprite_rects
+            .iter()
+            .filter(|(page, _)| *page as usize == index)
+            .map(|(_, rect)| *rect)
+            .collect();
+        let rect = largest_free_rect(size[0], size[1], &occupied);
+        let area = rect[2].saturating_mul(rect[3]);
+        if area > largest_area {
+            largest_area = area;
+            largest = rect;
+        }
+    }
+    AtlasPackReport {
+        pages,
+        occupancy,
+        largest_free_rect: largest,
+    }
+}
+
+/// Largest empty axis-aligned rectangle in a `width`×`height` page.
+///
+/// Occupied cells come from `occupied` rectangles `[x, y, width, height]`. The search is the
+/// histogram maximal-rectangle: each row's empty-run heights, then the largest rectangle in that
+/// histogram. Equal areas keep the first one found, top to bottom.
+#[must_use]
+pub fn largest_free_rect(width: u32, height: u32, occupied: &[[u32; 4]]) -> [u32; 4] {
+    if width == 0 || height == 0 {
+        return [0; 4];
+    }
+    let cells = u64::from(width).saturating_mul(u64::from(height));
+    let cap = u64::from(ATLAS_PAGE_CAP_DESKTOP).saturating_mul(u64::from(ATLAS_PAGE_CAP_DESKTOP));
+    if cells > cap {
+        return [0; 4];
+    }
+    let mut grid = vec![false; cells as usize];
+    for rect in occupied {
+        let [x, y, w, h] = *rect;
+        let x1 = x.saturating_add(w).min(width);
+        let y1 = y.saturating_add(h).min(height);
+        for row in y..y1 {
+            for col in x..x1 {
+                grid[(row as usize) * (width as usize) + col as usize] = true;
+            }
+        }
+    }
+    let mut heights = vec![0u32; width as usize];
+    let mut best = [0u32; 4];
+    let mut best_area = 0u32;
+    for row in 0..height {
+        for col in 0..width {
+            let occupied_cell = grid[(row as usize) * (width as usize) + col as usize];
+            heights[col as usize] = if occupied_cell {
+                0
+            } else {
+                heights[col as usize] + 1
+            };
+        }
+        let (area, rect) = largest_histogram_rect(&heights, row);
+        if area > best_area {
+            best_area = area;
+            best = rect;
+        }
+    }
+    best
+}
+
+/// Largest rectangle in a histogram of bar `heights`, with the bottom of the bars on `row`
+/// (0-based, top of the page is row 0). Returns `(area, [x, y, width, height])`.
+fn largest_histogram_rect(heights: &[u32], row: u32) -> (u32, [u32; 4]) {
+    let mut stack: Vec<usize> = Vec::new();
+    let mut best_area = 0u32;
+    let mut best = [0u32; 4];
+    for index in 0..=heights.len() {
+        let height_here = if index == heights.len() { 0 } else { heights[index] };
+        while let Some(&top) = stack.last() {
+            if heights[top] <= height_here && index != heights.len() {
+                break;
+            }
+            if heights[top] < height_here {
+                break;
+            }
+            stack.pop();
+            let bar = heights[top];
+            if bar == 0 {
+                continue;
+            }
+            let left = stack.last().map(|s| *s as u32 + 1).unwrap_or(0);
+            let right = index as u32;
+            let width = right.saturating_sub(left);
+            let area = width.saturating_mul(bar);
+            if area > best_area {
+                best_area = area;
+                let y = row.saturating_add(1).saturating_sub(bar);
+                best = [left, y, width, bar];
+            }
+        }
+        if index != heights.len() {
+            stack.push(index);
+        }
+    }
+    (best_area, best)
+}
+
+/// 2×2 box-filter mip chain, base image first. Each level is `max(1, n / 2)` on each axis.
+/// An odd source repeats its last texel so the 2×2 window stays inside the image.
+#[must_use]
+pub fn box_mip_chain(base: &RgbaImage) -> Vec<RgbaImage> {
+    let mut chain = Vec::new();
+    if base.width == 0 || base.height == 0 {
+        return chain;
+    }
+    chain.push(base.clone());
+    loop {
+        let next = {
+            let Some(current) = chain.last() else {
+                break;
+            };
+            if current.width <= 1 && current.height <= 1 {
+                break;
+            }
+            box_mip(current)
+        };
+        chain.push(next);
+    }
+    chain
+}
+
+fn box_mip(src: &RgbaImage) -> RgbaImage {
+    let width = (src.width / 2).max(1);
+    let height = (src.height / 2).max(1);
+    let mut rgba8 = vec![0u8; width as usize * height as usize * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = [0u32; 4];
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let sx = (x * 2 + dx).min(src.width.saturating_sub(1));
+                    let sy = (y * 2 + dy).min(src.height.saturating_sub(1));
+                    let at = (sy as usize * src.width as usize + sx as usize) * 4;
+                    let (pixel, _) = src.rgba8[at..].as_chunks::<4>();
+                    if let Some(sample) = pixel.first() {
+                        for (acc_c, sample_c) in acc.iter_mut().zip(sample.iter()) {
+                            *acc_c += u32::from(*sample_c);
+                        }
+                    }
+                }
+            }
+            let out = (y as usize * width as usize + x as usize) * 4;
+            let (dest, _) = rgba8[out..].as_chunks_mut::<4>();
+            if let Some(pixel) = dest.first_mut() {
+                for (out_c, acc_c) in pixel.iter_mut().zip(acc) {
+                    *out_c = (acc_c / 4) as u8;
+                }
+            }
+        }
+    }
+    RgbaImage { width, height, rgba8 }
 }
 
 /// One packed sprite.
@@ -451,8 +706,8 @@ mod tests {
     #[test]
     fn rejects_newer_versions_and_bad_content() {
         assert!(matches!(
-            AtlasSource::from_ron("(version: 2, sprites: [])"),
-            Err(AtlasError::Version { found: 2, .. })
+            AtlasSource::from_ron("(version: 9, sprites: [])"),
+            Err(AtlasError::Version { found: 9, .. })
         ));
         let dup = r#"(version: 1, sprites: [(name: "a", image: "a.png"), (name: "a", image: "b.png")])"#;
         assert!(matches!(AtlasSource::from_ron(dup), Err(AtlasError::Invalid(_))));
@@ -581,7 +836,22 @@ mod tests {
 
     #[test]
     fn limits_migration_and_cooked_shape_are_checked_at_the_boundary() {
-        assert!(atlas_migration_sources().is_empty());
+        assert_eq!(atlas_migration_sources(), vec![1], "v1 -> v2 (filter, normal)");
+        let v1 = AtlasSource::from_ron(r#"(version: 1, sprites: [(name: "a", image: "a.png")])"#)
+            .expect("v1 reads");
+        assert_eq!(v1.version, ATLAS_FORMAT_VERSION);
+        assert_eq!(v1.filter, AtlasFilter::Nearest);
+        assert_eq!(v1.sprites[0].normal, None);
+        let v2 = AtlasSource::from_ron(
+            r#"(version: 2, filter: linear, sprites: [(name: "a", image: "a.png", normal: Some("a_bump.png"))])"#,
+        )
+        .expect("v2 reads");
+        assert_eq!(v2.filter, AtlasFilter::Linear);
+        assert_eq!(v2.sprites[0].normal.as_deref(), Some("a_bump.png"));
+        assert!(matches!(
+            AtlasSource::from_ron("(version: 3, sprites: [])"),
+            Err(AtlasError::Version { found: 3, .. })
+        ));
         assert!(matches!(
             AtlasSource::from_ron("(version: 0, sprites: [])"),
             Err(AtlasError::Migration(_))
@@ -600,8 +870,11 @@ mod tests {
         assert_eq!(source.sprites[0].image, "./a.png");
         assert_eq!(source.sprites[0].pivot, [0.0, 1.0]);
         let mut current = source;
-        assert_eq!(current.migrate_to_latest().expect("already current"), 1);
-        assert_eq!(current.version, 1);
+        assert_eq!(
+            current.migrate_to_latest().expect("already current"),
+            ATLAS_FORMAT_VERSION
+        );
+        assert_eq!(current.version, ATLAS_FORMAT_VERSION);
 
         assert!(matches!(
             AtlasSource::from_ron("(version: 1, max_size: 15, sprites: [])"),

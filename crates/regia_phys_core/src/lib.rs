@@ -81,8 +81,8 @@
 //! [`StateHash`]. A sim saves its bodies and the [`broadphase::BroadphaseConfig`] and resumes with a
 //! fresh index that visits the same contacts in the same order.
 //!
-//! The crate depends on no ECS, GPU or engine crate (`libm`, `serde` and `tracing` only), so a
-//! headless server or a game's sim links it alone. `regia_detsim` re-exports [`math`], [`float`],
+//! The crate depends on no ECS, GPU or engine crate (`libm`, `serde`, `tracing` and the ECS-free
+//! `regia_tune` dial packs only), so a headless server or a game's sim links it alone. `regia_detsim` re-exports [`math`], [`float`],
 //! [`fpu`], [`state`], [`broadphase`], [`spatial`] and [`debug`] under its own paths, and its desync hash is built on [`hash::Mix`].
 //!
 //! The Strict rules (f32 state, no `mul_add`, no std transcendentals, no hash-container iteration,
@@ -180,6 +180,12 @@ pub use event::{
     ContactHitEvent, SensorBeginTouchEvent, SensorEndTouchEvent, SensorEvents, ShapeId, SleepEvents,
 };
 pub use frame::FrameInput;
+pub use geom::planar::{
+    DEFAULT_PLANAR_SLAB, MAX_PLANAR_COORD, MAX_PLANAR_POLYGON_VERTICES, PLANAR_DECOMPOSE_QUANTUM,
+    PlanarChain, PlanarDef, PlanarPolygonError, build_planar_outline_mesh, build_planar_prism,
+    decompose_planar_polygon, decompose_planar_polygon_2d, decompose_planar_polygon_with_limit,
+    planar_capsule_mass, planar_circle_mass, planar_polygon_area, planar_polygon_mass, planar_shape_mass,
+};
 pub use geom::shape::{MassData, Shape, ShapeKind};
 pub use hash::StateHash;
 pub use linalg::{Quaternion, Vec3};
@@ -236,3 +242,8 @@ mod tests {
 
 /// Saved hover controllers over shared floor queries.
 pub mod hover;
+
+/// Dynamic SAH/fat-AABB bounding-volume hierarchy for spatial queries.
+pub mod bvh;
+
+pub mod node_beam;

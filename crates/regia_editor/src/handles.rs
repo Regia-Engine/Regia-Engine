@@ -18,6 +18,7 @@
 //! [`segment_distance`]) so it is tested on its own. Specification: `book/user-guide/handles.md`,
 //! `book/agents/handles.md`.
 
+pub mod handle2d;
 pub mod vector_field;
 
 use std::collections::HashMap;

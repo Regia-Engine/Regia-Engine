@@ -4,7 +4,7 @@
 //! one test binary on x86_64 Linux, Windows, the Steam Deck, macOS aarch64 and Android aarch64 and
 //! compare the digests bit for bit.
 //!
-//! The four scenes:
+//! The five scenes:
 //!
 //! | Test | What it exercises |
 //! |---|---|
@@ -12,6 +12,7 @@
 //! | `world_snapshot_byte_identity_digest` | a mixed box/sphere/capsule scene snapshotted at step 30: the FNV-1a of the framed snapshot bytes |
 //! | `ragdoll_pile_fixed_digest` | six humanoid ragdolls piled two deep, the state hash after 60 steps |
 //! | `wagon_fixed_digest` | a Box3D wagon trotting with a steering switch, the world+wagon mixed hash after 120 steps |
+//! | `planar_2d_mixed_fixed_digest` | a planar 2D mixed-shape scene (chunked ghost outlines, boxes, circle, capsule, convex/concave polygons, revolute + prismatic joints): folded state hash and framed snapshot FNV-1a at step 120 (ADR-15739) |
 //!
 //! Each scene prints Strict, scalar-width Fast, native-width Fast and native-width Fast with
 //! scalar SAT before asserting parity, positive Fast wide-row counts in contact scenes and the
@@ -29,12 +30,14 @@ mod threads;
 
 use regia_phys_core::det_math::PinnedLibm;
 use regia_phys_core::hash::{Mix, StateHash};
-use regia_phys_core::joint::JointProfile;
+use regia_phys_core::joint::{JointDef, JointProfile, PrismaticJointDef, RevoluteJointDef};
+use regia_phys_core::linalg::{Quaternion, Transform};
 use regia_phys_core::ragdoll::RagdollSettings;
 use regia_phys_core::snap;
 use regia_phys_core::vehicle::{Wagon, WagonDef, WagonGait, WagonInput};
 use regia_phys_core::{
-    BodyDef, BodyId, BodyType, ExecConfig, Mode, Shape, ShapeDef, SimdWidth, Vec3, World, WorldDef,
+    BodyDef, BodyId, BodyType, DEFAULT_PLANAR_SLAB, ExecConfig, Material, Mode, PlanarChain, PlanarDef,
+    Shape, ShapeDef, SimdWidth, Vec3, World, WorldDef,
 };
 
 const DT: f32 = 1.0 / 60.0;
@@ -383,5 +386,183 @@ fn wagon_fixed_digest() {
             snapshot: None,
         },
         false,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Scene 5: planar 2D mixed shapes + ghost outlines + joints + snapshot
+// ---------------------------------------------------------------------------
+
+/// Planar 2D scene: two ghost-stitched static outline floor chunks, a 4-box stack, rolling circle,
+/// capsule, convex pentagon, concave L-polygon, revolute hinge, and prismatic slider; folded state
+/// hash over 120 steps plus the FNV-1a of the framed snapshot at step 120 (ADR-15739).
+fn run_planar_2d_mixed(mode: Mode, exec: ExecConfig) -> LegResult {
+    let slab = DEFAULT_PLANAR_SLAB;
+    let mut world = World::new(WorldDef {
+        gravity: Vec3::new(0.0, -9.81, 0.0),
+        mode,
+        enable_sleep: true,
+        planar: Some(PlanarDef::new(slab)),
+        ..WorldDef::default()
+    });
+    world.set_exec_config(exec);
+
+    // Two ghost-stitched floor chunks meeting at x = 0 (solid on left of directed edge -> +Y up).
+    let left_chain = PlanarChain::open(vec![[0.0, 0.0], [-4.0, 0.0], [-8.0, 0.0], [-12.0, 0.0]])
+        .with_ghosts(Some([4.0, 0.0]), None);
+    let right_chain = PlanarChain::open(vec![[12.0, 0.0], [8.0, 0.0], [4.0, 0.0], [0.0, 0.0]])
+        .with_ghosts(None, Some([-4.0, 0.0]));
+    for chain in [left_chain, right_chain] {
+        let mut sdef = ShapeDef::new(Shape::planar_outline(&[chain], slab).expect("floor outline"));
+        sdef.material = Material {
+            friction: 0.5,
+            restitution: 0.0,
+            ..Material::default()
+        };
+        world
+            .create_body(&BodyDef::new(BodyType::Static, Vec3::ZERO, sdef))
+            .expect("floor chunk");
+    }
+
+    // 4-box stack across the chunk seam.
+    for i in 0..4 {
+        let mut sdef = ShapeDef::new(Shape::planar_box(0.45, 0.45, slab).expect("box"));
+        sdef.material.friction = 0.5;
+        let x = if i % 2 == 0 { 0.02 } else { -0.02 };
+        let y = 0.5 + i as f32 * 0.95;
+        world
+            .create_body(&BodyDef::new(BodyType::Dynamic, Vec3::new(x, y, 0.0), sdef))
+            .expect("stack box");
+    }
+
+    // Rolling circle crossing the chunk seam.
+    let mut circle_sdef = ShapeDef::new(Shape::planar_circle([0.0, 0.0], 0.4));
+    circle_sdef.material.friction = 0.3;
+    let mut circle_def = BodyDef::new(BodyType::Dynamic, Vec3::new(-3.0, 0.6, 0.0), circle_sdef);
+    circle_def.linear_velocity = Vec3::new(4.5, 0.0, 0.0);
+    world.create_body(&circle_def).expect("rolling circle");
+
+    // Capsule + convex pentagon + concave L-polygon.
+    let cap_sdef = ShapeDef::new(Shape::planar_capsule([0.0, -0.3], [0.0, 0.3], 0.25));
+    world
+        .create_body(&BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::new(3.0, 1.5, 0.0),
+            cap_sdef,
+        ))
+        .expect("capsule");
+
+    let pentagon = [[-0.4, -0.3], [0.4, -0.3], [0.5, 0.1], [0.0, 0.45], [-0.5, 0.1]];
+    let poly_sdef = ShapeDef::new(Shape::planar_polygon(&pentagon, slab).expect("pentagon"));
+    world
+        .create_body(&BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::new(5.0, 1.8, 0.0),
+            poly_sdef,
+        ))
+        .expect("pentagon");
+
+    let l_poly = [
+        [-0.5, -0.5],
+        [0.5, -0.5],
+        [0.5, 0.0],
+        [0.0, 0.0],
+        [0.0, 0.5],
+        [-0.5, 0.5],
+    ];
+    let concave_sdef = ShapeDef::new(Shape::planar_concave_polygon(&l_poly, slab).expect("concave"));
+    world
+        .create_body(&BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::new(7.0, 2.0, 0.0),
+            concave_sdef,
+        ))
+        .expect("concave");
+
+    // Revolute pendulum + prismatic slider.
+    let anchor = world
+        .create_body(&BodyDef::new(
+            BodyType::Static,
+            Vec3::new(-7.0, 4.0, 0.0),
+            ShapeDef::new(Shape::planar_box(0.2, 0.2, slab).expect("anchor")),
+        ))
+        .expect("anchor");
+    let arm = world
+        .create_body(&BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::new(-5.8, 4.0, 0.0),
+            ShapeDef::new(Shape::planar_box(0.6, 0.15, slab).expect("arm")),
+        ))
+        .expect("arm");
+    let rev_def = RevoluteJointDef {
+        base: JointDef {
+            local_frame_a: Transform::new(Vec3::ZERO, Quaternion::IDENTITY),
+            local_frame_b: Transform::new(Vec3::new(-1.2, 0.0, 0.0), Quaternion::IDENTITY),
+            ..JointDef::default()
+        },
+        enable_limit: true,
+        lower_angle: -1.5,
+        upper_angle: 1.5,
+        ..RevoluteJointDef::default()
+    };
+    world
+        .create_revolute_joint(anchor, arm, &rev_def)
+        .expect("revolute joint");
+
+    let slider = world
+        .create_body(&BodyDef::new(
+            BodyType::Dynamic,
+            Vec3::new(-7.0, 2.2, 0.0),
+            ShapeDef::new(Shape::planar_box(0.3, 0.3, slab).expect("slider")),
+        ))
+        .expect("slider");
+    let pris_def = PrismaticJointDef {
+        base: JointDef {
+            local_frame_a: Transform::new(Vec3::new(0.0, -1.8, 0.0), Quaternion::IDENTITY),
+            local_frame_b: Transform::IDENTITY,
+            ..JointDef::default()
+        },
+        enable_limit: true,
+        lower_translation: -1.0,
+        upper_translation: 1.0,
+        enable_spring: true,
+        hertz: 3.0,
+        damping_ratio: 0.4,
+        ..PrismaticJointDef::default()
+    };
+    world
+        .create_prismatic_joint(anchor, slider, &pris_def)
+        .expect("prismatic joint");
+
+    let mut rows = Rows::default();
+    let mut fold = 0xcbf2_9ce4_8422_2325u64;
+    for _ in 0..120 {
+        world.step_with_math(DT, &PinnedLibm);
+        rows.record(&world);
+        fold ^= world.state_hash();
+        fold = fold.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let bytes = world.save_snapshot().expect("save planar snapshot");
+    LegResult {
+        digest: Digest {
+            hash: fold,
+            snapshot: Some((snap::fnv1a(&bytes), bytes.len())),
+        },
+        rows,
+    }
+}
+
+#[test]
+fn planar_2d_mixed_fixed_digest() {
+    check_legs(
+        "planar_2d_mixed",
+        run_planar_2d_mixed,
+        Digest {
+            // Pinned for the planar path on the contact solver of ADR-15771, ADR-15809 and ADR-15842.
+            // The value of ADR-15739 came from the solver before them (ADR-16752).
+            hash: 0xd468_a012_5532_725f,
+            snapshot: Some((0x4548_002a_cee6_ce0f, 16_737)),
+        },
+        true,
     );
 }

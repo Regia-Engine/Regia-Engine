@@ -111,7 +111,7 @@ fn cooked_clip_v4_ranged_notifies_and_curve_extrapolation_round_trip() {
     future[4..8].copy_from_slice(&(CLIP_FORMAT_VERSION + 1).to_le_bytes());
     assert!(AnimationClip::from_cooked_payload(&future).is_err());
 
-    // Authoring sidecar v2 fold round-trips ranged notifies and curve extrapolation.
+    // Authoring sidecar v3 fold round-trips ranged notifies and curve extrapolation.
     let mut curve = Curve::from(vec![
         CurveKey::new(0.0, 0.0, CurveKeyKind::Linear),
         CurveKey::new(1.0, 2.0, CurveKeyKind::Linear),
@@ -128,18 +128,20 @@ fn cooked_clip_v4_ranged_notifies_and_curve_extrapolation_round_trip() {
             curves: vec![EditCurve {
                 name: "trail".to_string(),
                 curve: curve.clone(),
+                handles: Vec::new(),
             }],
             property_tracks: vec![EditPropertyTrack {
                 path: "Light.intensity".to_string(),
                 curve,
+                handles: Vec::new(),
             }],
             root_motion: None,
             trim_end: None,
             time_scale: None,
         }],
     };
-    let ron = doc.to_ron_string().expect("serialize animedit v2");
-    let parsed = AnimEditDocument::from_ron_str(&ron).expect("parse animedit v2");
+    let ron = doc.to_ron_string().expect("serialize animedit v3");
+    let parsed = AnimEditDocument::from_ron_str(&ron).expect("parse animedit v3");
     assert_eq!(parsed, doc);
     assert!(parsed.apply_to_clip(&mut clip));
     assert_eq!(clip.curves[0].pre, CurveExtrapolation::Linear);

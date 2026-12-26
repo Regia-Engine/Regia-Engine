@@ -10,7 +10,8 @@ fn main() {
     //    `vulkan::Surface::{regia_set_next_present_id, regia_present_wait_enabled,
     //    regia_wait_for_present}` (ADR-14604).
     // 4: the Linux Vulkan surface can poll its next acquire (ADR-15942).
-    println!("cargo:api=4");
+    // 5: `submit_observer::install`, called for every queue submission.
+    println!("cargo:api=5");
     cfg_aliases::cfg_aliases! {
         native: { not(target_arch = "wasm32") },
         send_sync: { any(

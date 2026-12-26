@@ -2,7 +2,8 @@
 //! `ios-sim-pass`: test-only Simulator bundles and agent-driven evidence (ADR-10921).
 //! The hello_window bring-up checks originate in Regia's `ios_sim_rows` (ADR-10753). The arena
 //! sample is a second bundle: it has a renderer (the `SIM-PROFILE` row) and the touch stick and
-//! focused text field the IOS-13 row drives (ADR-16336).
+//! focused text field the IOS-13 row drives (ADR-16336). The `ios_text_rows` example is a third
+//! bundle that checks composed text by itself.
 //! Missing spec-140 requirements remain explicit red checks in the result.
 
 use std::path::{Path, PathBuf};
@@ -31,9 +32,6 @@ pub struct Args {
     /// Reuse the Simulator executable already built in the Cargo target directory.
     #[arg(long)]
     pub no_build: bool,
-    /// Test-only legacy UIKit SDK stamp (ADR-10753); never applied to a device binary.
-    #[arg(long, default_value = "26.0")]
-    pub legacy_sdk_stamp: String,
 }
 
 struct Session {
@@ -45,9 +43,15 @@ struct Session {
     real: u64,
 }
 
+/// The grant every app this run launches accepts: the rows change the render profile and the UI
+/// focus, which the ordinary project token may not do under the assist seat.
+static GRANT: std::sync::LazyLock<String> = std::sync::LazyLock::new(regia_agent::endpoint::new_token);
+
 fn simctl(args: &[&str]) -> Result<String, String> {
     let out = Command::new("xcrun")
         .env("SIMCTL_CHILD_RUST_LOG", regia_core::log::DEFAULT_FILTER)
+        .env("SIMCTL_CHILD_REGIA_AUTOMATION_TOKEN", GRANT.as_str())
+        .env("SIMCTL_CHILD_REGIA_AUTOMATION_METHODS", "*")
         .arg("simctl")
         .args(args)
         .output()
@@ -79,9 +83,8 @@ fn agent_dir(a: &Session) -> Result<PathBuf, String> {
 }
 
 fn connect(dir: &Path) -> Result<Client, String> {
-    let (endpoint, token) =
-        regia_agent::endpoint::read(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut client = Client::connect(&endpoint.url, &token).map_err(|e| e.to_string())?;
+    let (endpoint, _) = regia_agent::endpoint::read(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut client = Client::connect(&endpoint.url, &GRANT).map_err(|e| e.to_string())?;
     client
         .set_read_timeout(Some(Duration::from_secs(30)))
         .map_err(|e| e.to_string())?;
@@ -438,6 +441,43 @@ fn ios_12(a: &Session, dir: &Path, client: &mut Client, rows: &mut Rows) -> Resu
     Ok(())
 }
 
+/// `MobileScreen` changed while the window is open: the window rotates as a resize and keeps its
+/// surface.
+fn live_screen(client: &mut Client, rows: &mut Rows) -> Result<(), String> {
+    let before = lifecycle(client)?["surfaces"]["created_total"].as_u64();
+    for (orientation, portrait) in [("portrait", true), ("landscape", false)] {
+        client
+            .call(
+                "window.set",
+                json!({"mobile_screen":{"orientation":orientation,"hide_home_indicator":!portrait}}),
+            )
+            .map_err(|e| e.to_string())?;
+        let seen = poll(100, || {
+            let w = client.call("window.get", json!({})).ok()?;
+            let (width, height) = (w["physical_width"].as_u64()?, w["physical_height"].as_u64()?);
+            (w["mobile_screen_applied"] == w["mobile_screen"]
+                && w["mobile_screen_applied"]["orientation"] == orientation
+                && (height > width) == portrait)
+                .then_some(())
+        });
+        let last = client.call("window.get", json!({})).map_err(|e| e.to_string())?;
+        rows.check(
+            "IOS-SCREEN",
+            &format!("a live change to {orientation} rotates the open window"),
+            seen.is_some(),
+            json!({"window":last}),
+        );
+    }
+    let after = lifecycle(client)?["surfaces"]["created_total"].as_u64();
+    rows.check(
+        "IOS-SCREEN",
+        "a rotation keeps the surface",
+        before.is_some() && before == after,
+        json!({"created_total":[before,after]}),
+    );
+    Ok(())
+}
+
 fn quit(a: &Session, client: &mut Client, rows: &mut Rows, row: &str) {
     let answer = client.call("quit.request", json!({})).map_err(|e| e.to_string());
     let gone = poll(300, || match app_running(a) {
@@ -696,6 +736,9 @@ fn run_rows(a: &Session) -> Result<Rows, String> {
     if let Err(error) = ios_12(a, &dir, &mut client, &mut rows) {
         rows.check("IOS-12", "lifecycle check error", false, json!({"error":error}));
     }
+    if let Err(error) = live_screen(&mut client, &mut rows) {
+        rows.check("IOS-SCREEN", "live screen error", false, json!({"error":error}));
+    }
     let mounts = client.call("vfs.mounts", json!({})).map_err(|e| e.to_string());
     rows.check("IOS-11", "VFS mounted", mounts.is_ok(), json!({"mounts":mounts}));
     let appearance = simctl(&["ui", &a.udid, "appearance"]);
@@ -738,8 +781,16 @@ fn run_rows(a: &Session) -> Result<Rows, String> {
     Ok(rows)
 }
 
+/// `plist` with the array of `key` replaced; `None` when the key or its array is missing.
+fn with_array(plist: &str, key: &str, array: &str) -> Option<String> {
+    let key = plist.find(&format!("<key>{key}</key>"))?;
+    let start = key + plist[key..].find("<array>")?;
+    let end = start + plist[start..].find("</array>")? + "</array>".len();
+    Some(format!("{}{array}{}", &plist[..start], &plist[end..]))
+}
+
 /// The hello_window plist template with the fixture's bundle id, executable and display names,
-/// advertising both iPhone and iPad.
+/// advertising both iPhone and iPad and every orientation, so that a live change can rotate it.
 fn test_plist(template: &str, bundle: &str, exe: &str, display: &str) -> anyhow::Result<String> {
     let template = template
         .replace(
@@ -754,24 +805,61 @@ fn test_plist(template: &str, bundle: &str, exe: &str, display: &str) -> anyhow:
             "<string>Hello Window</string>",
             &format!("<string>{display}</string>"),
         );
-    let key = template
-        .find("<key>UIDeviceFamily</key>")
-        .context("ios_bundle_template_invalid: UIDeviceFamily missing")?;
-    let start = key
-        + template[key..]
-            .find("<array>")
-            .context("ios_bundle_template_invalid: family array missing")?;
-    let end = start
-        + template[start..]
-            .find("</array>")
-            .context("ios_bundle_template_invalid: family array unterminated")?
-        + "</array>".len();
-    let mut plist = template;
-    plist.replace_range(
-        start..end,
+    let plist = with_array(
+        &template,
+        "UIDeviceFamily",
         "<array><integer>1</integer><integer>2</integer></array>",
+    )
+    .context("ios_bundle_template_invalid: UIDeviceFamily array missing")?;
+    let turned = with_array(
+        &plist,
+        "UISupportedInterfaceOrientations",
+        "<array><string>UIInterfaceOrientationPortrait</string>\
+         <string>UIInterfaceOrientationPortraitUpsideDown</string>\
+         <string>UIInterfaceOrientationLandscapeLeft</string>\
+         <string>UIInterfaceOrientationLandscapeRight</string></array>",
     );
-    Ok(plist)
+    Ok(turned.unwrap_or(plist))
+}
+
+/// The result line of the `ios_text_rows` example, once it is in the log.
+fn text_rows_line(log: &str) -> Option<Value> {
+    let line = log
+        .lines()
+        .find_map(|line| line.strip_prefix("ios text rows: "))?;
+    serde_json::from_str(line).ok()
+}
+
+/// Composed text through UIKit's `UITextInput` into a text field: the `ios_text_rows` example
+/// checks itself and prints one result line.
+fn text_rows(a: &Session) -> Result<Rows, String> {
+    let log = a.out.join("app-stderr.log");
+    let answer = poll(600, || text_rows_line(&std::fs::read_to_string(&log).ok()?))
+        .ok_or("no result line in app-stderr.log")?;
+    let mut rows = Rows {
+        failed: 0,
+        results: Vec::new(),
+    };
+    rows.check(
+        "IOS-TEXT",
+        "composed text reaches a focused field",
+        text_rows_passed(&answer),
+        json!({"answer":answer}),
+    );
+    Ok(rows)
+}
+
+/// Whether the example's result line reports checks and none of them failed.
+fn text_rows_passed(answer: &Value) -> bool {
+    answer["failed"] == 0 && answer["passed"].as_u64().is_some_and(|passed| passed > 0)
+}
+
+/// The `sdk` of `vtool -show-build` output.
+fn linked_sdk(show_build: &str) -> Option<String> {
+    show_build
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("sdk "))
+        .map(|sdk| sdk.trim().to_owned())
 }
 
 fn checked(command: &mut Command) -> anyhow::Result<String> {
@@ -785,8 +873,8 @@ fn checked(command: &mut Command) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().into())
 }
 
-/// Build, bundle, ad-hoc sign, install, drive and uninstall the hello_window and arena Simulator
-/// fixtures in turn. A failed row, session or cleanup is red; nothing becomes a skipped pass.
+/// Build, bundle, ad-hoc sign, install, drive and uninstall the hello_window, arena and text
+/// Simulator fixtures in turn. A failed row, session or cleanup is red; nothing becomes a skipped pass.
 pub fn run(args: &Args, root: &Path) -> anyhow::Result<()> {
     super::ios_check::require_macos()?;
     super::ios_test_runner::validate_udid(&args.udid)?;
@@ -832,6 +920,14 @@ pub fn run(args: &Args, root: &Path) -> anyhow::Result<()> {
                     "hello_window",
                     "-p",
                     "arena",
+                    "-p",
+                    "regia_ui",
+                    "--bin",
+                    "hello_window",
+                    "--bin",
+                    "arena",
+                    "--example",
+                    "ios_text_rows",
                 ]),
             &out.join("build.log"),
             7200,
@@ -852,10 +948,11 @@ pub fn run(args: &Args, root: &Path) -> anyhow::Result<()> {
             None => out.clone(),
         };
         std::fs::create_dir_all(&out)?;
-        let app = bundle(args, &target, &out, &template, fixture)?;
+        let (app, linked_sdk) = bundle(&target, &out, &template, fixture)?;
         sessions.push((
             fixture,
             app,
+            linked_sdk,
             Session {
                 udid: args.udid.clone(),
                 bundle: fixture.bundle.into(),
@@ -870,7 +967,7 @@ pub fn run(args: &Args, root: &Path) -> anyhow::Result<()> {
     let mut results = Vec::new();
     let mut apps = Vec::new();
     let mut error = None;
-    for (fixture, app, session) in &sessions {
+    for (fixture, app, linked_sdk, session) in &sessions {
         let (result, cleanup) = drive(session, app, fixture.rows);
         match result {
             Ok(rows) => {
@@ -886,9 +983,9 @@ pub fn run(args: &Args, root: &Path) -> anyhow::Result<()> {
         if cleanup.is_err() {
             failed += 1;
         }
-        apps.push(json!({"app":fixture.exe,"bundle":fixture.bundle,"out":session.out,"cleanup":cleanup}));
+        apps.push(json!({"app":fixture.exe,"bundle":fixture.bundle,"out":session.out,"linked_sdk":linked_sdk,"cleanup":cleanup}));
     }
-    let summary = json!({"device":args.udid,"complete":true,"failed":failed,"results":results,"apps":apps,"error":error,"legacy_sdk_stamp":args.legacy_sdk_stamp});
+    let summary = json!({"device":args.udid,"complete":true,"failed":failed,"results":results,"apps":apps,"error":error});
     super::ios_test_runner::write_json(&out.join("summary.json"), &summary)?;
     if failed > 0 {
         bail!("ios_sim_pass_failed: see summary.json");
@@ -898,8 +995,10 @@ pub fn run(args: &Args, root: &Path) -> anyhow::Result<()> {
 
 /// One test-only Simulator bundle and the rows driven against it.
 struct Fixture {
-    /// Cargo package and executable name; also the agent directory name.
+    /// Executable name in the bundle; also the agent directory name.
     exe: &'static str,
+    /// Executable path under the target's `debug` directory.
+    built: &'static str,
     /// Test bundle identifier.
     bundle: &'static str,
     /// Home-screen name.
@@ -911,10 +1010,11 @@ struct Fixture {
 }
 
 /// hello_window carries the bring-up, lifecycle and audio rows; arena carries the renderer
-/// profile and the input fixture.
-const FIXTURES: [Fixture; 2] = [
+/// profile and the input fixture; ios_text_rows checks composed text by itself.
+const FIXTURES: [Fixture; 3] = [
     Fixture {
         exe: "hello_window",
+        built: "hello_window",
         bundle: "dev.regia.sim-harness",
         display: "Hello Window",
         subdir: None,
@@ -922,45 +1022,38 @@ const FIXTURES: [Fixture; 2] = [
     },
     Fixture {
         exe: "arena",
+        built: "arena",
         bundle: "dev.regia.sim-harness-arena",
         display: "Arena",
         subdir: Some("arena"),
         rows: arena_rows,
     },
+    Fixture {
+        exe: "ios_text_rows",
+        built: "examples/ios_text_rows",
+        bundle: "dev.regia.sim-harness-text",
+        display: "Text Rows",
+        subdir: Some("text"),
+        rows: text_rows,
+    },
 ];
 
-/// Copies, stamps, describes and ad-hoc signs one fixture's Simulator bundle under `out`.
-fn bundle(
-    args: &Args,
-    target: &Path,
-    out: &Path,
-    template: &str,
-    fixture: &Fixture,
-) -> anyhow::Result<PathBuf> {
+/// Copies, describes and ad-hoc signs one fixture's Simulator bundle under `out`; returns the app
+/// and the SDK its executable links. UIKit takes that SDK as the app's contract, so the pass
+/// records it and never rewrites it.
+fn bundle(target: &Path, out: &Path, template: &str, fixture: &Fixture) -> anyhow::Result<(PathBuf, String)> {
     let app = out.join(format!("{}.app", fixture.exe));
     // Refuse reuse of an old artifact directory instead of recursively deleting user data.
     std::fs::create_dir(&app).context("use a fresh --out directory (bundle already exists)")?;
     let executable = app.join(fixture.exe);
-    std::fs::copy(
-        target.join("aarch64-apple-ios-sim/debug").join(fixture.exe),
-        &executable,
-    )?;
-    let stamped = app.join(format!("{}.stamped", fixture.exe));
-    checked(
+    let built = target.join("aarch64-apple-ios-sim/debug").join(fixture.built);
+    std::fs::copy(&built, &executable).with_context(|| format!("copy {}", built.display()))?;
+    let linked_sdk = linked_sdk(&checked(
         Command::new("xcrun")
-            .args([
-                "vtool",
-                "-set-build-version",
-                "iossim",
-                "16.0",
-                &args.legacy_sdk_stamp,
-                "-replace",
-                "-output",
-            ])
-            .arg(&stamped)
+            .args(["vtool", "-show-build"])
             .arg(&executable),
-    )?;
-    std::fs::rename(stamped, &executable)?;
+    )?)
+    .context("ios_linked_sdk_unknown: vtool showed no sdk")?;
     let plist = test_plist(template, fixture.bundle, fixture.exe, fixture.display)?;
     std::fs::write(app.join("Info.plist"), plist)?;
     std::fs::write(app.join("PkgInfo"), "APPL????")?;
@@ -975,7 +1068,7 @@ fn bundle(
             .args(["--verify", "--deep", "--strict"])
             .arg(&app),
     )?;
-    Ok(app)
+    Ok((app, linked_sdk))
 }
 
 /// Installs and launches one bundle, drives its rows, then terminates and uninstalls it.
@@ -1004,6 +1097,12 @@ fn drive(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn linked_sdk_reads_vtool_output() {
+        let text = "a.app/a:\nLoad command 10\n      cmd LC_BUILD_VERSION\n  cmdsize 32\n platform IOSSIMULATOR\n    minos 16.0\n      sdk 27.2\n   ntools 1\n";
+        assert_eq!(super::linked_sdk(text).as_deref(), Some("27.2"));
+        assert_eq!(super::linked_sdk("a: not a Mach-O"), None);
+    }
     #[test]
     fn suspend_observation_counts_only_complete_lifecycle_records() {
         let text = "regia lifecycle: Resumed\ninfo: regia lifecycle: Suspended\nother line\ninfo: regia lifecycle: Suspended\n";
@@ -1043,8 +1142,13 @@ mod tests {
         let fixtures = &super::FIXTURES;
         assert_eq!(fixtures[0].exe, "hello_window");
         assert_eq!(fixtures[1].exe, "arena");
-        assert_ne!(fixtures[0].bundle, fixtures[1].bundle);
-        assert_ne!(fixtures[0].subdir, fixtures[1].subdir);
+        assert_eq!(fixtures[2].exe, "ios_text_rows");
+        for (i, a) in fixtures.iter().enumerate() {
+            for b in &fixtures[i + 1..] {
+                assert_ne!(a.bundle, b.bundle);
+                assert_ne!(a.subdir, b.subdir);
+            }
+        }
     }
     #[test]
     fn stick_press_lands_inside_and_right_of_center() {
@@ -1065,6 +1169,32 @@ mod tests {
         assert!(!super::stick_deflected_right(&json!([-0.8, 0.0])));
         assert!(!super::stick_deflected_right(&json!([0.8, 0.6])));
         assert!(!super::stick_deflected_right(&json!(null)));
+    }
+    #[test]
+    fn simulator_bundle_can_turn_to_every_orientation() {
+        let template = include_str!("../../samples/hello_window/ios/Info.plist");
+        let plist = super::test_plist(template, "dev.regia.test", "hello_window", "Hello Window")
+            .expect("the sample's plist");
+        for side in [
+            "Portrait",
+            "PortraitUpsideDown",
+            "LandscapeLeft",
+            "LandscapeRight",
+        ] {
+            let entry = format!("<string>UIInterfaceOrientation{side}</string>");
+            assert_eq!(plist.matches(&entry).count(), 1, "{side}");
+        }
+    }
+    #[test]
+    fn text_rows_need_a_result_line_with_passes_and_no_failure() {
+        let read = |log: &str| super::text_rows_line(log).is_some_and(|v| super::text_rows_passed(&v));
+        assert!(read(
+            "start\nios text rows: {\"passed\":10,\"failed\":0,\"rows\":[]}\n"
+        ));
+        assert!(!read("ios text rows: {\"passed\":9,\"failed\":1,\"rows\":[]}"));
+        assert!(!read("ios text rows: {\"passed\":0,\"failed\":0,\"rows\":[]}"));
+        assert!(!read("ios text rows: {\"passed\":10"));
+        assert!(!read("no line"));
     }
     #[test]
     fn footprint_budget_requires_real_samples_and_strictly_under_five_percent() {

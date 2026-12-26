@@ -33,8 +33,8 @@
             hash: "bfea2f80706c6723c48394473112f291cce8f423ca1bd4d91f93380da84b7523",
         ),
         "animedit": (
-            version: 2,
-            hash: "a70314b4af41a0b73e25489a36cb63953c8658f56f85678d5e19cb0c6612d41f",
+            version: 3,
+            hash: "7d852e03be6b999dd974e5f31fb03cdf5235beb5c71a6c95a3a23a8babcd726e",
         ),
         "animgraph": (
             version: 5,
@@ -65,8 +65,8 @@
             hash: "405b0a908702ac42c0494717f194b526335f875ac3d40fae837198e181c22627",
         ),
         "atlas": (
-            version: 1,
-            hash: "ebce7b4687d726dd164de2c1c704ffededede1d10c0dbf12172447eecba34db5",
+            version: 2,
+            hash: "0fd8010609b1e4f1c784ea59708f723ff9756538db76c49b861b6a0d297e94cb",
         ),
         "attrs": (
             version: 1,
@@ -77,8 +77,8 @@
             hash: "db6ebb24ab0cf31430357c6a6693aed574d35387d25a4bd90bf9a3d098999787",
         ),
         "audiopatch": (
-            version: 3,
-            hash: "fcbf4aec354aec7de86237baad1c13a8e5f74933ceb53623ba61fc8e7409bc02",
+            version: 4,
+            hash: "1626e0a6a8fd23ab2e2c6b66a3c30abd478c85f554f08209eabfeff4b6a93652",
         ),
         "autotile": (
             version: 2,
@@ -144,6 +144,10 @@
             version: 1,
             hash: "df7210758f98c0e53bd2de7fdbd6d607e628181bdb186201e5744bbfa5855f7a",
         ),
+        "collab-session-log": (
+            version: 1,
+            hash: "52870e41ca3feb7091b541a287edf0aa703d138847d7e8f804f8503d69589264",
+        ),
         "collision-model": (
             version: 1,
             hash: "6cf8ac34ec0651faedf8dda42c57bbdbde7c2dc4ee699d0ebf5935ec447f8d05",
@@ -205,8 +209,8 @@
             hash: "2b3c36f178d8131586ebf2ce148a7a6bb66cee61885a9f24f482f8dfa37488ed",
         ),
         "cooked-mesh": (
-            version: 3,
-            hash: "c33c05fa2c22d51fc63d92360bc539452b58b231aeb79e44b1f5b2e5ce46d911",
+            version: 4,
+            hash: "1a68501464aa13ca400958ad62a8c865691e3dbe3adcf86711e53c0d8a520e36",
         ),
         "cooked-model": (
             version: 2,
@@ -227,6 +231,26 @@
         "corridor": (
             version: 1,
             hash: "b3b8e4687dc71d8a7b0cb690e0d3abcfd84d5cb353f5f8d26f1741631b0fc23a",
+        ),
+        "crowd-archetype": (
+            version: 1,
+            hash: "f7745d7cd7eee5c78fe24f8fc5671a4e99d0d31955010278a8dc27b12af0c668",
+        ),
+        "crowd-bake": (
+            version: 1,
+            hash: "7650599693697da96b211f0cdb0067bfd622bab4e233efcf98035de33330a4bd",
+        ),
+        "crowd-brain": (
+            version: 1,
+            hash: "8e61d44cc14f9c9a6b1e5671b2a0d39e37daec8e258870698b6324c9f592cf38",
+        ),
+        "crowd-motion-tree": (
+            version: 1,
+            hash: "c3dd8d777b32a5cabe65f6d07856b4084765e9c594e774d419c9d8bb8dc3798b",
+        ),
+        "crowd-place": (
+            version: 1,
+            hash: "46d977e1aa67f9882524729e9a3b190aa23a561fc1adf43009dcc797adcfd24c",
         ),
         "cue": (
             version: 4,
@@ -301,8 +325,8 @@
             hash: "63c080c0314a9cf102706cd3b27970ce72b0dc97385578b27a9615c679df4faf",
         ),
         "editor-layout": (
-            version: 4,
-            hash: "9ee3cb2daf6b4c7c531f0a7e5ed00e02912e4466cc30e0e76609ae63da0c9efd",
+            version: 5,
+            hash: "78c25bd5731acd35ed1130d57de6453223db139c47453c87d715ec9a66f3f09f",
         ),
         "editor-panel": (
             version: 1,
@@ -392,9 +416,21 @@
             version: 1,
             hash: "928384eef0a336572ebbefa91a4a727f964c18db0f2a59ed577e577040b00091",
         ),
+        "garment": (
+            version: 1,
+            hash: "3d6e79f0bd54289246cfe5172a8084ac989b1366ff06958b2b5342152b913f27",
+        ),
+        "gaussian-splat": (
+            version: 1,
+            hash: "7e159ab65b876ce3c3bcd1bea4c1f46783e5a30935d734185da33f84040fe965",
+        ),
         "generator": (
             version: 1,
             hash: "653e4af648800301b6aea7b4f192e11079d108f469da3fec38d9ebb033546b96",
+        ),
+        "geometry-graph": (
+            version: 1,
+            hash: "0eed4b3b49e5f81ba5ab0920e7634d012cd1caacc8a1196c21ea67dd1ee9a09c",
         ),
         "glasscrack": (
             version: 1,
@@ -413,8 +449,8 @@
             hash: "ce341e45782c097440947e982643b91d465f355224edade212d3030a6429d817",
         ),
         "gpu-mesh": (
-            version: 3,
-            hash: "1b6142fed607068f1d2f334d950daf1c62eb72a17db61d32e66723ca82149006",
+            version: 4,
+            hash: "73f824fdc397ed8d0fa10e4c3c5aae4f0bace3a2e28b622901afeb0b185270cf",
         ),
         "grass": (
             version: 1,
@@ -423,6 +459,10 @@
         "grass-density": (
             version: 1,
             hash: "ef789624212a5811f736b2cf67b6797c5d3df35d33fedaba288625b74b942753",
+        ),
+        "groom": (
+            version: 1,
+            hash: "d125a50b1f503caa36b4b6a89f72fe41e4700d40237f61c019860d698e2747f8",
         ),
         "handoff-route": (
             version: 2,
@@ -578,7 +618,7 @@
         ),
         "material": (
             version: 9,
-            hash: "cbace07e6edc113da7bc8722ce5f94f878a0456e8ba02d60f7d63ff32066bc7e",
+            hash: "76268832a91d86004556ee9463a2592fbbdb7c275ec6b9234e4c4b3f9cb5045c",
         ),
         "matfunc": (
             version: 6,
@@ -600,9 +640,21 @@
             version: 1,
             hash: "53b3edad40adb6a6a0e5f137098c616f3bf4d740bd24c794ab750e5efaad988e",
         ),
+        "mbk1": (
+            version: 1,
+            hash: "18a5aec564d8e4bc2d9d0507a41603d8f6cfa7ba1e170d2940b8039f29bb6333",
+        ),
+        "meshbake": (
+            version: 1,
+            hash: "9fb6749deb85ef98eeb03b0aa4f0ea9c2ebc9e0917594a73cad2b944bd969351",
+        ),
+        "meshbakebatch": (
+            version: 1,
+            hash: "6d68dff831c8a89eec30a66e09580c64cbd83f7a19d50c3fd70d7963805d3f64",
+        ),
         "meta": (
-            version: 4,
-            hash: "c0dab2a6769b3652d4a4d4492e975c5a68ff7e08aa9f3b26c7ad05316b4807ef",
+            version: 5,
+            hash: "8d71f893a690ec47a5bddce38ab716175e6371c23c1a743d9332a94c39882d5d",
         ),
         "model-prefab": (
             version: 1,
@@ -625,8 +677,8 @@
             hash: "9c78cfbb742fafd223f6350fb7af1701fd13635f9041951963c50cf794e13f07",
         ),
         "motiondb-cooked": (
-            version: 4,
-            hash: "0c3083014dbff45708d83c314de5c7532a1ee0736a3673d1f5831d9bc4ec652e",
+            version: 5,
+            hash: "51b0476597d93e1ba077b93e1eea9a5a1b4d129a88eb6890c9eba56f9b564a95",
         ),
         "music": (
             version: 2,
@@ -833,8 +885,8 @@
             hash: "5e6f0d3d13c2a2e9c3319d60aed9d06cd44b2ed39559c5551cf727dd62fc8ebd",
         ),
         "render-job": (
-            version: 4,
-            hash: "88f64f96f936e046fae1015a72806ef7646239eed599488096f10706e4bd3a4e",
+            version: 5,
+            hash: "301e4690ae2eb3a5b53a9e7d63ec5324d742d495af780410883a70c6aa206a2a",
         ),
         "render-layers": (
             version: 1,
@@ -845,8 +897,8 @@
             hash: "27bab3f087412507b9720ef180b6daa389e85e1f5c7c4bceaea505eaf852b36d",
         ),
         "retarget": (
-            version: 2,
-            hash: "4c328debd6eadb7a29c3f272a230da309d19909f6786fc930b9cd7644c523c66",
+            version: 3,
+            hash: "a90212b7d41fb86ef87ee098190f195f7144f9b13f731132cd272e393a5b66ce",
         ),
         "rig-graph": (
             version: 1,
@@ -865,8 +917,8 @@
             hash: "6c9939393f3d04330bb92c1df446a2f0125b53b9fcbeb90c6615471c9aaac961",
         ),
         "save": (
-            version: 2,
-            hash: "f7758612bc181656c1108a1c2c16e3fa920745906eff4f28a7696c9897cf83c6",
+            version: 3,
+            hash: "445aca6e6d9437bb532c9896316f4ffb26cf5a321b6335686cbb0d85cb39ac11",
         ),
         "saved-searches": (
             version: 1,
@@ -968,6 +1020,10 @@
             version: 1,
             hash: "d71c8b085582e4092acf5e42ed44cc4fce812669d93415473912f122e0819794",
         ),
+        "template-descriptor": (
+            version: 1,
+            hash: "f378c44f4de2450d724ece1893e75007cb269fb664e5e5ddcdaea2588604439c",
+        ),
         "terrain-editlayers": (
             version: 2,
             hash: "fcbe10ef617a416011e0c895cc756437a800f03a8b228d30562b31ec64717d5d",
@@ -1005,8 +1061,8 @@
             hash: "506be9fd380f660ba0802c0916bf5298d0f2c54ab0d66158c63f5645823570a4",
         ),
         "terrain-raster-descriptor": (
-            version: 1,
-            hash: "84ebc974ba1fa0e1681c014c90d8c14a3c06cdd0efce24c69d1c3468570e7cd3",
+            version: 2,
+            hash: "910451613395429ad39b5412b2f5e849a92df198e44a3ff5d46ecba0bc6425ba",
         ),
         "terrain-source-tiles": (
             version: 1,
@@ -1033,8 +1089,8 @@
             hash: "1f83aa266b9db55baf2d8b8f3f3c7b029339b8e34398b956b74ce1d4a63083b5",
         ),
         "tilemap": (
-            version: 3,
-            hash: "7d16f48b93e28343ad1125efeea186dfa6bb06565abc4db567fee7e6463f9867",
+            version: 4,
+            hash: "badfab0ca943dc1a68b690025560ff644377ebcfee13e1fdffba4d9806429886",
         ),
         "tilepatterns": (
             version: 1,
@@ -1151,6 +1207,10 @@
         "web-package": (
             version: 1,
             hash: "5f696d4fb21b42e280bb7fa6b3961f5cb0cebc37a29f5dc2a9f1225f3d82e8a2",
+        ),
+        "wfc-tileset": (
+            version: 1,
+            hash: "3d15e9f1af605ea068fcd311c51409833036b845c3f86a8ede98fc2d2575912d",
         ),
         "world-index": (
             version: 2,

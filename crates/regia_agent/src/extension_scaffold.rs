@@ -6,8 +6,10 @@
 //! project-relative folder the extension directory is made in. [`check`] answers every field's
 //! problem at once, so a form can show them as the user types; [`scaffold`] runs the same checks
 //! and writes `<folder>/<id>/regia_extension.toml`, plus `Cargo.toml` and `src/lib.rs` for code or
-//! an empty `content/` for content. The folder must sit inside a discovery root (`extensions` or
-//! an `[extensions] extension_paths` entry), so the new directory is found by the next discovery.
+//! an empty `content/` for content. The crate takes the engine, its patch table and `Cargo.lock`
+//! from the project, so it builds on its own as well as linked into the game. The folder must sit
+//! inside a discovery root (`extensions` or an `[extensions] extension_paths` entry), so the new
+//! directory is found by the next discovery.
 
 use std::path::{Path, PathBuf};
 
@@ -315,12 +317,18 @@ fn write_files(project: &Path, rel: &Path, dir: &Path, request: &ScaffoldRequest
         std::fs::create_dir_all(dir.join("content"))?;
     } else {
         std::fs::create_dir_all(dir.join("src"))?;
-        // The crate sits one level below the folder, so the project is that many `..` up.
-        let up = "../".repeat(rel.components().count() + 1);
-        write_atomic(
-            &dir.join("Cargo.toml"),
-            &cargo_template(id, &engine_dependency(project, &up)),
-        )?;
+        let engine = engine_lines(project, rel);
+        let folder = rel.components().next().map_or_else(
+            || DEFAULT_FOLDER.to_owned(),
+            |first| first.as_os_str().to_string_lossy().into_owned(),
+        );
+        write_atomic(&dir.join("Cargo.toml"), &cargo_template(id, &engine, &folder))?;
+        // The project's tested versions, for a build of the crate on its own; Cargo drops the rows
+        // the crate does not use.
+        let lock = project.join("Cargo.lock");
+        if engine.own_workspace && lock.is_file() {
+            std::fs::copy(lock, dir.join("Cargo.lock"))?;
+        }
         write_atomic(&dir.join("src/lib.rs"), &source_template(id))?;
     }
     Ok(())
@@ -332,40 +340,192 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// The `regia` dependency of the new crate: the project's own, with a relative path rewritten from
-/// the new crate's directory (`up` leads back to the project), else the engine version.
-fn engine_dependency(project: &Path, up: &str) -> String {
-    let dependency = std::fs::read_to_string(project.join("Cargo.toml"))
-        .ok()
-        .and_then(|text| text.parse::<toml::Table>().ok())
-        .and_then(|table| table.get("dependencies")?.get("regia").cloned());
-    if let Some(toml::Value::Table(mut table)) = dependency {
-        if let Some(path) = table.get("path").and_then(toml::Value::as_str).map(str::to_owned)
-            && Path::new(&path).is_relative()
-        {
-            table.insert("path".into(), toml::Value::String(format!("{up}{path}")));
-        }
-        let fields: Vec<String> = table
-            .iter()
-            .map(|(key, value)| format!("{key} = {value}"))
-            .collect();
-        return format!("{{ {} }}", fields.join(", "));
-    }
-    format!("\"{}\"", stamp::ENGINE_VERSION)
+/// The engine crates a build root patches with the engine's `vendor/<crate>` copies (ADR-12561).
+const ENGINE_PATCHES: [&str; 5] = ["egui", "egui-wgpu", "naga", "wgpu-hal", "winit"];
+
+/// The keys that name where a dependency comes from.
+const SOURCE_KEYS: [&str; 7] = ["path", "git", "tag", "branch", "rev", "version", "registry"];
+
+/// What a new crate's `Cargo.toml` takes from the project's: paths lead from the new crate.
+struct EngineLines {
+    /// The `regia` dependency.
+    regia: toml::Table,
+    /// The `[patch.crates-io]` rows; empty when the engine comes from a registry.
+    patches: toml::Table,
+    /// The crate gets a `[workspace]` table of its own.
+    own_workspace: bool,
 }
 
-fn dylib_dependency(regia: &str) -> String {
-    if regia.contains("path") {
-        // The engine's path dependency names `crates/regia`; the dylib crate sits beside it.
-        format!(
-            "{}, optional = true }}",
-            regia
-                .replace("crates/regia\"", "crates/regia_dylib\"")
-                .trim_end_matches(" }")
-        )
-    } else {
-        format!("{{ version = {regia}, optional = true }}")
+/// `path` with `.` and `..` resolved by its text alone, `/`-separated; a `..` above the start stays.
+fn lexical(path: &Path) -> String {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if matches!(out.components().next_back(), Some(Component::Normal(_))) => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
     }
+    out.to_string_lossy().replace('\\', "/")
+}
+
+/// `row` with a relative `path`, written in the manifest of project folder `from`, led from the
+/// new crate instead (`up` leads from it back to the project).
+fn rebased(row: &toml::Table, from: &str, up: &str) -> toml::Table {
+    let mut row = row.clone();
+    if let Some(path) = row.get("path").and_then(toml::Value::as_str)
+        && Path::new(path).is_relative()
+    {
+        let path = format!("{up}{}", lexical(&Path::new(from).join(path)));
+        row.insert("path".into(), toml::Value::String(path));
+    }
+    row
+}
+
+/// Dependency or patch `value` as a table (`"1.2"` is `{ version = "1.2" }`).
+fn as_row(value: &toml::Value) -> Option<toml::Table> {
+    match value {
+        toml::Value::Table(row) => Some(row.clone()),
+        toml::Value::String(version) => Some(toml::Table::from_iter([(
+            "version".to_owned(),
+            toml::Value::String(version.clone()),
+        )])),
+        _ => None,
+    }
+}
+
+fn read_manifest(path: &Path) -> Option<toml::Table> {
+    std::fs::read_to_string(path).ok()?.parse().ok()
+}
+
+/// The project's own `regia` dependency and the project folder whose manifest has it: the root
+/// package's, else `[workspace.dependencies]`, else the first workspace member's that has one.
+fn project_engine(project: &Path, root: &toml::Table) -> Option<(toml::Table, String)> {
+    let regia = |table: &toml::Table| as_row(table.get("dependencies")?.get("regia")?);
+    let own = |row: &toml::Table| row.get("workspace").and_then(toml::Value::as_bool) != Some(true);
+    let workspace = root.get("workspace").and_then(toml::Value::as_table);
+    regia(root)
+        .filter(own)
+        .or_else(|| regia(workspace?))
+        .map(|row| (row, String::new()))
+        .or_else(|| {
+            workspace?
+                .get("members")?
+                .as_array()?
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .find_map(|member| {
+                    let row = regia(&read_manifest(&project.join(member).join("Cargo.toml"))?)?;
+                    own(&row).then(|| (row, member.to_owned()))
+                })
+        })
+}
+
+/// The engine lines of a new crate at project folder `rel`: the project's engine, else the version
+/// of this engine from the registry.
+///
+/// The dependency keeps the project's features but not `default-features = false`: `regia::extension`
+/// is part of the default `client` feature. The patch rows are the project root's; a root without
+/// a table gets the engine's own copies, as `regia upgrade-project` would add them.
+fn engine_lines(project: &Path, rel: &Path) -> EngineLines {
+    // The crate sits one level below its folder.
+    let up = "../".repeat(rel.components().count() + 1);
+    let root = read_manifest(&project.join("Cargo.toml")).unwrap_or_default();
+    let (row, from) = project_engine(project, &root).unwrap_or_else(|| {
+        let version = toml::Value::String(stamp::ENGINE_VERSION.to_owned());
+        (
+            toml::Table::from_iter([("version".to_owned(), version)]),
+            String::new(),
+        )
+    });
+    let mut regia = rebased(&row, &from, &up);
+    regia.remove("optional");
+    regia.remove("default-features");
+
+    let mut patches = toml::Table::new();
+    if let Some(rows) = root
+        .get("patch")
+        .and_then(|patch| patch.get("crates-io"))
+        .and_then(toml::Value::as_table)
+    {
+        for (krate, value) in rows {
+            if let Some(row) = as_row(value) {
+                patches.insert(krate.clone(), rebased(&row, "", &up).into());
+            }
+        }
+    } else if let Some(path) = row.get("path").and_then(toml::Value::as_str) {
+        // `<engine>/crates/regia` to `<engine>/vendor/<crate>`, for the copies this engine has.
+        // Resolved by text, so the check below looks at the path the row gets.
+        let engine = PathBuf::from(lexical(&Path::new(&from).join(path).join("../..")));
+        for krate in ENGINE_PATCHES {
+            let copy = engine.join("vendor").join(krate);
+            if project.join(&copy).join("Cargo.toml").is_file() {
+                let copy = toml::Value::String(copy.to_string_lossy().into_owned());
+                let copy = toml::Table::from_iter([("path".to_owned(), copy)]);
+                let mut copy = rebased(&copy, "", &up);
+                if let Some(toml::Value::String(path)) = copy.get_mut("path") {
+                    *path = lexical(Path::new(path));
+                }
+                patches.insert(krate.to_owned(), copy.into());
+            }
+        }
+    } else if row.contains_key("git") {
+        let source = source_of(&row);
+        for krate in ENGINE_PATCHES {
+            patches.insert(krate.to_owned(), source.clone().into());
+        }
+    }
+
+    // A project whose workspace does not exclude the folder cannot link a crate that is a
+    // workspace root itself: Cargo refuses the second root.
+    let own_workspace = root.get("workspace").is_none_or(|workspace| {
+        workspace
+            .get("exclude")
+            .and_then(toml::Value::as_array)
+            .is_some_and(|rows| {
+                rows.iter()
+                    .filter_map(toml::Value::as_str)
+                    .any(|row| rel.starts_with(lexical(Path::new(row))))
+            })
+    });
+    EngineLines {
+        regia,
+        patches,
+        own_workspace,
+    }
+}
+
+/// The keys of `row` that name its source.
+fn source_of(row: &toml::Table) -> toml::Table {
+    row.iter()
+        .filter(|(key, _)| SOURCE_KEYS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// The optional `regia_dylib` dependency beside `regia`: the crate is its neighbor in the engine
+/// repository and has the same version.
+fn dylib_dependency(regia: &toml::Table) -> toml::Table {
+    let mut row = source_of(regia);
+    if let Some(toml::Value::String(path)) = row.get_mut("path")
+        && let Some(crates) = path.strip_suffix("regia")
+    {
+        *path = format!("{crates}regia_dylib");
+    }
+    row.insert("optional".to_owned(), toml::Value::Boolean(true));
+    row
+}
+
+/// `row` as an inline table.
+fn inline(row: &toml::Table) -> String {
+    let fields: Vec<String> = row
+        .iter()
+        .map(|(key, value)| format!("{key} = {value}"))
+        .collect();
+    format!("{{ {} }}", fields.join(", "))
 }
 
 fn manifest_template(id: &str, name: &str, content: bool) -> String {
@@ -384,14 +544,41 @@ fn manifest_template(id: &str, name: &str, content: bool) -> String {
     text
 }
 
-fn cargo_template(id: &str, regia: &str) -> String {
-    format!(
+fn cargo_template(id: &str, engine: &EngineLines, folder: &str) -> String {
+    let mut text = format!(
         "[package]\nname = \"{id}\"\nversion = \"0.1.0\"\nedition = \"2024\"\ninclude = [\"src/**\", \"Cargo.toml\", \"{MANIFEST_FILE}\"]\n\n\
-         [package.metadata.regia]\nid = \"{id}\"\n\n[features]\n\
+         [package.metadata.regia]\nid = \"{id}\"\n\n"
+    );
+    if engine.own_workspace {
+        text.push_str(
+            "# A build root of its own: the extension also builds inside a folder of another workspace.\n[workspace]\n\n",
+        );
+    } else {
+        text.push_str(&format!(
+            "# The project's root Cargo.toml has no `exclude = [\"{folder}\"]` in its `[workspace]` table. To build this\n\
+             # crate on its own (`regia plugin build`), add that line there and `[workspace]` here.\n\n"
+        ));
+    }
+    text.push_str(&format!(
+        "[features]\n\
          # `regia plugin build` turns this on: the stamp and entry symbols (specs/57 § 2.8).\n\
-         dynamic-extension = [\"dep:regia_dylib\"]\n\n[dependencies]\nregia = {regia}\nregia_dylib = {}\n",
-        dylib_dependency(regia)
-    )
+         dynamic-extension = [\"dep:regia_dylib\"]\n\n[dependencies]\nregia = {}\nregia_dylib = {}\n",
+        inline(&engine.regia),
+        inline(&dylib_dependency(&engine.regia))
+    ));
+    if !engine.patches.is_empty() {
+        text.push_str(
+            "\n# Cargo applies `[patch]` only from the root manifest of a build: this is the project's table, for a\n\
+             # build of the extension on its own. `regia upgrade-project --engine` repoints both.\n\
+             [patch.crates-io]\n",
+        );
+        for (krate, row) in &engine.patches {
+            if let toml::Value::Table(row) = row {
+                text.push_str(&format!("{krate} = {}\n", inline(row)));
+            }
+        }
+    }
+    text
 }
 
 fn source_template(id: &str) -> String {
@@ -485,10 +672,86 @@ mod tests {
         );
         let found = regia_framework::extension::discover::read_extension_dir(&dir).expect("valid manifest");
         assert_eq!(found.manifest.name, "Quest \"Tools\"");
+        assert!(cargo.contains_key("workspace"), "{cargo}");
+        assert!(!dir.join("Cargo.lock").exists(), "the project has no lock");
         assert_eq!(
             codes(&check(&project, &request, &[], &[])),
             ["extension_new_exists"]
         );
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    /// A member's engine dependency is led from the new crate, `default-features = false` is not
+    /// taken over, a root without a patch table gets the copies the engine has, and the project's
+    /// lock comes along.
+    #[test]
+    fn a_member_engine_is_led_from_the_new_crate() {
+        let top = regia_test_utils::unique_temp_dir("scaffold-member");
+        let project = top.join("games/demo");
+        for (path, text) in [
+            (
+                "games/demo/Cargo.toml",
+                "[workspace]\nmembers = [\"game\"]\nexclude = [\"./extensions/\"]\n",
+            ),
+            (
+                "games/demo/game/Cargo.toml",
+                "[package]\nname = \"g\"\n\n[dependencies]\n\
+                 regia = { path = \"../../../engine/crates/regia\", default-features = false, features = [\"net\"] }\n",
+            ),
+            ("games/demo/Cargo.lock", "version = 4\n"),
+            ("engine/vendor/naga/Cargo.toml", ""),
+        ] {
+            let path = top.join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, text).expect("write");
+        }
+        let request = ScaffoldRequest::new("quests", ScaffoldKind::Code);
+        let dir = scaffold(&project, &request, &[], &[]).expect("scaffold");
+        let cargo = read_manifest(&dir.join("Cargo.toml")).expect("Cargo.toml parses");
+        let expected: toml::Table =
+            "regia = { path = \"../../../../engine/crates/regia\", features = [\"net\"] }\n\
+             regia_dylib = { path = \"../../../../engine/crates/regia_dylib\", optional = true }\n"
+                .parse()
+                .expect("TOML");
+        assert_eq!(cargo["dependencies"].as_table(), Some(&expected));
+        let expected: toml::Table = "naga = { path = \"../../../../engine/vendor/naga\" }"
+            .parse()
+            .expect("TOML");
+        assert_eq!(cargo["patch"]["crates-io"].as_table(), Some(&expected));
+        assert!(cargo.contains_key("workspace"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("Cargo.lock")).expect("lock"),
+            "version = 4\n"
+        );
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// A project workspace that does not exclude the folder would refuse a second workspace root, so
+    /// the crate gets none and its manifest names the line to add.
+    #[test]
+    fn a_workspace_without_the_exclude_gets_no_second_root() {
+        let project = regia_test_utils::unique_temp_dir("scaffold-included");
+        std::fs::write(
+            project.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"game\"]\n\n[workspace.dependencies]\nregia = \"0.9\"\n",
+        )
+        .expect("write");
+        std::fs::write(project.join("Cargo.lock"), "version = 4\n").expect("write");
+        let request = ScaffoldRequest::new("quests", ScaffoldKind::Code);
+        let dir = scaffold(&project, &request, &[], &[]).expect("scaffold");
+        let text = std::fs::read_to_string(dir.join("Cargo.toml")).expect("read");
+        assert!(text.contains("exclude = [\"extensions\"]"), "{text}");
+        let cargo: toml::Table = text.parse().expect("Cargo.toml parses");
+        assert!(!cargo.contains_key("workspace"), "{text}");
+        assert!(
+            !cargo.contains_key("patch"),
+            "a registry engine has no copies: {text}"
+        );
+        assert_eq!(
+            cargo["dependencies"]["regia_dylib"]["version"].as_str(),
+            Some("0.9")
+        );
+        assert!(!dir.join("Cargo.lock").exists());
         let _ = std::fs::remove_dir_all(&project);
     }
 }

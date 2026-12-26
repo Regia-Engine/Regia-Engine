@@ -34,7 +34,16 @@ pub(crate) fn serve_connection(
     inbox: &Sender<Inbound>,
     board: Option<&RenderOutBoard>,
 ) {
-    serve_connection_with_policy(stream, token, inbox, board, true);
+    serve_connection_with_policy(
+        stream,
+        token,
+        inbox,
+        board,
+        super::ConnectionPolicy {
+            fast_quit: true,
+            assistant: false,
+        },
+    );
 }
 
 /// Serves one local connection: the bearer-token handshake, then JSON-RPC frames until the
@@ -54,7 +63,7 @@ pub(crate) fn serve_connection_with_policy(
     token: &str,
     inbox: &Sender<Inbound>,
     board: Option<&RenderOutBoard>,
-    allow_fast_quit: bool,
+    policy: super::ConnectionPolicy,
 ) {
     let deadline = std::time::Instant::now() + server::HANDSHAKE_TIMEOUT;
     let handshake = match read_frame_before(&mut stream, MAX_HANDSHAKE_BYTES, deadline) {
@@ -80,9 +89,39 @@ pub(crate) fn serve_connection_with_policy(
         return;
     }
     let mut connection = server::ConnectionGuard::new();
+    if connection.local_stream(&stream).is_err() {
+        return;
+    }
+    if policy.assistant {
+        connection.assistant();
+        let (reply, _answer) = crossbeam_channel::bounded(1);
+        let request = crate::protocol::Request {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: "project.seat".into(),
+            params: serde_json::json!({}),
+        };
+        if !connection.track(&reply, &request.method) {
+            return;
+        }
+        let tracked = reply.clone();
+        if inbox
+            .send_timeout(Inbound { request, reply }, server::HANDSHAKE_TIMEOUT)
+            .is_err()
+        {
+            server::take_connection(&tracked);
+            return;
+        }
+        server::wake_app();
+    }
     let mut queued_notes: std::collections::VecDeque<Receiver<Response>> = std::collections::VecDeque::new();
     // A clean close and a violation both end the connection, as the match did before.
-    while let Ok(Some(text)) = read_frame(&mut stream, MAX_FRAME_BYTES) {
+    while connection.next_request()
+        && let Ok(Some(text)) = read_frame(&mut stream, MAX_FRAME_BYTES)
+    {
+        if !connection.is_open() {
+            break;
+        }
         let request = match server::parse_request(&text) {
             Ok(request) => request,
             Err(response) => {
@@ -94,7 +133,7 @@ pub(crate) fn serve_connection_with_policy(
         };
         let id = request.id.clone();
         let timeout = server::timeout_for(&request);
-        let fast_quit = allow_fast_quit && server::is_fast_quit(&request);
+        let fast_quit = policy.fast_quit && server::is_fast_quit(&request);
         // A request that may cancel a render-out also wakes an app thread waiting on a stalled
         // render-out output, once it is queued, as on the WebSocket path (ADR-2396).
         let wakes = server::may_cancel(&request.method);

@@ -7,6 +7,7 @@
 use regia_app::prelude::*;
 use regia_framework::thermal::ThermalGovernor;
 use regia_input::{TouchControlKind, TouchControls, TouchRect, Touches};
+use regia_platform::bonjour::ServiceAdvertiser;
 use regia_platform::lifecycle_drill::{MAX_DRILL_CYCLES, SurfaceViolation};
 use regia_platform::{
     AppLifecycle, LifecycleDrill, LifecycleState, PrimaryWindow, SafeArea, SafeAreaOverride, SurfaceAudit,
@@ -86,7 +87,24 @@ fn lifecycle_json(world: &World) -> Value {
         // Device output streams still alive (ADR-16176): every suspend closes the stream and
         // every resume opens one, so after a drill this is 1 with an output device, 0 without.
         "audio": { "live_output_streams": regia_audio::live_output_streams() },
+        "bonjour": bonjour_json(world),
     })
+}
+
+/// The LAN listener's Bonjour service; `null` when there is none.
+fn bonjour_json(world: &World) -> Value {
+    world
+        .get_resource::<ServiceAdvertiser>()
+        .map_or(Value::Null, |a| {
+            let advert = a.advert();
+            json!({
+                "service": advert.service,
+                "name": advert.name,
+                "port": advert.port,
+                "advertised": a.advertised(),
+                "error": a.error(),
+            })
+        })
 }
 
 /// `lifecycle.get`: lifecycle state, drill queue, the surface audit and the live audio output

@@ -163,21 +163,22 @@ fn refusal(raster: &str, json: Option<&str>, counts: Vec<u16>) -> String {
 }
 
 #[test]
-fn the_cook_refuses_missing_data_unequal_spacing_and_descriptors_without_units() {
+fn the_cook_refuses_missing_data_under_refuse_policy_skew_and_descriptors_without_units() {
     let mut counts = canonical();
     counts[40] = 65_535;
     let errors = refusal(
         r#"{"raster_descriptor": 1, "spacing_m": [1, 1], "registration": "center", "nodata_counts": 65535}"#,
         Some(UNITS),
+        counts.clone(),
+    );
+    assert!(errors.contains("terrain_raster_missing_data"), "{errors}");
+    // Explicit v2 refuse policy also refuses missing samples and writes no index.
+    let errors = refusal(
+        r#"{"raster_descriptor": 2, "spacing_m": [1, 0.5], "registration": "center", "nodata_counts": 65535, "missing_data": "refuse"}"#,
+        Some(UNITS),
         counts,
     );
     assert!(errors.contains("terrain_raster_missing_data"), "{errors}");
-    let errors = refusal(
-        r#"{"raster_descriptor": 1, "spacing_m": [1, 0.5], "registration": "center"}"#,
-        Some(UNITS),
-        canonical(),
-    );
-    assert!(errors.contains("terrain_mapping_unrepresentable"), "{errors}");
     let errors = refusal(
         r#"{"raster_descriptor": 1, "spacing_m": [1, 1], "registration": "center", "skew_m": [0, 0.5]}"#,
         Some(UNITS),
@@ -190,4 +191,33 @@ fn the_cook_refuses_missing_data_unequal_spacing_and_descriptors_without_units()
         canonical(),
     );
     assert!(errors.contains("schema-2 heightfield.json"), "{errors}");
+}
+
+#[test]
+fn unequal_spacing_and_masked_holes_rasters_cook_into_terrain_index_v3() {
+    let root = regia_test_utils::unique_temp_dir("terrain-raster-cook-v3-aniso-mask");
+    let mut counts = canonical();
+    counts[40] = 65_535;
+    let raster = r#"{"raster_descriptor": 2, "spacing_m": [1.0, 0.5], "registration": "center",
+        "nodata_counts": 65535, "missing_data": "holes"}"#;
+    write_project(&root, counts.clone(), Some(UNITS), Some(raster));
+    let report = cook(&root);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let cache = cooked_cache_dir(&root, PLATFORM);
+    let id = map_id(&root);
+    let idx_bytes = std::fs::read(cache.join(cooked_file_name(terrain_index_asset_id(id)))).expect("index");
+    let idx = load_terrain_index_bytes(&idx_bytes).expect("decode index");
+    assert_eq!(idx.source_spacing_m(), Some([1.0, 0.5]));
+    assert_eq!(idx.source_spacing_z_m, Some(0.5));
+    let mask = idx.source_valid_mask.expect("mask persisted");
+    assert_eq!(mask.missing, 1);
+    assert!(!mask.to_valid_mask().expect("valid mask").is_valid(4, 4));
+    let tiled = std::fs::read(cache.join(cooked_file_name(heightfield_asset_id(id)))).expect("tiled");
+    let hf =
+        stitch_tiled_heightfield(&decode_cooked_tiled_heightfield(&tiled).expect("decode")).expect("stitch");
+    assert_eq!(
+        hf.samples, counts,
+        "missing sample count stays verbatim in tiled heightfield"
+    );
+    std::fs::remove_dir_all(root).expect("cleanup");
 }

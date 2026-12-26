@@ -913,7 +913,7 @@ impl InspectorPrimitive for String {
         let response = if field.is_some_and(|f| f.attrs.multiline) || self.contains('\n') {
             ui.text_edit_multiline(self)
         } else {
-            ui.text_edit_singleline(self)
+            ui.add(crate::controls::floor_text_line(ui, self))
         };
         crate::a11y_bridge::name_node(&response, &spoken);
         super::field_doc::attach(ui, &response);
@@ -1030,7 +1030,7 @@ fn path_picker(
             PathPick::Dir => "folder",
         };
         let response = ui.add(
-            egui::TextEdit::singleline(value)
+            crate::controls::floor_singleline(ui, value)
                 .hint_text(hint)
                 .desired_width(180.0),
         );
@@ -1049,8 +1049,10 @@ fn path_picker(
                 return;
             };
             let mut search = ui.data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
-            let field_box = ui
-                .add(egui::TextEdit::singleline(&mut search).hint_text(tr!("ed-inspector-search", "search")));
+            let field_box = ui.add(
+                crate::controls::floor_singleline(ui, &mut search)
+                    .hint_text(tr!("ed-inspector-search", "search")),
+            );
             crate::a11y_audit::name(
                 field_box,
                 egui::WidgetType::TextEdit,
@@ -1332,7 +1334,7 @@ fn asset_picker(
             }
             let before = value.clone();
             let response = ui.add(
-                egui::TextEdit::singleline(value)
+                crate::controls::floor_singleline(ui, value)
                     .hint_text(filter)
                     .desired_width(180.0),
             );
@@ -1391,7 +1393,8 @@ fn asset_picker(
                     .data(|data| data.get_temp::<String>(search_id))
                     .unwrap_or_default();
                 let field = ui.add(
-                    egui::TextEdit::singleline(&mut search).hint_text(tr!("ed-inspector-search", "search")),
+                    crate::controls::floor_singleline(ui, &mut search)
+                        .hint_text(tr!("ed-inspector-search", "search")),
                 );
                 crate::a11y_audit::name(
                     field,
@@ -2146,7 +2149,8 @@ mat_ui!(dmat4_ui DMat4: x_axis y_axis z_axis w_axis);
 trait RotationEdit: Copy + Send + Sync + 'static {
     fn from_quat(quat: Quat) -> Self;
     fn to_quat(self) -> Quat;
-    fn ui(&mut self, ui: &mut egui::Ui) -> bool;
+    /// Draws the controls. `field` is the inspector path's spoken name (`rotation`).
+    fn ui(&mut self, ui: &mut egui::Ui, field: &str) -> bool;
 }
 
 /// Yaw, pitch, roll (YXZ), edited in degrees.
@@ -2163,14 +2167,17 @@ impl RotationEdit for YawPitchRoll {
         Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll)
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+    fn ui(&mut self, ui: &mut egui::Ui, field: &str) -> bool {
         let (yaw, pitch, roll) = &mut self.0;
         let mut changed = false;
         let mirrored = crate::l10n::mirrored();
         egui::Grid::new("ypr grid").show(ui, |ui| {
             for (label, angle) in [("Yaw", yaw), ("Pitch", pitch), ("Roll", roll)] {
+                let spoken = format!("{field} {}", label.to_ascii_lowercase());
                 let mut draw_angle = |ui: &mut egui::Ui| {
-                    changed |= ui.drag_angle(angle).changed();
+                    let response = ui.drag_angle(angle);
+                    let shown = f64::from(*angle);
+                    changed |= crate::a11y_audit::named_drag_value(response, &spoken, shown).changed();
                 };
                 if mirrored {
                     draw_angle(ui);
@@ -2205,7 +2212,7 @@ impl RotationEdit for AxisAngle {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+    fn ui(&mut self, ui: &mut egui::Ui, field: &str) -> bool {
         let (axis, angle) = &mut self.0;
         let mut changed = false;
         let mirrored = crate::l10n::mirrored();
@@ -2213,10 +2220,12 @@ impl RotationEdit for AxisAngle {
             let mut draw_axis = |ui: &mut egui::Ui, changed: &mut bool| {
                 ui.horizontal(|ui| {
                     for (i, prefix) in ["x ", "y ", "z "].into_iter().enumerate() {
-                        *changed |= super::number_steps::drag(ui, &mut axis[i], 0.01, |ui, v| {
+                        let spoken = format!("{field} axis {}", prefix.trim());
+                        let response = super::number_steps::drag(ui, &mut axis[i], 0.01, |ui, v| {
                             ui.add(egui::DragValue::new(v).speed(0.01).prefix(prefix))
-                        })
-                        .changed();
+                        });
+                        let shown = f64::from(axis[i]);
+                        *changed |= crate::a11y_audit::named_drag_value(response, &spoken, shown).changed();
                     }
                 });
             };
@@ -2228,8 +2237,11 @@ impl RotationEdit for AxisAngle {
                 draw_axis(ui, &mut changed);
             }
             ui.end_row();
+            let spoken = format!("{field} angle");
             let mut draw_angle = |ui: &mut egui::Ui| {
-                changed |= ui.drag_angle(angle).changed();
+                let response = ui.drag_angle(angle);
+                let shown = f64::from(*angle);
+                changed |= crate::a11y_audit::named_drag_value(response, &spoken, shown).changed();
             };
             if mirrored {
                 draw_angle(ui);
@@ -2244,7 +2256,7 @@ impl RotationEdit for AxisAngle {
     }
 }
 
-fn quat_ui_kind<T: RotationEdit>(value: &mut Quat, ui: &mut egui::Ui) -> bool {
+fn quat_ui_kind<T: RotationEdit>(value: &mut Quat, ui: &mut egui::Ui, field: &str) -> bool {
     let id = ui.id();
     let mut intermediate = ui.memory_mut(|memory| {
         *memory
@@ -2256,7 +2268,7 @@ fn quat_ui_kind<T: RotationEdit>(value: &mut Quat, ui: &mut egui::Ui) -> bool {
     if externally_changed {
         intermediate = T::from_quat(*value);
     }
-    let mut changed = intermediate.ui(ui);
+    let mut changed = intermediate.ui(ui, field);
     if changed {
         let edited = intermediate.to_quat();
         if edited.is_finite() {
@@ -2408,8 +2420,14 @@ pub fn quat_ui(
             }
         }
         QuatDisplay::Euler => euler_axes_ui(value, ui, &mut env),
-        QuatDisplay::YawPitchRoll => quat_ui_kind::<YawPitchRoll>(value, ui),
-        QuatDisplay::AxisAngle => quat_ui_kind::<AxisAngle>(value, ui),
+        QuatDisplay::YawPitchRoll => {
+            let field = env.field_name();
+            quat_ui_kind::<YawPitchRoll>(value, ui, &field)
+        }
+        QuatDisplay::AxisAngle => {
+            let field = env.field_name();
+            quat_ui_kind::<AxisAngle>(value, ui, &field)
+        }
     })
     .inner
 }

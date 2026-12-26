@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! `regia steam` (specs/24 § 3): the Steam depot/VDF layout `regia package --steam` produces,
 //! and `regia steam upload`, which runs `steamcmd +run_app_build` with credentials from the
-//! environment only — Regia Engine never writes them anywhere.
+//! environment only — Regia Engine never writes them anywhere. `--retries` is how many of those
+//! runs are allowed, including the first. A transient failure tries again until that bound.
+//! Exit 1 and an interrupt stop immediately.
 //!
 //! The VDF shapes are Valve's documented steamcmd format, as publicly exercised by the open-source
 //! game-ci/steam-deploy action (MIT): an `"appbuild"` document with `appid`, `desc`,
@@ -10,14 +12,19 @@
 //! Valve numbers a standard app's first depot `app_id + 1`; projects may deviate via
 //! `[steam] depots` in `Regia.toml`.
 
+use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 
 use crate::manifest::Manifest;
 use crate::process;
+use regia_steam::depot_upload::{
+    SteamUploadBackend, SteamUploadOutcome, SteamUploadRetries, classify_steamcmd_exit,
+};
 use regia_steam::{
     STEAM_APPID_FILE, action_manifest_file_name, action_manifest_from_ron, autocloud_document,
 };
@@ -304,6 +311,11 @@ pub struct UploadArgs {
     /// Regenerate the VDFs and print the steamcmd invocation without uploading.
     #[arg(long, default_value_t = false)]
     pub dry_run: bool,
+    /// How many steamcmd runs to allow, including the first (default 1, maximum 8).
+    ///
+    /// `0` and values above 8 are refused before any project lookup or steamcmd run.
+    #[arg(long, default_value_t = SteamUploadRetries::DEFAULT_ATTEMPTS)]
+    pub retries: u32,
     /// Project directory (contains `Regia.toml`).
     #[arg(long, default_value = ".")]
     pub project: PathBuf,
@@ -687,6 +699,100 @@ pub fn finish_package(
     Ok(steam_dir)
 }
 
+/// Hint shown when `steamcmd` cannot be started.
+const STEAMCMD_FIX: &str = "Install steamcmd (store.steampowered.com) or set REGIA_STEAMCMD to its path";
+
+/// The dry-run line that names the attempt bound. `attempts` includes the first run.
+fn retries_line(attempts: u32) -> String {
+    format!("retries: {attempts} (including the first steamcmd run)")
+}
+
+/// The success line. One attempt keeps the original wording.
+fn uploaded_line(branch: &str, app_id: u32, attempts: u32) -> String {
+    if attempts == 1 {
+        format!("uploaded {branch} build of app {app_id}")
+    } else {
+        format!("uploaded {branch} build of app {app_id} after {attempts} attempts")
+    }
+}
+
+/// Splits a process status into the numbers `classify_steamcmd_exit` reads.
+fn steamcmd_exit(status: ExitStatus) -> regia_steam::depot_upload::SteamcmdExit {
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+    #[cfg(not(unix))]
+    let signal = None;
+    regia_steam::depot_upload::SteamcmdExit {
+        success: status.success(),
+        code: status.code(),
+        signal,
+    }
+}
+
+/// One steamcmd invocation. `commit` and `rollback` do not touch the partner site:
+/// a build steamcmd already published cannot be withdrawn from here, and a failed
+/// run leaves the local VDFs for the next attempt.
+struct SteamcmdBackend<'a> {
+    program: &'a OsStr,
+    credentials: &'a SteamCredentials,
+    app_build: &'a Path,
+}
+
+impl SteamUploadBackend for SteamcmdBackend<'_> {
+    fn attempt(&mut self) -> SteamUploadOutcome {
+        let mut command = Command::new(self.program);
+        command
+            .arg("+login")
+            .arg(&self.credentials.username)
+            .arg(&self.credentials.password);
+        if let Some(code) = &self.credentials.totp {
+            command.arg("+set_steam_guard_code").arg(code);
+        }
+        command
+            .arg("+run_app_build")
+            .arg(regia_asset_pipeline::generators::plain_path(self.app_build))
+            .arg("+quit");
+
+        let mut secrets = vec![
+            self.credentials.username.as_str(),
+            self.credentials.password.as_str(),
+        ];
+        if let Some(code) = &self.credentials.totp {
+            secrets.push(code.as_str());
+        }
+        let line = process::command_line_redacted(&command, &secrets);
+        tracing::info!("running: {line}");
+        if crate::json_out::on() {
+            command.stdout(crate::json_out::child_stdout());
+        }
+        match command.status() {
+            Err(err) if err.kind() == ErrorKind::NotFound => SteamUploadOutcome::Permanent {
+                detail: format!(
+                    "`{}` was not found. {STEAMCMD_FIX}",
+                    command.get_program().to_string_lossy()
+                ),
+            },
+            Err(err) => SteamUploadOutcome::Transient {
+                detail: format!("cannot start `{line}`: {err}"),
+            },
+            Ok(status) => match classify_steamcmd_exit(steamcmd_exit(status)) {
+                SteamUploadOutcome::Accepted => SteamUploadOutcome::Accepted,
+                SteamUploadOutcome::Cancelled => SteamUploadOutcome::Cancelled,
+                SteamUploadOutcome::Permanent { .. } => SteamUploadOutcome::Permanent {
+                    detail: format!("`{line}` failed ({status})"),
+                },
+                SteamUploadOutcome::Transient { .. } => SteamUploadOutcome::Transient {
+                    detail: format!("`{line}` failed ({status})"),
+                },
+            },
+        }
+    }
+
+    fn commit(&mut self) {}
+
+    fn rollback(&mut self) {}
+}
+
 /// The dry-run steamcmd command line with the password and Steam Guard code redacted.
 fn dry_run_line(steamcmd: &str, credentials: &SteamCredentials, app_build: &Path) -> String {
     let guard = credentials
@@ -701,11 +807,19 @@ fn dry_run_line(steamcmd: &str, credentials: &SteamCredentials, app_build: &Path
     )
 }
 
+/// Refuses an attempt bound before credentials, the project, VDF writes or steamcmd.
+pub fn check_retry_bound(retries: u32) -> Result<()> {
+    SteamUploadRetries::try_new(retries)?;
+    Ok(())
+}
+
 /// Runs `regia steam upload` (specs/24 § 3): validates the branch, regenerates the VDFs for
 /// every packaged depot under `dist`, then hands them to `steamcmd +run_app_build` with the
 /// credentials from the environment. A `default`-branch upload needs `--live` plus the app id
 /// typed on stdin (or `--yes` in CI); anything else publishes nothing without this command.
 pub fn upload(args: &UploadArgs, credentials: &SteamCredentials) -> Result<()> {
+    // An illegal bound is a usage error. Refuse it before any project, VDF or process work.
+    let bound = SteamUploadRetries::try_new(args.retries)?;
     let project_dir = args
         .project
         .canonicalize()
@@ -791,24 +905,13 @@ pub fn upload(args: &UploadArgs, credentials: &SteamCredentials) -> Result<()> {
 
     // steamcmd: REGIA_STEAMCMD overrides the binary (like REGIA_GRADLE for Gradle).
     let steamcmd = regia_core::brand::env_var_os("REGIA_STEAMCMD").unwrap_or_else(|| "steamcmd".into());
-    let mut command = Command::new(&steamcmd);
-    command
-        .arg("+login")
-        .arg(&credentials.username)
-        .arg(&credentials.password);
-    if let Some(code) = &credentials.totp {
-        command.arg("+set_steam_guard_code").arg(code);
-    }
-    command
-        .arg("+run_app_build")
-        .arg(regia_asset_pipeline::generators::plain_path(&app_build))
-        .arg("+quit");
 
     if args.dry_run {
         println!(
             "{}",
             dry_run_line(&steamcmd.to_string_lossy(), credentials, &app_build)
         );
+        println!("{}", retries_line(bound.attempts()));
         println!(
             "setlive: branch `{branch}`, depots: {}",
             depots
@@ -820,18 +923,15 @@ pub fn upload(args: &UploadArgs, credentials: &SteamCredentials) -> Result<()> {
         return Ok(());
     }
 
-    let mut secrets = vec![credentials.username.as_str(), credentials.password.as_str()];
-    if let Some(code) = &credentials.totp {
-        secrets.push(code.as_str());
-    }
-    process::run_redacted(
-        &mut command,
-        "Install steamcmd (store.steampowered.com) or set \
-         REGIA_STEAMCMD to its path",
-        &secrets,
-    )
-    .context("steamcmd upload failed")?;
-    println!("uploaded {branch} build of app {}", steam.app_id);
+    let receipt = {
+        let mut backend = SteamcmdBackend {
+            program: &steamcmd,
+            credentials,
+            app_build: &app_build,
+        };
+        regia_cli::steam_upload::run_depot_upload(bound.attempts(), &mut backend)?
+    };
+    println!("{}", uploaded_line(branch, steam.app_id, receipt.attempts));
     Ok(())
 }
 
@@ -1303,6 +1403,7 @@ linux = 480001
                     live: false,
                     yes: false,
                     dry_run: true,
+                    retries: 1,
                     project: PathBuf::from("."),
                     dist: Some(PathBuf::from("dist")),
                 },
@@ -1421,6 +1522,7 @@ linux = 480001
             live: false,
             yes: false,
             dry_run: true,
+            retries: 1,
             project: project.clone(),
             dist: None,
         };
@@ -1454,6 +1556,7 @@ linux = 480001
             live: false,
             yes: false,
             dry_run: true,
+            retries: 1,
             project: project.clone(),
             dist: None,
         };
@@ -1513,6 +1616,7 @@ linux = 480001
                 live: false,
                 yes: false,
                 dry_run: true,
+                retries: 1,
                 project: project.clone(),
                 dist: None,
             },
@@ -1527,6 +1631,7 @@ linux = 480001
                 live: true,
                 yes: true,
                 dry_run: true,
+                retries: 1,
                 project: project.clone(),
                 dist: None,
             },
@@ -1539,6 +1644,7 @@ linux = 480001
                 live: false,
                 yes: false,
                 dry_run: true,
+                retries: 1,
                 project: project.clone(),
                 dist: None,
             },
@@ -1577,6 +1683,7 @@ linux = 480001
                 live: false,
                 yes: false,
                 dry_run: true,
+                retries: 1,
                 project: project.clone(),
                 dist: None,
             },
@@ -1630,6 +1737,7 @@ linux = 480001
                     live,
                     yes: true,
                     dry_run: true,
+                    retries: 1,
                     project: project.clone(),
                     dist: None,
                 },
@@ -1663,5 +1771,64 @@ linux = 480001
             steam_dir(Path::new("/p/dist/linux")),
             PathBuf::from("/p/dist/linux/steam")
         );
+    }
+
+    #[test]
+    fn kib_steam_upload_retry_zero_refuses_before_a_project_lookup() {
+        let missing = PathBuf::from("/no/such/regia-project-kib-steam-upload-retry");
+        for (retries, dry_run) in [(0, false), (9, true)] {
+            let err = upload(
+                &UploadArgs {
+                    branch: "beta".into(),
+                    live: false,
+                    yes: false,
+                    dry_run,
+                    retries,
+                    project: missing.clone(),
+                    dist: None,
+                },
+                &SteamCredentials::unset(),
+            )
+            .expect_err("illegal bound");
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("steam_upload_retries_invalid"),
+                "retries={retries} dry_run={dry_run}: {message}"
+            );
+            assert!(
+                !message.contains("project directory"),
+                "looked up the project before refusing the bound: {message}"
+            );
+        }
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn kib_steam_upload_retry_lines() {
+        assert_eq!(
+            retries_line(SteamUploadRetries::DEFAULT_ATTEMPTS),
+            "retries: 1 (including the first steamcmd run)"
+        );
+        assert_eq!(uploaded_line("beta", 480, 1), "uploaded beta build of app 480");
+        assert_eq!(
+            uploaded_line("beta", 480, 3),
+            "uploaded beta build of app 480 after 3 attempts"
+        );
+    }
+
+    #[test]
+    fn kib_steam_upload_retry_omitted_flag_is_one() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        #[command(name = "upload")]
+        struct UploadParse {
+            #[command(flatten)]
+            inner: UploadArgs,
+        }
+        let omitted = UploadParse::try_parse_from(["upload", "--branch", "beta"]).expect("parse");
+        assert_eq!(omitted.inner.retries, SteamUploadRetries::DEFAULT_ATTEMPTS);
+        let set =
+            UploadParse::try_parse_from(["upload", "--branch", "beta", "--retries", "4"]).expect("parse");
+        assert_eq!(set.inner.retries, 4);
     }
 }

@@ -16,6 +16,7 @@ pub mod lock;
 pub mod pin;
 pub mod release;
 pub mod root_config;
+pub mod snapshot;
 
 pub use lock::{lock_drift, seed_lockfile};
 
@@ -28,6 +29,7 @@ pub use release::{
     ReleaseReport, checksum_files, checksums_text, package_release, read_release, verify_checksums,
     verify_release,
 };
+pub use snapshot::SnapshotTag;
 
 /// `release-chunks` format version (ADR-8404). Re-exported so `xtask` can hash the schema.
 pub use regia_release_chunks::FORMAT_VERSION as RELEASE_CHUNKS_FORMAT_VERSION;

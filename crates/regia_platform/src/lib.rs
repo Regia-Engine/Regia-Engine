@@ -45,6 +45,7 @@
 
 pub mod asset_packs;
 pub mod background;
+pub mod bonjour;
 /// Byte cap for the user disk cache (ADR-8011).
 pub mod cache_cap;
 /// Android companion handoff JNI bridge (spec 146, ADR-16558).
@@ -54,6 +55,8 @@ pub mod child_bind;
 pub mod console_ctrl;
 pub mod crash;
 mod deliberate_exit;
+// Game controllers as evdev devices: the FreeBSD gamepad source (ADR-15360).
+pub mod evdev;
 mod events;
 #[cfg(has_window)]
 mod exit;
@@ -65,6 +68,8 @@ pub mod hid;
 mod lifecycle;
 pub mod lifecycle_drill;
 mod locale_hints;
+#[cfg(any(target_os = "ios", test))]
+mod mobile_screen;
 pub mod native_crash;
 pub mod paths;
 mod platform;
@@ -242,7 +247,7 @@ pub use window::{
 // When the primary window is shown: at creation, after its first frame, or on request (ADR-11184).
 pub use window::{PrimaryWindowPresented, WindowReveal};
 // Mobile screen options: orientation, deferred edge gestures, home indicator (spec 140 § 4, § 6.1).
-pub use window::{MANIFEST_IOS_ORIENTATION, MobileScreen, ScreenOrientation};
+pub use window::{MANIFEST_IOS_ORIENTATION, MobileScreen, MobileScreenApplied, ScreenOrientation};
 // The cursor hand-over to a system overlay and its call counts (ADR-7349).
 pub use window::{CursorCalls, CursorRelease};
 // A custom OS cursor image on a window (ADR-16514).
@@ -351,7 +356,10 @@ impl Plugin for PlatformPlugin {
             registry.register::<Window>();
             registry.register::<PrimaryWindow>();
             registry.register::<Name>();
+            registry.register::<MobileScreen>();
         }
+        // The window outlives a stage change, so what it was asked for does too.
+        regia_app::stage::carry_resource::<MobileScreen>(app);
         let initial_safe_area_override = SafeAreaOverride::from_env();
         let initial_safe_area = initial_safe_area_override.0.unwrap_or_default();
         app.add_message::<LifecycleEvent>()
@@ -361,6 +369,7 @@ impl Plugin for PlatformPlugin {
             .init_resource::<SurfaceAudit>()
             .init_resource::<PlatformCaps>()
             .init_resource::<MobileScreen>()
+            .init_resource::<MobileScreenApplied>()
             .init_resource::<WindowSettings>()
             .init_resource::<CursorRelease>()
             .init_resource::<CursorCalls>()
@@ -464,6 +473,10 @@ pub mod web {
 
 /// Read-only preloaded bytes for asynchronous platform sources (ADR-11302).
 pub use vfs::PreloadedMount;
+
+#[cfg(test)]
+#[path = "kib_ios_lifecycle_platform/tests.rs"]
+mod kib_ios_lifecycle_platform_tests;
 
 #[cfg(test)]
 mod tests {

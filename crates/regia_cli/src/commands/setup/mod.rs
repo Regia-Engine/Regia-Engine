@@ -91,6 +91,9 @@ pub const ERROR_CODES: &[&str] = &[
     "connect_home_unset",
     "connect_scope_invalid",
     "connect_flag_mismatch",
+    "seat_off",
+    "seat_invalid",
+    "seat_io",
 ];
 
 /// The `pkg-config` arguments of the `system_packages` check (the fake host's tests answer it).

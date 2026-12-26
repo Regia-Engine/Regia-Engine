@@ -1,0 +1,181 @@
+//! Regia logic eject generator version 1.
+//!
+//! The logic graph docs-example ejected to Rust.
+//!
+//! Gatehouse door logic
+//!
+//! `graph` builds the same graph with the functions of this module as its rule bodies. Events, timers,
+//! watches, cooldowns and action chains keep running in the engine's logic tick, so the module behaves
+//! as the graph did, step for step.
+//!
+//! One action still runs through its registered task (the `tasks.add` line of `Program::new`); the
+//! others are direct calls.
+//! Rewrite candidate: rule 0, action 1: game::OpenDoor
+#![allow(clippy::approx_constant)]
+
+use regia_ai::logic::ejected::*;
+
+const S0: &str = "opened_count";
+const S1: &str = "local/opened_count";
+
+/// Builds the graph: the declarations and events of the source graph, with the rule bodies of this
+/// module as its program. The result goes where the entity's `LogicGraph` component goes; `registry`
+/// must hold every task the module still runs by path.
+pub fn graph(registry: &BtTaskRegistry) -> Result<LogicGraph, LogicGraphError> {
+    let mut def = LogicProgramDef::new(7u64);
+    def.description("Gatehouse door logic");
+    def.local("opened_count", Literal::Int(0i64));
+    def.local("door_speed", Literal::Float(1.5f32));
+    def.on_event("open_door", "trigger_enter");
+    def.priority(10i32);
+    def.action("logic::SetBlackboard");
+    def.action("game::OpenDoor");
+    def.on_event("raise_alarm", "trigger_enter");
+    def.priority(20i32);
+    def.action("logic::EmitEvent");
+    def.on_timer("patrol_ping", 600u32, 60u32);
+    def.action("logic::EmitEvent");
+    def.on_changed("on_unlock", "locked");
+    def.action("logic::EnableEntity");
+    let program = Program::new(registry)?;
+    def.build(registry, Box::new(program))
+}
+
+/// The rule bodies of the graph, by rule and action index.
+struct Program {
+    tasks: LogicTasks,
+}
+
+impl Program {
+    fn new(registry: &BtTaskRegistry) -> Result<Self, LogicGraphError> {
+        let mut tasks = LogicTasks::new();
+        tasks.add(registry, 0, "open_door", 1, "game::OpenDoor")?;
+        Ok(Self { tasks })
+    }
+}
+
+impl LogicProgram for Program {
+    fn condition(&self, rule: usize, s: &LogicScopes<'_>) -> bool {
+        match rule {
+            0 => open_door_when(s),
+            1 => raise_alarm_when(s),
+            2 => patrol_ping_when(s),
+            3 => on_unlock_when(s),
+            _ => false,
+        }
+    }
+
+    fn step(&mut self, rule: usize, action: usize, step: &mut LogicStep<'_>) -> StepResult {
+        match rule {
+            0 => open_door(&mut self.tasks, action, step),
+            1 => raise_alarm(action, step),
+            2 => patrol_ping(action, step),
+            3 => on_unlock(action, step),
+            _ => Ok(BtStatus::Failure),
+        }
+    }
+
+    fn reset(&mut self, rule: usize, action: usize, ctx: &mut BtContext<'_>) {
+        self.tasks.reset(rule, action, ctx);
+    }
+
+    fn task_instance(&mut self, rule: usize, action: usize) -> Option<&mut Box<dyn BtTask>> {
+        self.tasks.get_mut(rule, action)
+    }
+}
+
+/// Rule 0: open_door
+///
+/// When trigger_enter and door_ref is set and not (locked), then Set variable local/opened_count
+/// increment, then game::OpenDoor local/door_speed
+fn open_door_when(s: &LogicScopes<'_>) -> bool {
+    let c0 = s.entity().contains("door_ref");
+    let c1 = s.entity().get_bool("locked");
+    let c2 = !c1;
+    c0 && c2
+}
+
+/// Runs one action of rule 0, by its index in the rule.
+fn open_door(tasks: &mut LogicTasks, action: usize, step: &mut LogicStep<'_>) -> StepResult {
+    match action {
+        0 => open_door_0(step),
+        1 => open_door_1(tasks, step),
+        _ => Ok(BtStatus::Failure),
+    }
+}
+
+/// Rule 0, action 0: logic::SetBlackboard
+fn open_door_0(step: &mut LogicStep<'_>) -> StepResult {
+    let key = LogicKey::new(LogicScope::Local, S0, S1);
+    step.set(&key, LogicSetOp::Increment, None)
+}
+
+/// Rule 0, action 1: game::OpenDoor
+fn open_door_1(tasks: &mut LogicTasks, step: &mut LogicStep<'_>) -> StepResult {
+    step.param_ref("speed", LogicScope::Local, "door_speed")?;
+    step.run_task(tasks, 0, 1)
+}
+
+/// Rule 1: raise_alarm
+///
+/// When trigger_enter and locked, then Send event alarm on entity/door_ref
+fn raise_alarm_when(s: &LogicScopes<'_>) -> bool {
+    s.entity().get_bool("locked")
+}
+
+/// Runs one action of rule 1, by its index in the rule.
+fn raise_alarm(action: usize, step: &mut LogicStep<'_>) -> StepResult {
+    match action {
+        0 => raise_alarm_0(step),
+        _ => Ok(BtStatus::Failure),
+    }
+}
+
+/// Rule 1, action 0: logic::EmitEvent
+fn raise_alarm_0(step: &mut LogicStep<'_>) -> StepResult {
+    let to = step.target(LogicScope::Entity, "door_ref")?;
+    step.emit("alarm", to)
+}
+
+/// Rule 2: patrol_ping
+///
+/// When every 600 ticks, then Send event ping
+fn patrol_ping_when(_s: &LogicScopes<'_>) -> bool {
+    true
+}
+
+/// Runs one action of rule 2, by its index in the rule.
+fn patrol_ping(action: usize, step: &mut LogicStep<'_>) -> StepResult {
+    match action {
+        0 => patrol_ping_0(step),
+        _ => Ok(BtStatus::Failure),
+    }
+}
+
+/// Rule 2, action 0: logic::EmitEvent
+fn patrol_ping_0(step: &mut LogicStep<'_>) -> StepResult {
+    let to = step.entity();
+    step.emit("ping", to)
+}
+
+/// Rule 3: on_unlock
+///
+/// When locked changes and not (locked), then Enable entity on door_ref
+fn on_unlock_when(s: &LogicScopes<'_>) -> bool {
+    let c0 = s.entity().get_bool("locked");
+    !c0
+}
+
+/// Runs one action of rule 3, by its index in the rule.
+fn on_unlock(action: usize, step: &mut LogicStep<'_>) -> StepResult {
+    match action {
+        0 => on_unlock_0(step),
+        _ => Ok(BtStatus::Failure),
+    }
+}
+
+/// Rule 3, action 0: logic::EnableEntity
+fn on_unlock_0(step: &mut LogicStep<'_>) -> StepResult {
+    let to = step.target(LogicScope::Entity, "door_ref")?;
+    step.enable(to, true)
+}

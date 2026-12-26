@@ -506,7 +506,7 @@ mod tests {
             out = show(ui.ctx(), world, DOCK, STATUS, |ui, _, _| {
                 drawn = true;
                 let mut text = String::new();
-                inside = Some(ui.text_edit_singleline(&mut text).id);
+                inside = Some(ui.add(crate::controls::floor_text_line(ui, &mut text)).id);
             });
         });
         output.textures_delta.clear();
@@ -741,7 +741,7 @@ mod tests {
             let mut output = ctx.run_ui(raw, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let mut text = String::new();
-                    ui.add(egui::TextEdit::singleline(&mut text).id(field));
+                    ui.add(crate::controls::floor_singleline(ui, &mut text).id(field));
                 });
                 handle_keys(ui.ctx(), world);
             });

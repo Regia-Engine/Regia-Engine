@@ -40,6 +40,7 @@ pub mod bvh;
 pub mod casters;
 pub mod cutout;
 pub mod cutout_mask;
+pub mod hit_attr;
 pub mod probe;
 pub mod shadow;
 pub mod sun_trace;
@@ -65,6 +66,12 @@ pub use cutout::{AlphaPyramid, CutoutClass};
 pub use cutout_mask::{
     CUTOUT_MASK_CAPACITY, CutoutMaskTier, CutoutPrimitiveMap, CutoutSplit, cutout_accepts, cutout_mask_tier,
     interpolate_hit_uv, nearest_alpha_byte, nearest_texel, split_cutout_triangles,
+};
+pub use hit_attr::{
+    CpuHitAttributes, CpuHitQuery, CpuHitTables, GpuRtHitBuffers, GpuRtMeshSource, RT_HIT_ATTRIBUTES_WGSL,
+    RT_HIT_FLAG_NON_INDEXED, RtHitBindings, RtHitBufferLimits, RtHitInstanceDesc, RtHitMeshDesc, RtHitPlan,
+    RtHitPlanError, RtHitRecord, RtIndexCopyPlan, RtVertexCopyPlan, RtVertexFormat, build_hit_attribute_plan,
+    fetch_hit_attributes_cpu, pack_vertex_stride_format, unpack_vertex_stride_format,
 };
 #[cfg(feature = "test-hooks")]
 pub use probe::record_device_report_for_test;

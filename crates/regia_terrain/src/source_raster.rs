@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{ImportLimits, SourceError, check_bytes, invalid};
 
-/// The raster descriptor version this build reads (`"raster_descriptor": 1`).
-pub const RASTER_DESCRIPTOR_VERSION: u32 = 1;
+/// The raster descriptor version this build writes (`"raster_descriptor": 2`). Version 1
+/// documents still load and default `missing_data` to [`MissingDataPolicy::Refuse`] (ADR-16594).
+pub const RASTER_DESCRIPTOR_VERSION: u32 = 2;
 
 /// Which edge the stored rows start from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -83,16 +84,20 @@ pub struct RasterMaskSpec {
 /// JSON form (`docs/formats/terrain-raster-descriptor.schema.json`):
 ///
 /// ```json
-/// {"raster_descriptor": 1, "spacing_m": [2.0, 0.5], "row0": "north", "col0": "west",
-///  "registration": "edge", "origin_m": [100.0, -40.0], "nodata_counts": 65535}
+/// {"raster_descriptor": 2, "spacing_m": [2.0, 0.5], "row0": "north", "col0": "west",
+///  "registration": "edge", "origin_m": [100.0, -40.0], "nodata_counts": 65535,
+///  "missing_data": "holes"}
 /// ```
 ///
 /// `origin_m` names the minimum-X/minimum-Z corner whichever corner the raster stores first;
-/// `registration` is required in JSON so a half-cell shift is never implied.
+/// `registration` is required in JSON so a half-cell shift is never implied. `missing_data`
+/// defaults to `"refuse"` (every v1 document migrates with `"refuse"`); `"holes"` opts into
+/// cooking missing samples into terrain index v3's `source_valid_mask` and loading them as
+/// terrain holes (ADR-16594).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RasterDescriptor {
-    /// Descriptor version; this build reads [`RASTER_DESCRIPTOR_VERSION`].
+    /// Descriptor version; this build writes [`RASTER_DESCRIPTOR_VERSION`] and migrates v1.
     #[serde(rename = "raster_descriptor")]
     pub version: u32,
     /// Positive, finite distance between adjacent samples on X and on Z, meters.
@@ -119,6 +124,32 @@ pub struct RasterDescriptor {
     /// An explicit valid-data mask, in stored order.
     #[serde(default)]
     pub valid_mask: Option<RasterMaskSpec>,
+    /// Cook and runtime policy for samples without data (version 2, ADR-16594). Defaults to
+    /// [`MissingDataPolicy::Refuse`].
+    #[serde(default)]
+    pub missing_data: MissingDataPolicy,
+}
+
+/// Version-1 layout of `heightfield.raster.json` (ADR-8542), before `missing_data` existed.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RasterDescriptorV1 {
+    #[serde(rename = "raster_descriptor")]
+    _version: u32,
+    spacing_m: [f32; 2],
+    #[serde(default)]
+    skew_m: [f32; 2],
+    #[serde(default)]
+    row0: RowOrder,
+    #[serde(default)]
+    col0: ColOrder,
+    registration: RasterRegistration,
+    #[serde(default)]
+    origin_m: Option<[f32; 2]>,
+    #[serde(default)]
+    nodata_counts: Option<u16>,
+    #[serde(default)]
+    valid_mask: Option<RasterMaskSpec>,
 }
 
 /// The geometry a descriptor resolves to for one grid size, in canonical (south/west) order.
@@ -325,11 +356,13 @@ impl RasterDescriptor {
             origin_m: sample0,
             nodata_counts: None,
             valid_mask: None,
+            missing_data: MissingDataPolicy::Refuse,
         }
     }
 
     /// Parses a descriptor document, bounded by `limits.max_bytes` and (for a mask)
-    /// `limits.max_samples`. Unknown fields are refused.
+    /// `limits.max_samples`. Unknown fields are refused. Version 1 documents are migrated in
+    /// memory to [`RASTER_DESCRIPTOR_VERSION`] with `missing_data: MissingDataPolicy::Refuse`.
     ///
     /// # Errors
     /// `height_source_limit_bytes`, malformed JSON (`height_io_decode`), or any
@@ -341,14 +374,32 @@ impl RasterDescriptor {
         // with its own code rather than as an unknown field.
         let version: VersionProbe =
             serde_json::from_slice(bytes).map_err(|e| invalid(format!("raster descriptor: {e}")))?;
-        if version.raster_descriptor != RASTER_DESCRIPTOR_VERSION {
-            return Err(invalid(format!(
-                "terrain_raster_version: raster_descriptor {} is not supported (this build reads {RASTER_DESCRIPTOR_VERSION})",
-                version.raster_descriptor
-            )));
-        }
-        let descriptor: Self =
-            serde_json::from_slice(bytes).map_err(|e| invalid(format!("raster descriptor: {e}")))?;
+        let descriptor = match version.raster_descriptor {
+            1 => {
+                let v1: RasterDescriptorV1 =
+                    serde_json::from_slice(bytes).map_err(|e| invalid(format!("raster descriptor: {e}")))?;
+                Self {
+                    version: RASTER_DESCRIPTOR_VERSION,
+                    spacing_m: v1.spacing_m,
+                    skew_m: v1.skew_m,
+                    row0: v1.row0,
+                    col0: v1.col0,
+                    registration: v1.registration,
+                    origin_m: v1.origin_m,
+                    nodata_counts: v1.nodata_counts,
+                    valid_mask: v1.valid_mask,
+                    missing_data: MissingDataPolicy::Refuse,
+                }
+            }
+            RASTER_DESCRIPTOR_VERSION => {
+                serde_json::from_slice(bytes).map_err(|e| invalid(format!("raster descriptor: {e}")))?
+            }
+            other => {
+                return Err(invalid(format!(
+                    "terrain_raster_version: raster_descriptor {other} is not supported (this build reads 1..={RASTER_DESCRIPTOR_VERSION})"
+                )));
+            }
+        };
         if descriptor
             .valid_mask
             .as_ref()
@@ -392,7 +443,7 @@ impl RasterDescriptor {
     }
 
     /// True when this descriptor places and reads samples exactly as schema 2 does (equal
-    /// spacing, south/west, center registration, no mask and no nodata value).
+    /// spacing, south/west, center registration, no mask, no nodata value and refuse policy).
     #[must_use]
     pub fn is_legacy_layout(&self) -> bool {
         self.spacing_m[0].to_bits() == self.spacing_m[1].to_bits()
@@ -402,6 +453,7 @@ impl RasterDescriptor {
             && self.registration == RasterRegistration::Center
             && self.nodata_counts.is_none()
             && self.valid_mask.is_none()
+            && self.missing_data == MissingDataPolicy::Refuse
     }
 
     /// The canonical spacing and first sample for a `[cols, rows]` grid, with the extent checks
@@ -503,10 +555,25 @@ pub fn raster_descriptor_file_version(bytes: &[u8]) -> Result<u32, SourceError> 
         .map_err(|e| invalid(format!("raster descriptor: {e}")))
 }
 
+/// Migrates a version-1 raster descriptor JSON document to [`RASTER_DESCRIPTOR_VERSION`]
+/// (`missing_data: "refuse"`), validating it through [`RasterDescriptor::from_json`] and
+/// encoding canonical pretty JSON (`regia upgrade-project`, ADR-16594).
+///
+/// # Errors
+/// Any [`RasterDescriptor::from_json`] refusal, including `terrain_raster_version` for newer
+/// documents.
+pub fn migrate_raster_descriptor_json(bytes: &[u8], limits: ImportLimits) -> Result<Vec<u8>, SourceError> {
+    let descriptor = RasterDescriptor::from_json(bytes, limits)?;
+    let mut out = serde_json::to_vec_pretty(&descriptor)
+        .map_err(|e| invalid(format!("raster descriptor encode: {e}")))?;
+    out.push(b'\n');
+    Ok(out)
+}
+
 /// The serde shape of the raster descriptor, frozen as `terrain-raster-descriptor` in
-/// `docs/formats/format-hashes.ron` (`cargo xtask check-formats`, ADR-8639): the document, its
-/// mask and the variant names of every enum it reaches. [`MissingDataPolicy`] is a caller's
-/// choice, not a field, so it is not part of the shape.
+/// `docs/formats/format-hashes.ron` (`cargo xtask check-formats`, ADR-8639, ADR-16594): the
+/// document, its mask and the variant names of every enum it reaches, including
+/// [`MissingDataPolicy`].
 #[must_use]
 pub fn raster_descriptor_schema_fingerprint() -> String {
     use regia_core::schema::{join_field_lists, serde_field_names as f, serde_variant_names as v};
@@ -516,13 +583,14 @@ pub fn raster_descriptor_schema_fingerprint() -> String {
         v::<RowOrder>(),
         v::<ColOrder>(),
         v::<RasterRegistration>(),
+        v::<MissingDataPolicy>(),
     ])
 }
 
-/// The raster descriptor is at its first version: no migration steps.
+/// The raster descriptor migrates from version 1 to version 2 (ADR-16594).
 #[must_use]
 pub fn raster_descriptor_migration_sources() -> Vec<u32> {
-    Vec::new()
+    vec![1]
 }
 
 impl RasterGeometry {

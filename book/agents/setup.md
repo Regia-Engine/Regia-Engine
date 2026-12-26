@@ -147,7 +147,12 @@ from crates.io, and about 9 GB (release tools) and 6 GB (a first debug build of 
 `regia setup status [--json]` prints the state file (`{"schema": 1, "kind": "regia_setup_status", "path", "exists",
 "state"}`). `regia setup answers set key=value ...` saves answers (exit 2 with `setup_answer_invalid` for an unknown
 key or value); `regia setup answers get [key] [--json]` prints the answers in force and which are saved.
-`regia new --list-templates --json` prints `{"schema": 1, "templates": [{"id", "description"}]}` for the template question.
+`regia new --list-templates --json` prints `{"schema": 1, "templates": [{"id", "description", "dimension", "gameplay",
+"gallery", "thumbnail"}]}` for the template question: `dimension` is `"2d"` or `"3d"`, `gameplay` the variants the
+template can create (`"visual"`, `"rust"`, default first), `gallery` whether it is in the gallery's main row (`false`:
+under "More"), `thumbnail` the image path inside the template folder. The rows come from each template's
+`template.ron` (`docs/formats/template-ron.md`); an alias such as `first-person` creates the same
+project as its id, and an unknown id fails with `template_not_found`.
 
 The release hash list `regia-release-hashes.txt` (looked for in the engine folder and beside `regia`) has one archive
 per line, `<size> <sha256> <blake3> <file name>`, `#` comments; `install_from` defaults to `release` when it lists
@@ -251,3 +256,11 @@ Find the code in the failed step's event, `regia setup status --json` or the `re
 
 Every doctor code is on [Toolchain doctor (agents)](doctor.md); the assistant's setup flow is on
 [Onboarding: setting Regia up (agents)](onboarding.md).
+
+### Project seat
+
+`regia setup connect --mode local` or `--mode copilot` selects assist; `--mode orchestrate` selects drive.
+Connecting refuses `seat_off` without changing an off seat. `--remove` leaves the seat; add `--seat off`
+to turn it off as well. `seat_invalid` means the manifest seat or table is malformed; `seat_io` means
+its manifest could not be read or written. See [Agent seat](agent-seat.md) for terminal controls,
+credential classes and staged review.

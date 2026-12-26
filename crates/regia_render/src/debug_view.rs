@@ -92,8 +92,8 @@ impl DebugView {
     /// `lightmap_density`, `lightmap_only`, `lightmap_invalid`, `unlit`, `normals`, `base_color`,
     /// `roughness`, `metallic`, `ambient_occlusion`, `overdraw`, `light_complexity`,
     /// `shadow_cascades`, `lod_color`, `motion_vectors`, `mip_level`, `shadow_texel_density`,
-    /// `shadow_cascade_seams`, `shadow_bias_check`, `shadow_pages`, `shadow_depth`) stands for, with
-    /// default parameters.
+    /// `shadow_cascade_seams`, `shadow_bias_check`, `shadow_pages`, `shadow_depth`, `matcap`)
+    /// stands for, with default parameters.
     #[must_use]
     pub fn mode_from_name(name: &str) -> Option<DebugViewMode> {
         Self::mode_from_params(name, None, None, None)
@@ -147,6 +147,8 @@ impl DebugView {
             "shadow_bias_check" => Some(DebugViewMode::ShadowBiasCheck),
             "shadow_pages" => Some(DebugViewMode::ShadowPages),
             "shadow_depth" => Some(DebugViewMode::ShadowDepth),
+            // ADR-15975.
+            "matcap" => Some(DebugViewMode::Matcap),
             _ => None,
         }
     }
@@ -452,10 +454,13 @@ type LightmapViewInputs<'w> = (
     Option<Res<'w, crate::lightmap::LightmapSettings>>,
 );
 
+/// The resources [`apply_debug_view`] reads for the active mode and matcap selection.
+type DebugViewInputs<'w> = (Res<'w, DebugView>, Option<Res<'w, crate::matcap::MatcapSettings>>);
+
 /// `Render` system: appends the wireframe to the extracted frame's gizmos for the game's
 /// window views.
 pub fn apply_debug_view(
-    view: Res<DebugView>,
+    (view, matcap): DebugViewInputs<'_>,
     labels: Query<&crate::debug_surface::MaterialLabel>,
     sink: Option<Res<crate::debug_surface::DebugLegendSink>>,
     runtime: Option<ResMut<crate::RuntimeRenderer>>,
@@ -464,8 +469,11 @@ pub fn apply_debug_view(
     receivers: Query<&crate::lightmap::AppliedLightmapReceiver>,
 ) {
     let _span = tracing::debug_span!("apply_debug_view").entered();
+    let matcap_source = matcap.map(|m| m.source.clone()).unwrap_or_default();
+    extracted.matcap_source = matcap_source.clone();
     if let Some(mut runtime) = runtime {
         runtime.0.set_image_light_view(view.mode);
+        runtime.0.set_matcap_source_deferred(&matcap_source);
     }
     // The forward shader's views (ADR-7211): every render path reads the code from the frame.
     extracted.lights_views.shading_view = view.mode;
@@ -692,6 +700,16 @@ mod tests {
             assert_eq!(DebugView::mode_from_name(name), Some(mode), "{name}");
             assert!(crate::lights_views::shading_view_code(mode) >= 11, "{name}");
         }
+    }
+
+    #[test]
+    fn matcap_view_is_supported_and_named() {
+        assert!(DebugView::is_supported(DebugViewMode::Matcap));
+        assert_eq!(DebugView::mode_from_name("matcap"), Some(DebugViewMode::Matcap));
+        assert_eq!(
+            crate::lights_views::shading_view_code(DebugViewMode::Matcap),
+            crate::lights_views::MATCAP_VIEW_CODE
+        );
     }
 
     #[test]

@@ -86,6 +86,7 @@ fn extraction_orders_by_z_skips_the_undrawable_and_counts_batches() {
             tiles: 0,
             instances: 3,
             batches: 2,
+            lights_dropped: 0,
         }
     );
     assert_eq!(

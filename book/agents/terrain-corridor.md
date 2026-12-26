@@ -101,6 +101,7 @@ All three methods accept:
 - `corridor_road_parse_error`: `.road.ron` exceeds 1 MiB or fails `RoadProfile::from_ron` validation.
 - `corridor_road_entity_not_found`: an explicit `road_entity` / `road_entities` id does not exist or has no `Spline`.
 - `corridor_road_spline_not_found`: no scene `Spline` + `RoadOf` matched the requested `road_asset` / `road_name`.
+- `edit_layer_no_terrain`: `terrain.corridor_apply` was called on an entity that has no terrain.
 - `edit_layer_*` / `F0002` / `F0003`: standard edit-layer, parameter and path-confinement codes.
 
 ## Tests

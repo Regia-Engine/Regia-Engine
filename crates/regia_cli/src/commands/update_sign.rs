@@ -98,16 +98,47 @@ pub struct VerifyArgs {
     pub json: bool,
 }
 
-/// Runs a `regia update` subcommand.
+/// `regia update`: a manifest subcommand, or with none the engine's own update flags.
+#[derive(Debug, Args)]
+#[command(
+    args_conflicts_with_subcommands = true,
+    after_long_help = ENGINE_UPDATE_HELP
+)]
+pub struct UpdateArgs {
+    /// The manifest subcommand; without one, `regia update` updates or reports on the engine itself.
+    #[command(subcommand)]
+    pub command: Option<UpdateCommand>,
+    /// The engine's own update flags.
+    #[command(flatten)]
+    pub engine: super::engine_update::EngineUpdateArgs,
+}
+
+/// The examples and exit codes `regia update --help` prints.
+const ENGINE_UPDATE_HELP: &str = "\
+Updating the engine itself (no subcommand):
+  regia update --from ~/Downloads/regia-v0.9.2 --verify-only
+      check SHA256SUMS.minisig against the pinned release key, then the archive's SHA-256; change nothing
+  regia update --from ~/Downloads/regia-v0.9.2 --trust-key release.pub
+      the same, then swap regia and regia-editor and keep the old ones
+  regia update --rollback       put the kept version back
+  regia update --apply-pending  put in place binaries that were in use (Windows)
+  regia update                  show the kept version and anything scheduled
+
+Exit codes: 0 done, 1 refused (with --json the reason is {\"ok\": false, \"error\": {\"code\", \"message\"}}),
+2 bad arguments. See book/agents/engine-update.md and book/user-guide/release-signing.md.";
+
+/// Runs `regia update`.
 ///
 /// # Errors
 /// Bad arguments, an unreadable or invalid key, an archive that cannot be read, a URL that is not `https`
-/// (or loopback with `--local-test`), a manifest that does not verify, or an output that cannot be written.
-pub fn run(command: &UpdateCommand) -> Result<()> {
-    match command {
-        UpdateCommand::Keygen(args) => keygen(args),
-        UpdateCommand::Manifest(args) => manifest(args),
-        UpdateCommand::Verify(args) => verify_file(args),
+/// (or loopback with `--local-test`), a manifest that does not verify, or an output that cannot be written; for the
+/// engine's own update, any refusal of [`super::engine_update::run`].
+pub fn run(args: &UpdateArgs) -> Result<()> {
+    match &args.command {
+        Some(UpdateCommand::Keygen(args)) => keygen(args),
+        Some(UpdateCommand::Manifest(args)) => manifest(args),
+        Some(UpdateCommand::Verify(args)) => verify_file(args),
+        None => super::engine_update::run(&args.engine),
     }
 }
 

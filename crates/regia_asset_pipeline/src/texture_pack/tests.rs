@@ -290,3 +290,37 @@ fn the_fingerprint_names_every_field_and_variant() {
         assert!(f.contains(name), "{name} missing from {f}");
     }
 }
+
+fn cooked_edge(type_path: &str, payload: &[u8]) -> (u32, u32) {
+    match type_path {
+        "regia_asset::CookedTexture" => {
+            let tex = regia_asset::CookedTexture::from_postcard(payload).expect("texture");
+            (tex.width, tex.height)
+        }
+        "regia_asset::CookedImage" => {
+            let image = regia_asset::CookedImage::from_postcard(payload).expect("image");
+            (image.width, image.height)
+        }
+        other => panic!("unexpected cooked type {other}"),
+    }
+}
+
+/// A channel-pack cook under a diet cap ships at most that edge, and the cap is in the settings hash.
+#[test]
+fn kib_asset_cook_cache_texpack_cap_shrinks_and_changes_the_settings_hash() {
+    let dir = regia_test_utils::unique_temp_dir("kib-texpack-cap");
+    let text = "(format_version: 1, size: Some((64, 64)))";
+    let source = dir.join("pack.texpack.ron");
+    std::fs::write(&source, text).expect("recipe");
+    let capped =
+        crate::cook_diet::with_texture_cap(Some(16), || cook_texpack(&source, text.as_bytes(), "linux"))
+            .expect("capped");
+    let (w, h) = cooked_edge(&capped.type_path, &capped.payload);
+    assert!(w <= 16 && h <= 16, "diet cap 16 cooked {w}x{h}");
+    let open = crate::cook_diet::with_texture_cap(None, || cook_texpack(&source, text.as_bytes(), "linux"))
+        .expect("open");
+    assert_ne!(
+        capped.settings_hash, open.settings_hash,
+        "the diet cap is part of the channel-pack settings hash"
+    );
+}

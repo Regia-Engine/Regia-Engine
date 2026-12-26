@@ -386,7 +386,7 @@ fn script(client: &mut Client) {
 #[test]
 fn a_walker_parts_the_stand_and_tramples_the_grass() {
     let scene = load_scene(&example_dir()).expect("the example scene loads");
-    let project = regia_test_utils::unique_temp_dir("regia-showcase-foliage-dynamics");
+    let project = regia_test_utils::unique_drive_project("regia-showcase-foliage-dynamics");
     let _ = std::fs::create_dir_all(&project);
     let options = Options {
         size: (WIDTH, HEIGHT),

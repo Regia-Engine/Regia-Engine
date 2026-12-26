@@ -11,6 +11,10 @@
 //! `--headless` runs the editor without a window (CI, cloud agents): it prints one JSON line
 //! `{"event":"ready",...}` on stdout once its agent server listens, and exits cleanly on
 //! `agent.shutdown`, SIGTERM or Ctrl+C (`book/agents/headless-editor.md`).
+//!
+//! `--headless --render-job FILE [--level LEVEL]` is the supported path-shot host (ADR-16650): it
+//! renders one job over a level and exits with 0 done, 1 not started, 2 bad input, 3 render failed,
+//! 4 cancelled or 5 no GPU (`book/agents/path-shot-host.md`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -55,6 +59,13 @@ pub struct EditorArgs {
     /// Record `cold: true` on the stamp. The page cache is dropped by a separate editor process.
     #[arg(long)]
     pub timing_cold: bool,
+    /// With --headless: render this `.render_job.ron` and exit (0 done, 1 not started, 2 bad input,
+    /// 3 render failed, 4 cancelled, 5 no GPU). The supported host for rendering camera paths.
+    #[arg(long, value_name = "FILE", requires = "headless")]
+    pub render_job: Option<String>,
+    /// With --render-job: the level to render (default: the project's startup level).
+    #[arg(long, value_name = "LEVEL", requires = "render_job")]
+    pub level: Option<String>,
     /// The editor binary (default: `REGIA_EDITOR`, then `regia-editor` next to this `regia`, then
     /// on `PATH`).
     #[arg(long, value_name = "FILE")]
@@ -69,6 +80,9 @@ pub enum EditorCommand {
     /// removes it (`book/agents/editor-launcher.md`).
     InstallLauncher(super::editor_launcher::InstallLauncherArgs),
 }
+
+/// `regia_editor::path_shot::EXIT_BAD_INPUT`; this crate does not link the editor.
+const RENDER_BAD_INPUT: i32 = 2;
 
 /// The editor binary's file name on this platform.
 #[must_use]
@@ -135,6 +149,14 @@ pub fn editor_argv(args: &EditorArgs, project: &Path) -> Vec<String> {
     if args.timing_cold {
         argv.push("--timing-cold".to_string());
     }
+    if let Some(job) = &args.render_job {
+        argv.push("--render-job".to_string());
+        argv.push(job.clone());
+    }
+    if let Some(level) = &args.level {
+        argv.push("--level".to_string());
+        argv.push(level.clone());
+    }
     argv
 }
 
@@ -167,8 +189,16 @@ pub fn run(args: &EditorArgs) -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("."));
     let project = raw
         .canonicalize()
-        .with_context(|| format!("project directory {} not found", raw.display()))?;
-    check_editor_project(&project)?;
+        .with_context(|| format!("project directory {} not found", raw.display()))
+        .and_then(|project| check_editor_project(&project).map(|()| project));
+    let project = match project {
+        // The path-shot host's code for bad input; every other `regia editor` failure is 1.
+        Err(error) if args.render_job.is_some() => {
+            eprintln!("Error: {error:#}");
+            std::process::exit(RENDER_BAD_INPUT);
+        }
+        project => project?,
+    };
     let sibling = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
@@ -221,6 +251,7 @@ mod tests {
             name: format!("Ed {template}"),
             template: template.into(),
             parent: parent.clone(),
+            ..Default::default()
         };
         let quick = regia_cli::new_project::create_with_engine(&request("quick"), "/engine").expect("quick");
         let error = check_editor_project(&quick.root)
@@ -252,6 +283,8 @@ mod tests {
             exit_after_play_frames: None,
             timing_stamp: None,
             timing_cold: false,
+            render_job: None,
+            level: None,
             editor_bin: None,
         }
     }
@@ -291,6 +324,8 @@ mod tests {
             no_gpu: true,
             game: Some("game".into()),
             exit_after_frames: Some(3),
+            render_job: Some("a.render_job.ron".into()),
+            level: Some("b.level.ron".into()),
             ..args()
         };
         assert_eq!(
@@ -303,7 +338,11 @@ mod tests {
                 "--game",
                 "game",
                 "--exit-after-frames",
-                "3"
+                "3",
+                "--render-job",
+                "a.render_job.ron",
+                "--level",
+                "b.level.ron"
             ]
         );
         let timed = EditorArgs {
@@ -346,5 +385,22 @@ mod tests {
         let parsed = Wrapper::try_parse_from(["editor", "games/demo", "--headless"]).expect("parse");
         assert!(parsed.args.command.is_none());
         assert_eq!(parsed.args.project_dir.as_deref(), Some(Path::new("games/demo")));
+    }
+
+    #[test]
+    fn a_render_job_needs_headless_and_a_level_needs_a_render_job() {
+        use clap::Parser as _;
+        let parse = |line: &str| Wrapper::try_parse_from(line.split(' '));
+        let parsed =
+            parse("editor --headless --render-job a.render_job.ron --level b.level.ron").expect("parse");
+        assert_eq!(parsed.args.render_job.as_deref(), Some("a.render_job.ron"));
+        assert_eq!(parsed.args.level.as_deref(), Some("b.level.ron"));
+        for line in [
+            "editor --render-job a.render_job.ron",
+            "editor --headless --level b.level.ron",
+            "editor --headless --render-job",
+        ] {
+            assert_eq!(parse(line).err().map(|e| e.exit_code()), Some(2), "{line}");
+        }
     }
 }

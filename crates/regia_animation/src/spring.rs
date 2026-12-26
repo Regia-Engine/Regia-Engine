@@ -33,11 +33,14 @@
 //! Authoring: a `.spring.ron` document ([`SpringBoneSetup`], `docs/formats/spring-ron.md`).
 //! Joints are named, so one setup binds to any skeleton that has the joints.
 
+use std::collections::BTreeMap;
+
 use regia_core::math::{Mat4, Quat, Vec3, det};
 use regia_ecs::prelude::*;
 use regia_scene::Transform;
 use serde::{Deserialize, Serialize};
 
+use crate::clip::AnimationClip;
 use crate::pose::Pose;
 use crate::skeleton::{LocalBind, Skeleton};
 use crate::twist::swing_twist;
@@ -49,6 +52,23 @@ pub const SPRING_FORMAT_VERSION: u32 = 2;
 /// The most substeps one frame runs; the rest of a longer hitch stays in the accumulator and
 /// drains over later frames (clamped at one second or one step, whichever is longer).
 pub const MAX_SUBSTEPS: u32 = 8;
+
+/// Default checkpoint interval in fixed simulation steps (0.5 s at 60 Hz) for seek-deterministic
+/// spring evaluation (ADR-15347).
+pub const DEFAULT_CHECKPOINT_INTERVAL: u64 = 30;
+
+/// Default maximum memory budget in bytes for cached seek checkpoints on one [`SpringBones`]
+/// instance (4 MiB, ADR-15347).
+pub const DEFAULT_MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default maximum simulation step index simulated from `t = 0` during a seek (1 hour at 60 Hz,
+/// ADR-15347).
+pub const DEFAULT_MAX_SIM_STEPS: u64 = 3600 * 60;
+
+/// Step-boundary snap tolerance in fixed-step units used by [`step_index_at`] so accumulated
+/// frame deltas and nanosecond `Duration` rounding at 30, 60 and 144 fps land on the same step
+/// at shared instants.
+const STEP_SNAP_EPSILON: f64 = 1e-5;
 
 fn default_stiffness() -> f32 {
     0.2
@@ -547,22 +567,493 @@ struct WorldCollider {
     radius: f32,
 }
 
-/// A hash of the skeleton's joint names and parents, or `None` when `parents` is shorter than
-/// the joint list or a parent is not an earlier joint (such a skeleton cannot be simulated).
+/// Settings controlling seek-deterministic spring simulation and bounded checkpoint caching on
+/// [`SpringBones`] (ADR-15347).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpringSeekConfig {
+    /// Save a simulation checkpoint every `N` fixed substeps (`>= 1`).
+    pub checkpoint_interval: u64,
+    /// Hard upper bound on total memory occupied by cached checkpoints on this instance, in bytes.
+    pub max_cache_bytes: usize,
+    /// Maximum simulation step index allowed from `t = 0`; larger times clamp deterministically.
+    pub max_sim_steps: u64,
+}
+
+impl Default for SpringSeekConfig {
+    fn default() -> Self {
+        Self {
+            checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
+            max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
+            max_sim_steps: DEFAULT_MAX_SIM_STEPS,
+        }
+    }
+}
+
+/// Snapshot of a [`SpringBones`] instance's seek-deterministic checkpoint cache and latest seek
+/// diagnostics (ADR-15347).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SpringBakeReport {
+    /// Canonical fixed simulation step rate in Hz used by seek-deterministic evaluation.
+    pub step_hz: f32,
+    /// Effective checkpoint interval in fixed simulation steps (`>= 1`).
+    pub checkpoint_interval: u64,
+    /// Configured hard memory ceiling for cached checkpoints, in bytes.
+    pub max_cache_bytes: usize,
+    /// Current memory occupied by cached checkpoints, in bytes (always `<= max_cache_bytes`).
+    pub cached_bytes: usize,
+    /// Number of distinct cached timeline or clip keys currently retained.
+    pub timeline_count: usize,
+    /// Total number of cached checkpoints across all retained timelines.
+    pub checkpoint_count: usize,
+    /// Cumulative checkpoints evicted to honor `max_cache_bytes`.
+    pub evictions: u64,
+    /// Timeline key of the most recent seek-deterministic evaluation, if any.
+    pub active_timeline: Option<u64>,
+    /// Simulation step index reached by the most recent seek-deterministic evaluation.
+    pub current_step: u64,
+    /// Simulation time in seconds corresponding to `current_step` (`current_step / step_hz`).
+    pub current_sim_time: f64,
+    /// Nearest earlier checkpoint step restored on the most recent seek (`None` when already at
+    /// target, continuing forward from live state, or seeded from step `0`).
+    pub last_restored_step: Option<u64>,
+    /// Fixed simulation substeps executed during the most recent seek-deterministic evaluation.
+    pub last_resim_steps: u64,
+    /// Cumulative seek-deterministic evaluations performed on this instance.
+    pub total_evaluations: u64,
+    /// Cumulative evaluations that continued from live state or restored a cached checkpoint.
+    pub cache_hits: u64,
+    /// Cumulative evaluations that seeded fresh from step `0`.
+    pub cache_misses: u64,
+    /// Deterministic FNV-1a digest of every chain's simulated state (`cur`, `prev`, `root_velocity`).
+    pub state_digest: u64,
+}
+
+/// Canonical fixed simulation step rate in Hz (falls back to 60 Hz when non-finite or `<= 0`).
+#[must_use]
+pub fn canonical_step_hz(step_hz: f32) -> f32 {
+    if step_hz.is_finite() && step_hz > 0.0 {
+        step_hz
+    } else {
+        default_step_hz()
+    }
+}
+
+/// Exact simulation step index for timeline time `time_secs` at `step_hz`, clamped to
+/// `0..=max_sim_steps`.
+///
+/// Negative or non-finite timestamps map to step `0`. Values within `1e-5` steps of an integer
+/// tick snap to that tick so 30, 60 and 144 fps accumulations agree at shared instants.
+#[must_use]
+pub fn step_index_at(time_secs: f64, step_hz: f32, max_sim_steps: u64) -> u64 {
+    if !time_secs.is_finite() || time_secs <= 0.0 {
+        return 0;
+    }
+    let hz = f64::from(canonical_step_hz(step_hz));
+    let raw = time_secs * hz;
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0;
+    }
+    let step = (raw + STEP_SNAP_EPSILON).floor();
+    if step >= max_sim_steps as f64 {
+        max_sim_steps
+    } else {
+        step as u64
+    }
+}
+
+/// Snap `time_secs` to the exact step timestamp when it sits within [`STEP_SNAP_EPSILON`] steps of
+/// `target_step`, clamped to `[0.0, max_sim_steps / hz]`.
+fn snap_eval_time(time_secs: f64, target_step: u64, step_hz: f32, max_sim_steps: u64) -> f64 {
+    if !time_secs.is_finite() || time_secs <= 0.0 {
+        return 0.0;
+    }
+    let hz = f64::from(canonical_step_hz(step_hz));
+    let max_time = max_sim_steps as f64 / hz;
+    let clamped = time_secs.clamp(0.0, max_time);
+    let step_time = target_step as f64 / hz;
+    if (clamped * hz - target_step as f64).abs() <= STEP_SNAP_EPSILON {
+        step_time
+    } else {
+        clamped
+    }
+}
+
+/// Deterministic FNV-1a 64-bit offset basis.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+/// Deterministic FNV-1a 64-bit prime.
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fnv_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(FNV_PRIME);
+    }
+}
+
+fn fnv_u64(hash: &mut u64, value: u64) {
+    fnv_bytes(hash, &value.to_le_bytes());
+}
+
+fn fnv_f32(hash: &mut u64, value: f32) {
+    let bits = if value == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        value.to_bits()
+    };
+    fnv_bytes(hash, &bits.to_le_bytes());
+}
+
+fn fnv_vec3(hash: &mut u64, value: Vec3) {
+    fnv_f32(hash, value.x);
+    fnv_f32(hash, value.y);
+    fnv_f32(hash, value.z);
+}
+
+fn fnv_str(hash: &mut u64, value: &str) {
+    fnv_u64(hash, value.len() as u64);
+    fnv_bytes(hash, value.as_bytes());
+}
+
+/// Deterministic content hash of every simulation-relevant field in `setup`.
+fn setup_fingerprint(setup: &SpringBoneSetup) -> u64 {
+    let mut hash = FNV_OFFSET;
+    fnv_f32(&mut hash, canonical_step_hz(setup.step_hz));
+    fnv_u64(&mut hash, setup.chains.len() as u64);
+    for chain in &setup.chains {
+        fnv_str(&mut hash, &chain.name);
+        fnv_u64(&mut hash, chain.joints.len() as u64);
+        for joint in &chain.joints {
+            fnv_str(&mut hash, joint);
+        }
+        fnv_f32(&mut hash, chain.stiffness);
+        fnv_f32(&mut hash, chain.damping);
+        fnv_vec3(&mut hash, chain.gravity_dir);
+        fnv_f32(&mut hash, chain.gravity_power);
+        fnv_f32(&mut hash, chain.hit_radius);
+        fnv_u64(&mut hash, chain.colliders.len() as u64);
+        for collider in &chain.colliders {
+            fnv_str(&mut hash, collider);
+        }
+        fnv_u64(&mut hash, u64::from(chain.enabled));
+        fnv_u64(&mut hash, chain.joint_limits.len() as u64);
+        for limit in &chain.joint_limits {
+            fnv_str(&mut hash, &limit.joint);
+            for angle in [limit.cone_half_angle, limit.twist_min, limit.twist_max] {
+                fnv_u64(&mut hash, u64::from(angle.is_some()));
+                fnv_f32(&mut hash, angle.unwrap_or(0.0));
+            }
+        }
+    }
+    fnv_u64(&mut hash, setup.colliders.len() as u64);
+    for collider in &setup.colliders {
+        fnv_str(&mut hash, &collider.name);
+        fnv_str(&mut hash, &collider.joint);
+        fnv_vec3(&mut hash, collider.offset);
+        match collider.shape {
+            ColliderShape::Sphere { radius } => {
+                fnv_u64(&mut hash, 1);
+                fnv_f32(&mut hash, radius);
+            }
+            ColliderShape::Capsule { radius, tail } => {
+                fnv_u64(&mut hash, 2);
+                fnv_f32(&mut hash, radius);
+                fnv_vec3(&mut hash, tail);
+            }
+        }
+    }
+    hash
+}
+
+/// Captured state of one chain at a checkpoint step.
+#[derive(Clone, Debug, PartialEq)]
+struct ChainCheckpoint {
+    cur: Vec<Vec3>,
+    prev: Vec<Vec3>,
+    seeded: bool,
+    root_velocity: Vec3,
+}
+
+impl ChainCheckpoint {
+    fn byte_size(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.cur.capacity().saturating_mul(std::mem::size_of::<Vec3>()))
+            .saturating_add(self.prev.capacity().saturating_mul(std::mem::size_of::<Vec3>()))
+    }
+}
+
+/// Captured state of every chain on a [`SpringBones`] instance at an exact simulation step.
+#[derive(Clone, Debug, PartialEq)]
+struct SpringCheckpoint {
+    step: u64,
+    chains: Vec<ChainCheckpoint>,
+    bytes: usize,
+}
+
+impl SpringCheckpoint {
+    fn capture(step: u64, runtime: &[ChainRuntime]) -> Self {
+        let mut chains = Vec::with_capacity(runtime.len());
+        let mut bytes = std::mem::size_of::<Self>();
+        for rt in runtime {
+            let mut cur = Vec::with_capacity(rt.cur.len());
+            cur.extend_from_slice(&rt.cur);
+            let mut prev = Vec::with_capacity(rt.prev.len());
+            prev.extend_from_slice(&rt.prev);
+            let cp = ChainCheckpoint {
+                cur,
+                prev,
+                seeded: rt.seeded,
+                root_velocity: rt.root_velocity,
+            };
+            bytes = bytes.saturating_add(cp.byte_size());
+            chains.push(cp);
+        }
+        Self { step, chains, bytes }
+    }
+
+    fn restore_into(&self, runtime: &mut [ChainRuntime]) -> bool {
+        if self.chains.len() != runtime.len() {
+            return false;
+        }
+        for (saved, rt) in self.chains.iter().zip(runtime.iter_mut()) {
+            rt.cur.clear();
+            rt.cur.extend_from_slice(&saved.cur);
+            rt.prev.clear();
+            rt.prev.extend_from_slice(&saved.prev);
+            rt.seeded = saved.seeded;
+            rt.root_velocity = saved.root_velocity;
+            rt.since_root = 0.0;
+        }
+        true
+    }
+}
+
+/// Checkpoints cached for one timeline/clip key, ordered deterministically by step index.
+#[derive(Clone, Debug, Default)]
+struct TimelineCache {
+    checkpoints: BTreeMap<u64, SpringCheckpoint>,
+    last_access: u64,
+}
+
+/// Bounded, deterministic checkpoint cache owned by [`SpringBones`].
+#[derive(Clone, Debug, Default)]
+struct SeekCache {
+    config: SpringSeekConfig,
+    /// `(skeleton_fingerprint, setup_fingerprint)` that all cached checkpoints match.
+    valid_for: Option<(u64, u64)>,
+    timelines: BTreeMap<u64, TimelineCache>,
+    access_clock: u64,
+    cached_bytes: usize,
+    checkpoint_count: usize,
+    evictions: u64,
+    active_timeline: Option<u64>,
+    current_step: u64,
+    live_valid: bool,
+    last_restored_step: Option<u64>,
+    last_resim_steps: u64,
+    total_evaluations: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+}
+
+impl SeekCache {
+    fn clear_entries(&mut self) {
+        self.timelines.clear();
+        self.cached_bytes = 0;
+        self.checkpoint_count = 0;
+        self.live_valid = false;
+        self.active_timeline = None;
+        self.current_step = 0;
+        self.last_restored_step = None;
+        self.last_resim_steps = 0;
+    }
+
+    fn ensure_valid_for(&mut self, skel_fp: u64, setup_fp: u64) {
+        if self.valid_for != Some((skel_fp, setup_fp)) {
+            self.clear_entries();
+            self.valid_for = Some((skel_fp, setup_fp));
+        }
+    }
+
+    fn set_config(&mut self, mut config: SpringSeekConfig) {
+        config.checkpoint_interval = config.checkpoint_interval.max(1);
+        self.config = config;
+        self.enforce_budget(None);
+    }
+
+    fn touch(&mut self, timeline_id: u64) {
+        self.access_clock = self.access_clock.wrapping_add(1);
+        if let Some(track) = self.timelines.get_mut(&timeline_id) {
+            track.last_access = self.access_clock;
+        }
+    }
+
+    fn nearest_step(&self, timeline_id: u64, target_step: u64) -> Option<u64> {
+        self.timelines
+            .get(&timeline_id)?
+            .checkpoints
+            .range(..=target_step)
+            .next_back()
+            .map(|(&step, _)| step)
+    }
+
+    fn restore(&self, timeline_id: u64, step: u64, runtime: &mut [ChainRuntime]) -> bool {
+        self.timelines
+            .get(&timeline_id)
+            .and_then(|t| t.checkpoints.get(&step))
+            .is_some_and(|cp| cp.restore_into(runtime))
+    }
+
+    fn insert(&mut self, timeline_id: u64, cp: SpringCheckpoint) {
+        let budget = self.config.max_cache_bytes;
+        if cp.bytes > budget {
+            return;
+        }
+        if let Some(track) = self.timelines.get_mut(&timeline_id)
+            && let Some(old) = track.checkpoints.remove(&cp.step)
+        {
+            self.cached_bytes = self.cached_bytes.saturating_sub(old.bytes);
+            self.checkpoint_count = self.checkpoint_count.saturating_sub(1);
+        }
+        while self.cached_bytes.saturating_add(cp.bytes) > budget {
+            if !self.evict_one(Some(timeline_id)) {
+                return;
+            }
+        }
+        self.access_clock = self.access_clock.wrapping_add(1);
+        let bytes = cp.bytes;
+        let track = self.timelines.entry(timeline_id).or_default();
+        track.last_access = self.access_clock;
+        track.checkpoints.insert(cp.step, cp);
+        self.cached_bytes = self.cached_bytes.saturating_add(bytes);
+        self.checkpoint_count = self.checkpoint_count.saturating_add(1);
+    }
+
+    fn enforce_budget(&mut self, keep_timeline: Option<u64>) {
+        let budget = self.config.max_cache_bytes;
+        while self.cached_bytes > budget {
+            if !self.evict_one(keep_timeline) {
+                break;
+            }
+        }
+    }
+
+    /// Deterministically evict one checkpoint: first from the least-recently-used other timeline,
+    /// then by thinning the smallest neighbor gap on the protected timeline so remaining
+    /// checkpoints stay evenly spread across time.
+    fn evict_one(&mut self, prefer_keep: Option<u64>) -> bool {
+        // 1. Prefer evicting from the least-recently-used non-active timeline.
+        let other_victim = self
+            .timelines
+            .iter()
+            .filter(|&(&id, track)| Some(id) != prefer_keep && !track.checkpoints.is_empty())
+            .min_by_key(|&(&id, track)| (track.last_access, id))
+            .map(|(&id, _)| id);
+
+        if let Some(victim_id) = other_victim {
+            let mut empty = false;
+            if let Some(track) = self.timelines.get_mut(&victim_id)
+                && let Some((_, removed)) = track.checkpoints.pop_first()
+            {
+                self.cached_bytes = self.cached_bytes.saturating_sub(removed.bytes);
+                self.checkpoint_count = self.checkpoint_count.saturating_sub(1);
+                self.evictions = self.evictions.saturating_add(1);
+                empty = track.checkpoints.is_empty();
+            }
+            if empty {
+                self.timelines.remove(&victim_id);
+            }
+            return true;
+        }
+
+        // 2. Evict from the remaining (active) timeline by thinning the tightest interior span.
+        let target_id = prefer_keep
+            .filter(|id| self.timelines.get(id).is_some_and(|t| !t.checkpoints.is_empty()))
+            .or_else(|| {
+                self.timelines
+                    .iter()
+                    .find(|(_, t)| !t.checkpoints.is_empty())
+                    .map(|(&id, _)| id)
+            });
+
+        let Some(target_id) = target_id else {
+            return false;
+        };
+
+        let mut empty = false;
+        if let Some(track) = self.timelines.get_mut(&target_id) {
+            let victim_step = select_thinning_victim(&track.checkpoints);
+            if let Some(step) = victim_step
+                && let Some(removed) = track.checkpoints.remove(&step)
+            {
+                self.cached_bytes = self.cached_bytes.saturating_sub(removed.bytes);
+                self.checkpoint_count = self.checkpoint_count.saturating_sub(1);
+                self.evictions = self.evictions.saturating_add(1);
+                empty = track.checkpoints.is_empty();
+            }
+        }
+        if empty {
+            self.timelines.remove(&target_id);
+        }
+        true
+    }
+}
+
+/// Pick which checkpoint step to evict from one timeline:
+/// - With `>= 3` checkpoints, pick the interior checkpoint whose removal leaves the smallest
+///   merged step gap `(next - prev)` (ties broken by smallest step index), keeping checkpoints
+///   uniformly distributed across the timeline.
+/// - With `1` or `2` checkpoints, evict the earliest step (step `0` costs zero physics steps to
+///   reseed, while retaining the later checkpoint saves more resimulation work).
+fn select_thinning_victim(checkpoints: &BTreeMap<u64, SpringCheckpoint>) -> Option<u64> {
+    let len = checkpoints.len();
+    if len == 0 {
+        return None;
+    }
+    if len < 3 {
+        return checkpoints.keys().next().copied();
+    }
+    let mut best: Option<(u64, u64)> = None; // (merged_gap, step)
+    let mut iter = checkpoints.keys().copied();
+    let mut prev = iter.next()?;
+    let mut cur = iter.next()?;
+    for next in iter {
+        let gap = next.saturating_sub(prev);
+        match best {
+            None => best = Some((gap, cur)),
+            Some((best_gap, best_step)) if (gap, cur) < (best_gap, best_step) => {
+                best = Some((gap, cur));
+            }
+            _ => {}
+        }
+        prev = cur;
+        cur = next;
+    }
+    best.map(|(_, step)| step)
+}
+
+/// Deterministic FNV-1a hash of the skeleton's joint names and parents, or `None` when `parents`
+/// is shorter than the joint list or a parent is not an earlier joint (such a skeleton cannot be
+/// simulated).
 fn skeleton_fingerprint(skeleton: &Skeleton) -> Option<u64> {
-    use std::hash::{Hash, Hasher};
     if skeleton.parents.len() != skeleton.joint_names.len() {
         return None;
     }
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hash = FNV_OFFSET;
+    fnv_u64(&mut hash, skeleton.joint_names.len() as u64);
     for (i, (name, parent)) in skeleton.joint_names.iter().zip(&skeleton.parents).enumerate() {
         if parent.is_some_and(|p| p as usize >= i) {
             return None;
         }
-        name.hash(&mut hasher);
-        parent.hash(&mut hasher);
+        fnv_str(&mut hash, name);
+        match *parent {
+            Some(p) => {
+                fnv_u64(&mut hash, 1);
+                fnv_u64(&mut hash, u64::from(p));
+            }
+            None => fnv_u64(&mut hash, 0),
+        }
     }
-    Some(hasher.finish())
+    Some(hash)
 }
 
 /// Spring bones on a rig. Add it next to the rig's `SkinnedMesh` and `Animator`.
@@ -578,6 +1069,12 @@ pub struct SpringBones {
     frozen: bool,
     reduced: bool,
     steps_last_frame: u32,
+    /// Bounded checkpoint cache and cursor for seek-deterministic simulation (ADR-15347).
+    seek_cache: SeekCache,
+    /// True when an external timeline driver (sequencer or render-out) already evaluated the
+    /// seek-deterministic state for the current frame; `apply_animation` applies the stored chain
+    /// state without advancing the real-time accumulator.
+    seek_override: bool,
     /// Scratch reused across frames. Not part of the setup.
     globals: Vec<Mat4>,
     world_pos: Vec<Vec3>,
@@ -587,6 +1084,7 @@ pub struct SpringBones {
     collider_joints: Vec<Option<u32>>,
     out_rot: Vec<(u32, Quat)>,
     deltas: Vec<Quat>,
+    scratch_pose: Pose,
 }
 
 impl SpringBones {
@@ -602,6 +1100,8 @@ impl SpringBones {
             frozen: false,
             reduced: false,
             steps_last_frame: 0,
+            seek_cache: SeekCache::default(),
+            seek_override: false,
             globals: Vec::new(),
             world_pos: Vec::new(),
             world_rot: Vec::new(),
@@ -609,6 +1109,7 @@ impl SpringBones {
             collider_joints: Vec::new(),
             out_rot: Vec::new(),
             deltas: Vec::new(),
+            scratch_pose: Pose::default(),
         }
     }
 
@@ -620,16 +1121,111 @@ impl SpringBones {
     /// The setup, mutably. Chains whose joints did not change keep their simulation state.
     pub fn setup_mut(&mut self) -> &mut SpringBoneSetup {
         self.resolved_for = None;
+        self.seek_cache.live_valid = false;
         &mut self.setup
     }
 
     /// Forget the simulation: every chain re-seeds from the animated pose on the next frame
-    /// (use after a teleport or a cut).
+    /// (use after a teleport or a cut). Also clears cached seek checkpoints.
     pub fn reset(&mut self) {
         for chain in &mut self.runtime {
             chain.seeded = false;
         }
         self.accumulator = 0.0;
+        self.seek_cache.clear_entries();
+        self.seek_override = false;
+    }
+
+    /// Seek-deterministic simulation and checkpoint cache configuration (ADR-15347).
+    #[must_use]
+    pub fn seek_config(&self) -> SpringSeekConfig {
+        self.seek_cache.config
+    }
+
+    /// Update seek-deterministic simulation and checkpoint cache settings.
+    ///
+    /// `checkpoint_interval` is clamped to at least `1`. If `max_cache_bytes` is smaller than the
+    /// current cached size, checkpoints are evicted deterministically until the budget is met.
+    pub fn set_seek_config(&mut self, config: SpringSeekConfig) {
+        self.seek_cache.set_config(config);
+    }
+
+    /// Discard all cached seek checkpoints while keeping the current live runtime state.
+    pub fn clear_seek_cache(&mut self) {
+        self.seek_cache.clear_entries();
+    }
+
+    /// Snapshot of checkpoint cache occupancy, hit/miss counters, eviction count, latest seek
+    /// telemetry and deterministic [`Self::state_digest`].
+    #[must_use]
+    pub fn bake_report(&self) -> SpringBakeReport {
+        let hz = canonical_step_hz(self.setup.step_hz);
+        SpringBakeReport {
+            step_hz: hz,
+            checkpoint_interval: self.seek_cache.config.checkpoint_interval.max(1),
+            max_cache_bytes: self.seek_cache.config.max_cache_bytes,
+            cached_bytes: self.seek_cache.cached_bytes,
+            timeline_count: self.seek_cache.timelines.len(),
+            checkpoint_count: self.seek_cache.checkpoint_count,
+            evictions: self.seek_cache.evictions,
+            active_timeline: self.seek_cache.active_timeline,
+            current_step: self.seek_cache.current_step,
+            current_sim_time: self.seek_cache.current_step as f64 / f64::from(hz),
+            last_restored_step: self.seek_cache.last_restored_step,
+            last_resim_steps: self.seek_cache.last_resim_steps,
+            total_evaluations: self.seek_cache.total_evaluations,
+            cache_hits: self.seek_cache.cache_hits,
+            cache_misses: self.seek_cache.cache_misses,
+            state_digest: self.state_digest(),
+        }
+    }
+
+    /// Deterministic FNV-1a digest of every chain's simulated positions and root velocity, in
+    /// `SpringBoneSetup::chains` order.
+    #[must_use]
+    pub fn state_digest(&self) -> u64 {
+        let mut hash = FNV_OFFSET;
+        fnv_u64(&mut hash, self.runtime.len() as u64);
+        for rt in &self.runtime {
+            fnv_u64(&mut hash, u64::from(rt.seeded));
+            fnv_u64(&mut hash, rt.cur.len() as u64);
+            for &p in &rt.cur {
+                fnv_vec3(&mut hash, p);
+            }
+            fnv_u64(&mut hash, rt.prev.len() as u64);
+            for &p in &rt.prev {
+                fnv_vec3(&mut hash, p);
+            }
+            fnv_vec3(&mut hash, rt.root_velocity);
+        }
+        hash
+    }
+
+    /// Compute a deterministic timeline cache key for a named clip or sequence target.
+    #[must_use]
+    pub fn timeline_key(tag: &str, instance_salt: u64) -> u64 {
+        let mut hash = FNV_OFFSET;
+        fnv_str(&mut hash, tag);
+        fnv_u64(&mut hash, instance_salt);
+        hash
+    }
+
+    /// Mark whether an external timeline driver already solved this rig's spring state for the
+    /// current frame (consumed by `apply_animation` so it writes the solved rotations without
+    /// stepping the real-time accumulator).
+    pub fn set_seek_override(&mut self, active: bool) {
+        self.seek_override = active;
+    }
+
+    /// True when a timeline driver solved this rig's spring state for the current frame.
+    #[must_use]
+    pub fn has_seek_override(&self) -> bool {
+        self.seek_override
+    }
+
+    /// Consume and return the seek-override flag for this frame.
+    pub fn take_seek_override(&mut self) -> bool {
+        std::mem::replace(&mut self.seek_override, false)
     }
 
     /// Why chains could not be bound to the skeleton (missing joints, a joint that is not a
@@ -783,6 +1379,7 @@ impl SpringBones {
     ) {
         let _span = tracing::debug_span!("spring_bones").entered();
         self.steps_last_frame = 0;
+        self.seek_cache.live_valid = false;
         if !self.enabled || self.setup.chains.is_empty() || pose.len() != skeleton.len() {
             return;
         }
@@ -985,6 +1582,389 @@ impl SpringBones {
             }
         }
         self.out_rot = out_rot;
+    }
+
+    /// Populate `world_pos`, `world_rot` and `collider_world` for one animated pose and rig
+    /// transform. Returns the sanitized `rig_rotation`.
+    fn populate_world_frame(&mut self, skeleton: &Skeleton, pose: &Pose, rig: &Transform) -> Quat {
+        let rig_rotation = unit_or(rig.rotation, Quat::IDENTITY);
+        let rig_matrix = Mat4::from_scale_rotation_translation(rig.scale, rig_rotation, rig.translation);
+        let joint_count = skeleton.len();
+        reserve_spring(&mut self.globals, joint_count);
+        skeleton.globals_into(pose, None, &mut self.globals);
+        reserve_spring(&mut self.world_pos, joint_count);
+        self.world_pos.clear();
+        self.world_pos.extend(
+            self.globals
+                .iter()
+                .map(|g| rig_matrix.transform_point3(g.w_axis.truncate())),
+        );
+        reserve_spring(&mut self.world_rot, joint_count);
+        self.world_rot.clear();
+        for (parent_of, rotation) in skeleton.parents.iter().zip(&pose.rotations).take(joint_count) {
+            let parent = match *parent_of {
+                Some(p) => self.world_rot[p as usize],
+                None => rig_rotation,
+            };
+            self.world_rot.push(unit_or(parent * *rotation, parent));
+        }
+        if self.collider_joints.len() != self.setup.colliders.len() {
+            self.collider_joints.clear();
+            self.collider_joints.extend(
+                self.setup
+                    .colliders
+                    .iter()
+                    .map(|c| skeleton.joint_index(&c.joint)),
+            );
+        }
+        reserve_spring(&mut self.collider_world, self.setup.colliders.len());
+        self.collider_world.clear();
+        for (c, joint) in self.setup.colliders.iter().zip(&self.collider_joints) {
+            let Some(joint) = joint.map(|j| j as usize) else {
+                self.collider_world.push(None);
+                continue;
+            };
+            let at = |p: Vec3| self.world_pos[joint] + self.world_rot[joint] * (p * rig.scale);
+            let (b, radius) = match c.shape {
+                ColliderShape::Sphere { radius } => (c.offset, radius),
+                ColliderShape::Capsule { radius, tail } => (tail, radius),
+            };
+            self.collider_world.push(Some(WorldCollider {
+                a: at(c.offset),
+                b: at(b),
+                radius: radius * rig.scale.abs().max_element(),
+            }));
+        }
+        rig_rotation
+    }
+
+    /// Seed every bound, enabled chain from the animated pose at `t = 0`.
+    fn seed_at_origin<F>(&mut self, skeleton: &Skeleton, sample: &mut F)
+    where
+        F: FnMut(f64, &mut Pose) -> Transform,
+    {
+        let mut scratch_pose = std::mem::take(&mut self.scratch_pose);
+        skeleton.bind_pose_into(&mut scratch_pose);
+        let rig = sample(0.0, &mut scratch_pose);
+        if scratch_pose.len() == skeleton.len() {
+            let _ = self.populate_world_frame(skeleton, &scratch_pose, &rig);
+            for (index, chain) in self.setup.chains.iter().enumerate() {
+                let rt = &mut self.runtime[index];
+                if !chain.enabled || rt.joints.is_empty() {
+                    rt.seeded = false;
+                    continue;
+                }
+                rt.cur.clear();
+                rt.cur
+                    .extend(rt.joints.iter().map(|&j| self.world_pos[j as usize]));
+                rt.prev.clone_from(&rt.cur);
+                rt.seeded = true;
+                rt.root_velocity = Vec3::ZERO;
+                rt.since_root = 0.0;
+            }
+        }
+        self.scratch_pose = scratch_pose;
+    }
+
+    /// Advance every bound, enabled chain by one canonical fixed substep at `sim_time`.
+    ///
+    /// Depends only on `sim_time`, the fixed `dt`, the skeleton, the setup and the sampled
+    /// animated pose and rig transform: never on frame delta or LOD distance.
+    fn step_fixed_substep<F>(&mut self, skeleton: &Skeleton, sim_time: f64, dt: f32, sample: &mut F)
+    where
+        F: FnMut(f64, &mut Pose) -> Transform,
+    {
+        let mut scratch_pose = std::mem::take(&mut self.scratch_pose);
+        skeleton.bind_pose_into(&mut scratch_pose);
+        let rig = sample(sim_time, &mut scratch_pose);
+        if scratch_pose.len() != skeleton.len() {
+            self.scratch_pose = scratch_pose;
+            return;
+        }
+        let rig_rotation = self.populate_world_frame(skeleton, &scratch_pose, &rig);
+        self.scratch_pose = scratch_pose;
+
+        let world_pos = std::mem::take(&mut self.world_pos);
+        let world_rot = std::mem::take(&mut self.world_rot);
+        let collider_world = std::mem::take(&mut self.collider_world);
+        let mut deltas = std::mem::take(&mut self.deltas);
+        for (index, chain) in self.setup.chains.iter().enumerate() {
+            let rt = &mut self.runtime[index];
+            if !chain.enabled || rt.joints.is_empty() {
+                continue;
+            }
+            let ctx = ChainContext {
+                chain,
+                joints: &rt.joints,
+                world_pos: &world_pos,
+                world_rot: &world_rot,
+                bind_pose: &skeleton.bind_pose,
+                pose_translations: &self.scratch_pose.translations,
+                limits: &rt.limits,
+                parent_world_rot: match skeleton.parents[rt.joints[0] as usize] {
+                    Some(p) => world_rot[p as usize],
+                    None => rig_rotation,
+                },
+                collider_index: &rt.colliders,
+                colliders: &collider_world,
+            };
+            if !rt.seeded {
+                rt.cur.clear();
+                rt.cur.extend(rt.joints.iter().map(|&j| world_pos[j as usize]));
+                rt.prev.clone_from(&rt.cur);
+                rt.seeded = true;
+                rt.root_velocity = Vec3::ZERO;
+                rt.since_root = 0.0;
+            }
+            let root = world_pos[rt.joints[0] as usize];
+            let reach: f32 = rt
+                .joints
+                .windows(2)
+                .map(|w| (world_pos[w[1] as usize] - world_pos[w[0] as usize]).length())
+                .sum();
+            let last_root = rt.cur[0];
+            let predicted = last_root + rt.root_velocity * dt;
+            let jump = (root - last_root).length().min((root - predicted).length());
+            if !jump.is_finite() || jump > reach.max(1e-3) {
+                rt.cur.clear();
+                rt.cur.extend(rt.joints.iter().map(|&j| world_pos[j as usize]));
+                rt.prev.clone_from(&rt.cur);
+            }
+            let velocity = (root - last_root) / dt;
+            rt.root_velocity = if dt > 0.0 && velocity.is_finite() {
+                velocity
+            } else {
+                Vec3::ZERO
+            };
+            rt.since_root = 0.0;
+            rt.cur[0] = root;
+            rt.prev[0] = root;
+            ctx.step(&mut rt.cur, &mut rt.prev, Some(dt), &mut deltas);
+        }
+        self.world_pos = world_pos;
+        self.world_rot = world_rot;
+        self.collider_world = collider_world;
+        self.deltas = deltas;
+    }
+
+    /// Write the current simulated chain rotations onto `pose` without advancing the simulation.
+    ///
+    /// Used after [`Self::evaluate_at_time`] when `apply_animation` consumes a timeline-driven
+    /// pose in the same frame.
+    pub fn apply_current_state(&mut self, skeleton: &Skeleton, pose: &mut Pose, rig: &Transform) {
+        let _span = tracing::debug_span!("spring_bones_apply_state").entered();
+        if !self.enabled || self.setup.chains.is_empty() || pose.len() != skeleton.len() {
+            return;
+        }
+        let Some(fingerprint) = skeleton_fingerprint(skeleton) else {
+            return;
+        };
+        if self.resolved_for != Some(fingerprint) {
+            self.resolve(skeleton);
+        }
+        let rig_rotation = self.populate_world_frame(skeleton, pose, rig);
+        let world_pos = std::mem::take(&mut self.world_pos);
+        let world_rot = std::mem::take(&mut self.world_rot);
+        let collider_world = std::mem::take(&mut self.collider_world);
+        let mut deltas = std::mem::take(&mut self.deltas);
+        let mut out_rot = std::mem::take(&mut self.out_rot);
+        out_rot.clear();
+        for (index, chain) in self.setup.chains.iter().enumerate() {
+            let rt = &mut self.runtime[index];
+            if !chain.enabled || rt.joints.is_empty() || !rt.seeded {
+                continue;
+            }
+            let ctx = ChainContext {
+                chain,
+                joints: &rt.joints,
+                world_pos: &world_pos,
+                world_rot: &world_rot,
+                bind_pose: &skeleton.bind_pose,
+                pose_translations: &pose.translations,
+                limits: &rt.limits,
+                parent_world_rot: match skeleton.parents[rt.joints[0] as usize] {
+                    Some(p) => world_rot[p as usize],
+                    None => rig_rotation,
+                },
+                collider_index: &rt.colliders,
+                colliders: &collider_world,
+            };
+            ctx.step(&mut rt.cur, &mut rt.prev, None, &mut deltas);
+            let mut parent_new = ctx.parent_world_rot;
+            for (k, &joint) in rt.joints.iter().enumerate() {
+                let new_world = (deltas[k] * world_rot[joint as usize]).normalize();
+                let local = (parent_new.inverse() * new_world).normalize();
+                if out_rot.len() == out_rot.capacity() {
+                    crate::hot_count::count_spring_buffer();
+                }
+                out_rot.push((joint, local));
+                parent_new = new_world;
+            }
+        }
+        self.world_pos = world_pos;
+        self.world_rot = world_rot;
+        self.collider_world = collider_world;
+        self.deltas = deltas;
+        for (joint, rotation) in &out_rot {
+            if rotation.is_finite() {
+                pose.rotations[*joint as usize] = *rotation;
+            }
+        }
+        self.out_rot = out_rot;
+    }
+
+    /// Evaluate spring bones deterministically at `time_secs` on `timeline_id` (ADR-15347).
+    ///
+    /// Spring state at `time_secs` is a pure function of `(timeline_id, setup, skeleton, sampled
+    /// animation over [0, time_secs])`: playing forward at any frame rate, seeking directly to
+    /// `time_secs`, or scrubbing backwards and forwards produces bit-identical chain state and
+    /// joint rotations on the same platform.
+    ///
+    /// State checkpoints are cached every [`SpringSeekConfig::checkpoint_interval`] fixed steps
+    /// per `timeline_id` within [`SpringSeekConfig::max_cache_bytes`]. On a seek, the nearest
+    /// earlier checkpoint is restored and the remaining fixed substeps are resimulated.
+    ///
+    /// Before each call to `sample(sim_time, out_pose)`, `out_pose` is reset to `skeleton`'s bind
+    /// pose so `sample` only needs to write animated joints and return the rig's world
+    /// [`Transform`] at `sim_time`. On return, `pose` holds the animated pose at `time_secs` with
+    /// the simulated spring rotations written onto all bound, enabled chains.
+    pub fn evaluate_at_time<F>(
+        &mut self,
+        skeleton: &Skeleton,
+        timeline_id: u64,
+        time_secs: f64,
+        pose: &mut Pose,
+        mut sample: F,
+    ) where
+        F: FnMut(f64, &mut Pose) -> Transform,
+    {
+        let _span = tracing::debug_span!("spring_bones_seek", timeline_id).entered();
+        self.steps_last_frame = 0;
+        let hz = canonical_step_hz(self.setup.step_hz);
+        let max_sim_steps = self.seek_cache.config.max_sim_steps;
+        let target_step = step_index_at(time_secs, hz, max_sim_steps);
+        let eval_time = snap_eval_time(time_secs, target_step, hz, max_sim_steps);
+
+        if !self.enabled || self.setup.chains.is_empty() {
+            skeleton.bind_pose_into(pose);
+            let _ = sample(eval_time, pose);
+            return;
+        }
+        let Some(skel_fp) = skeleton_fingerprint(skeleton) else {
+            skeleton.bind_pose_into(pose);
+            let _ = sample(eval_time, pose);
+            return;
+        };
+        if self.resolved_for != Some(skel_fp) {
+            self.resolve(skeleton);
+        }
+        let setup_fp = setup_fingerprint(&self.setup);
+        self.seek_cache.ensure_valid_for(skel_fp, setup_fp);
+        self.frozen = false;
+        self.reduced = false;
+        self.accumulator = 0.0;
+
+        let dt = (1.0 / f64::from(hz)) as f32;
+        let interval = self.seek_cache.config.checkpoint_interval.max(1);
+
+        let live_step = (self.seek_cache.live_valid
+            && self.seek_cache.active_timeline == Some(timeline_id)
+            && self.seek_cache.current_step <= target_step)
+            .then_some(self.seek_cache.current_step);
+        let cached_step = self.seek_cache.nearest_step(timeline_id, target_step);
+
+        let (mut cur_step, restored_step) = if live_step == Some(target_step) {
+            self.seek_cache.cache_hits = self.seek_cache.cache_hits.saturating_add(1);
+            (target_step, None)
+        } else if let Some(cp_step) = cached_step
+            && live_step.is_none_or(|live| cp_step > live)
+            && self.seek_cache.restore(timeline_id, cp_step, &mut self.runtime)
+        {
+            self.seek_cache.cache_hits = self.seek_cache.cache_hits.saturating_add(1);
+            (cp_step, Some(cp_step))
+        } else if let Some(live) = live_step {
+            self.seek_cache.cache_hits = self.seek_cache.cache_hits.saturating_add(1);
+            (live, None)
+        } else {
+            self.seed_at_origin(skeleton, &mut sample);
+            let cp = SpringCheckpoint::capture(0, &self.runtime);
+            self.seek_cache.insert(timeline_id, cp);
+            self.seek_cache.cache_misses = self.seek_cache.cache_misses.saturating_add(1);
+            (0, None)
+        };
+
+        let mut resim_steps = 0_u64;
+        while cur_step < target_step {
+            cur_step += 1;
+            let sim_time = (cur_step as f64) / f64::from(hz);
+            self.step_fixed_substep(skeleton, sim_time, dt, &mut sample);
+            resim_steps += 1;
+            if cur_step.is_multiple_of(interval) {
+                let cp = SpringCheckpoint::capture(cur_step, &self.runtime);
+                self.seek_cache.insert(timeline_id, cp);
+            }
+        }
+
+        self.seek_cache.active_timeline = Some(timeline_id);
+        self.seek_cache.current_step = target_step;
+        self.seek_cache.live_valid = true;
+        self.seek_cache.last_restored_step = restored_step;
+        self.seek_cache.last_resim_steps = resim_steps;
+        self.seek_cache.total_evaluations = self.seek_cache.total_evaluations.saturating_add(1);
+        self.seek_cache.touch(timeline_id);
+        self.steps_last_frame = resim_steps.min(u64::from(u32::MAX)) as u32;
+
+        skeleton.bind_pose_into(pose);
+        let target_rig = sample(eval_time, pose);
+        self.apply_current_state(skeleton, pose, &target_rig);
+    }
+
+    /// Convenience wrapper around [`Self::evaluate_at_time`] for a single [`AnimationClip`] and
+    /// rig transform curve `rig_at(sim_time)`.
+    ///
+    /// Uses a deterministic timeline key derived from `clip.name` and `looping`. For custom
+    /// timeline or instance cache keys, call [`Self::evaluate_at_time`] directly.
+    pub fn evaluate_clip_at_time<R>(
+        &mut self,
+        skeleton: &Skeleton,
+        clip: &AnimationClip,
+        looping: bool,
+        time_secs: f64,
+        mut rig_at: R,
+        pose: &mut Pose,
+    ) where
+        R: FnMut(f64) -> Transform,
+    {
+        let timeline_id = Self::timeline_key(&clip.name, u64::from(looping));
+        let duration = f64::from(clip.duration.max(0.0));
+        self.evaluate_at_time(skeleton, timeline_id, time_secs, pose, |sim_t, out_pose| {
+            let clip_t = if duration <= 0.0 {
+                0.0
+            } else if looping {
+                sim_t.rem_euclid(duration) as f32
+            } else {
+                sim_t.clamp(0.0, duration) as f32
+            };
+            clip.sample_pose(clip_t, out_pose);
+            rig_at(sim_t)
+        });
+    }
+
+    /// Pre-simulate from `0.0` to `duration_secs` on `timeline_id` to warm the bounded checkpoint
+    /// cache, returning the resulting [`SpringBakeReport`].
+    pub fn bake_range<F>(
+        &mut self,
+        skeleton: &Skeleton,
+        timeline_id: u64,
+        duration_secs: f64,
+        sample: F,
+    ) -> SpringBakeReport
+    where
+        F: FnMut(f64, &mut Pose) -> Transform,
+    {
+        let mut pose = Pose::default();
+        self.evaluate_at_time(skeleton, timeline_id, duration_secs, &mut pose, sample);
+        self.bake_report()
     }
 }
 

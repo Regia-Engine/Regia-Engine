@@ -90,9 +90,11 @@ Rules:
 ## Fog off
 
 `fog: false` removes the media term from the forward shader for that material: the fog or aerial perspective and the
-rain's constant extinction. It does not affect the froxel volumetric fog. That fog is composited over the frame by
-depth, and the sky layer sits at the far plane, so a volumetric fog frame still hazes it. Turn the volumetric fog off
-for an airless world.
+rain's constant extinction. A sky-layer draw with fog off is left out of the forward sky layer when the froxel
+composite runs, and issued after that composite at the far plane, so the froxel haze does not cover it. Aerial
+perspective already skips a depth of 1. An airless planet does not run the froxel composite. A sky mesh does not
+wait for the composite: it stays the background under every other sky-layer and blended draw, so the froxel haze
+covers it.
 
 An airless world can now fade its ground to its own colour while the sky stays black. Give the ground the fog and
 the sky dome and sprites `fog: false`. Before this switch the fog had to thin with height to keep the sky black.

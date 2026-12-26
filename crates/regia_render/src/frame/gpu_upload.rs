@@ -167,6 +167,65 @@ pub(crate) fn upload_material_texture_views(
     (texture, view)
 }
 
+/// Uploads a 16-bit packed aux texture (R = height, G = curvature, ADR-15974).
+///
+/// Uses `Rg16Unorm` (exact 16-bit normalized samples) when `features` includes
+/// `TEXTURE_FORMAT_16BIT_NORM`, and falls back to `Rg16Float` (core filterable half-float) on
+/// adapters without it. The forward shader always samples `aux_tex` at mip 0.
+pub(crate) fn upload_aux_rg16(
+    d: &wgpu::Device,
+    q: &crate::device::TrackedQueue,
+    width: u32,
+    height: u32,
+    rg16: &[u16],
+    features: wgpu::Features,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let (width, height) = (width.max(1), height.max(1));
+    let use_unorm = features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+    let format = if use_unorm {
+        wgpu::TextureFormat::Rg16Unorm
+    } else {
+        wgpu::TextureFormat::Rg16Float
+    };
+    let texture = d.create_texture(&wgpu::TextureDescriptor {
+        label: Some("material aux texture (16-bit)"),
+        size: extent3d(width, height),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let f16_fallback: Vec<u16>;
+    let data: &[u8] = if use_unorm {
+        bytemuck::cast_slice(rg16)
+    } else {
+        f16_fallback = rg16
+            .iter()
+            .map(|&v| regia_asset::hdr_blocks::f32_to_f16_bits(f32::from(v) / f32::from(u16::MAX)))
+            .collect();
+        bytemuck::cast_slice(&f16_fallback)
+    };
+    q.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        extent3d(width, height),
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
 /// Uploads a ready RGBA8 mip chain (level 0 first; each level half the previous), sRGB-viewed
 /// for colour slots. `None` for an empty chain or a level shorter than its size.
 pub(crate) fn upload_rgba8_chain(

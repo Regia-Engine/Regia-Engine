@@ -90,10 +90,12 @@ the track's stingers), `music_start_failed`.
                     "hrtf": false }] }
 ```
 
-`source` is `component` (an entity has `AudioListener`, which always wins), `camera` (the ears
-follow the active camera) or `origin` (no listener and no camera, or `AudioListenerFollow::Off`:
-the origin, facing −Z). The active camera is the lowest `order` drawing to the window. A second
-listener is a split-screen player; each emitter is heard by the nearest.
+`source` is `component` (an entity has `AudioListener`), `camera` (the ears follow the active
+camera) or `origin` (no listener and no camera, or `AudioListenerFollow::Off`: the origin, facing
+−Z). A component wins over the camera, except while the camera is an exterior observer: `follow` is
+`exterior_camera`, or the camera rig views the listener's own hover hull from outside. The active
+camera is the lowest `order` drawing to the window. A second listener is a split-screen player;
+each emitter is heard by the nearest.
 
 ## How to check it
 

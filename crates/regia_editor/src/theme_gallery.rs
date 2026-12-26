@@ -650,7 +650,7 @@ pub fn draw_gallery(ui: &mut egui::Ui, world: &mut World, panel: &mut ThemePanel
                     }
                 });
             ui.horizontal(|ui| {
-                let response = ui.text_edit_singleline(&mut gallery.path_buffer);
+                let response = ui.add(crate::controls::floor_text_line(ui, &mut gallery.path_buffer));
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         egui::WidgetType::TextEdit,

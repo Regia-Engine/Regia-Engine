@@ -34,6 +34,30 @@ ActivationRefusal impl Copy	derive(Copy)
 ActivationRefusal impl Debug	derive(Debug)
 ActivationRefusal impl Eq	derive(Eq)
 ActivationRefusal impl PartialEq	derive(PartialEq)
+AirWakeConfig	pub struct AirWakeConfig { pub gain_db: f32, pub min_speed_mps: f32, pub ref_speed_mps: f32, pub max_speed_mps: f32, pub speed_exponent: f32, pub band_min_hz: f32, pub band_max_hz: f32, pub band_q: f32 }
+AirWakeConfig impl Clone	derive(Clone)
+AirWakeConfig impl Debug	derive(Debug)
+AirWakeConfig impl Default	impl Default for AirWakeConfig
+AirWakeConfig impl Deserialize	derive(Deserialize)
+AirWakeConfig impl PartialEq	derive(PartialEq)
+AirWakeConfig impl Serialize	derive(Serialize)
+AirWakeSoundConfig	pub struct AirWakeSoundConfig { pub enabled: bool, pub cue: String, pub bus: String, pub min_speed_m_s: f32, pub min_gust_m_s: f32, pub reference_gust_m_s: f32, pub reference_speed_m_s: f32, pub db_per_doubling: f32, pub min_db: f32, pub max_db: f32, pub pitch_range: (f32, f32), pub front_window_s: f32, pub cooldown_steps: u64, pub max_per_step: u32, pub min_distance_m: f32, pub max_distance_m: f32 }
+AirWakeSoundConfig impl Clone	derive(Clone)
+AirWakeSoundConfig impl Debug	derive(Debug)
+AirWakeSoundConfig impl Default	impl Default for AirWakeSoundConfig
+AirWakeSoundConfig impl Deserialize	derive(Deserialize)
+AirWakeSoundConfig impl PartialEq	derive(PartialEq)
+AirWakeSoundConfig impl Serialize	derive(Serialize)
+AirWakeSoundConfig::evaluate	pub fn evaluate(&self, _: f32, _: f32) -> Option<SimCueParams>
+AirWakeSoundConfig::validate	pub fn validate(&self) -> Result<(), SimSoundError>
+AirWakeSynthParams	pub struct AirWakeSynthParams { pub airspeed_mps: f32, pub amplitude: f32, pub band_center_hz: f32, pub band_q: f32 }
+AirWakeSynthParams impl Clone	derive(Clone)
+AirWakeSynthParams impl Copy	derive(Copy)
+AirWakeSynthParams impl Debug	derive(Debug)
+AirWakeSynthParams impl Default	derive(Default)
+AirWakeSynthParams impl Deserialize	derive(Deserialize)
+AirWakeSynthParams impl PartialEq	derive(PartialEq)
+AirWakeSynthParams impl Serialize	derive(Serialize)
 AmbienceBed	pub struct AmbienceBed { pub layers: Vec<BedLayer>, pub calm_m_per_s: f32, pub attack_secs: f32, pub release_secs: f32, pub bus: String, pub volume_db: f32, pub state: Vec<BedLayerState>, pub inputs: AmbienceInputs, pub wind_override: Option<[f32; 2]> }
 AmbienceBed impl Clone	derive(Clone)
 AmbienceBed impl Debug	derive(Debug)
@@ -130,6 +154,11 @@ AmbientSpotKind impl Copy	derive(Copy)
 AmbientSpotKind impl Debug	derive(Debug)
 AmbientSpotKind impl PartialEq	derive(PartialEq)
 AmbientSpotKind::name	pub fn name(&self) -> &'static str
+AnalyticArrivalInput	pub struct AnalyticArrivalInput { pub position: Vec3, pub velocity: Vec3, pub body_length_m: f32, pub emission_time_secs: Option<f64>, pub atmosphere: Option<AtmosphereConditions> }
+AnalyticArrivalInput impl Clone	derive(Clone)
+AnalyticArrivalInput impl Copy	derive(Copy)
+AnalyticArrivalInput impl Debug	derive(Debug)
+AnalyticArrivalInput impl PartialEq	derive(PartialEq)
 AnnounceOutcome	pub enum AnnounceOutcome { Started, Preempted, Queued, Rejected }
 AnnounceOutcome impl Clone	derive(Clone)
 AnnounceOutcome impl Debug	derive(Debug)
@@ -177,11 +206,22 @@ ArmedZone	pub struct ArmedZone { pub section: u32, pub preset_id: String, pub zo
 ArmedZone impl Clone	derive(Clone)
 ArmedZone impl Debug	derive(Debug)
 ArmedZone impl PartialEq	derive(PartialEq)
+AtmosphereConditions	pub struct AtmosphereConditions { pub temperature_c: f32, pub relative_humidity_pct: f32, pub pressure_kpa: f32 }
+AtmosphereConditions impl Clone	derive(Clone)
+AtmosphereConditions impl Copy	derive(Copy)
+AtmosphereConditions impl Debug	derive(Debug)
+AtmosphereConditions impl Default	impl Default for AtmosphereConditions
+AtmosphereConditions impl Deserialize	derive(Deserialize)
+AtmosphereConditions impl PartialEq	derive(PartialEq)
+AtmosphereConditions impl Reflect	derive(Reflect)
+AtmosphereConditions impl Serialize	derive(Serialize)
+AtmosphereConditions::sanitized	pub fn sanitized(self) -> Self
 Audio	pub struct Audio { .. }
 Audio impl Resource	derive(Resource)
 Audio impl StallTarget	impl StallTarget for Audio
 Audio::activation_locked	pub fn activation_locked(&self) -> bool
 Audio::active_snapshot	pub fn active_snapshot(&self) -> Option<&str>
+Audio::all_supersonic_states	pub fn all_supersonic_states(&self) -> Vec<&SupersonicQuery>
 Audio::ambience_files	pub fn ambience_files(&self) -> Vec<AmbienceFileInfo>
 Audio::analysis_tap_enabled	pub fn analysis_tap_enabled(&self) -> bool
 Audio::announce	pub fn announce(&mut self, _: &str) -> AnnounceOutcome
@@ -218,6 +258,7 @@ Audio::discarded_held_one_shots	pub fn discarded_held_one_shots(&self) -> u64
 Audio::drain	pub fn drain(&mut self)
 Audio::drain_analysis_tap	pub fn drain_analysis_tap(&self, _: &mut Vec<f32>) -> Option<crate::EchoTapBatch>
 Audio::drain_echo_reference	pub fn drain_echo_reference(&self, _: &mut Vec<f32>) -> Option<crate::EchoTapBatch>
+Audio::drain_voice_events	pub fn drain_voice_events(&mut self, _: &mut Vec<VoiceLifecycleEvent>) -> VoiceEventBatch
 Audio::dsp_clear	pub fn dsp_clear(&mut self)
 Audio::dsp_install	pub fn dsp_install(&mut self, _: &AudioGraphDef) -> Result<DspLoad, DspLoad>
 Audio::dsp_loaded	pub fn dsp_loaded(&self) -> bool
@@ -238,11 +279,13 @@ Audio::emitter_status	pub fn emitter_status(&self) -> Vec<EmitterStatus>
 Audio::end_mixdown	pub fn end_mixdown(&mut self) -> bool
 Audio::end_stage	pub fn end_stage(&mut self, _: Duration)
 Audio::extended_override	pub fn extended_override(&self, _: Entity) -> Option<crate::acoustics::ExtendedOverride>
+Audio::exterior_listener	pub fn exterior_listener(&self) -> bool
 Audio::focus_duck_db	pub fn focus_duck_db(&self) -> f32
 Audio::game_pause_source	pub fn game_pause_source(&self) -> GamePauseSource
 Audio::game_paused	pub fn game_paused(&self) -> bool
 Audio::gate_held	pub fn gate_held(&self) -> bool
 Audio::haptics	pub fn haptics(&self) -> GroundHaptics
+Audio::has_cue	pub fn has_cue(&self, _: &str) -> bool
 Audio::has_snapshot	pub fn has_snapshot(&self, _: &str) -> bool
 Audio::held_one_shots	pub fn held_one_shots(&self) -> usize
 Audio::held_voice_count	pub fn held_voice_count(&self) -> usize
@@ -271,11 +314,13 @@ Audio::music_stinger	pub fn music_stinger(&mut self, _: &str, _: Option<MusicSyn
 Audio::music_transition	pub fn music_transition(&mut self, _: &str, _: MusicTransitionRequest) -> Result<MusicSchedule, AudioError>
 Audio::new	pub fn new(_: &AudioSettings) -> Self
 Audio::note_emitter_play	pub fn note_emitter_play(&mut self, _: Entity)
+Audio::now_secs	pub fn now_secs(&self) -> f64
 Audio::one_shot_hold_bounds	pub fn one_shot_hold_bounds(&self) -> crate::OneShotHoldBounds
 Audio::output_generation	pub fn output_generation(&self) -> u64
 Audio::output_meter	pub fn output_meter(&self) -> OutputMeter
 Audio::output_sample_rate	pub fn output_sample_rate(&self) -> u32
 Audio::output_suspended	pub fn output_suspended(&self) -> bool
+Audio::patch_bound_target	pub fn patch_bound_target(&self, _: u64, _: &str) -> Option<f32>
 Audio::patch_def	pub fn patch_def(&self, _: u64) -> Option<&crate::AudioPatchDef>
 Audio::patch_set_param	pub fn patch_set_param(&mut self, _: u64, _: &str, _: f32) -> Result<(), AudioError>
 Audio::patch_state	pub fn patch_state(&self) -> Vec<PatchInfo>
@@ -301,6 +346,7 @@ Audio::play_cue_on	pub fn play_cue_on(&mut self, _: &str, _: Entity, _: &AudioEm
 Audio::play_cue_seeded	pub fn play_cue_seeded(&mut self, _: &str, _: u64) -> Result<Option<SoundInstanceId>, AudioError>
 Audio::play_cue_seeded_at	pub fn play_cue_seeded_at(&mut self, _: &str, _: u64, _: Vec3, _: &AudioEmitter) -> Result<Option<SoundInstanceId>, AudioError>
 Audio::play_cue_seeded_at_with_bus	pub fn play_cue_seeded_at_with_bus(&mut self, _: &str, _: u64, _: Vec3, _: &AudioEmitter, _: &str) -> Result<Option<SoundInstanceId>, AudioError>
+Audio::play_cue_seeded_flat_with_bus	pub fn play_cue_seeded_flat_with_bus(&mut self, _: &str, _: u64, _: f32, _: f32, _: Option<&str>) -> Result<Option<SoundInstanceId>, AudioError>
 Audio::play_cue_seeded_on	pub fn play_cue_seeded_on(&mut self, _: &str, _: u64, _: Entity, _: &AudioEmitter) -> Result<Option<SoundInstanceId>, AudioError>
 Audio::play_media_feed	pub fn play_media_feed(&mut self, _: &str, _: PcmConsumer, _: u32, _: f32) -> Result<(MediaStreamHandle, String), AudioError>
 Audio::play_music	pub fn play_music(&mut self, _: &MusicAsset, _: Duration) -> Result<(), AudioError>
@@ -311,7 +357,9 @@ Audio::pop_snapshot	pub fn pop_snapshot(&mut self, _: Duration) -> Result<(), Au
 Audio::program_loudness	pub fn program_loudness(&self) -> crate::ProgramLoudness
 Audio::push_snapshot	pub fn push_snapshot(&mut self, _: &str, _: Duration) -> Result<(), AudioError>
 Audio::push_voice_frames	pub fn push_voice_frames(&mut self, _: Arc<[f32]>, _: Option<regia_core::clock::Instant>)
+Audio::query_analytic_arrival	pub fn query_analytic_arrival(&self, _: &AnalyticArrivalInput, _: Option<ListenerFrame>) -> SupersonicQuery
 Audio::real_voice_count	pub fn real_voice_count(&self) -> usize
+Audio::recent_sonic_booms	pub fn recent_sonic_booms(&self) -> Vec<SonicBoomEvent>
 Audio::register_announcer_bank	pub fn register_announcer_bank(&mut self, _: impl Into<String>, _: AnnouncerBank)
 Audio::register_cue	pub fn register_cue(&mut self, _: SoundCue)
 Audio::register_impulse_response	pub fn register_impulse_response(&mut self, _: &str, _: ImpulseResponse) -> Result<(), ConvolutionError>
@@ -374,6 +422,8 @@ Audio::set_sound_paths	pub fn set_sound_paths(&mut self, _: Option<std::sync::Ar
 Audio::set_talking	pub fn set_talking(&mut self, _: bool)
 Audio::set_time_stretch_rate	pub fn set_time_stretch_rate(&mut self, _: u64, _: f32) -> Result<(), AudioError>
 Audio::set_voice_debug_mute	pub fn set_voice_debug_mute(&mut self, _: SoundInstanceId, _: bool) -> bool
+Audio::set_voice_event_log	pub fn set_voice_event_log(&mut self, _: bool)
+Audio::set_voice_event_log_capacity	pub fn set_voice_event_log_capacity(&mut self, _: usize)
 Audio::set_voice_lowpass	pub fn set_voice_lowpass(&mut self, _: SoundInstanceId, _: f32, _: f32) -> bool
 Audio::set_voice_pan	pub fn set_voice_pan(&mut self, _: SoundInstanceId, _: f32, _: f32)
 Audio::set_voice_pitch	pub fn set_voice_pitch(&mut self, _: SoundInstanceId, _: f32, _: f32)
@@ -382,11 +432,13 @@ Audio::set_voice_stream_placement	pub fn set_voice_stream_placement(&mut self, _
 Audio::set_voice_volume_db	pub fn set_voice_volume_db(&mut self, _: SoundInstanceId, _: f32, _: f32)
 Audio::set_world_seed	pub fn set_world_seed(&mut self, _: u64)
 Audio::set_zone_field	pub fn set_zone_field(&mut self, _: ZoneField)
+Audio::shift_supersonic_origin	pub fn shift_supersonic_origin(&mut self, _: Vec3)
 Audio::snapshot	pub fn snapshot(&self, _: &str) -> Option<&crate::AudioSnapshot>
 Audio::snapshot_filter_cutoff	pub fn snapshot_filter_cutoff(&self, _: &str) -> Option<f64>
 Audio::snapshot_pushed	pub fn snapshot_pushed(&self, _: &str) -> bool
 Audio::snapshot_send_db	pub fn snapshot_send_db(&self, _: &str, _: &str) -> Option<f32>
 Audio::solve_propagation	pub fn solve_propagation(&self, _: &EmitterFrame, _: &AudioEmitter, _: &AudioPropagation, _: &str) -> Propagation
+Audio::spawn_attached_patch	pub fn spawn_attached_patch(&mut self, _: AudioPatch, _: Entity, _: EmitterFrame, _: AudioEmitter) -> Result<u64, AudioError>
 Audio::spawn_patch	pub fn spawn_patch(&mut self, _: AudioPatch) -> Result<u64, AudioError>
 Audio::start_asset	pub fn start_asset(&mut self, _: &SoundAsset, _: PlaybackParams) -> Result<SoundInstanceId, AudioError>
 Audio::start_asset_at	pub fn start_asset_at(&mut self, _: &SoundAsset, _: PlaybackParams, _: Vec3, _: &AudioEmitter) -> Result<Option<SoundInstanceId>, AudioError>
@@ -395,8 +447,10 @@ Audio::start_asset_protected	pub fn start_asset_protected(&mut self, _: &SoundAs
 Audio::start_capture	pub fn start_capture(&mut self, _: crate::voice::VoiceCaptureSettings) -> Result<(), AudioError>
 Audio::start_emitter	pub fn start_emitter(&mut self, _: Entity, _: SoundAsset, _: &AudioEmitter, _: f32) -> Result<SoundInstanceId, AudioError>
 Audio::start_persistent_loop	pub fn start_persistent_loop(&mut self, _: &SoundAsset, _: PlaybackParams) -> Result<SoundInstanceId, AudioError>
+Audio::start_rotor_emitter	pub fn start_rotor_emitter(&mut self, _: Entity, _: &AudioEmitter, _: Arc<crate::rotor_audio::RotorSynthShared>, _: f32) -> Result<SoundInstanceId, AudioError>
 Audio::start_voice_loopback	pub fn start_voice_loopback(&mut self, _: u32) -> Result<(), AudioError>
 Audio::step_ambience_files	pub fn step_ambience_files(&mut self, _: f32, _: &AmbienceInputs, _: Vec3, _: &dyn Fn(&str) -> Option<SoundAsset>) -> usize
+Audio::step_attached_patch	pub fn step_attached_patch(&mut self, _: u64, _: EmitterFrame, _: &[(&str, f32)], _: f64) -> bool
 Audio::stop_ambience	pub fn stop_ambience(&mut self, _: &str) -> bool
 Audio::stop_capture	pub fn stop_capture(&mut self)
 Audio::stop_emitter	pub fn stop_emitter(&mut self, _: Entity, _: Duration)
@@ -404,6 +458,7 @@ Audio::stop_time_stretched	pub fn stop_time_stretched(&mut self, _: u64) -> bool
 Audio::stop_voice	pub fn stop_voice(&mut self, _: SoundInstanceId, _: Duration)
 Audio::stop_voice_loopback	pub fn stop_voice_loopback(&mut self)
 Audio::stream_stats	pub fn stream_stats(&self) -> StreamStats
+Audio::supersonic_state	pub fn supersonic_state(&self, _: Entity) -> Option<&SupersonicQuery>
 Audio::suspend_count	pub fn suspend_count(&self) -> u64
 Audio::suspend_output	pub fn suspend_output(&mut self)
 Audio::suspend_output_keeping_voices	pub fn suspend_output_keeping_voices(&mut self)
@@ -411,11 +466,13 @@ Audio::sync_emitter_frames	pub fn sync_emitter_frames(&mut self, _: &[EmitterUpd
 Audio::sync_emitters	pub fn sync_emitters(&mut self, _: &[(Entity, AudioEmitter, Vec3)])
 Audio::sync_propagation	pub fn sync_propagation(&mut self, _: &[(Entity, AudioPropagation)])
 Audio::sync_propagation_owned	pub fn sync_propagation_owned(&mut self, _: Vec<(Entity, AudioPropagation)>)
+Audio::sync_supersonic	pub fn sync_supersonic(&mut self, _: &[SupersonicUpdate], _: f32, _: Option<&SoundAssets>)
 Audio::take_cue_captions	pub fn take_cue_captions(&mut self) -> Vec<crate::cue::CueCaptionPlay>
 Audio::take_emitter_play_requests	pub fn take_emitter_play_requests(&mut self) -> Vec<Entity>
 Audio::take_music_beats	pub fn take_music_beats(&mut self) -> Vec<MusicBeat>
 Audio::take_output_errors	pub fn take_output_errors(&mut self) -> Vec<String>
 Audio::take_rumbles	pub fn take_rumbles(&mut self) -> Vec<GroundRumble>
+Audio::take_sonic_booms	pub fn take_sonic_booms(&mut self) -> Vec<SonicBoomEvent>
 Audio::throttle_suspend_count	pub fn throttle_suspend_count(&self) -> u64
 Audio::tick	pub fn tick(&mut self, _: f64)
 Audio::tick_voice	pub fn tick_voice(&mut self, _: f64) -> Vec<f32>
@@ -427,6 +484,7 @@ Audio::voice_alive	pub fn voice_alive(&self, _: SoundInstanceId) -> bool
 Audio::voice_budget	pub fn voice_budget(&self) -> Vec<(SoundInstanceId, f32, bool, bool)>
 Audio::voice_budget_stats	pub fn voice_budget_stats(&self) -> crate::VoiceStats
 Audio::voice_debug_muted	pub fn voice_debug_muted(&self, _: SoundInstanceId) -> bool
+Audio::voice_event_log_enabled	pub fn voice_event_log_enabled(&self) -> bool
 Audio::voice_frame_counts	pub fn voice_frame_counts(&self) -> crate::voices::VoiceFrameCounts
 Audio::voice_has_lowpass	pub fn voice_has_lowpass(&self, _: SoundInstanceId) -> bool
 Audio::voice_kinds	pub fn voice_kinds(&self) -> Vec<(&'static str, usize)>
@@ -471,6 +529,14 @@ AudioCameraPose impl Clone	derive(Clone)
 AudioCameraPose impl Copy	derive(Copy)
 AudioCameraPose impl Debug	derive(Debug)
 AudioCameraPose impl PartialEq	derive(PartialEq)
+AudioCameraView	pub enum AudioCameraView { Independent, Cockpit(Entity), Exterior(Entity) }
+AudioCameraView impl Clone	derive(Clone)
+AudioCameraView impl Copy	derive(Copy)
+AudioCameraView impl Debug	derive(Debug)
+AudioCameraView impl Default	derive(Default)
+AudioCameraView impl Eq	derive(Eq)
+AudioCameraView impl PartialEq	derive(PartialEq)
+AudioCameraView impl Resource	derive(Resource)
 AudioCapture	pub struct AudioCapture { .. }
 AudioCapture::callback_blocks_published	pub fn callback_blocks_published(&self) -> u64
 AudioCapture::channels	pub fn channels(&self) -> u16
@@ -556,7 +622,15 @@ AudioListener impl Default	derive(Default)
 AudioListener impl Eq	derive(Eq)
 AudioListener impl PartialEq	derive(PartialEq)
 AudioListener impl Reflect	derive(Reflect)
-AudioListenerFollow	pub enum AudioListenerFollow { ActiveCamera, Off }
+AudioListener2d	pub struct AudioListener2d(pub Option<Listener2dRange>);
+AudioListener2d impl Clone	derive(Clone)
+AudioListener2d impl Copy	derive(Copy)
+AudioListener2d impl Debug	derive(Debug)
+AudioListener2d impl Default	derive(Default)
+AudioListener2d impl PartialEq	derive(PartialEq)
+AudioListener2d impl Reflect	derive(Reflect)
+AudioListener2d impl Resource	derive(Resource)
+AudioListenerFollow	pub enum AudioListenerFollow { ActiveCamera, Off, ExteriorCamera }
 AudioListenerFollow impl Clone	derive(Clone)
 AudioListenerFollow impl Copy	derive(Copy)
 AudioListenerFollow impl Debug	derive(Debug)
@@ -610,8 +684,8 @@ AudioOcclusion::take_pending_into	pub fn take_pending_into(&mut self, _: &mut Ve
 AudioOcclusion::take_pending_rock	pub fn take_pending_rock(&mut self) -> Vec<OcclusionRay>
 AudioPatch	pub struct AudioPatch { pub def: AudioPatchDef, pub layer_sounds: HashMap<String, SoundAsset>, pub key_sounds: HashMap<(String, usize), SoundAsset> }
 AudioPatch impl Clone	derive(Clone)
-AudioPatch::from_def	pub fn from_def(_: AudioPatchDef, _: impl Fn(&str) -> Result<SoundAsset, AudioError>) -> Result<Self, AudioError>
-AudioPatch::from_def_with_loopgen	pub fn from_def_with_loopgen(_: AudioPatchDef, _: &LoopGenCache, _: impl Fn(&str) -> Result<String, AudioError>, _: impl Fn(&str) -> Result<SoundAsset, AudioError>) -> Result<Self, AudioError>
+AudioPatch::from_def	pub fn from_def(_: AudioPatchDef, _: impl FnMut(&str) -> Result<SoundAsset, AudioError>) -> Result<Self, AudioError>
+AudioPatch::from_def_with_loopgen	pub fn from_def_with_loopgen(_: AudioPatchDef, _: &LoopGenCache, _: impl Fn(&str) -> Result<String, AudioError>, _: impl FnMut(&str) -> Result<SoundAsset, AudioError>) -> Result<Self, AudioError>
 AudioPatch::name	pub fn name(&self) -> &str
 AudioPatchDef	pub struct AudioPatchDef { pub version: u32, pub name: String, pub bus: Option<String>, pub parameters: Vec<PatchParamDef>, pub layers: Vec<PatchLayerDef> }
 AudioPatchDef impl Clone	derive(Clone)
@@ -756,6 +830,15 @@ AudioStallWatchdog::new	pub fn new(_: u32) -> Self
 AudioStallWatchdog::observe	pub fn observe(&mut self, _: &mut impl StallTarget, _: bool, _: Duration) -> StallAction
 AudioStallWatchdog::recoveries	pub fn recoveries(&self) -> u64
 AudioStallWatchdog::retry_pending	pub fn retry_pending(&self) -> bool
+AudioSupersonic	pub struct AudioSupersonic { pub enabled: bool, pub body_length_m: f32, pub boom_gain: f32, pub boom_max_distance_m: f32, pub velocity_override: Option<Vec3>, pub max_history_secs: f32, pub atmosphere: Option<AtmosphereConditions> }
+AudioSupersonic impl Clone	derive(Clone)
+AudioSupersonic impl Component	derive(Component)
+AudioSupersonic impl Debug	derive(Debug)
+AudioSupersonic impl Default	impl Default for AudioSupersonic
+AudioSupersonic impl Deserialize	derive(Deserialize)
+AudioSupersonic impl PartialEq	derive(PartialEq)
+AudioSupersonic impl Reflect	derive(Reflect)
+AudioSupersonic impl Serialize	derive(Serialize)
 AudioSyncState	pub struct AudioSyncState { .. }
 AudioSyncState impl Default	derive(Default)
 AudioThrottle	pub enum AudioThrottle { Auto, On, Off }
@@ -1003,6 +1086,47 @@ Convolver	pub struct Convolver { .. }
 Convolver::kernel	pub fn kernel(&self) -> &Arc<ConvolutionKernel>
 Convolver::new	pub fn new(_: Arc<ConvolutionKernel>) -> Self
 Convolver::process_block	pub fn process_block(&mut self, _: &[Frame], _: &mut[Frame])
+CoolingStepOutput	pub struct CoolingStepOutput { pub eval: CoolingTickEval, pub ticks: Vec<CoolingTickEvent> }
+CoolingStepOutput impl Clone	derive(Clone)
+CoolingStepOutput impl Debug	derive(Debug)
+CoolingStepOutput impl PartialEq	derive(PartialEq)
+CoolingTickEval	pub struct CoolingTickEval { pub active: bool, pub temperature_c: f32, pub normalized_heat: f32, pub tick_rate_hz: f32, pub pitch: f32, pub volume_db: f32 }
+CoolingTickEval impl Clone	derive(Clone)
+CoolingTickEval impl Copy	derive(Copy)
+CoolingTickEval impl Debug	derive(Debug)
+CoolingTickEval impl Deserialize	derive(Deserialize)
+CoolingTickEval impl PartialEq	derive(PartialEq)
+CoolingTickEval impl Serialize	derive(Serialize)
+CoolingTickEvent	pub struct CoolingTickEvent { pub step: u64, pub temperature_c: f32, pub seed: u64, pub volume_db: f32, pub pitch: f32 }
+CoolingTickEvent impl Clone	derive(Clone)
+CoolingTickEvent impl Copy	derive(Copy)
+CoolingTickEvent impl Debug	derive(Debug)
+CoolingTickEvent impl Deserialize	derive(Deserialize)
+CoolingTickEvent impl PartialEq	derive(PartialEq)
+CoolingTickEvent impl Serialize	derive(Serialize)
+CoolingTickModel	pub struct CoolingTickModel { .. }
+CoolingTickModel impl Clone	derive(Clone)
+CoolingTickModel impl Debug	derive(Debug)
+CoolingTickModel::auto_cool	pub fn auto_cool(&self) -> bool
+CoolingTickModel::eval	pub fn eval(&self) -> CoolingTickEval
+CoolingTickModel::new	pub fn new(_: CoolingTickSpec, _: f32, _: u64) -> Self
+CoolingTickModel::set_auto_cool	pub fn set_auto_cool(&mut self, _: bool)
+CoolingTickModel::set_spec	pub fn set_spec(&mut self, _: CoolingTickSpec)
+CoolingTickModel::set_temperature_c	pub fn set_temperature_c(&mut self, _: f32)
+CoolingTickModel::spec	pub fn spec(&self) -> &CoolingTickSpec
+CoolingTickModel::step_audio	pub fn step_audio(&mut self, _: &mut Audio, _: Option<&CueAssets>, _: Option<&SoundAssets>, _: Vec3, _: f64) -> Result<(CoolingStepOutput, u32), AudioError>
+CoolingTickModel::step_events	pub fn step_events(&mut self, _: f64) -> CoolingStepOutput
+CoolingTickModel::temperature_c	pub fn temperature_c(&self) -> f32
+CoolingTickModel::ticks_fired	pub fn ticks_fired(&self) -> u64
+CoolingTickSpec	pub struct CoolingTickSpec { pub cue: String, pub bus: String, pub min_distance: f32, pub max_distance: f32, pub rolloff: RolloffCurve, pub ambient_temp_c: f32, pub stop_temp_c: f32, pub reference_temp_c: f32, pub time_constant_s: f32, pub min_rate_hz: f32, pub max_rate_hz: f32, pub rate_cap_hz: f32, pub rate_exponent: f32, pub min_pitch: f32, pub max_pitch: f32, pub pitch_cap: f32, pub pitch_exponent: f32, pub pitch_jitter: f32, pub volume_db: f32, pub cool_level_drop_db: f32, pub max_ticks_per_step: u32 }
+CoolingTickSpec impl Clone	derive(Clone)
+CoolingTickSpec impl Debug	derive(Debug)
+CoolingTickSpec impl Default	impl Default for CoolingTickSpec
+CoolingTickSpec impl Deserialize	derive(Deserialize)
+CoolingTickSpec impl PartialEq	derive(PartialEq)
+CoolingTickSpec impl Serialize	derive(Serialize)
+CoolingTickSpec::evaluate	pub fn evaluate(&self, _: f32) -> CoolingTickEval
+CoolingTickSpec::validate	pub fn validate(&self) -> Result<(), SimSoundError>
 CouplingFilter	pub struct CouplingFilter { pub cutoff_hz: f32, pub gain_db: f32 }
 CouplingFilter impl Clone	derive(Clone)
 CouplingFilter impl Copy	derive(Copy)
@@ -1064,6 +1188,7 @@ DECLICK_FADE	pub const DECLICK_FADE: Duration
 DEFAULT_CUE_STARTS_PER_TICK	pub const DEFAULT_CUE_STARTS_PER_TICK: u32
 DEFAULT_IR_CROSSFADE_SECS	pub const DEFAULT_IR_CROSSFADE_SECS: f32
 DEFAULT_PAUSE_EXEMPT_BUSES	pub const DEFAULT_PAUSE_EXEMPT_BUSES: [&str; 2]
+DEFAULT_ROTOR_SAMPLE_RATE	pub const DEFAULT_ROTOR_SAMPLE_RATE: u32
 DEFAULT_TRUE_PEAK_CEILING_DB	pub const DEFAULT_TRUE_PEAK_CEILING_DB: f32
 DUAL_MONO_OFFSET_LU	pub const DUAL_MONO_OFFSET_LU: f32
 DspGraphPlugin	pub struct DspGraphPlugin { pub root: Option<PathBuf> }
@@ -1167,6 +1292,51 @@ FilterMode impl Deserialize	derive(Deserialize)
 FilterMode impl Eq	derive(Eq)
 FilterMode impl PartialEq	derive(PartialEq)
 FilterMode impl Serialize	derive(Serialize)
+FireCrackleEvent	pub struct FireCrackleEvent { pub step: u64, pub seed: u64, pub volume_db: f32, pub pitch: f32 }
+FireCrackleEvent impl Clone	derive(Clone)
+FireCrackleEvent impl Copy	derive(Copy)
+FireCrackleEvent impl Debug	derive(Debug)
+FireCrackleEvent impl Deserialize	derive(Deserialize)
+FireCrackleEvent impl PartialEq	derive(PartialEq)
+FireCrackleEvent impl Serialize	derive(Serialize)
+FireSoundEval	pub struct FireSoundEval { pub active: bool, pub fire_size_m: f32, pub airspeed_m_s: f32, pub roar_db: f32, pub roar_pitch: f32, pub crackle_hz: f32 }
+FireSoundEval impl Clone	derive(Clone)
+FireSoundEval impl Copy	derive(Copy)
+FireSoundEval impl Debug	derive(Debug)
+FireSoundEval impl Deserialize	derive(Deserialize)
+FireSoundEval impl PartialEq	derive(PartialEq)
+FireSoundEval impl Serialize	derive(Serialize)
+FireSoundEval::silent	pub const fn silent() -> Self
+FireSoundModel	pub struct FireSoundModel { .. }
+FireSoundModel impl Clone	derive(Clone)
+FireSoundModel impl Debug	derive(Debug)
+FireSoundModel::crackles_fired	pub fn crackles_fired(&self) -> u64
+FireSoundModel::eval	pub fn eval(&self) -> FireSoundEval
+FireSoundModel::new	pub fn new(_: FireSoundSpec, _: u64) -> Self
+FireSoundModel::roar_voice	pub fn roar_voice(&self) -> Option<SoundInstanceId>
+FireSoundModel::set_spec	pub fn set_spec(&mut self, _: FireSoundSpec)
+FireSoundModel::spec	pub fn spec(&self) -> &FireSoundSpec
+FireSoundModel::step_audio	pub fn step_audio(&mut self, _: &mut Audio, _: Option<&CueAssets>, _: Option<&SoundAssets>, _: FireStepInput) -> Result<(FireStepOutput, u32), AudioError>
+FireSoundModel::step_events	pub fn step_events(&mut self, _: f64, _: f32, _: f32) -> FireStepOutput
+FireSoundModel::stop_roar	pub fn stop_roar(&mut self, _: &mut Audio)
+FireSoundSpec	pub struct FireSoundSpec { pub roar_sound: String, pub crackle_cue: String, pub bus: String, pub min_distance: f32, pub max_distance: f32, pub rolloff: RolloffCurve, pub min_size_m: f32, pub reference_size_m: f32, pub base_roar_db: f32, pub size_db_per_doubling: f32, pub reference_airspeed_m_s: f32, pub airspeed_db_per_doubling: f32, pub max_airspeed_boost_db: f32, pub min_roar_db: f32, pub max_roar_db: f32, pub size_pitch_exponent: f32, pub airspeed_pitch_scale: f32, pub pitch_range: (f32, f32), pub base_crackle_hz: f32, pub size_crackle_exponent: f32, pub airspeed_crackle_scale: f32, pub max_crackle_hz: f32, pub max_crackles_per_step: u32, pub crackle_volume_offset_db: f32, pub crackle_pitch_jitter: f32, pub db_epsilon: f32, pub pitch_epsilon: f32 }
+FireSoundSpec impl Clone	derive(Clone)
+FireSoundSpec impl Debug	derive(Debug)
+FireSoundSpec impl Default	impl Default for FireSoundSpec
+FireSoundSpec impl Deserialize	derive(Deserialize)
+FireSoundSpec impl PartialEq	derive(PartialEq)
+FireSoundSpec impl Serialize	derive(Serialize)
+FireSoundSpec::evaluate	pub fn evaluate(&self, _: f32, _: f32) -> FireSoundEval
+FireSoundSpec::validate	pub fn validate(&self) -> Result<(), SimSoundError>
+FireStepInput	pub struct FireStepInput { pub position: Vec3, pub dt_s: f64, pub fire_size_m: f32, pub airspeed_m_s: f32 }
+FireStepInput impl Clone	derive(Clone)
+FireStepInput impl Copy	derive(Copy)
+FireStepInput impl Debug	derive(Debug)
+FireStepInput impl PartialEq	derive(PartialEq)
+FireStepOutput	pub struct FireStepOutput { pub eval: FireSoundEval, pub crackles: Vec<FireCrackleEvent> }
+FireStepOutput impl Clone	derive(Clone)
+FireStepOutput impl Debug	derive(Debug)
+FireStepOutput impl PartialEq	derive(PartialEq)
 FnRockField	pub struct FnRockField<F: Fn(f32, f32) -> Option<f32> + Send + Sync>(pub F);
 FnRockField impl RockField	impl<F: Fn(f32, f32) -> Option<f32> + Send + Sync> RockField for FnRockField<F>
 FootstepBank	pub struct FootstepBank { .. }
@@ -1276,6 +1446,16 @@ HAPTIC_HZ	pub const HAPTIC_HZ: f32
 HAPTIC_THRESHOLD	pub const HAPTIC_THRESHOLD: f32
 IMPACT_BANK_FORMAT_VERSION	pub const IMPACT_BANK_FORMAT_VERSION: u32
 INTERIOR_RADIATION	pub const INTERIOR_RADIATION: CouplingFilter
+ImpactAssetRole	pub enum ImpactAssetRole { Struck, Other, Destructible }
+ImpactAssetRole impl Clone	derive(Clone)
+ImpactAssetRole impl Copy	derive(Copy)
+ImpactAssetRole impl Debug	derive(Debug)
+ImpactAssetRole impl Eq	derive(Eq)
+ImpactAssetRole impl Hash	derive(Hash)
+ImpactAssetRole impl Ord	derive(Ord)
+ImpactAssetRole impl PartialEq	derive(PartialEq)
+ImpactAssetRole impl PartialOrd	derive(PartialOrd)
+ImpactAssetRole::as_str	pub fn as_str(self) -> &'static str
 ImpactBank	pub struct ImpactBank { .. }
 ImpactBank impl Clone	derive(Clone)
 ImpactBank impl Debug	derive(Debug)
@@ -1292,16 +1472,21 @@ ImpactBank::from_ron	pub fn from_ron(_: &str) -> Result<Self, ImpactBankError>
 ImpactBank::impact_db	pub fn impact_db(&self, _: f32, _: f32) -> Option<f32>
 ImpactBank::impact_pitch	pub fn impact_pitch(&self, _: f32) -> f32
 ImpactBank::loop_sound	pub fn loop_sound(&self, _: &str, _: &str, _: ContactLoop) -> Option<(&str, f32, f32)>
+ImpactBank::loop_with_assets	pub fn loop_with_assets(&self, _: &str, _: &str, _: [Option<&str>; 2], _: ContactLoop) -> Option<ResolvedImpactLoop<'_>>
 ImpactBank::new	pub fn new(_: ImpactBankDef) -> Self
 ImpactBank::plan_break	pub fn plan_break(&mut self, _: &str, _: f32, _: Vec3, _: u64) -> Option<ImpactPlay>
+ImpactBank::plan_break_with_asset	pub fn plan_break_with_asset(&mut self, _: &str, _: f32, _: Vec3, _: u64, _: Option<&str>) -> Option<ImpactPlay>
 ImpactBank::plan_impact	pub fn plan_impact(&mut self, _: &ImpactContact<'_>) -> Option<ImpactPlay>
+ImpactBank::plan_impact_with_assets	pub fn plan_impact_with_assets(&mut self, _: &ImpactContact<'_>, _: [Option<&str>; 2]) -> Option<ImpactPlay>
 ImpactBank::play	pub fn play(&mut self, _: &mut Audio, _: Option<&SoundAssets>, _: ImpactPlay) -> Result<ImpactPlay, AudioError>
 ImpactBank::play_break	pub fn play_break(&mut self, _: &mut Audio, _: Option<&SoundAssets>, _: &str, _: f32, _: Vec3, _: u64) -> Result<Option<ImpactPlay>, AudioError>
+ImpactBank::play_contact	pub fn play_contact(&mut self, _: &mut Audio, _: Option<&SoundAssets>, _: &ImpactContact<'_>, _: [Option<&str>; 2]) -> Result<Option<&ImpactPlay>, AudioError>
 ImpactBank::play_impact	pub fn play_impact(&mut self, _: &mut Audio, _: Option<&SoundAssets>, _: &ImpactContact<'_>) -> Result<Option<ImpactPlay>, AudioError>
 ImpactBank::played	pub fn played(&self) -> u64
 ImpactBank::recent	pub fn recent(&self) -> impl Iterator<Item = &ImpactPlay>
 ImpactBank::reseed	pub fn reseed(&mut self, _: u64)
 ImpactBank::resolve	pub fn resolve(&self, _: &str, _: &str) -> Option<(SetKey, ImpactSource, &ImpactSet)>
+ImpactBank::resolve_impact	pub fn resolve_impact(&self, _: &str, _: &str, _: [Option<&str>; 2]) -> Option<(SetKey, ImpactSource, &ImpactSet)>
 ImpactBank::roll_level	pub fn roll_level(&self, _: f32) -> Option<LoopLevel>
 ImpactBank::scrape_level	pub fn scrape_level(&self, _: f32, _: f32) -> Option<LoopLevel>
 ImpactBank::set_def	pub fn set_def(&mut self, _: ImpactBankDef)
@@ -1349,7 +1534,7 @@ ImpactPair impl Default	derive(Default)
 ImpactPair impl Deserialize	derive(Deserialize)
 ImpactPair impl PartialEq	derive(PartialEq)
 ImpactPair impl Serialize	derive(Serialize)
-ImpactPlay	pub struct ImpactPlay { pub body: u64, pub kind: &'static str, pub materials: (String, String), pub source: ImpactSource, pub variant: usize, pub sound: String, pub curve_db: f32, pub volume_db: f32, pub pitch: f32, pub impulse_ns: f32, pub normal_speed_m_s: f32, pub position: Vec3, pub started: bool }
+ImpactPlay	pub struct ImpactPlay { pub body: u64, pub kind: &'static str, pub materials: (String, String), pub source: ImpactSource, pub set: ImpactSetName, pub variant: usize, pub sound: String, pub curve_db: f32, pub volume_db: f32, pub pitch: f32, pub impulse_ns: f32, pub normal_speed_m_s: f32, pub position: Vec3, pub started: bool }
 ImpactPlay impl Clone	derive(Clone)
 ImpactPlay impl Debug	derive(Debug)
 ImpactPlay impl PartialEq	derive(PartialEq)
@@ -1362,7 +1547,20 @@ ImpactSet impl PartialEq	derive(PartialEq)
 ImpactSet impl Serialize	derive(Serialize)
 ImpactSet::MAX_VARIANTS	pub const MAX_VARIANTS: usize
 ImpactSet::new	pub fn new(_: Vec<String>) -> Self
-ImpactSource	pub enum ImpactSource { Pair, First, Second, Default }
+ImpactSetName	pub enum ImpactSetName { Named(Arc<str>), Pair([Arc<str>; 2]) }
+ImpactSetName impl Clone	derive(Clone)
+ImpactSetName impl Debug	derive(Debug)
+ImpactSetName impl Eq	derive(Eq)
+ImpactSetName impl PartialEq	derive(PartialEq)
+ImpactSetRef	pub struct ImpactSetRef { pub set: String }
+ImpactSetRef impl Clone	derive(Clone)
+ImpactSetRef impl Component	derive(Component)
+ImpactSetRef impl Debug	derive(Debug)
+ImpactSetRef impl Default	derive(Default)
+ImpactSetRef impl Eq	derive(Eq)
+ImpactSetRef impl PartialEq	derive(PartialEq)
+ImpactSetRef impl Reflect	derive(Reflect)
+ImpactSource	pub enum ImpactSource { Asset(ImpactAssetRole), Pair, First, Second, Default }
 ImpactSource impl Clone	derive(Clone)
 ImpactSource impl Copy	derive(Copy)
 ImpactSource impl Debug	derive(Debug)
@@ -1398,6 +1596,21 @@ InteriorFrame impl Clone	derive(Clone)
 InteriorFrame impl Debug	derive(Debug)
 InteriorFrame impl PartialEq	derive(PartialEq)
 InteriorFrame::contains	pub fn contains(&self, _: Vec3) -> bool
+JetBoostConfig	pub struct JetBoostConfig { pub gain_db: f32, pub gain_exponent: f32, pub rumble_min_hz: f32, pub rumble_max_hz: f32, pub rumble_q: f32, pub hiss_min_hz: f32, pub hiss_max_hz: f32, pub hiss_q: f32, pub hiss_share: f32, pub turbine_gain_db: f32, pub turbine_min_hz: f32, pub turbine_max_hz: f32 }
+JetBoostConfig impl Clone	derive(Clone)
+JetBoostConfig impl Debug	derive(Debug)
+JetBoostConfig impl Default	impl Default for JetBoostConfig
+JetBoostConfig impl Deserialize	derive(Deserialize)
+JetBoostConfig impl PartialEq	derive(PartialEq)
+JetBoostConfig impl Serialize	derive(Serialize)
+JetBoostSynthParams	pub struct JetBoostSynthParams { pub boost: f32, pub amplitude: f32, pub rumble_hz: f32, pub hiss_hz: f32, pub turbine_hz: f32, pub turbine_amplitude: f32 }
+JetBoostSynthParams impl Clone	derive(Clone)
+JetBoostSynthParams impl Copy	derive(Copy)
+JetBoostSynthParams impl Debug	derive(Debug)
+JetBoostSynthParams impl Default	derive(Default)
+JetBoostSynthParams impl Deserialize	derive(Deserialize)
+JetBoostSynthParams impl PartialEq	derive(PartialEq)
+JetBoostSynthParams impl Serialize	derive(Serialize)
 LIMITER_SMOOTHING_SECS	pub const LIMITER_SMOOTHING_SECS: f32
 LOOPGEN_SUFFIX	pub const LOOPGEN_SUFFIX: &str
 LOOPGEN_VERSION	pub const LOOPGEN_VERSION: u32
@@ -1409,6 +1622,21 @@ LayerOutputs impl Clone	derive(Clone)
 LayerOutputs impl Debug	derive(Debug)
 LayerOutputs impl Default	derive(Default)
 LayerOutputs impl PartialEq	derive(PartialEq)
+LimbCreakConfig	pub struct LimbCreakConfig { pub enabled: bool, pub cue: String, pub bus: String, pub bend_threshold_rad: f32, pub min_bend_rate_rad_s: f32, pub reference_bend_rad: f32, pub stress_weight: f32, pub db_per_doubling: f32, pub min_db: f32, pub max_db: f32, pub reference_radius_m: f32, pub pitch_range: (f32, f32), pub cooldown_steps: u64, pub max_creaks_per_step: u32, pub min_distance_m: f32, pub max_distance_m: f32 }
+LimbCreakConfig impl Clone	derive(Clone)
+LimbCreakConfig impl Debug	derive(Debug)
+LimbCreakConfig impl Default	impl Default for LimbCreakConfig
+LimbCreakConfig impl Deserialize	derive(Deserialize)
+LimbCreakConfig impl PartialEq	derive(PartialEq)
+LimbCreakConfig impl Serialize	derive(Serialize)
+LimbCreakConfig::evaluate	pub fn evaluate(&self, _: f32, _: f32, _: f32, _: f32) -> Option<SimCueParams>
+LimbCreakConfig::validate	pub fn validate(&self) -> Result<(), SimSoundError>
+Listener2dRange	pub struct Listener2dRange { pub view_half_width: f32, pub audio_range: f32 }
+Listener2dRange impl Clone	derive(Clone)
+Listener2dRange impl Copy	derive(Copy)
+Listener2dRange impl Debug	derive(Debug)
+Listener2dRange impl PartialEq	derive(PartialEq)
+Listener2dRange impl Reflect	derive(Reflect)
 ListenerContact	pub enum ListenerContact { None, Boots, Vehicle, Structure }
 ListenerContact impl Clone	derive(Clone)
 ListenerContact impl Copy	derive(Copy)
@@ -1563,6 +1791,7 @@ MARS_SPEED_OF_SOUND	pub const MARS_SPEED_OF_SOUND: f32
 MAX_AMBIENCE_DISTANCE_M	pub const MAX_AMBIENCE_DISTANCE_M: f32
 MAX_AMBIENCE_INTERVAL_SECS	pub const MAX_AMBIENCE_INTERVAL_SECS: f32
 MAX_AUDIO_WHEELS	pub const MAX_AUDIO_WHEELS: usize
+MAX_BPF_HARMONICS	pub const MAX_BPF_HARMONICS: usize
 MAX_BUS_DB	pub const MAX_BUS_DB: f32
 MAX_CODA_SECS	pub const MAX_CODA_SECS: f32
 MAX_CUTOFF_HZ	pub const MAX_CUTOFF_HZ: f32
@@ -1573,9 +1802,11 @@ MAX_FIRES_PER_TICK	pub const MAX_FIRES_PER_TICK: u32
 MAX_IR_CROSSFADE_SECS	pub const MAX_IR_CROSSFADE_SECS: f32
 MAX_LENGTH_SECS	pub const MAX_LENGTH_SECS: f32
 MAX_MIXDOWN_STEMS	pub const MAX_MIXDOWN_STEMS: usize
+MAX_MOTOR_HARMONICS	pub const MAX_MOTOR_HARMONICS: usize
 MAX_NODES	pub const MAX_NODES: usize
 MAX_NORMALIZE_GAIN_DB	pub const MAX_NORMALIZE_GAIN_DB: f32
 MAX_PREDELAY_SECS	pub const MAX_PREDELAY_SECS: f32
+MAX_ROTORS	pub const MAX_ROTORS: usize
 MAX_SOUND_SAMPLE_RATE	pub const MAX_SOUND_SAMPLE_RATE: u32
 MAX_STRETCH_ASSET_FRAMES	pub const MAX_STRETCH_ASSET_FRAMES: usize
 MAX_STRETCH_RATE	pub const MAX_STRETCH_RATE: f32
@@ -1589,6 +1820,18 @@ MUSIC_ANY_TRACK	pub const MUSIC_ANY_TRACK: &str
 MUSIC_SCHEDULE_LEAD_SECS	pub const MUSIC_SCHEDULE_LEAD_SECS: f64
 MUSIC_VERSION	pub const MUSIC_VERSION: u32
 MUTE_DB	pub const MUTE_DB: f32
+MachConeState	pub enum MachConeState { Subsonic, AheadOfCone, OnCone, InsideCone }
+MachConeState impl Clone	derive(Clone)
+MachConeState impl Copy	derive(Copy)
+MachConeState impl Debug	derive(Debug)
+MachConeState impl Default	derive(Default)
+MachConeState impl Deserialize	derive(Deserialize)
+MachConeState impl Eq	derive(Eq)
+MachConeState impl Hash	derive(Hash)
+MachConeState impl PartialEq	derive(PartialEq)
+MachConeState impl Reflect	derive(Reflect)
+MachConeState impl Serialize	derive(Serialize)
+MachConeState::name	pub const fn name(self) -> &'static str
 MasterLimiter	pub struct MasterLimiter { pub ceiling_db: f32, pub release_secs: f32 }
 MasterLimiter impl Clone	derive(Clone)
 MasterLimiter impl Copy	derive(Copy)
@@ -1642,6 +1885,13 @@ MotionTracker::SMOOTHING_SECS	pub const SMOOTHING_SECS: f32
 MotionTracker::retain_seen	pub fn retain_seen(&mut self)
 MotionTracker::shift_origin	pub fn shift_origin(&mut self, _: Vec3)
 MotionTracker::update	pub fn update(&mut self, _: Entity, _: Vec3, _: f32) -> Vec3
+MotorWhineConfig	pub struct MotorWhineConfig { pub pole_count: u8, pub ref_rpm: f32, pub gain_db: f32, pub harmonic_orders: [u8; MAX_MOTOR_HARMONICS], pub idle_load_share: f32, pub rolloff_idle: f32, pub rolloff_loaded: f32 }
+MotorWhineConfig impl Clone	derive(Clone)
+MotorWhineConfig impl Debug	derive(Debug)
+MotorWhineConfig impl Default	impl Default for MotorWhineConfig
+MotorWhineConfig impl Deserialize	derive(Deserialize)
+MotorWhineConfig impl PartialEq	derive(PartialEq)
+MotorWhineConfig impl Serialize	derive(Serialize)
 MusicAsset	pub struct MusicAsset { pub name: String, pub bpm: f64, pub beats_per_bar: u32, pub stems: Vec<MusicStem>, pub segment_bars: Option<u32>, pub stingers: Vec<MusicStinger>, pub transitions: Vec<MusicTransitionRule> }
 MusicAsset impl Clone	derive(Clone)
 MusicAsset::from_def	pub fn from_def(_: &MusicDef, _: impl Fn(&str) -> Result<SoundAsset, AudioError>) -> Result<Self, AudioError>
@@ -1848,7 +2098,13 @@ PatchGranularDef impl Debug	derive(Debug)
 PatchGranularDef impl Deserialize	derive(Deserialize)
 PatchGranularDef impl PartialEq	derive(PartialEq)
 PatchGranularDef impl Serialize	derive(Serialize)
-PatchInfo	pub struct PatchInfo { pub id: u64, pub name: String, pub bus: String, pub parameters: Vec<PatchParamInfo>, pub layers: Vec<PatchLayerInfo> }
+PatchHearing	pub struct PatchHearing { pub direct: bool, pub gain: f32, pub pan: f32, pub doppler: f32, pub cutoff_hz: f32 }
+PatchHearing impl Clone	derive(Clone)
+PatchHearing impl Copy	derive(Copy)
+PatchHearing impl Debug	derive(Debug)
+PatchHearing impl PartialEq	derive(PartialEq)
+PatchHearing impl Serialize	derive(Serialize)
+PatchInfo	pub struct PatchInfo { pub id: u64, pub entity: Option<u64>, pub hearing: Option<super::PatchHearing>, pub name: String, pub bus: String, pub parameters: Vec<PatchParamInfo>, pub layers: Vec<PatchLayerInfo> }
 PatchInfo impl Clone	derive(Clone)
 PatchInfo impl Debug	derive(Debug)
 PatchInfo impl PartialEq	derive(PartialEq)
@@ -1867,7 +2123,7 @@ PatchLayerDef impl Deserialize	derive(Deserialize)
 PatchLayerDef impl PartialEq	derive(PartialEq)
 PatchLayerDef impl Serialize	derive(Serialize)
 PatchLayerDef::kind	pub fn kind(&self) -> Result<PatchLayerKind, AudioError>
-PatchLayerInfo	pub struct PatchLayerInfo { pub name: String, pub kind: &'static str, pub volume_db: f32, pub pitch: f32, pub fired: u64, pub skipped: u64, pub grains: u64, pub grains_dropped: u64 }
+PatchLayerInfo	pub struct PatchLayerInfo { pub name: String, pub kind: &'static str, pub volume_db: f32, pub pitch: f32, pub fired: u64, pub fired_this_tick: u32, pub skipped: u64, pub grains: u64, pub grains_dropped: u64 }
 PatchLayerInfo impl Clone	derive(Clone)
 PatchLayerInfo impl Debug	derive(Debug)
 PatchLayerInfo impl PartialEq	derive(PartialEq)
@@ -1886,14 +2142,14 @@ PatchOneShotDef impl Debug	derive(Debug)
 PatchOneShotDef impl Deserialize	derive(Deserialize)
 PatchOneShotDef impl PartialEq	derive(PartialEq)
 PatchOneShotDef impl Serialize	derive(Serialize)
-PatchParamDef	pub struct PatchParamDef { pub name: String, pub min: f32, pub max: f32, pub smoothing_secs: f32, pub binding: Option<PatchBindingDef> }
+PatchParamDef	pub struct PatchParamDef { pub name: String, pub min: f32, pub max: f32, pub smoothing_secs: f32, pub binding: Option<PatchBindingDef>, pub derivative: Option<String> }
 PatchParamDef impl Clone	derive(Clone)
 PatchParamDef impl Debug	derive(Debug)
 PatchParamDef impl Default	impl Default for PatchParamDef
 PatchParamDef impl Deserialize	derive(Deserialize)
 PatchParamDef impl PartialEq	derive(PartialEq)
 PatchParamDef impl Serialize	derive(Serialize)
-PatchParamInfo	pub struct PatchParamInfo { pub name: String, pub value: f32, pub target: f32, pub binding: Option<String> }
+PatchParamInfo	pub struct PatchParamInfo { pub name: String, pub value: f32, pub target: f32, pub binding: Option<String>, pub derivative: Option<String> }
 PatchParamInfo impl Clone	derive(Clone)
 PatchParamInfo impl Debug	derive(Debug)
 PatchParamInfo impl PartialEq	derive(PartialEq)
@@ -1927,6 +2183,14 @@ PathFrame impl Serialize	derive(Serialize)
 PathFrame::audible	pub fn audible(&self) -> bool
 PathFrame::effective_cutoff_hz	pub fn effective_cutoff_hz(&self) -> f32
 PathFrame::gain_db	pub fn gain_db(&self) -> f32
+PerRotorSynthParams	pub struct PerRotorSynthParams { pub rpm: f32, pub load: f32, pub shaft_hz: f32, pub blade_pass_hz: f32, pub electrical_hz: f32, pub blade_amplitude: f32, pub blade_brightness: f32, pub blade_rolloff_exponent: f32, pub blade_cutoff_hz: f32, pub motor_amplitude: f32, pub motor_brightness: f32 }
+PerRotorSynthParams impl Clone	derive(Clone)
+PerRotorSynthParams impl Copy	derive(Copy)
+PerRotorSynthParams impl Debug	derive(Debug)
+PerRotorSynthParams impl Default	derive(Default)
+PerRotorSynthParams impl Deserialize	derive(Deserialize)
+PerRotorSynthParams impl PartialEq	derive(PartialEq)
+PerRotorSynthParams impl Serialize	derive(Serialize)
 PlacedZone	pub struct PlacedZone { pub zone: AudioReverbZone, pub centre: Vec3, pub rotation: Quat, pub portals: Vec<(Vec3, f32)> }
 PlacedZone impl Clone	derive(Clone)
 PlacedZone impl Debug	derive(Debug)
@@ -1945,6 +2209,16 @@ PlayedOneShot impl Clone	derive(Clone)
 PlayedOneShot impl Copy	derive(Copy)
 PlayedOneShot impl Debug	derive(Debug)
 PlayedOneShot impl PartialEq	derive(PartialEq)
+PoissonTicker	pub struct PoissonTicker { .. }
+PoissonTicker impl Clone	derive(Clone)
+PoissonTicker impl Debug	derive(Debug)
+PoissonTicker::hazard	pub fn hazard(&self) -> f64
+PoissonTicker::new	pub fn new(_: u64, _: u64) -> Self
+PoissonTicker::next_signed	pub fn next_signed(&mut self) -> f32
+PoissonTicker::next_u64	pub fn next_u64(&mut self) -> u64
+PoissonTicker::reseed	pub fn reseed(&mut self, _: u64, _: u64)
+PoissonTicker::step	pub fn step(&mut self, _: f64, _: f64, _: u32) -> u32
+PoissonTicker::threshold	pub fn threshold(&self) -> f64
 PortalRoute	pub struct PortalRoute { pub mouth: Vec3, pub position: Vec3, pub path_length: f32, pub diffraction_db: [f32; 3] }
 PortalRoute impl Clone	derive(Clone)
 PortalRoute impl Copy	derive(Copy)
@@ -2005,6 +2279,17 @@ RenderedLoop::frames	pub fn frames(&self) -> usize
 RenderedLoop::stats	pub fn stats(&self) -> LoopStats
 RenderedLoop::to_sound_asset	pub fn to_sound_asset(&self) -> SoundAsset
 RenderedLoop::to_wav_bytes	pub fn to_wav_bytes(&self) -> Vec<u8>
+ResolvedImpactLoop	pub struct ResolvedImpactLoop<'a> { pub sound: &'a str, pub volume_db: f32, pub pitch: f32, pub source: ImpactSource, pub set: ImpactSetName }
+ResolvedImpactLoop impl Clone	derive(Clone)
+ResolvedImpactLoop impl Debug	derive(Debug)
+ResolvedImpactLoop impl PartialEq	derive(PartialEq)
+RetardedArrival	pub struct RetardedArrival { pub emission_time_secs: f64, pub delay_secs: f64, pub emission_position: Vec3, pub distance_m: f32, pub doppler_ratio: f32, pub playback_rate: f32, pub time_reversed: bool, pub gain: f32, pub pan: f32, pub air_cutoff_hz: f32, pub absorption_1khz_db: f32, pub absorption_4khz_db: f32 }
+RetardedArrival impl Clone	derive(Clone)
+RetardedArrival impl Copy	derive(Copy)
+RetardedArrival impl Debug	derive(Debug)
+RetardedArrival impl Deserialize	derive(Deserialize)
+RetardedArrival impl PartialEq	derive(PartialEq)
+RetardedArrival impl Serialize	derive(Serialize)
 RevLimiterDef	pub struct RevLimiterDef { pub margin_rpm: f32, pub cut_db: f32, pub rate_hz: f32, pub min_throttle: f32 }
 RevLimiterDef impl Clone	derive(Clone)
 RevLimiterDef impl Debug	derive(Debug)
@@ -2067,9 +2352,158 @@ RolloffCurve impl Deserialize	derive(Deserialize)
 RolloffCurve impl PartialEq	derive(PartialEq)
 RolloffCurve impl Reflect	derive(Reflect)
 RolloffCurve impl Serialize	derive(Serialize)
+RotorAudio	pub struct RotorAudio { pub config: RotorAudioConfig }
+RotorAudio impl Clone	derive(Clone)
+RotorAudio impl Component	derive(Component)
+RotorAudio impl Debug	derive(Debug)
+RotorAudio impl PartialEq	derive(PartialEq)
+RotorAudio::boosted_drone	pub fn boosted_drone() -> Self
+RotorAudio::hexacopter	pub fn hexacopter() -> Self
+RotorAudio::quadcopter	pub fn quadcopter() -> Self
+RotorAudioBudget	pub struct RotorAudioBudget { pub max_voices: usize, pub max_distance: f32 }
+RotorAudioBudget impl Clone	derive(Clone)
+RotorAudioBudget impl Copy	derive(Copy)
+RotorAudioBudget impl Debug	derive(Debug)
+RotorAudioBudget impl Default	impl Default for RotorAudioBudget
+RotorAudioBudget impl PartialEq	derive(PartialEq)
+RotorAudioBudget impl Reflect	derive(Reflect)
+RotorAudioBudget impl Resource	derive(Resource)
+RotorAudioConfig	pub struct RotorAudioConfig { pub name: String, pub rotor_count: usize, pub bus: Option<String>, pub master_gain_db: f32, pub seed: u64, pub blade: RotorBladeConfig, pub motor: MotorWhineConfig, pub jet_boost: JetBoostConfig, pub air_wake: AirWakeConfig, pub smoothing: RotorSmoothingConfig }
+RotorAudioConfig impl Clone	derive(Clone)
+RotorAudioConfig impl Debug	derive(Debug)
+RotorAudioConfig impl Default	impl Default for RotorAudioConfig
+RotorAudioConfig impl Deserialize	derive(Deserialize)
+RotorAudioConfig impl PartialEq	derive(PartialEq)
+RotorAudioConfig impl Serialize	derive(Serialize)
+RotorAudioConfig::boosted_drone	pub fn boosted_drone() -> Self
+RotorAudioConfig::by_preset	pub fn by_preset(_: &str) -> Option<Self>
+RotorAudioConfig::hexacopter	pub fn hexacopter() -> Self
+RotorAudioConfig::quadcopter	pub fn quadcopter() -> Self
+RotorAudioConfig::validate	pub fn validate(&self) -> Result<(), RotorAudioError>
+RotorAudioError	pub struct RotorAudioError { pub field: String, pub message: String }
+RotorAudioError impl Clone	derive(Clone)
+RotorAudioError impl Debug	derive(Debug)
+RotorAudioError impl Error	derive(Error)
+RotorAudioError impl PartialEq	derive(PartialEq)
+RotorAudioError::code	pub const fn code(&self) -> &'static str
+RotorAudioInputs	pub struct RotorAudioInputs { pub rotor_count: usize, pub rotors: [RotorDriveInput; MAX_ROTORS], pub jet_boost: f32, pub airspeed_mps: f32 }
+RotorAudioInputs impl Clone	derive(Clone)
+RotorAudioInputs impl Component	derive(Component)
+RotorAudioInputs impl Copy	derive(Copy)
+RotorAudioInputs impl Debug	derive(Debug)
+RotorAudioInputs impl Default	impl Default for RotorAudioInputs
+RotorAudioInputs impl Deserialize	derive(Deserialize)
+RotorAudioInputs impl PartialEq	derive(PartialEq)
+RotorAudioInputs impl Reflect	derive(Reflect)
+RotorAudioInputs impl Serialize	derive(Serialize)
+RotorAudioInputs::active_rotors	pub fn active_rotors(&self) -> &[RotorDriveInput]
+RotorAudioInputs::from_slice	pub fn from_slice(_: &[RotorDriveInput], _: f32, _: f32) -> Self
+RotorAudioInputs::quad	pub fn quad(_: [f32; 4], _: [f32; 4], _: f32, _: f32) -> Self
+RotorAudioInputs::uniform	pub fn uniform(_: usize, _: f32, _: f32, _: f32, _: f32) -> Self
+RotorAudioModel	pub struct RotorAudioModel { .. }
+RotorAudioModel impl Clone	derive(Clone)
+RotorAudioModel impl Debug	derive(Debug)
+RotorAudioModel::config	pub fn config(&self) -> &RotorAudioConfig
+RotorAudioModel::new	pub fn new(_: RotorAudioConfig) -> Result<Self, RotorAudioError>
+RotorAudioModel::parameter_digest	pub fn parameter_digest(&self) -> u64
+RotorAudioModel::params	pub fn params(&self) -> &RotorSynthParams
+RotorAudioModel::settle	pub fn settle(&mut self, _: &RotorAudioInputs)
+RotorAudioModel::step	pub fn step(&mut self, _: &RotorAudioInputs, _: f32)
+RotorAudioModel::steps	pub fn steps(&self) -> u64
+RotorAudioPlugin	pub struct RotorAudioPlugin;
+RotorAudioPlugin impl Default	derive(Default)
+RotorAudioPlugin impl Plugin	impl Plugin for RotorAudioPlugin
+RotorAudioRuntime	pub struct RotorAudioRuntime { .. }
+RotorAudioRuntime impl Default	derive(Default)
+RotorAudioRuntime impl Resource	derive(Resource)
+RotorAudioRuntime.drones	pub drones: BTreeMap<Entity, RotorAudioState>
+RotorAudioRuntime.rejected	pub rejected: BTreeMap<Entity, String>
+RotorAudioRuntime::counts	pub fn counts(&self) -> (usize, usize)
+RotorAudioRuntime::digest	pub fn digest(&self) -> u64
+RotorAudioState	pub struct RotorAudioState { .. }
+RotorAudioState.active	pub active: bool
+RotorAudioState.distance	pub distance: f32
+RotorAudioState.inputs	pub inputs: RotorAudioInputs
+RotorAudioState.model	pub model: RotorAudioModel
+RotorAudioState.problem	pub problem: Option<String>
+RotorAudioState.shared	pub shared: Option<Arc<RotorSynthShared>>
+RotorAudioState.voice	pub voice: Option<SoundInstanceId>
+RotorAudioState.voices_started	pub voices_started: u64
+RotorAudioState.voices_stopped	pub voices_stopped: u64
+RotorAudioState::cpu_stats	pub fn cpu_stats(&self) -> RotorVoiceCpuStats
+RotorBladeConfig	pub struct RotorBladeConfig { pub blades: u8, pub ref_rpm: f32, pub gain_db: f32, pub harmonics: u8, pub rpm_exponent: f32, pub idle_load_share: f32, pub load_exponent: f32, pub rolloff_idle: f32, pub rolloff_loaded: f32, pub cutoff_idle_hz: f32, pub cutoff_loaded_hz: f32 }
+RotorBladeConfig impl Clone	derive(Clone)
+RotorBladeConfig impl Debug	derive(Debug)
+RotorBladeConfig impl Default	impl Default for RotorBladeConfig
+RotorBladeConfig impl Deserialize	derive(Deserialize)
+RotorBladeConfig impl PartialEq	derive(PartialEq)
+RotorBladeConfig impl Serialize	derive(Serialize)
+RotorDriveInput	pub struct RotorDriveInput { pub rpm: f32, pub load: f32 }
+RotorDriveInput impl Clone	derive(Clone)
+RotorDriveInput impl Copy	derive(Copy)
+RotorDriveInput impl Debug	derive(Debug)
+RotorDriveInput impl Default	derive(Default)
+RotorDriveInput impl Deserialize	derive(Deserialize)
+RotorDriveInput impl PartialEq	derive(PartialEq)
+RotorDriveInput impl Reflect	derive(Reflect)
+RotorDriveInput impl Serialize	derive(Serialize)
+RotorSmoothingConfig	pub struct RotorSmoothingConfig { pub rpm_secs: f32, pub load_secs: f32, pub boost_secs: f32, pub airspeed_secs: f32, pub synth_slew_secs: f32 }
+RotorSmoothingConfig impl Clone	derive(Clone)
+RotorSmoothingConfig impl Debug	derive(Debug)
+RotorSmoothingConfig impl Default	impl Default for RotorSmoothingConfig
+RotorSmoothingConfig impl Deserialize	derive(Deserialize)
+RotorSmoothingConfig impl PartialEq	derive(PartialEq)
+RotorSmoothingConfig impl Serialize	derive(Serialize)
+RotorSynthCore	pub struct RotorSynthCore { .. }
+RotorSynthCore impl Clone	derive(Clone)
+RotorSynthCore impl Debug	derive(Debug)
+RotorSynthCore::new	pub fn new(_: &RotorAudioConfig, _: u32) -> Self
+RotorSynthCore::render_frames	pub fn render_frames(&mut self, _: &RotorSynthParams, _: f32, _: f32, _: f32, _: &mut[Frame])
+RotorSynthCore::render_mono	pub fn render_mono(&mut self, _: &RotorSynthParams, _: f32, _: &mut[f32])
+RotorSynthCore::sample_rate	pub fn sample_rate(&self) -> u32
+RotorSynthCore::set_sample_rate	pub fn set_sample_rate(&mut self, _: u32)
+RotorSynthCore::snap_to	pub fn snap_to(&mut self, _: &RotorSynthParams)
+RotorSynthData	pub struct RotorSynthData { .. }
+RotorSynthData impl SoundData	impl SoundData for RotorSynthData
+RotorSynthData::new	pub fn new(_: Arc<RotorSynthShared>, _: u32, _: Duration) -> Self
+RotorSynthHandle	pub struct RotorSynthHandle { .. }
+RotorSynthHandle impl Clone	derive(Clone)
+RotorSynthHandle impl Debug	derive(Debug)
+RotorSynthHandle::pause	pub fn pause(&mut self, _: Duration)
+RotorSynthHandle::position	pub fn position(&self) -> f64
+RotorSynthHandle::resume	pub fn resume(&mut self, _: Duration)
+RotorSynthHandle::set_pan	pub fn set_pan(&mut self, _: f32, _: Duration)
+RotorSynthHandle::set_pitch	pub fn set_pitch(&mut self, _: f32, _: Duration)
+RotorSynthHandle::set_volume_db	pub fn set_volume_db(&mut self, _: f32, _: Duration)
+RotorSynthHandle::state	pub fn state(&self) -> PlaybackState
+RotorSynthHandle::stop	pub fn stop(&mut self, _: Duration)
+RotorSynthParams	pub struct RotorSynthParams { pub active_rotors: usize, pub rotors: [PerRotorSynthParams; MAX_ROTORS], pub jet_boost: JetBoostSynthParams, pub air_wake: AirWakeSynthParams, pub rpm_spread: f32, pub beat_hz_min: f32, pub beat_hz_max: f32, pub total_level_db: f32 }
+RotorSynthParams impl Clone	derive(Clone)
+RotorSynthParams impl Copy	derive(Copy)
+RotorSynthParams impl Debug	derive(Debug)
+RotorSynthParams impl Default	derive(Default)
+RotorSynthParams impl Deserialize	derive(Deserialize)
+RotorSynthParams impl PartialEq	derive(PartialEq)
+RotorSynthParams impl Serialize	derive(Serialize)
+RotorSynthShared	pub struct RotorSynthShared { .. }
+RotorSynthShared impl Debug	derive(Debug)
+RotorSynthShared::config	pub fn config(&self) -> &RotorAudioConfig
+RotorSynthShared::cpu_stats	pub fn cpu_stats(&self) -> RotorVoiceCpuStats
+RotorSynthShared::new	pub fn new(_: &RotorAudioConfig, _: &RotorSynthParams, _: u32) -> Arc<Self>
+RotorSynthShared::publish	pub fn publish(&self, _: &RotorSynthParams)
+RotorVoiceCpuStats	pub struct RotorVoiceCpuStats { pub blocks_rendered: u64, pub frames_rendered: u64, pub sample_rate: u32, pub avg_ns_per_sample: f32, pub avg_us_per_frame_16ms: f32, pub last_us_per_frame_16ms: f32, pub peak_us_per_frame_16ms: f32, pub cpu_load_percent: f32 }
+RotorVoiceCpuStats impl Clone	derive(Clone)
+RotorVoiceCpuStats impl Copy	derive(Copy)
+RotorVoiceCpuStats impl Debug	derive(Debug)
+RotorVoiceCpuStats impl Default	derive(Default)
+RotorVoiceCpuStats impl Deserialize	derive(Deserialize)
+RotorVoiceCpuStats impl PartialEq	derive(PartialEq)
+RotorVoiceCpuStats impl Serialize	derive(Serialize)
 SETTINGS_BUSES	pub const SETTINGS_BUSES: [&str; 5]
 SHORT_TERM_SECS	pub const SHORT_TERM_SECS: f64
 SILENT_SEND_DB	pub const SILENT_SEND_DB: f32
+SIM_EVENT_BANK_VERSION	pub const SIM_EVENT_BANK_VERSION: u32
+SIM_EVENT_LOG_LEN	pub const SIM_EVENT_LOG_LEN: usize
 SPEED_OF_SOUND	pub const SPEED_OF_SOUND: f32
 SampleClock	pub struct SampleClock { pub frames: u64, pub sample_rate: u32 }
 SampleClock impl Clone	derive(Clone)
@@ -2116,6 +2550,76 @@ ShiftSoundDef impl Debug	derive(Debug)
 ShiftSoundDef impl Deserialize	derive(Deserialize)
 ShiftSoundDef impl PartialEq	derive(PartialEq)
 ShiftSoundDef impl Serialize	derive(Serialize)
+ShockSoundConfig	pub struct ShockSoundConfig { pub enabled: bool, pub blast_cue: String, pub seismic_cue: String, pub airblast_cue: String, pub bus: String, pub reference_amplitude: f32, pub db_per_doubling: f32, pub min_db: f32, pub max_db: f32, pub pitch_range: (f32, f32), pub reference_distance_m: f32, pub spatialize: bool, pub min_distance_m: f32, pub max_distance_m: f32 }
+ShockSoundConfig impl Clone	derive(Clone)
+ShockSoundConfig impl Debug	derive(Debug)
+ShockSoundConfig impl Default	impl Default for ShockSoundConfig
+ShockSoundConfig impl Deserialize	derive(Deserialize)
+ShockSoundConfig impl PartialEq	derive(PartialEq)
+ShockSoundConfig impl Serialize	derive(Serialize)
+ShockSoundConfig::cue_for	pub fn cue_for(&self, _: ShockSoundKind) -> &str
+ShockSoundConfig::evaluate	pub fn evaluate(&self, _: f32, _: f32) -> SimCueParams
+ShockSoundConfig::validate	pub fn validate(&self) -> Result<(), SimSoundError>
+ShockSoundKind	pub enum ShockSoundKind { Blast, Seismic, Airblast }
+ShockSoundKind impl Clone	derive(Clone)
+ShockSoundKind impl Copy	derive(Copy)
+ShockSoundKind impl Debug	derive(Debug)
+ShockSoundKind impl Deserialize	derive(Deserialize)
+ShockSoundKind impl Eq	derive(Eq)
+ShockSoundKind impl Hash	derive(Hash)
+ShockSoundKind impl PartialEq	derive(PartialEq)
+ShockSoundKind impl Serialize	derive(Serialize)
+ShockSoundKind::as_str	pub const fn as_str(self) -> &'static str
+SimCueParams	pub struct SimCueParams { pub volume_db: f32, pub pitch: f32 }
+SimCueParams impl Clone	derive(Clone)
+SimCueParams impl Copy	derive(Copy)
+SimCueParams impl Debug	derive(Debug)
+SimCueParams impl Deserialize	derive(Deserialize)
+SimCueParams impl PartialEq	derive(PartialEq)
+SimCueParams impl Serialize	derive(Serialize)
+SimCuePlayRequest	pub struct SimCuePlayRequest<'a> { pub cue_or_sound: &'a str, pub bus: &'a str, pub position: Option<Vec3>, pub volume_db: f32, pub pitch: f32, pub min_distance: f32, pub max_distance: f32, pub rolloff: RolloffCurve, pub seed: u64 }
+SimCuePlayRequest impl Clone	derive(Clone)
+SimCuePlayRequest impl Debug	derive(Debug)
+SimEventAudioBank	pub struct SimEventAudioBank { pub format_version: u32, pub enabled: bool, pub air_wake: AirWakeSoundConfig, pub startle: StartleSoundConfig, pub shock_shake: ShockSoundConfig, pub limb_creak: LimbCreakConfig }
+SimEventAudioBank impl Clone	derive(Clone)
+SimEventAudioBank impl Debug	derive(Debug)
+SimEventAudioBank impl Default	impl Default for SimEventAudioBank
+SimEventAudioBank impl Deserialize	derive(Deserialize)
+SimEventAudioBank impl PartialEq	derive(PartialEq)
+SimEventAudioBank impl Resource	derive(Resource)
+SimEventAudioBank impl Serialize	derive(Serialize)
+SimEventAudioBank::from_ron	pub fn from_ron(_: &str) -> Result<Self, SimSoundError>
+SimEventAudioBank::to_ron	pub fn to_ron(&self) -> Result<String, SimSoundError>
+SimEventAudioBank::validate	pub fn validate(&self) -> Result<(), SimSoundError>
+SimEventKind	pub enum SimEventKind { FireCrackle, CoolingTick, AirWake, Startle, ShockShake, LimbCreak }
+SimEventKind impl Clone	derive(Clone)
+SimEventKind impl Copy	derive(Copy)
+SimEventKind impl Debug	derive(Debug)
+SimEventKind impl Deserialize	derive(Deserialize)
+SimEventKind impl Eq	derive(Eq)
+SimEventKind impl Hash	derive(Hash)
+SimEventKind impl PartialEq	derive(PartialEq)
+SimEventKind impl Serialize	derive(Serialize)
+SimEventKind::as_str	pub const fn as_str(self) -> &'static str
+SimEventRecord	pub struct SimEventRecord { pub kind: SimEventKind, pub step: u64, pub source_id: u64, pub cue: String, pub position: Option<[f32; 3]>, pub volume_db: f32, pub pitch: f32, pub seed: u64, pub started: bool, pub detail: String }
+SimEventRecord impl Clone	derive(Clone)
+SimEventRecord impl Debug	derive(Debug)
+SimEventRecord impl Deserialize	derive(Deserialize)
+SimEventRecord impl PartialEq	derive(PartialEq)
+SimEventRecord impl Serialize	derive(Serialize)
+SimPlayOutcome	pub struct SimPlayOutcome { pub started: bool, pub voice: Option<SoundInstanceId>, pub used_cue: bool }
+SimPlayOutcome impl Clone	derive(Clone)
+SimPlayOutcome impl Copy	derive(Copy)
+SimPlayOutcome impl Debug	derive(Debug)
+SimPlayOutcome impl Default	derive(Default)
+SimPlayOutcome impl Eq	derive(Eq)
+SimPlayOutcome impl PartialEq	derive(PartialEq)
+SimSoundError	pub enum SimSoundError { Parse(String), Version { found: u32, expected: u32 }, Value(&'static str), EmptyName(&'static str) }
+SimSoundError impl Clone	derive(Clone)
+SimSoundError impl Debug	derive(Debug)
+SimSoundError impl Error	derive(Error)
+SimSoundError impl PartialEq	derive(PartialEq)
+SimSoundError::code	pub fn code(&self) -> &'static str
 SmoothedParam	pub struct SmoothedParam { pub def: PatchParamDef, pub value: f32, pub target: f32 }
 SmoothedParam impl Clone	derive(Clone)
 SmoothedParam impl Debug	derive(Debug)
@@ -2152,6 +2656,14 @@ SnapshotStack::target_mute	pub fn target_mute(&self, _: &str) -> Option<bool>
 SnapshotStack::target_send	pub fn target_send(&self, _: &str, _: &str) -> Option<f32>
 SnapshotStack::target_volume_db	pub fn target_volume_db(&self, _: &str, _: f32) -> f32
 SnapshotStack::unregister	pub fn unregister(&mut self, _: &str) -> bool
+SonicBoomEvent	pub struct SonicBoomEvent { pub entity: Entity, pub emission_time_secs: f64, pub arrival_time_secs: f64, pub delay_secs: f64, pub shock_gap_secs: f32, pub emission_position: Vec3, pub propagation_distance_m: f32, pub speed_mps: f32, pub mach_number: f32, pub mach_angle_rad: f32, pub overpressure_pa: f32, pub amplitude: f32, pub pan: f32, pub air_cutoff_hz: f32 }
+SonicBoomEvent impl Clone	derive(Clone)
+SonicBoomEvent impl Copy	derive(Copy)
+SonicBoomEvent impl Debug	derive(Debug)
+SonicBoomEvent impl Deserialize	derive(Deserialize)
+SonicBoomEvent impl Message	derive(Message)
+SonicBoomEvent impl PartialEq	derive(PartialEq)
+SonicBoomEvent impl Serialize	derive(Serialize)
 SoundAsset	pub struct SoundAsset { .. }
 SoundAsset impl Clone	derive(Clone)
 SoundAsset impl Debug	impl Debug for SoundAsset
@@ -2330,6 +2842,16 @@ StallAction impl Eq	derive(Eq)
 StallAction impl PartialEq	derive(PartialEq)
 StallTarget	pub trait StallTarget { fn sample_clock(&self) -> Option<SampleClock>; fn output_suspended(&self) -> bool; fn watched(&self) -> bool; fn suspend_output(&mut self); fn resume_output(&mut self) -> bool; .. }
 StallTarget::suspend_output_for_recovery	fn suspend_output_for_recovery(&mut self) { .. }
+StartleSoundConfig	pub struct StartleSoundConfig { pub enabled: bool, pub default_cue: String, pub per_kind_cues: BTreeMap<String, String>, pub bus: String, pub volume_db: f32, pub pitch_range: (f32, f32), pub min_distance_m: f32, pub max_distance_m: f32, pub cooldown_steps: u64 }
+StartleSoundConfig impl Clone	derive(Clone)
+StartleSoundConfig impl Debug	derive(Debug)
+StartleSoundConfig impl Default	impl Default for StartleSoundConfig
+StartleSoundConfig impl Deserialize	derive(Deserialize)
+StartleSoundConfig impl PartialEq	derive(PartialEq)
+StartleSoundConfig impl Serialize	derive(Serialize)
+StartleSoundConfig::cue_for	pub fn cue_for<'a>(&'a self, _: &str, _: &'a str) -> &'a str
+StartleSoundConfig::pitch_for_seed	pub fn pitch_for_seed(&self, _: u64) -> f32
+StartleSoundConfig::validate	pub fn validate(&self) -> Result<(), SimSoundError>
 StealPolicy	pub enum StealPolicy { Oldest, Quietest, Random, None }
 StealPolicy impl Clone	derive(Clone)
 StealPolicy impl Copy	derive(Copy)
@@ -2351,6 +2873,15 @@ StreamStats impl Copy	derive(Copy)
 StreamStats impl Debug	derive(Debug)
 StreamStats impl Default	derive(Default)
 StreamStats impl PartialEq	derive(PartialEq)
+SupersonicQuery	pub struct SupersonicQuery { pub entity: Option<Entity>, pub now_secs: f64, pub cone_state: MachConeState, pub speed_mps: f32, pub mach_number: f32, pub mach_angle_deg: Option<f32>, pub heard_now: bool, pub arrival_time_secs: Option<f64>, pub time_until_arrival_secs: Option<f64>, pub boom_arrival_time_secs: Option<f64>, pub shock_gap_secs: Option<f32>, pub arrivals: Vec<RetardedArrival>, pub last_boom: Option<SonicBoomEvent> }
+SupersonicQuery impl Clone	derive(Clone)
+SupersonicQuery impl Debug	derive(Debug)
+SupersonicQuery impl Deserialize	derive(Deserialize)
+SupersonicQuery impl PartialEq	derive(PartialEq)
+SupersonicQuery impl Serialize	derive(Serialize)
+SupersonicUpdate	pub struct SupersonicUpdate { pub entity: Entity, pub config: AudioSupersonic, pub emitter: Option<AudioEmitter>, pub frame: EmitterFrame }
+SupersonicUpdate impl Clone	derive(Clone)
+SupersonicUpdate impl Debug	derive(Debug)
 TEST_TONE_PREFIX	pub const TEST_TONE_PREFIX: &str
 TimeStretchError	pub enum TimeStretchError { Rate(f32), Empty, Channels(usize) }
 TimeStretchError impl Clone	derive(Clone)
@@ -2411,6 +2942,7 @@ UnlockPhase impl Serialize	derive(Serialize)
 UnlockPhase::as_str	pub fn as_str(self) -> &'static str
 VEHICLE_AUDIO_SUFFIX	pub const VEHICLE_AUDIO_SUFFIX: &str
 VEHICLE_AUDIO_VERSION	pub const VEHICLE_AUDIO_VERSION: u32
+VOICE_EVENT_LOG_CAP	pub const VOICE_EVENT_LOG_CAP: usize
 VOICE_START_AMPLITUDE	pub const VOICE_START_AMPLITUDE: f32
 VOICE_STOP_AMPLITUDE	pub const VOICE_STOP_AMPLITUDE: f32
 VOICE_STOP_FADE	pub const VOICE_STOP_FADE: Duration
@@ -2550,6 +3082,13 @@ VoiceEntry::effective_volume_db	pub fn effective_volume_db(&self) -> f32
 VoiceEntry::inaudible	pub fn inaudible(&self, _: f32) -> bool
 VoiceEntry::live_emitter_pitch	pub fn live_emitter_pitch(&self) -> f32
 VoiceEntry::virtualise	pub fn virtualise(&mut self)
+VoiceEventBatch	pub struct VoiceEventBatch { pub dropped_events: u64 }
+VoiceEventBatch impl Clone	derive(Clone)
+VoiceEventBatch impl Copy	derive(Copy)
+VoiceEventBatch impl Debug	derive(Debug)
+VoiceEventBatch impl Default	derive(Default)
+VoiceEventBatch impl Eq	derive(Eq)
+VoiceEventBatch impl PartialEq	derive(PartialEq)
 VoiceFrameCounts	pub struct VoiceFrameCounts { pub candidates: usize, pub scored: usize, pub playing: usize, pub stolen: usize, pub frame_ready: bool }
 VoiceFrameCounts impl Clone	derive(Clone)
 VoiceFrameCounts impl Copy	derive(Copy)
@@ -2567,6 +3106,17 @@ VoiceKind impl Copy	derive(Copy)
 VoiceKind impl Debug	derive(Debug)
 VoiceKind impl Eq	derive(Eq)
 VoiceKind impl PartialEq	derive(PartialEq)
+VoiceLifecycleEvent	pub struct VoiceLifecycleEvent { pub seq: u64, pub kind: VoiceLifecycleKind, pub id: SoundInstanceId, pub voice_kind: &'static str, pub bus: String, pub cue: Option<String>, pub label: String }
+VoiceLifecycleEvent impl Clone	derive(Clone)
+VoiceLifecycleEvent impl Debug	derive(Debug)
+VoiceLifecycleEvent impl Eq	derive(Eq)
+VoiceLifecycleEvent impl PartialEq	derive(PartialEq)
+VoiceLifecycleKind	pub enum VoiceLifecycleKind { Start, Stop }
+VoiceLifecycleKind impl Clone	derive(Clone)
+VoiceLifecycleKind impl Copy	derive(Copy)
+VoiceLifecycleKind impl Debug	derive(Debug)
+VoiceLifecycleKind impl Eq	derive(Eq)
+VoiceLifecycleKind impl PartialEq	derive(PartialEq)
 VoiceManager	pub struct VoiceManager { .. }
 VoiceManager.entries	pub entries: Vec<VoiceEntry>
 VoiceManager::budget_scans	pub fn budget_scans(&self) -> u64
@@ -2923,13 +3473,15 @@ ambience_migration_sources	pub fn ambience_migration_sources() -> Vec<u32>
 ambience_schema_fingerprint	pub fn ambience_schema_fingerprint() -> String
 ambient_spot_sync	pub fn ambient_spot_sync(_: Commands, _: Res<regia_app::Time>, _: (Res<Audio>, Option<Res<SoundAssets>>), _: (Option<Res<SceneWind>>, Option<Res<SurfaceWeather>>), _: ResMut<AmbienceSpotState>, _: Query<(Entity, &AmbientSpot, Option<&GlobalTransform>, Option<&AudioEmitter>)>, _: Query<(Entity, &mut AmbientCall)>)
 apply_underwater	pub fn apply_underwater(_: &mut Audio, _: &UnderwaterAudio, _: bool) -> bool
+attached_patch_binding_sync	pub fn attached_patch_binding_sync(_: &mut World)
 audio_buses_migration_sources	pub fn audio_buses_migration_sources() -> Vec<u32>
 audio_lifecycle	pub fn audio_lifecycle(_: Option<Res<regia_platform::AppLifecycle>>, _: Option<ResMut<Audio>>, _: Option<ResMut<AudioResumeRetry>>, _: Option<ResMut<crate::AudioSession>>)
-audio_propagation_sync	pub fn audio_propagation_sync(_: Option<Res<LevelSettings>>, _: ResMut<Audio>, _: Query<(Entity, Option<&ListenerCoupling>), With<AudioListener>>, _: Query<(Entity, &AudioInteriorVolume, Option<&GlobalTransform>, Option<&Transform>)>, _: Query<(Entity, &AudioPropagation)>)
+audio_propagation_sync	pub fn audio_propagation_sync(_: Option<Res<LevelSettings>>, _: ResMut<Audio>, _: Query<(Entity, Option<&ListenerCoupling>), With<AudioListener>>, _: CameraView, _: Query<(Entity, &AudioInteriorVolume, Option<&GlobalTransform>, Option<&Transform>)>, _: Query<(Entity, &AudioPropagation)>, _: Local<bool>)
 audio_resume_retry	pub fn audio_resume_retry(_: Option<Res<regia_platform::AppLifecycle>>, _: Option<ResMut<Audio>>, _: Option<ResMut<AudioResumeRetry>>, _: Option<Res<crate::AudioSession>>)
 audio_session_update	pub fn audio_session_update(_: Option<ResMut<AudioSession>>, _: Option<ResMut<crate::Audio>>, _: Option<Res<regia_platform::AppLifecycle>>, _: Option<Res<regia_platform::SurfacesHidden>>, _: Option<Res<regia_platform::ActivityState>>)
 audio_stall_watchdog	pub fn audio_stall_watchdog(_: Option<Res<regia_platform::SurfacesHidden>>, _: Option<Res<regia_platform::ActivityState>>, _: Option<Res<regia_app::RealTime>>, _: Option<ResMut<AudioStallWatchdog>>, _: Option<ResMut<Audio>>, _: Option<Res<crate::AudioSession>>)
-audio_sync	pub fn audio_sync(_: Res<regia_app::Time>, _: Option<Res<RealTime>>, _: ResMut<Audio>, _: Option<Res<SoundAssets>>, _: Option<Res<CueAssets>>, _: Option<ResMut<AudioOcclusion>>, _: Option<Res<AudioRockField>>, _: Local<AudioSyncState>, _: ListenerQuery, _: EmitterQuery, _: ZoneQuery, _: MessageReader<regia_scene::streaming::OriginShifted>, _: Option<Res<AudioListenerFollow>>, _: Option<Res<AudioActiveCamera>>, _: VoiceAnchorQuery)
+audio_supersonic_sync	pub fn audio_supersonic_sync(_: Res<regia_app::Time>, _: ResMut<Audio>, _: Option<Res<SoundAssets>>, _: Local<SupersonicSyncState>, _: SupersonicListenerQuery, _: SupersonicSourceQuery, _: (MessageReader<regia_scene::streaming::OriginShifted>, Option<Res<AudioListenerFollow>>, Option<Res<AudioActiveCamera>>))
+audio_sync	pub fn audio_sync(_: Res<regia_app::Time>, _: Option<Res<RealTime>>, _: ResMut<Audio>, _: Option<Res<SoundAssets>>, _: Option<Res<CueAssets>>, _: Option<ResMut<AudioOcclusion>>, _: Option<Res<AudioRockField>>, _: Local<AudioSyncState>, _: ListenerQuery, _: EmitterQuery, _: ZoneQuery, _: MessageReader<regia_scene::streaming::OriginShifted>, _: Option<Res<AudioListenerFollow>>, _: Option<Res<AudioActiveCamera>>, _: VoiceAnchorQuery, _: Option<Res<crate::AudioListener2d>>)
 builtin_migrations	pub fn builtin_migrations() -> &'static[VersionStep<AudioPatchDef>]
 bus_layout_schema_fingerprint	pub fn bus_layout_schema_fingerprint() -> String
 bus_meter	pub mod bus_meter
@@ -2955,6 +3507,8 @@ bus_meter::BusMeterTap::process_block	pub fn process_block(&mut self, _: &[Frame
 bus_meter::METER_FLOOR_DB	pub const METER_FLOOR_DB: f32
 bus_meter::METER_HOP_SECS	pub const METER_HOP_SECS: f64
 call_position	pub fn call_position(_: &AmbientSpot, _: Vec3, _: &mut Rng) -> Vec3
+camera2d_emitter	pub fn camera2d_emitter(_: &ListenerFrame, _: Vec3, _: &AudioEmitter, _: Listener2dRange) -> EmitterFrame
+camera2d_listener	pub fn camera2d_listener(_: Vec3) -> ListenerFrame
 canopy_wind_at	pub fn canopy_wind_at(_: &WindField, _: [f32; 3]) -> f32
 channel_weights	pub fn channel_weights(_: u8) -> Option<&'static[f32]>
 check_rate	pub fn check_rate(_: f32) -> Result<f32, TimeStretchError>
@@ -2977,11 +3531,13 @@ cooked_sound::CookedSoundError impl Error	derive(Error)
 cooked_sound::CookedSoundError impl PartialEq	derive(PartialEq)
 cooked_sound::CookedSoundError::code	pub fn code(&self) -> &'static str
 cooked_sound::cooked_sound_schema_fingerprint	pub fn cooked_sound_schema_fingerprint() -> String
+cool_temperature	pub fn cool_temperature(_: f32, _: f32, _: f32, _: f64) -> f32
 cue_event_seed	pub fn cue_event_seed(_: u64, _: u64) -> u64
 cue_migration_sources	pub fn cue_migration_sources() -> Vec<u32>
 cue_schema_fingerprint	pub fn cue_schema_fingerprint() -> String
 db_to_gain	pub fn db_to_gain(_: f32) -> f32
 default_duck_rules	pub fn default_duck_rules() -> Vec<DuckRule>
+default_rotor_emitter	pub fn default_rotor_emitter() -> AudioEmitter
 default_voice_limit	pub fn default_voice_limit() -> usize
 direct_convolution	pub fn direct_convolution(_: &[f32], _: &[f32]) -> Vec<f32>
 direction_pan	pub fn direction_pan(_: Vec3, _: Vec3) -> f32
@@ -3259,6 +3815,22 @@ granular::hann	pub fn hann(_: usize, _: usize) -> f32
 granular_controls	pub fn granular_controls(_: &PatchGranularDef, _: &HashMap<String, SmoothedParam>) -> (f32, f32)
 ground_arrival	pub fn ground_arrival(_: &GroundMaterial, _: f32, _: Spreading, _: f32, _: f32) -> GroundArrival
 ground_haptics	pub fn ground_haptics(_: ResMut<Audio>, _: Option<ResMut<Gamepads>>)
+hover_drive	pub mod hover_drive
+hover_drive::HoverDrive	pub struct HoverDrive { pub energy: f32, pub thrust: f32, pub load: f32, pub airspeed: f32, pub spool: f32, pub pitch: f32, pub loudness: f32, pub brightness: f32 }
+hover_drive::HoverDrive impl Clone	derive(Clone)
+hover_drive::HoverDrive impl Component	derive(Component)
+hover_drive::HoverDrive impl Copy	derive(Copy)
+hover_drive::HoverDrive impl Debug	derive(Debug)
+hover_drive::HoverDrive impl Default	impl Default for HoverDrive
+hover_drive::HoverDrive impl PartialEq	derive(PartialEq)
+hover_drive::HoverDrive impl Reflect	derive(Reflect)
+hover_drive::HoverDrive impl Serialize	derive(Serialize)
+hover_drive::HoverDrive::step	pub fn step(&mut self, _: HoverDriveInput, _: f32, _: f32, _: f32)
+hover_drive::HoverDriveInput	pub struct HoverDriveInput { pub energy: f32, pub thrust: f32, pub load: f32, pub airspeed: f32 }
+hover_drive::HoverDriveInput impl Clone	derive(Clone)
+hover_drive::HoverDriveInput impl Copy	derive(Copy)
+hover_drive::HoverDriveInput impl Debug	derive(Debug)
+hover_drive::HoverDriveInput impl Default	derive(Default)
 hrtf	pub mod hrtf
 hrtf::HRIR_ALT_SAMPLE_RATE	pub const HRIR_ALT_SAMPLE_RATE: u32
 hrtf::HRIR_LEN	pub const HRIR_LEN: usize
@@ -3312,6 +3884,7 @@ impacts::ContactLoop	pub use ContactLoop
 impacts::IMPACT_BANK_FORMAT_VERSION	pub use IMPACT_BANK_FORMAT_VERSION
 impacts::IMPACT_HISTORY_CAP	pub const IMPACT_HISTORY_CAP: usize
 impacts::IMPACT_LOG_LEN	pub const IMPACT_LOG_LEN: usize
+impacts::ImpactAssetRole	pub use ImpactAssetRole
 impacts::ImpactBank	pub use ImpactBank
 impacts::ImpactBankDef	pub use ImpactBankDef
 impacts::ImpactBankError	pub use ImpactBankError
@@ -3321,8 +3894,11 @@ impacts::ImpactCurves	pub use ImpactCurves
 impacts::ImpactPair	pub use ImpactPair
 impacts::ImpactPlay	pub use ImpactPlay
 impacts::ImpactSet	pub use ImpactSet
+impacts::ImpactSetName	pub use ImpactSetName
+impacts::ImpactSetRef	pub use ImpactSetRef
 impacts::ImpactSource	pub use ImpactSource
 impacts::LoopLevel	pub use LoopLevel
+impacts::ResolvedImpactLoop	pub use ResolvedImpactLoop
 impacts::SetKey	pub use SetKey
 impacts::impactbank_migration_sources	pub fn impactbank_migration_sources() -> Vec<u32>
 impacts::impactbank_schema_fingerprint	pub fn impactbank_schema_fingerprint() -> String
@@ -3449,6 +4025,7 @@ patch_schema_fingerprint	pub fn patch_schema_fingerprint() -> String
 pick_variant	pub fn pick_variant(_: &mut Rng, _: usize, _: Option<usize>) -> Option<usize>
 placed_zones	pub fn placed_zones(_: &mut World) -> Vec<(Entity, PlacedZone)>
 placeholder_sound	pub fn placeholder_sound(_: &str) -> Option<Result<SoundAsset, AudioError>>
+play_sim_cue	pub fn play_sim_cue(_: &mut Audio, _: Option<&CueAssets>, _: Option<&SoundAssets>, _: &SimCuePlayRequest<'_>) -> Result<SimPlayOutcome, AudioError>
 polyline	pub fn polyline(_: &[(f32, f32)], _: f32) -> f32
 prelude	pub mod prelude
 prelude::AnnounceOutcome	pub use AnnounceOutcome
@@ -3523,8 +4100,97 @@ reload_sound_files	pub fn reload_sound_files(_: MessageReader<regia_asset::Sourc
 resample_sinc	pub fn resample_sinc(_: &[f32], _: u32, _: u32) -> Vec<f32>
 reverb_mix	pub fn reverb_mix<'a>(_: Vec3, _: impl IntoIterator<Item = (&'a AudioReverbZone, Vec3, Quat)>) -> ReverbMix
 rock_thickness	pub fn rock_thickness(_: &dyn RockField, _: &ZoneField, _: &RockTuning, _: Vec3, _: Vec3) -> f32
+rotor_audio	pub mod rotor_audio
+rotor_audio::AirWakeConfig	pub use AirWakeConfig
+rotor_audio::AirWakeSynthParams	pub use AirWakeSynthParams
+rotor_audio::DEFAULT_ROTOR_SAMPLE_RATE	pub use DEFAULT_ROTOR_SAMPLE_RATE
+rotor_audio::JetBoostConfig	pub use JetBoostConfig
+rotor_audio::JetBoostSynthParams	pub use JetBoostSynthParams
+rotor_audio::MAX_BPF_HARMONICS	pub use MAX_BPF_HARMONICS
+rotor_audio::MAX_MOTOR_HARMONICS	pub use MAX_MOTOR_HARMONICS
+rotor_audio::MAX_MOTOR_HARMONIC_ORDER	pub const MAX_MOTOR_HARMONIC_ORDER: u8
+rotor_audio::MAX_ROTORS	pub use MAX_ROTORS
+rotor_audio::MotorWhineConfig	pub use MotorWhineConfig
+rotor_audio::PerRotorSynthParams	pub use PerRotorSynthParams
+rotor_audio::RotorAudio	pub use RotorAudio
+rotor_audio::RotorAudioBudget	pub use RotorAudioBudget
+rotor_audio::RotorAudioConfig	pub use RotorAudioConfig
+rotor_audio::RotorAudioError	pub use RotorAudioError
+rotor_audio::RotorAudioInputs	pub use RotorAudioInputs
+rotor_audio::RotorAudioModel	pub use RotorAudioModel
+rotor_audio::RotorAudioPlugin	pub use RotorAudioPlugin
+rotor_audio::RotorAudioRuntime	pub use RotorAudioRuntime
+rotor_audio::RotorAudioState	pub use RotorAudioState
+rotor_audio::RotorBladeConfig	pub use RotorBladeConfig
+rotor_audio::RotorDriveInput	pub use RotorDriveInput
+rotor_audio::RotorSmoothingConfig	pub use RotorSmoothingConfig
+rotor_audio::RotorSynthCore	pub use RotorSynthCore
+rotor_audio::RotorSynthData	pub use RotorSynthData
+rotor_audio::RotorSynthHandle	pub use RotorSynthHandle
+rotor_audio::RotorSynthParams	pub use RotorSynthParams
+rotor_audio::RotorSynthShared	pub use RotorSynthShared
+rotor_audio::RotorVoiceCpuStats	pub use RotorVoiceCpuStats
+rotor_audio::default_rotor_emitter	pub use default_rotor_emitter
+rotor_audio::rotor_audio_apply	pub use rotor_audio_apply
+rotor_audio::rotor_audio_step	pub use rotor_audio_step
+rotor_audio_apply	pub fn rotor_audio_apply(_: Option<Res<Time>>, _: Option<ResMut<Audio>>, _: Option<ResMut<RotorAudioRuntime>>, _: Option<Res<RotorAudioBudget>>, _: ApplyQuery)
+rotor_audio_step	pub fn rotor_audio_step(_: Option<Res<FixedTime>>, _: Option<ResMut<RotorAudioRuntime>>, _: StepQuery)
 scaled_range	pub fn scaled_range(_: &AudioEmitter, _: f32) -> AudioEmitter
 send_music_beats	pub fn send_music_beats(_: ResMut<Audio>, _: MessageWriter<MusicBeat>)
+send_sonic_booms	pub fn send_sonic_booms(_: ResMut<Audio>, _: MessageWriter<SonicBoomEvent>)
+sim_sounds	pub mod sim_sounds
+sim_sounds::AirWakeSoundConfig	pub use AirWakeSoundConfig
+sim_sounds::CoolingStepOutput	pub use CoolingStepOutput
+sim_sounds::CoolingTickEval	pub use CoolingTickEval
+sim_sounds::CoolingTickEvent	pub use CoolingTickEvent
+sim_sounds::CoolingTickModel	pub use CoolingTickModel
+sim_sounds::CoolingTickSpec	pub use CoolingTickSpec
+sim_sounds::FireCrackleEvent	pub use FireCrackleEvent
+sim_sounds::FireSoundEval	pub use FireSoundEval
+sim_sounds::FireSoundModel	pub use FireSoundModel
+sim_sounds::FireSoundSpec	pub use FireSoundSpec
+sim_sounds::FireStepInput	pub use FireStepInput
+sim_sounds::FireStepOutput	pub use FireStepOutput
+sim_sounds::LimbCreakConfig	pub use LimbCreakConfig
+sim_sounds::PoissonTicker	pub use PoissonTicker
+sim_sounds::SIM_EVENT_BANK_VERSION	pub use SIM_EVENT_BANK_VERSION
+sim_sounds::SIM_EVENT_LOG_LEN	pub use SIM_EVENT_LOG_LEN
+sim_sounds::ShockSoundConfig	pub use ShockSoundConfig
+sim_sounds::ShockSoundKind	pub use ShockSoundKind
+sim_sounds::SimCueParams	pub use SimCueParams
+sim_sounds::SimCuePlayRequest	pub use SimCuePlayRequest
+sim_sounds::SimEventAudioBank	pub use SimEventAudioBank
+sim_sounds::SimEventKind	pub use SimEventKind
+sim_sounds::SimEventRecord	pub use SimEventRecord
+sim_sounds::SimPlayOutcome	pub use SimPlayOutcome
+sim_sounds::SimSoundError	pub use SimSoundError
+sim_sounds::StartleSoundConfig	pub use StartleSoundConfig
+sim_sounds::cool_temperature	pub use cool_temperature
+sim_sounds::cooling	pub mod cooling
+sim_sounds::cooling::CoolingStepOutput	pub use CoolingStepOutput
+sim_sounds::cooling::CoolingTickEval	pub use CoolingTickEval
+sim_sounds::cooling::CoolingTickEvent	pub use CoolingTickEvent
+sim_sounds::cooling::CoolingTickModel	pub use CoolingTickModel
+sim_sounds::cooling::CoolingTickSpec	pub use CoolingTickSpec
+sim_sounds::cooling::cool_temperature	pub use cool_temperature
+sim_sounds::fire	pub mod fire
+sim_sounds::fire::FireCrackleEvent	pub use FireCrackleEvent
+sim_sounds::fire::FireSoundEval	pub use FireSoundEval
+sim_sounds::fire::FireSoundModel	pub use FireSoundModel
+sim_sounds::fire::FireSoundSpec	pub use FireSoundSpec
+sim_sounds::fire::FireStepInput	pub use FireStepInput
+sim_sounds::fire::FireStepOutput	pub use FireStepOutput
+sim_sounds::hooks	pub mod hooks
+sim_sounds::hooks::AirWakeSoundConfig	pub use AirWakeSoundConfig
+sim_sounds::hooks::LimbCreakConfig	pub use LimbCreakConfig
+sim_sounds::hooks::SIM_EVENT_BANK_VERSION	pub use SIM_EVENT_BANK_VERSION
+sim_sounds::hooks::ShockSoundConfig	pub use ShockSoundConfig
+sim_sounds::hooks::ShockSoundKind	pub use ShockSoundKind
+sim_sounds::hooks::SimCueParams	pub use SimCueParams
+sim_sounds::hooks::SimEventAudioBank	pub use SimEventAudioBank
+sim_sounds::hooks::StartleSoundConfig	pub use StartleSoundConfig
+sim_sounds::play_sim_cue	pub use play_sim_cue
+sim_sounds::start_sim_loop	pub use start_sim_loop
 spatialize	pub fn spatialize(_: &ListenerFrame, _: &EmitterFrame, _: &AudioEmitter) -> SpatialFrame
 spot_hearing	pub fn spot_hearing(_: &AmbientSpot, _: Vec3, _: Vec3, _: f32, _: &AudioMedium, _: &OcclusionTuning, _: &AmbienceInputs) -> SpotHearing
 squeal_amount	pub fn squeal_amount(_: &SquealSoundDef, _: f32, _: f32) -> f32
@@ -3533,10 +4199,72 @@ stall::AudioStallWatchdog	pub use AudioStallWatchdog
 stall::StallAction	pub use StallAction
 stall::StallTarget	pub use StallTarget
 stall::audio_stall_watchdog	pub use audio_stall_watchdog
+start_sim_loop	pub fn start_sim_loop(_: &mut Audio, _: Option<&CueAssets>, _: Option<&SoundAssets>, _: &SimCuePlayRequest<'_>) -> Result<Option<SoundInstanceId>, AudioError>
 step_coupling_weight	pub fn step_coupling_weight(_: f32, _: bool, _: f32) -> f32
 stop_bed_voices	pub fn stop_bed_voices(_: &mut Audio, _: &mut AmbienceBed)
 stream_placement	pub fn stream_placement(_: &VoiceStreamAnchor, _: Vec3, _: &[ListenerFrame]) -> VoicePlacement
 stretch_asset	pub fn stretch_asset(_: &crate::SoundAsset, _: f64, _: f64, _: f32) -> Result<crate::SoundAsset, crate::AudioError>
+supersonic	pub mod supersonic
+supersonic::AnalyticArrivalInput	pub use AnalyticArrivalInput
+supersonic::AtmosphereConditions	pub use AtmosphereConditions
+supersonic::AudioSupersonic	pub use AudioSupersonic
+supersonic::BOOM_REFERENCE_PA	pub const BOOM_REFERENCE_PA: f32
+supersonic::CausticCrossing	pub struct CausticCrossing { pub emission_time_secs: f64, pub arrival_time_secs: f64, pub delay_secs: f64, pub emission_position: Vec3, pub speed_mps: f32, pub mach_number: f32, pub propagation_distance_m: f32 }
+supersonic::CausticCrossing impl Clone	derive(Clone)
+supersonic::CausticCrossing impl Copy	derive(Copy)
+supersonic::CausticCrossing impl Debug	derive(Debug)
+supersonic::CausticCrossing impl PartialEq	derive(PartialEq)
+supersonic::MAX_RETARDED_ARRIVALS	pub const MAX_RETARDED_ARRIVALS: usize
+supersonic::MAX_SUPERSONIC_DOPPLER_RATE	pub const MAX_SUPERSONIC_DOPPLER_RATE: f32
+supersonic::MAX_SUPERSONIC_TRACKED_SPEED	pub const MAX_SUPERSONIC_TRACKED_SPEED: f32
+supersonic::MIN_SHOCK_GAP_SECS	pub const MIN_SHOCK_GAP_SECS: f32
+supersonic::MIN_SUPERSONIC_DOPPLER_RATE	pub const MIN_SUPERSONIC_DOPPLER_RATE: f32
+supersonic::MachConeState	pub use MachConeState
+supersonic::RetardedArrival	pub use RetardedArrival
+supersonic::RetardedRoot	pub struct RetardedRoot { pub emission_time_secs: f64, pub delay_secs: f64, pub emission_position: Vec3, pub emission_velocity: Vec3, pub emission_forward: Vec3, pub distance_m: f32, pub radial_mach: f32, pub raw_doppler_rate: f32, pub clamped_doppler_rate: f32, pub time_reversed: bool }
+supersonic::RetardedRoot impl Clone	derive(Clone)
+supersonic::RetardedRoot impl Copy	derive(Copy)
+supersonic::RetardedRoot impl Debug	derive(Debug)
+supersonic::RetardedRoot impl Deserialize	derive(Deserialize)
+supersonic::RetardedRoot impl PartialEq	derive(PartialEq)
+supersonic::RetardedRoot impl Serialize	derive(Serialize)
+supersonic::SonicBoomEvent	pub use SonicBoomEvent
+supersonic::SupersonicQuery	pub use SupersonicQuery
+supersonic::SupersonicSyncState	pub struct SupersonicSyncState { .. }
+supersonic::SupersonicSyncState impl Default	derive(Default)
+supersonic::SupersonicUpdate	pub use SupersonicUpdate
+supersonic::TrajectoryHistory	pub struct TrajectoryHistory { .. }
+supersonic::TrajectoryHistory impl Clone	derive(Clone)
+supersonic::TrajectoryHistory impl Debug	derive(Debug)
+supersonic::TrajectoryHistory impl Default	impl Default for TrajectoryHistory
+supersonic::TrajectoryHistory::first	pub fn first(&self) -> Option<&TrajectorySample>
+supersonic::TrajectoryHistory::is_empty	pub fn is_empty(&self) -> bool
+supersonic::TrajectoryHistory::last	pub fn last(&self) -> Option<&TrajectorySample>
+supersonic::TrajectoryHistory::len	pub fn len(&self) -> usize
+supersonic::TrajectoryHistory::push	pub fn push(&mut self, _: TrajectorySample)
+supersonic::TrajectoryHistory::set_max_age_secs	pub fn set_max_age_secs(&mut self, _: f64)
+supersonic::TrajectoryHistory::shift_origin	pub fn shift_origin(&mut self, _: Vec3)
+supersonic::TrajectoryHistory::spawn_time_secs	pub fn spawn_time_secs(&self) -> Option<f64>
+supersonic::TrajectoryHistory::with_limits	pub fn with_limits(_: f64, _: usize) -> Self
+supersonic::TrajectorySample	pub struct TrajectorySample { pub time_secs: f64, pub position: Vec3, pub velocity: Vec3, pub forward: Vec3 }
+supersonic::TrajectorySample impl Clone	derive(Clone)
+supersonic::TrajectorySample impl Copy	derive(Copy)
+supersonic::TrajectorySample impl Debug	derive(Debug)
+supersonic::TrajectorySample impl PartialEq	derive(PartialEq)
+supersonic::air_absorption_db	pub fn air_absorption_db(_: f32, _: f32, _: &AtmosphereConditions, _: f32) -> f32
+supersonic::analytic_mach_cone	pub fn analytic_mach_cone(_: f64, _: Vec3, _: Vec3, _: Vec3, _: Vec3, _: f32) -> (MachConeState, Option<CausticCrossing>)
+supersonic::audio_supersonic_sync	pub use audio_supersonic_sync
+supersonic::find_history_caustics	pub fn find_history_caustics(_: &TrajectoryHistory, _: f64, _: Vec3, _: Vec3, _: f32, _: &mut Vec<CausticCrossing>)
+supersonic::iso9613_attenuation_db_per_m	pub fn iso9613_attenuation_db_per_m(_: f32, _: &AtmosphereConditions) -> f32
+supersonic::iso9613_filter_cutoffs	pub fn iso9613_filter_cutoffs(_: f32, _: &AtmosphereConditions, _: f32) -> (f32, f32)
+supersonic::iso9613_frequency_for_loss_db	pub fn iso9613_frequency_for_loss_db(_: f32, _: f32, _: &AtmosphereConditions, _: f32) -> f32
+supersonic::medium_absorption_scale	pub fn medium_absorption_scale(_: &AudioMedium) -> f32
+supersonic::n_wave_pressure	pub fn n_wave_pressure(_: f64, _: f64, _: f64) -> f64
+supersonic::send_sonic_booms	pub use send_sonic_booms
+supersonic::shock_rise_time_secs	pub fn shock_rise_time_secs(_: f32, _: f64) -> f64
+supersonic::solve_retarded_roots	pub fn solve_retarded_roots(_: &TrajectoryHistory, _: f64, _: Vec3, _: Vec3, _: f32, _: f32, _: &mut Vec<RetardedRoot>)
+supersonic::sphere_arrival_time	pub fn sphere_arrival_time(_: f64, _: [f64; 3], _: f64, _: [f64; 3], _: [f64; 3], _: f64) -> Option<f64>
+supersonic::whitham_overpressure_pa	pub fn whitham_overpressure_pa(_: f32, _: f32, _: f32, _: f32) -> f32
 surf	pub mod surf
 surf::BoreEvent	pub struct BoreEvent { pub breaking: f32, pub swash: f32, pub foam: f32, pub distance_m: f32, pub azimuth: f32 }
 surf::BoreEvent impl Clone	derive(Clone)
@@ -3871,6 +4599,7 @@ voice_chat::NoiseSuppressorStats impl Debug	derive(Debug)
 voice_chat::NoiseSuppressorStats impl Default	derive(Default)
 voice_chat::NoiseSuppressorStats impl PartialEq	derive(PartialEq)
 voice_chat::PACKET_VERSION	pub const PACKET_VERSION: u8
+voice_chat::PARKED_ENERGY_SAMPLE_INTERVAL_FRAMES	pub const PARKED_ENERGY_SAMPLE_INTERVAL_FRAMES: u64
 voice_chat::PROXIMITY_CACHE_MS	pub const PROXIMITY_CACHE_MS: u64
 voice_chat::PROXIMITY_SLACK_M	pub const PROXIMITY_SLACK_M: f32
 voice_chat::PTT_GRACE_FRAMES	pub const PTT_GRACE_FRAMES: u32

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The process's resident memory, current and peak, from the OS: `/proc/self/status` (`VmRSS`,
 //! `VmHWM`) on Linux and Android, `K32GetProcessMemoryInfo` (working set, peak working set) on
-//! Windows, `proc_pid_rusage` (resident size) and `getrusage` (`ru_maxrss`) on macOS and iOS. Telemetry, the
+//! Windows, `proc_pid_rusage` (resident size) and `getrusage` (`ru_maxrss`) on macOS and iOS, the
+//! `kern.proc.pid` sysctl (`ki_rssize`) and `getrusage` on FreeBSD (ADR-15360). Telemetry, the
 //! agent's `memory.report` and the crash bundles read it through `regia_render::process_rss_bytes`,
 //! so a Windows or macOS min-spec run checks a RAM budget from the engine's own numbers (ADR-5860).
 //! On Windows, [`private_commit_bytes`] adds the private commit (`PrivateUsage`), which leak bars
@@ -10,15 +11,16 @@
 /// Resident memory of this process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessMemory {
-    /// Bytes resident now (Linux `VmRSS`, Windows working set, macOS `ri_resident_size`).
+    /// Bytes resident now (Linux `VmRSS`, Windows working set, macOS `ri_resident_size`, FreeBSD
+    /// `ki_rssize`).
     pub resident_bytes: u64,
     /// The most bytes resident at once since the process started (Linux `VmHWM`, Windows peak
-    /// working set, macOS `ru_maxrss`).
+    /// working set, macOS and FreeBSD `ru_maxrss`).
     pub peak_resident_bytes: u64,
 }
 
 /// This process's resident memory; `None` where the OS gives no number (targets other than Linux,
-/// Android, Windows, macOS and iOS) or the query failed.
+/// FreeBSD, Android, Windows, macOS and iOS) or the query failed.
 #[must_use]
 pub fn process_memory() -> Option<ProcessMemory> {
     imp::process_memory()
@@ -385,13 +387,17 @@ mod imp {
     }
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    windows
-)))]
+/// FreeBSD: the process's `kinfo_proc` record and `getrusage` (`platform/freebsd.rs`).
+#[cfg(target_os = "freebsd")]
+mod imp {
+    use super::ProcessMemory;
+
+    pub(super) fn process_memory() -> Option<ProcessMemory> {
+        crate::platform::freebsd::process_memory()
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use super::ProcessMemory;
 
@@ -404,18 +410,13 @@ mod imp {
 mod tests {
     use super::*;
 
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        windows
-    ))]
+    #[cfg(any(unix, windows))]
     #[test]
     fn the_os_reports_resident_memory_and_the_peak_is_never_below_it() {
         // Touch a few MiB so the working set is clearly above zero on every OS.
         let block = vec![1u8; 8 << 20];
-        let mem = process_memory().expect("Linux, Android, Windows and macOS report resident memory");
+        let mem =
+            process_memory().expect("Linux, FreeBSD, Android, Windows and macOS report resident memory");
         assert!(mem.resident_bytes > 0, "{mem:?}");
         assert!(mem.peak_resident_bytes >= mem.resident_bytes, "{mem:?}");
         assert!(
@@ -426,13 +427,7 @@ mod tests {
     }
 
     /// Other targets have no reader yet: they report no figure rather than a made-up one.
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        windows
-    )))]
+    #[cfg(not(any(unix, windows)))]
     #[test]
     fn targets_without_a_reader_report_nothing() {
         assert_eq!(process_memory(), None);

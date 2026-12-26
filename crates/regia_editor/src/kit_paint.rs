@@ -510,7 +510,7 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
     use crate::agent_parity::{self as parity, action_button, action_button_text};
     let mut state = world.get_resource_or_insert_with(KitPaint::default).clone();
     let folder_label = ui.label(tr!("ed-kit-paint-kit-folder", "Kit folder"));
-    ui.text_edit_singleline(&mut state.folder)
+    ui.add(crate::controls::floor_text_line(ui, &mut state.folder))
         .labelled_by(folder_label.id);
     let refresh = action_button(ui, &parity::KIT_PAINT_REFRESH).clicked();
     ui.add(

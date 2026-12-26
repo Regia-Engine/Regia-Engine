@@ -22,7 +22,7 @@ the shooter saw them, at the view tick the shooter reported (spec 74 § 8, `NetV
 | Components, history, queries, claims, agent data | `crates/regia_net/src/lagcomp.rs` (`regia_net::lagcomp`) |
 | Shape geometry (ray, sphere-cast, overlap against sphere, capsule, oriented box) | `crates/regia_net/src/lagcomp/geom.rs` |
 | Debug echo (`LagCompEcho`, `LagCompEchoLog`, `LagCompEchoPlugin`) | `crates/regia_net/src/lagcomp/echo.rs` |
-| Physics occlusion, animator joints, gizmo group `net_lagcomp` | `crates/regia/src/lagcomp_bridge.rs` (`regia::lagcomp_bridge`, feature `net`) |
+| Physics occlusion, animator joints, gizmo group `net_lagcomp` | `crates/regia_internal/src/lagcomp_bridge.rs` (`regia::lagcomp_bridge`, feature `net`) |
 | Settings section `lag_compensation` | `crates/regia_net/src/settings.rs` (`LagCompSettings`) |
 | Plugin | `regia_net::lagcomp::LagCompPlugin` (records in `NetSet::LagCompRecord`) |
 | Agent methods | `crates/regia_agent/src/net_lagcomp.rs` |

@@ -230,6 +230,68 @@ pub struct GroundBounce {
     pub levels: Vec<GroundBounceLevel>,
 }
 
+/// One extra directional light's shadow cascade planned for this frame (ADR-16567).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SharedExtraCascade {
+    /// Light view-projection (column-major), in the frame's local space (same space as
+    /// [`SharedFrameInfo::cascades`]).
+    pub view_proj: [[f32; 4]; 4],
+    /// World size of one shadow-map texel, metres.
+    pub texel_m: f32,
+    /// Far view distance of this cascade slice, metres.
+    pub split_distance: f32,
+    /// Cascade index within its extra directional light (`0..EXTRA_DIRECTIONAL_SHADOW_CASCADES`).
+    pub cascade_in_light: u32,
+    /// Shadow-map UV rectangle `[u0, v0, u1, v1]` (V down) of dirty pages redrawn this frame,
+    /// `[0, 0, 1, 1]` for a whole-cascade redraw, empty (`u1 <= u0`) when cached.
+    pub region: [f32; 4],
+}
+
+impl SharedExtraCascade {
+    /// Re-expresses this cascade in the draw's world-anchored space (`origin_offset`, spec 78 § 12.2).
+    #[must_use]
+    pub fn in_world_space(self, origin_offset: [f32; 3]) -> Self {
+        if origin_offset == [0.0; 3] {
+            return self;
+        }
+        let to_world = origin_offset.map(|axis| -axis);
+        Self {
+            view_proj: crate::frame::shifted_view_proj(self.view_proj, to_world),
+            ..self
+        }
+    }
+}
+
+/// One local-light shadow atlas tile that will be redrawn this frame, for shared draws that
+/// cast local-light shadows (such as a terrain underside over caves, ADR-16567).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SharedLocalShadowTile {
+    /// Index in the frame's shadow tile list (passed back to [`SharedPassDraw::draw_local_shadow`]).
+    pub tile_index: u32,
+    /// Tile view-projection (column-major), in the frame's local space.
+    pub view_proj: [[f32; 4]; 4],
+    /// Light position in the frame's local space, world metres.
+    pub light_center: [f32; 3],
+    /// Light influence radius or range, metres.
+    pub light_radius: f32,
+}
+
+impl SharedLocalShadowTile {
+    /// Re-expresses this tile in the draw's world-anchored space (`origin_offset`, spec 78 § 12.2).
+    #[must_use]
+    pub fn in_world_space(self, origin_offset: [f32; 3]) -> Self {
+        if origin_offset == [0.0; 3] {
+            return self;
+        }
+        let to_world = origin_offset.map(|axis| -axis);
+        Self {
+            view_proj: crate::frame::shifted_view_proj(self.view_proj, to_world),
+            light_center: std::array::from_fn(|a| self.light_center[a] + origin_offset[a]),
+            ..self
+        }
+    }
+}
+
 /// Records into the renderer's shared passes.
 ///
 /// `draw` borrows `self` for the pass lifetime so the implementation can bind
@@ -363,6 +425,60 @@ pub trait SharedPassDraw: Send + Sync {
     fn draw_shadow_region<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, index: u32) {
         self.draw(pass, SharedPass::Shadow { index });
     }
+
+    /// Hands the frame's extra directional shadow cascades ([`SharedExtraCascade`]) to the shared
+    /// draw right before [`Self::prepare`]. Empty when no extra directional light casts shadows.
+    /// The default ignores them.
+    fn set_extra_shadow_cascades(&mut self, _cascades: &[SharedExtraCascade]) {}
+
+    /// Identity of the geometry [`Self::draw_extra_shadow`] would draw into extra directional
+    /// shadow cascade `index` (`0..cascades.len()`). When it and the cascade view-projection match
+    /// the last draw into that tile, the renderer keeps the cached tile. `None` (the default)
+    /// carries no shared key.
+    fn extra_cascade_shadow_key(&self, _index: u32) -> Option<u64> {
+        None
+    }
+
+    /// Draws the shared geometry (terrain, mouth bands, grass) into extra directional shadow
+    /// cascade `index`. The pass targets the shadow atlas with viewport and scissor set to that
+    /// cascade's tile. The default draws nothing.
+    fn draw_extra_shadow<'a>(&'a self, _pass: &mut wgpu::RenderPass<'a>, _index: u32) {}
+
+    /// Draws extra directional shadow cascade `index` over only the dirty-page region passed in
+    /// [`SharedExtraCascade::region`] (viewport = whole tile, scissor = dirty pages). The default
+    /// falls back to [`Self::draw_extra_shadow`].
+    fn draw_extra_shadow_region<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, index: u32) {
+        self.draw_extra_shadow(pass, index);
+    }
+
+    /// Whether this draw contributes shadow casters to local-light shadow atlas tiles (for
+    /// example, a terrain underside shadowing local lights below a cave roof). Default `false`.
+    fn has_local_shadow_casters(&self) -> bool {
+        false
+    }
+
+    /// Identity of the local-light shadow casters this draw contributes (`0` when none). When this
+    /// changes, cached local-light atlas tiles overlapping [`Self::local_shadow_bounds`] are
+    /// invalidated and redrawn. Default `0`.
+    fn local_shadow_key(&self) -> u64 {
+        0
+    }
+
+    /// World-space bounding box `(min, max)` of this draw's local-light shadow casters (in the
+    /// draw's world-anchored space). `None` means unbounded (every local light is tested).
+    /// Default `None`.
+    fn local_shadow_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        None
+    }
+
+    /// Hands the dirty local-light shadow atlas tiles to be redrawn this frame to the shared draw
+    /// right before [`Self::finish_prepare`], so it can cull its local-shadow geometry and upload
+    /// their view-projection uniforms. The default ignores them.
+    fn set_local_shadow_tiles(&mut self, _tiles: &[SharedLocalShadowTile], _upload: &mut SharedUpload<'_>) {}
+
+    /// Draws the shared local-light shadow casters for `tile_index` into the shadow atlas pass
+    /// (viewport and scissor already set to that tile). The default draws nothing.
+    fn draw_local_shadow<'a>(&'a self, _pass: &mut wgpu::RenderPass<'a>, _tile_index: u32) {}
 
     /// Draws the ground into the precipitation occlusion tile with
     /// [`SharedFrameInfo::precip_occlusion`]'s matrix (spec 99 § 5.6): splashes land on what the

@@ -8,12 +8,14 @@ where listed; e.g. `regia_agent` → `regia_framework`, ADR-018). Enforced in CI
 ```
 Layer 6  tools        regia_cli  regia_editor          (desktop only)
 Layer 5  pipeline     regia_asset_pipeline, regia_templates, regia_release_chunks   (desktop only; the templates crate is the project-template data, ADR-1485; release_chunks is the CLI's release packager)
-Layer 4  umbrella     regia  regia_dylib
-                      (ADR-015: the umbrella moves to regia_internal and regia becomes a facade
-                      that force-links regia_dylib under the hot-reload feature. That split lands
-                      with the M3 hot-reload host. The hot-reload feature may name regia_editor so
-                      game and editor builds resolve the same features; the editor crate is not linked
-                      into the game library, and shipping builds leave the feature off — 06 § 7.)
+Layer 4  umbrella     regia  regia_internal  regia_dylib
+                      (ADR-015, ADR-15801: `regia_internal` is the umbrella. `regia` is a facade that
+                      re-exports `regia_internal` under `link-static`, and re-exports `regia_dylib`
+                      under `hot-reload` without also linking the static umbrella. The hot-reload
+                      feature may name `regia_editor` so game and editor builds resolve the same
+                      features; the editor crate is not linked into the game library, and shipping
+                      builds leave the feature off — 06 § 7. The facade's own `hot-reload` feature
+                      names `regia_dylib`, not the editor.)
 Layer 3  gameplay     regia_framework (incl. sim_bridge; feature "net" → regia_net, destruction_net, ADR-1967)  regia_agent (protocol server, feature "agent")  regia_steam (feature "steam")  regia_media (feature "media", FFI to media decoders, ADR-1593; → regia_audio; regia_agent → regia_media; first milestone ADR-1670)
                       regia_quick (immediate Draw / Draw3d over render, ui, platform; regia_agent → regia_quick)
                       regia_telemetry (structured regia::* events, JSONL layer; → regia_framework; regia_agent → regia_telemetry; ADR-159)
@@ -38,16 +40,19 @@ Layer 2  systems      regia_render  regia_physics  regia_audio  regia_animation 
                       regia_web(→viewer, viewer_view, viewer_pack, configurator, looks)   (product viewer's web player: browser loop, input, fetch, JS API; ADR-2541)
                       regia_gen(→asset)                                     (procedural mesh helpers: extrude, bevel, lathe, boolean-lite, UV projection; spec 23 § 6; regia_agent → regia_gen; ADR-7240)
                       regia_handoff                                             (LAN bundle handoff: QR pairing and sealed chunks; regia_agent → regia_handoff; ADR-16512)
+                      regia_phys_gpu(→render,vfx)                               (tier-1 GPU physics, feature-gated; regia_agent → regia_phys_gpu; spec 146, ADR-15690)
 Layer 1  world        regia_scene(→asset)   regia_asset   regia_input(→platform)
 Layer 0b platform     regia_platform   regia_dlss (ADR-2002)   regia_xess (external SDK Vulkan FFI, ADR-4656)
                       regia_web_jobs (browser games' worker-job seam: job queue, cooperative and Web Worker executors, the two wasm artifacts; no Regia crate; spec 141 § 4, ADR-11413)
                       regia_web_bridge (dev-only browser game agent bridge: devtools adapter + page facade, no engine crate; regia_agent → regia_web_bridge; ADR-11328)
 Layer 0a foundation   regia_core  regia_ecs(→core)  regia_app(→ecs)  regia_macros
-                      regia_phys_core (deterministic physics core: Strict/Fast modes, DetMath providers, libm-pinned math, FTZ/DAZ guard, state codec and hash; deps libm, serde, tracing only; ADR-14144, spec 142)
-                      regia_detsim(→phys_core) (lockstep kit: tick constants, desync hash, golden harness; re-exports phys_core's math, float, fpu and state; no ECS/GPU/platform; ADR-8012 A-5, ADR-8013, ADR-14144)
+                      regia_phys_core(→tune) (deterministic physics core: Strict/Fast modes, DetMath providers, libm-pinned math, FTZ/DAZ guard, state codec and hash; deps libm, serde, tracing and the ECS-free regia_tune only; ADR-14144, ADR-16406, spec 142)
+                      regia_detsim(→phys_core,tune) (lockstep kit: tick constants, desync hash, golden harness; re-exports phys_core's math, float, fpu and state; no ECS/GPU/platform; ADR-8012 A-5, ADR-8013, ADR-14144)
                       regia_world_geom(→detsim,phys_core) (lockstep world geometry: tunnel meshes, floor and wall queries; spec 121, ADR-8050, ADR-8166, ADR-14207)
                       regia_rules(→regia_detsim) (ECS-free match modes, objectives, flow and playlists; ADR-8239)
                       regia_voxel_core (integer voxel fields: sparse 8³ bricks, fixed-point CSG ops, op logs, hashes; no Regia crate; spec 122, ADR-8116)
+                      regia_tune (live dial registry: baselines, tick-boundary edits, journal; no Regia crate; spec 146)
+                      regia_alembic (Alembic `.abc` reader and writer: hierarchy, transforms, polygon meshes, curves, points; no Regia crate; ADR-17180)
                       regia_feel (feel recordings, tolerance specs, run-to-run comparison; serde and ron only; ADR-14443)
 Test only             regia_test_utils, regia_net_soak   (dev-dependency only; outside the runtime rules below)
 ```
@@ -233,3 +238,6 @@ It owns the migrator, distribution, session and key-track source modules in its 
 (ADR-1485 packaging rule); `regia_cli` re-exports them. Neither consumer depends on the other. Its same-layer
 edges to `regia_asset_pipeline`, `regia_templates` and `regia_release_chunks` supply the
 existing migrators, template data and source archive writer. Runtime crates do not use it.
+
+### Sculpt core (ADR-15486)
+`regia_sculpt` is a layer-2 CPU geometry crate, with no editor, pipeline, renderer or ECS dependencies. `regia_agent` uses it for in-memory sculpt sessions. Game hosts may opt into user-created mesh sculpting independently of their deterministic simulation. Builds enabling `regia/agent` include the core transitively; builds without that feature use an explicit host dependency. `regia_gen::edit::EditMesh` remains the editable mesh boundary; hosts transfer its position and triangle arrays and retain ownership of UV/material transfer after topology changes.

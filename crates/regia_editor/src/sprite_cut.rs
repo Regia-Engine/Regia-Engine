@@ -5,10 +5,11 @@
 //!
 //! The output uses existing formats only: one PNG per sprite in a `<stem>_sprites` folder next to
 //! the sheet, one horizontal frame strip PNG for the animation (the row layout
-//! `regia_2d::animation::AnimatedSprite` plays: frame `i` at column `i` of row 0), and one
-//! `<stem>.sprites.atlas.ron` that lists every sprite and the strip. The whole cut is one
-//! file-only undo entry: undo restores every file it replaced and removes every file and folder
-//! it created.
+//! `regia_2d::animation::AnimatedSprite` plays: frame `i` at column `i` of row 0), one
+//! `<stem>.sprites.atlas.ron` that lists every sprite and the strip, and, when an animation is
+//! requested, one `<stem>.spriteclip.data.ron` that stores the frame rate on a
+//! `regia_2d::SpriteClip`. The whole cut is one file-only undo entry: undo restores every file
+//! it replaced and removes every file and folder it created.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -416,6 +417,18 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
+/// Milliseconds one frame shows at `fps`, rounded and clamped to a legal clip duration.
+/// Playback uses that duration; the clip also stores `fps` so the requested rate is not lost
+/// to the rounding.
+fn frame_duration_ms(fps: f32) -> u32 {
+    let ms = (1000.0 / fps).round();
+    if !ms.is_finite() || ms < 1.0 {
+        return 1;
+    }
+    let capped = ms.min(regia_2d::frame_clip::MAX_FRAME_DURATION_MS as f32);
+    (capped as u32).max(1)
+}
+
 fn png_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, CutError> {
     let io = |e: png::EncodingError| CutError::new("sprite_cut_io", format!("PNG encode: {e}"));
     let mut bytes = Vec::new();
@@ -471,7 +484,7 @@ pub fn plan(sheet: &Sheet, path: &str, request: &CutRequest) -> Result<CutPlan, 
     let folder = format!("{stem}_sprites");
     let names: Vec<String> = (0..cells.len()).map(|i| format!("{stem}_{i}")).collect();
     let local: Vec<String> = names.iter().map(|n| format!("{folder}/{n}.png")).collect();
-    let mut files = Vec::with_capacity(cells.len() + 2);
+    let mut files = Vec::with_capacity(cells.len() + 3);
     for (cell, image) in cells.iter().zip(&local) {
         files.push((
             join(&dir, image),
@@ -487,6 +500,7 @@ pub fn plan(sheet: &Sheet, path: &str, request: &CutRequest) -> Result<CutPlan, 
             pivot: [0.5, 0.5],
             nine_slice: None,
             grid: None,
+            normal: None,
         })
         .collect();
     let mut largest = cells.iter().map(|c| c.width.max(c.height)).max().unwrap_or(1);
@@ -573,6 +587,7 @@ pub fn plan(sheet: &Sheet, path: &str, request: &CutRequest) -> Result<CutPlan, 
                 pivot: [0.5, 0.5],
                 nine_slice: None,
                 grid: None,
+                normal: None,
             });
             largest = largest.max(strip_w).max(frame_h);
             Some(PlannedAnimation {
@@ -592,6 +607,7 @@ pub fn plan(sheet: &Sheet, path: &str, request: &CutRequest) -> Result<CutPlan, 
         padding: 1,
         extrude: 0,
         trim: false,
+        filter: regia_2d::atlas::AtlasFilter::Nearest,
         sprites,
     };
     let text = atlas
@@ -600,6 +616,27 @@ pub fn plan(sheet: &Sheet, path: &str, request: &CutRequest) -> Result<CutPlan, 
         .map_err(|e| CutError::new("sprite_cut_bad_animation", e.to_string()))?;
     let atlas_path = join(&dir, &format!("{stem}.sprites.atlas.ron"));
     files.push((atlas_path.clone(), text.into_bytes()));
+    if let Some(anim) = &animation {
+        let ms = frame_duration_ms(anim.fps);
+        let clip = regia_2d::SpriteClip {
+            sheet: anim.image.clone(),
+            cell_width: anim.frame_size[0],
+            cell_height: anim.frame_size[1],
+            sheet_offset: [0, 0],
+            spacing: [0, 0],
+            frames: (0..anim.frames.len() as u32)
+                .map(|column| regia_2d::ClipFrame::new(column, 0, ms))
+                .collect(),
+            looping: true,
+            fps: anim.fps,
+        };
+        let clip_text = crate::sprite_clip_editor::clip_to_ron(&clip)
+            .map_err(|e| CutError::new("sprite_cut_bad_animation", e.message))?;
+        files.push((
+            join(&dir, &format!("{stem}.spriteclip.data.ron")),
+            clip_text.into_bytes(),
+        ));
+    }
     Ok(CutPlan {
         cells,
         names,
@@ -946,7 +983,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
         MethodSchema {
             name: "editor.sprite_cut",
             tool: "editor_sprite_cut",
-            description: "Cut a texture into sprite images (grid or opaque islands) plus a frame-strip animation and one .atlas.ron, as one undo entry.",
+            description: "Cut a texture into sprite images (grid or opaque islands) plus a frame-strip animation, one .atlas.ron and, when an animation is requested, one .spriteclip.data.ron that stores the frame rate, as one undo entry.",
             params: &[
                 ParamSchema {
                     name: "path",
@@ -1232,7 +1269,7 @@ pub fn form_ui(ui: &mut egui::Ui, form: &mut SpriteCutForm, width: u32, height: 
                     let label = tr!("ed-sprite-cut-frames", "Frames");
                     ui.label(&label);
                     let response = ui.add(
-                        egui::TextEdit::singleline(&mut form.frames)
+                        crate::controls::floor_singleline(ui, &mut form.frames)
                             .hint_text(tr!("ed-sprite-cut-frames-hint", "all, or 0-3, 8")),
                     );
                     crate::a11y_audit::name(response, egui::WidgetType::TextEdit, &label);

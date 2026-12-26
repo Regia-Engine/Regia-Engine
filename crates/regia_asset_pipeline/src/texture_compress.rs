@@ -14,6 +14,7 @@ use crate::etc2_compress::{
 };
 use crate::ktx2_write::{
     AstcBlock, BcnFormat, Ktx2WriteError, write_ktx2_astc, write_ktx2_bcn, write_ktx2_etc2,
+    write_ktx2_r16_unorm,
 };
 
 /// Desktop texture compression quality.
@@ -101,6 +102,67 @@ impl AndroidTextureFormat {
             _ => None,
         }
     }
+}
+
+/// Generate a full 16-bit single-channel mip chain (mip 0 is an exact copy of `samples`, each
+/// coarser level box-filtered in 64-bit integer arithmetic with round-to-nearest down to 1×1;
+/// ADR-15974).
+#[must_use]
+pub fn generate_mips_r16(width: u32, height: u32, samples: &[u16]) -> Vec<(u32, u32, Vec<u16>)> {
+    let mut chain = vec![(width, height, samples.to_vec())];
+    while let Some(&(w, h, _)) = chain.last()
+        && (w > 1 || h > 1)
+    {
+        let prev = &chain.last().expect("non-empty chain").2;
+        let next = crate::texture_settings::halve_r16(w, h, prev);
+        chain.push(next);
+    }
+    chain
+}
+
+/// Cook a 16-bit single-channel height map into a lossless `VK_FORMAT_R16_UNORM` KTX2
+/// [`CookedTexture`] with a full 16-bit mip chain (ADR-15974).
+///
+/// Level 0 stores every `u16` sample bit-for-bit in little-endian order (`0` = deepest, `65535` =
+/// geometric surface), with zero quantization error.
+///
+/// # Errors
+///
+/// Returns [`TextureCookError::Ktx2`] on zero dimensions or KTX2 encoding failure, or
+/// [`TextureCookError::BadBuffer`] if `samples.len() != width * height`.
+#[instrument(skip_all, fields(w = width, h = height))]
+pub fn cook_texture_height16(
+    width: u32,
+    height: u32,
+    samples: &[u16],
+) -> Result<CookedTexture, TextureCookError> {
+    if width == 0 || height == 0 {
+        return Err(TextureCookError::Ktx2(Ktx2WriteError::InvalidDimensions {
+            width,
+            height,
+        }));
+    }
+    let expected = u64::from(width) * u64::from(height);
+    if samples.len() as u64 != expected {
+        return Err(TextureCookError::BadBuffer {
+            width,
+            height,
+            expected: expected * 2,
+            actual: samples.len() * 2,
+        });
+    }
+    let mips = generate_mips_r16(width, height, samples);
+    let level_bytes: Vec<Vec<u8>> = mips
+        .iter()
+        .map(|(_, _, data)| data.iter().flat_map(|v| v.to_le_bytes()).collect())
+        .collect();
+    let ktx2 = write_ktx2_r16_unorm(width, height, &level_bytes)?;
+    Ok(CookedTexture {
+        width,
+        height,
+        usage: TextureCookUsage::Mask,
+        ktx2: ktx2.into(),
+    })
 }
 
 /// [`cook_texture_rgba8`] for Android in the given block format family: `Astc` is exactly the

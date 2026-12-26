@@ -129,8 +129,9 @@ impl WinitViewController {
             },
         };
         self.ivars().supported_orientations.set(mask);
-        #[allow(deprecated)]
-        UIViewController::attemptRotationToDeviceOrientation(mtm);
+        // Rotates now if the current orientation is no longer allowed. Without a window, UIKit reads
+        // the mask when the controller gets one.
+        unsafe { self.setNeedsUpdateOfSupportedInterfaceOrientations() };
     }
 
     pub(crate) fn new(

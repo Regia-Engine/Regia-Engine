@@ -16,17 +16,27 @@
 //! ground-velocity-at-point `v + ω × (point − center of mass)` is the standard rigid-body
 //! point-velocity formula (`RigidBody::velocity_at_point`; `v` is the center-of-mass velocity).
 
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 use rapier3d::control::{
     CharacterAutostep, CharacterCollision, CharacterLength, KinematicCharacterController,
 };
+#[cfg(all(test, feature = "phys_v2", not(feature = "rapier")))]
+use rapier3d::control::{CharacterCollision, CharacterLength, KinematicCharacterController};
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 use rapier3d::math::Vector;
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 use rapier3d::parry::query::ShapeCastOptions;
+#[cfg(any(test, not(feature = "phys_v2"), feature = "rapier"))]
 use rapier3d::pipeline::QueryFilter;
 use regia_core::math::{Quat, Vec3};
 use regia_ecs::prelude::*;
 
 use crate::components::{CharacterBody, RigidBodyHandle};
-use crate::convert::{from_rapier_vec3, to_rapier_pose, to_rapier_vec3};
+use crate::convert::from_rapier_vec3;
+#[cfg(any(test, not(feature = "phys_v2"), feature = "rapier"))]
+use crate::convert::to_rapier_pose;
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+use crate::convert::to_rapier_vec3;
 use crate::world::PhysicsWorld;
 
 /// The result of one character move (spec 15 § 4).
@@ -57,23 +67,29 @@ pub struct CharacterMove {
 }
 
 /// The character's up vector.
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 const UP: Vector = Vector::new(0.0, 1.0, 0.0);
 /// How far outside the skin width a sweep over kinematic ground starts (metres).
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 const KINEMATIC_SKIN_MARGIN: f32 = 1.0e-3;
 /// Below this squared length (metres squared) a platform's motion in one move counts as none.
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 const CARRY_EPSILON_SQ: f32 = 1.0e-12;
 /// A body moves with the ground under a character when its velocity at the character differs
 /// from the ground's by at most this fraction of the ground's speed (plus what the rounding of
 /// two kinematic positions can add, see `carry_with_kinematic_ground`).
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 const MOVES_WITH_GROUND_FRACTION: f32 = 1.0e-3;
 
 /// Collision buffers reused by every move on this thread. The returned `hits` list is the
 /// one buffer the caller owns; these two are not.
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 struct MoveScratch {
     collisions: Vec<CharacterCollision>,
     stair: Vec<CharacterCollision>,
 }
 
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 thread_local! {
     #[cfg_attr(
         target_os = "android",
@@ -126,6 +142,28 @@ pub fn move_character(
     dt: f32,
     carry_dt: f32,
 ) -> CharacterMove {
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        crate::backend::phys_v2_character::move_character_v2(
+            world,
+            crate::backend::phys_v2_character::CharacterSweepInput {
+                settings,
+                radius,
+                half_height,
+                pose,
+                desired_translation,
+                max_slope_climb_angle,
+                step_height,
+                snap_to_ground,
+                exclude_body,
+                dt,
+                carry_dt,
+                carried_by_ground: true,
+                unpushed: &[],
+            },
+        )
+    }
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
     MOVE_SCRATCH.with(|slot| {
         sweep_character(
             world,
@@ -172,6 +210,28 @@ pub fn move_anchored_character(
     dt: f32,
     carry_dt: f32,
 ) -> CharacterMove {
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        crate::backend::phys_v2_character::move_character_v2(
+            world,
+            crate::backend::phys_v2_character::CharacterSweepInput {
+                settings,
+                radius,
+                half_height,
+                pose,
+                desired_translation,
+                max_slope_climb_angle,
+                step_height,
+                snap_to_ground,
+                exclude_body,
+                dt,
+                carry_dt,
+                carried_by_ground: false,
+                unpushed: &[],
+            },
+        )
+    }
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
     MOVE_SCRATCH.with(|slot| {
         sweep_character(
             world,
@@ -216,6 +276,28 @@ pub fn move_character_unpushed(
     anchored: bool,
     unpushed: &[RigidBodyHandle],
 ) -> CharacterMove {
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        crate::backend::phys_v2_character::move_character_v2(
+            world,
+            crate::backend::phys_v2_character::CharacterSweepInput {
+                settings,
+                radius,
+                half_height,
+                pose,
+                desired_translation,
+                max_slope_climb_angle,
+                step_height,
+                snap_to_ground,
+                exclude_body,
+                dt,
+                carry_dt,
+                carried_by_ground: !anchored,
+                unpushed,
+            },
+        )
+    }
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
     MOVE_SCRATCH.with(|slot| {
         sweep_character(
             world,
@@ -239,6 +321,7 @@ pub fn move_character_unpushed(
 }
 
 /// Pushes the dynamic bodies in `collisions` (impulse ∝ character mass), except `unpushed`.
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 #[allow(clippy::too_many_arguments)]
 fn push_bodies(
     world: &mut PhysicsWorld,
@@ -270,6 +353,7 @@ fn push_bodies(
 /// The sweep behind [`move_character`] (`carried_by_ground`) and [`move_anchored_character`].
 /// `velocity_at` is where the reported ground velocity is taken: the position the caller's whole
 /// move starts from, which the second part of a two-part carried move no longer starts from.
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 #[allow(clippy::too_many_arguments)]
 fn sweep_character(
     world: &mut PhysicsWorld,
@@ -553,6 +637,7 @@ fn sweep_character(
 }
 
 /// What moving with the ground did to a character ([`carry_with_kinematic_ground`]).
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 struct GroundCarry {
     /// How far the character moved with the ground (world space, metres).
     translation: Vec3,
@@ -574,6 +659,7 @@ struct GroundCarry {
 /// wall, and one whose cast grazed the deck jumped ahead by a step of the platform. The sum also
 /// swept the character along bodies that had already moved with the ground, at the skin width,
 /// where a cast often reports a contact at distance zero and the carry was lost instead.
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 #[allow(clippy::too_many_arguments)]
 fn carry_with_kinematic_ground(
     world: &mut PhysicsWorld,
@@ -668,6 +754,7 @@ fn carry_with_kinematic_ground(
 }
 
 /// The geometry of one [`step_over_stair`] attempt.
+#[cfg(any(test, not(feature = "phys_v2"), feature = "rapier"))]
 struct StairStep {
     /// The horizontal part of the desired move (world space, metres).
     horizontal: Vec3,
@@ -695,6 +782,7 @@ struct StairStep {
 /// step then carries the character a little further than asked, like rapier's own nudge). The
 /// capsule never ends below its start. Returns the translation of the raised sweep and
 /// writes that sweep's collisions into `collisions` (cleared on every attempt).
+#[cfg(any(test, not(feature = "phys_v2"), feature = "rapier"))]
 fn step_over_stair(
     world: &PhysicsWorld,
     filter: QueryFilter<'_>,
@@ -704,77 +792,105 @@ fn step_over_stair(
     step: StairStep,
     collisions: &mut Vec<CharacterCollision>,
 ) -> Option<Vec3> {
-    let length = step.horizontal.length();
-    let dir = step.horizontal / length;
-    let cast = |pose: &rapier3d::math::Pose, towards: Vec3, max: f32| {
-        let qp = world.query_pipeline(filter);
-        qp.cast_shape(
-            pose,
-            to_rapier_vec3(towards),
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        let _ = (filter, collisions);
+        let mut hits = Vec::new();
+        crate::backend::phys_v2_character::step_over_stair_v2(
+            world,
             shape,
-            ShapeCastOptions {
-                max_time_of_impact: max,
-                target_distance: step.offset,
-                stop_at_penetration: false,
-                compute_impact_geometry_on_penetration: true,
+            start,
+            crate::backend::phys_v2_character::StairSweepInput {
+                horizontal: step.horizontal,
+                blocked_advance: step.blocked_advance,
+                step_height: step.step_height,
+                min_width: step.min_width,
+                offset: step.offset,
+                slide: controller.slide,
+                max_slope_climb_angle: controller.max_slope_climb_angle,
+                min_slope_slide_angle: controller.min_slope_slide_angle,
+                ground_up: step.ground_up,
+                dt: step.dt,
+                exclude_body: filter.exclude_rigid_body,
             },
+            &mut hits,
         )
-    };
-    let shifted = |by: Vec3, pose: &rapier3d::math::Pose| {
-        rapier3d::math::Pose::from_translation(to_rapier_vec3(by)) * *pose
-    };
-
-    // 1. Up, as far as the head allows.
-    let rise = cast(start, Vec3::Y, step.step_height).map_or(step.step_height, |(_, hit)| hit.time_of_impact);
-    if rise <= step.offset {
-        return None;
     }
-    let raised = shifted(Vec3::Y * rise, start);
-    // 2. Room on the step and walkable ground under it (rapier's autostep tests): `min_width`
-    //    ahead, not the whole move. A move longer than that may end at the next riser of the
-    //    stair; the raised move below stops there.
-    if cast(&raised, dir, step.min_width).is_some() {
-        return None;
-    }
-    let (_, ground) = cast(&shifted(dir * step.min_width, &raised), Vec3::NEG_Y, rise)?;
-    if from_rapier_vec3(ground.normal1).dot(Vec3::Y) <= step.ground_up {
-        return None;
-    }
-    // 3. The horizontal move from the raised pose, without autostep or snapping; 4. back down
-    //    onto the step, never below the start height. A capsule that would land on the stair's
-    //    edge steeper than it may climb slides back off next step, so the move is lengthened
-    //    (doubling, at most to `reach`) until it lands on walkable footing.
-    let reach = step.min_width.max(length);
-    let flat = KinematicCharacterController {
-        autostep: None,
-        snap_to_ground: None,
-        ..*controller
-    };
-    let mut wanted = length;
-    loop {
-        collisions.clear();
-        let moved = {
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    {
+        let length = step.horizontal.length();
+        let dir = step.horizontal / length;
+        let cast = |pose: &rapier3d::math::Pose, towards: Vec3, max: f32| {
             let qp = world.query_pipeline(filter);
-            flat.move_shape(step.dt, &qp, shape, &raised, to_rapier_vec3(dir * wanted), |c| {
-                collisions.push(c)
-            })
+            qp.cast_shape(
+                pose,
+                to_rapier_vec3(towards),
+                shape,
+                ShapeCastOptions {
+                    max_time_of_impact: max,
+                    target_distance: step.offset,
+                    stop_at_penetration: false,
+                    compute_impact_geometry_on_penetration: true,
+                },
+            )
         };
-        let moved = from_rapier_vec3(moved.translation);
-        if moved.dot(dir) <= step.blocked_advance + 1.0e-4 {
+        let shifted = |by: Vec3, pose: &rapier3d::math::Pose| {
+            rapier3d::math::Pose::from_translation(to_rapier_vec3(by)) * *pose
+        };
+
+        // 1. Up, as far as the head allows.
+        let rise =
+            cast(start, Vec3::Y, step.step_height).map_or(step.step_height, |(_, hit)| hit.time_of_impact);
+        if rise <= step.offset {
             return None;
         }
-        let landing = cast(&shifted(moved, &raised), Vec3::NEG_Y, rise);
-        let footing = landing
-            .as_ref()
-            .is_none_or(|(_, hit)| from_rapier_vec3(hit.normal1).dot(Vec3::Y) > step.ground_up);
-        if footing {
-            let drop = landing.as_ref().map_or(rise, |(_, hit)| hit.time_of_impact);
-            return Some(Vec3::Y * (rise - drop) + moved);
-        }
-        if wanted >= reach {
+        let raised = shifted(Vec3::Y * rise, start);
+        // 2. Room on the step and walkable ground under it (rapier's autostep tests): `min_width`
+        //    ahead, not the whole move. A move longer than that may end at the next riser of the
+        //    stair; the raised move below stops there.
+        if cast(&raised, dir, step.min_width).is_some() {
             return None;
         }
-        wanted = (wanted * 2.0).min(reach);
+        let (_, ground) = cast(&shifted(dir * step.min_width, &raised), Vec3::NEG_Y, rise)?;
+        if from_rapier_vec3(ground.normal1).dot(Vec3::Y) <= step.ground_up {
+            return None;
+        }
+        // 3. The horizontal move from the raised pose, without autostep or snapping; 4. back down
+        //    onto the step, never below the start height. A capsule that would land on the stair's
+        //    edge steeper than it may climb slides back off next step, so the move is lengthened
+        //    (doubling, at most to `reach`) until it lands on walkable footing.
+        let reach = step.min_width.max(length);
+        let flat = KinematicCharacterController {
+            autostep: None,
+            snap_to_ground: None,
+            ..*controller
+        };
+        let mut wanted = length;
+        loop {
+            collisions.clear();
+            let moved = {
+                let qp = world.query_pipeline(filter);
+                flat.move_shape(step.dt, &qp, shape, &raised, to_rapier_vec3(dir * wanted), |c| {
+                    collisions.push(c)
+                })
+            };
+            let moved = from_rapier_vec3(moved.translation);
+            if moved.dot(dir) <= step.blocked_advance + 1.0e-4 {
+                return None;
+            }
+            let landing = cast(&shifted(moved, &raised), Vec3::NEG_Y, rise);
+            let footing = landing
+                .as_ref()
+                .is_none_or(|(_, hit)| from_rapier_vec3(hit.normal1).dot(Vec3::Y) > step.ground_up);
+            if footing {
+                let drop = landing.as_ref().map_or(rise, |(_, hit)| hit.time_of_impact);
+                return Some(Vec3::Y * (rise - drop) + moved);
+            }
+            if wanted >= reach {
+                return None;
+            }
+            wanted = (wanted * 2.0).min(reach);
+        }
     }
 }
 
@@ -791,27 +907,43 @@ pub fn capsule_has_headroom(
     offset: f32,
     exclude_body: Option<rapier3d::dynamics::RigidBodyHandle>,
 ) -> bool {
-    if rise <= 0.0 {
-        return true;
+    #[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+    {
+        crate::backend::phys_v2_character::capsule_has_headroom_v2(
+            world,
+            radius,
+            half_height,
+            center,
+            rise,
+            offset,
+            exclude_body,
+        )
     }
-    let shape = rapier3d::parry::shape::Capsule::new_y(half_height.max(0.0), radius);
-    let filter = QueryFilter::default().exclude_sensors();
-    let filter = match exclude_body {
-        Some(handle) => filter.exclude_rigid_body(handle),
-        None => filter,
-    };
-    let qp = world.query_pipeline(filter);
-    let options = ShapeCastOptions {
-        max_time_of_impact: rise + offset.max(0.0),
-        target_distance: 0.0,
-        stop_at_penetration: false,
-        compute_impact_geometry_on_penetration: false,
-    };
-    qp.cast_shape(&to_rapier_pose(center, Quat::IDENTITY), UP, &shape, options)
-        .is_none()
+    #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+    {
+        if rise <= 0.0 {
+            return true;
+        }
+        let shape = rapier3d::parry::shape::Capsule::new_y(half_height.max(0.0), radius);
+        let filter = QueryFilter::default().exclude_sensors();
+        let filter = match exclude_body {
+            Some(handle) => filter.exclude_rigid_body(handle),
+            None => filter,
+        };
+        let qp = world.query_pipeline(filter);
+        let options = ShapeCastOptions {
+            max_time_of_impact: rise + offset.max(0.0),
+            target_distance: 0.0,
+            stop_at_penetration: false,
+            compute_impact_geometry_on_penetration: false,
+        };
+        qp.cast_shape(&to_rapier_pose(center, Quat::IDENTITY), UP, &shape, options)
+            .is_none()
+    }
 }
 
 /// True when the collider belongs to a dynamic body.
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 fn collider_is_dynamic(world: &PhysicsWorld, collider: rapier3d::geometry::ColliderHandle) -> bool {
     world
         .colliders
@@ -821,6 +953,7 @@ fn collider_is_dynamic(world: &PhysicsWorld, collider: rapier3d::geometry::Colli
         .is_some_and(|body| body.is_dynamic())
 }
 
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 fn collider_is_kinematic(world: &PhysicsWorld, collider: rapier3d::geometry::ColliderHandle) -> bool {
     world
         .colliders
@@ -831,6 +964,7 @@ fn collider_is_kinematic(world: &PhysicsWorld, collider: rapier3d::geometry::Col
 }
 
 /// Casts `shape` straight down from `pose`; returns the first hit within `max_dist`.
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 fn shape_cast_down(
     qp: &rapier3d::pipeline::QueryPipeline<'_>,
     shape: &dyn rapier3d::geometry::Shape,

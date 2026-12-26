@@ -334,7 +334,7 @@ impl FrameRenderer {
                     d,
                     "counted lod indices",
                     bytes.len() as u64,
-                    wgpu::BufferUsages::INDEX | crate::mesh_storage::blas_input_usage(d.features()),
+                    wgpu::BufferUsages::INDEX | crate::mesh_storage::rt_mesh_usage(d.features()),
                 );
                 let started = std::time::Instant::now();
                 q.write_buffer(&ib, 0, bytes);

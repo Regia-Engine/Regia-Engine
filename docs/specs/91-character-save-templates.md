@@ -225,16 +225,18 @@ entity (a level entity a saved component points at but that is not itself saved)
 ```rust
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveEntityId {
-    Runtime(u32),                       // a runtime-spawned saved entity: ordinal among the runtime entities
+    Runtime(u32),                       // a runtime-spawned saved entity: stable monotonic RuntimeSaveId
     Level { guid: u128, level: u128 },  // EntityGuid, and LevelMember's level (0 without one)
     Lost,                               // a reference that could not be kept (converted from format 1)
 }
 ```
 
 - **Order** (deterministic, so two saves of one world are byte-identical apart from the timestamp): entities with an
-  `EntityGuid` first, by `(level, guid)`, then runtime entities by entity index and generation (spawn-slot order).
-  Externals follow, sorted by `(level, guid)`.
-- A saved entity with an `EntityGuid` is `Level`; one without is `Runtime(n)`.
+  `EntityGuid` first, by `(level, guid)`, then runtime entities by their monotonic `RuntimeSaveId` (and entity index
+  and generation tie-break). Externals follow, sorted by `(level, guid)`.
+- A saved entity with an `EntityGuid` is `Level`; one without is assigned a stable `RuntimeSaveId` from the world's
+  `RuntimeSaveIds` allocator (`Runtime(id)`), and `SaveFileRaw::next_runtime_id` persists the high-water mark (format 3,
+  ADR-16582).
 
 ### 10.2 Writing references
 
@@ -256,11 +258,16 @@ A component type *holds references* when reflection reaches an `Entity` through 
 1. Every component is decoded (as before), then every reference is checked against the table: an index past the table or a
    generation other than 1 refuses the load before the world changes (`SaveError::Corrupt`, message starting
    `save_entity_ref_out_of_range`); a table shorter than `entities` (but not empty) or a `Runtime` entry among the
-   externals refuses it with `save_entity_ids_invalid`.
-2. The current `Saveable` entities are despawned and **every saved entity is spawned first** (empty, with `Saveable`).
-   A load removes only what the save records (ADR-7601): a non-`Saveable` child of a `Saveable` entity is detached first
-   (keeping its world pose) and, after step 5, re-parented to the respawned entity with its old parent's `EntityGuid` and
-   level (its local transform restored); without such an entity (a runtime parent) it stays a root where it was.
+   externals refuses it with `save_entity_ids_invalid`; a cycle among saved `ChildOf` links refuses it with
+   `save_entity_hierarchy_cycle` before the world changes (ADR-16582).
+2. The current `Saveable` entities are despawned and **every saved entity is spawned first** (empty, with `Saveable`, and
+   with its `RuntimeSaveId` when `entity_ids[i]` is `SaveEntityId::Runtime(id)` on format 2+; `RuntimeSaveIds` advances
+   past `next_runtime_id` and every loaded runtime id).
+   A load removes only what the save records (ADR-7601, ADR-16582): a non-`Saveable` child of a `Saveable` entity is
+   detached first (keeping its world pose) and, after step 5, re-parented to the respawned entity with its old parent's
+   stable id — either `(level, EntityGuid)` or `RuntimeSaveId` (its local transform restored). A child whose parent is
+   absent from the save, or whose re-attachment would close a `ChildOf` cycle (`save_entity_hierarchy_cycle` note),
+   stays a root at its baked world pose.
 3. Externals resolve against the live world: the entity whose `EntityGuid` and level match (lowest entity id on a tie).
    `Lost` and unmatched externals are *missing*.
 4. Every reference is remapped in a second pass. A missing target inside an `Option` becomes `None`
@@ -271,21 +278,26 @@ A component type *holds references* when reflection reaches an `Entity` through 
 The notes of the last save or load are in the resource `SaveEntityRefReport` (`op`, `notes: [{ code, entity, component,
 field }]`) and in `tracing` (`warn` for `_unsaved`, `_missing`, `_unmapped`; `debug` for `_cleared`).
 
-### 10.4 Format 2 and migration
+### 10.4 Format 2, Format 3 and migration
 
 `SAVE_FORMAT_VERSION` 1 → 2: `entity_ids` is a new trailing field of `SaveFileRaw` (postcard is positional, so format 1
 payloads are decoded with the format 1 layout). An **empty** `entity_ids` means the references were never converted (a format
 1 file, or one `regia upgrade-project` rewrote without the game's types): the loader converts them first, with the app's
 type registry: every non-placeholder `Entity` in a registered component becomes `Lost` (so it loads as `None` or as a
 skipped, reported component, as format 1 never kept them). A file with no references converts to nothing, so format 1 saves
-load unchanged. The engine handles the 1 → 2 step itself; a game's own `SaveMigrations` hook for version 1 still runs after
-it. `regia upgrade-project` rewrites `.save` v1 files to v2 with an empty table. `SaveHeader::from_bytes` reads the shared
-prefix of both layouts.
+load unchanged.
+
+`SAVE_FORMAT_VERSION` 2 → 3 (ADR-16582): `next_runtime_id: u32` is a new trailing field of `SaveFileRaw` persisting the
+monotonic `RuntimeSaveIds` counter. Format 2 payloads are decoded with the format 2 layout and infer `next_runtime_id` as
+one past the largest `SaveEntityId::Runtime(n)` in `entity_ids` (or `0` when none is present). The engine handles both
+1 → 2 and 2 → 3 itself; a game's own `SaveMigrations` hooks for versions 1 and 2 still run after them.
+`regia upgrade-project` rewrites `.save` v1 and v2 files to v3. `SaveHeader::from_bytes` reads the shared prefix of all
+layouts.
 
 ### 10.5 Agent
 
-`save.inspect { slot }` → `{ slot, version, current_version, entities: [{ id, key, components, refs: [{ component, field, target, target_key }] }],
-externals: [{ id, key }], legacy_refs, last_report: { op, notes } | null }` (`key`: `runtime:3`, `level:<guid>`, `lost`;
+`save.inspect { slot }` → `{ slot, version, current_version, legacy_refs, next_runtime_id, entities: [{ id, key, components, refs: [{ component, field, target, target_key }] }],
+externals: [{ id, key }], last_report: { op, notes } | null }` (`key`: `runtime:3`, `level:<guid>`, `lost`;
 `Entity::PLACEHOLDER` is "no entity" and is not listed). Errors: `F0003` no save plugin, `NOT_FOUND` missing slot, `F0001` unreadable file. Page
 `book/agents/save-entity-refs.md`.
 

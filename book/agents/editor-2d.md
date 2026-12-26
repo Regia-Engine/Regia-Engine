@@ -458,6 +458,76 @@ Errors are JSON-RPC `-32602` (invalid params) with the code in `data.code`:
 Acceptance: `cargo test -p regia_editor --test zoom_goto_reset nav13`; dispatcher coverage: the
 `view2d.*` arms of `every_panel_action_runs_headless` in `agent_parity_shell`.
 
+## The 2D scene view (ADR-15329)
+
+A project whose `Regia.toml` has a `[game2d]` table opens in the 2D scene view: one front
+orthographic pane looking down −Z, +X right, +Y up, with no perspective pane, no quad layout and no Z
+handles. `editor.set_viewport {layout: "2d"}` turns it on for any project and `{layout: "3d"}` goes
+back to the saved 3D layout (View ▸ 3D layout); the choice is remembered per project in
+`.regia/view_layout.txt`. The view is drawn by the 2D renderer with the grid, the game camera's
+virtual frame (a rectangle the size of `pixel_perfect` or the window at `pixels_per_unit`) and the
+selection outline on top. Show ▸ Colliders adds each `Collider2d` outline and the view-plane
+projection of each 3D collider. Show ▸ light radii adds a circle for each selected point light and
+a cone for each selected spot light. Zoom is pane pixels per virtual pixel: steps go by whole multiples from 1
+up and halve below 1, so pixel art stays square; Ctrl+wheel (or `zoom`) takes any value from 1/16 to
+64. `tile_mode` reports whether tile editing (`editor.mode2d_set {active}`) is on. The view is view state: nothing goes on the undo stack.
+
+| Method | Params | Result |
+|---|---|---|
+| `editor.view2d_get` | — | `{ active, layout, center: [x, y], zoom, integer_zoom, virtual_frame: { min, size } \| null, tile_mode, pane: [w, h], pixels_per_unit, playing }` |
+| `editor.view2d_set` | `center?: [x, y]`, `zoom?`, `pane?: [w, h]`, `frame?` (`selection` / `level` / `camera`) | the same as `view2d_get` |
+| `editor.set_viewport` | `layout: "2d"` or `"3d"` (with the other layouts as before) | adds `view: "2d" \| "3d"` |
+| `editor.pick` | `x`, `y` (pane pixels; with `width`/`height` they are rescaled to the pane), `box?: [x0, y0, x1, y1]`, `select?` | in 2D `{ entity \| null, name, point, candidates, view: "2d", method: "2d" }`; with `box` `{ entity, entities, box, view: "2d", method: "2d" }` |
+| `world.pick` | `view: "2d"` with `point: [x, y]` (world) or `screen: [x, y]` (pane pixels) | `{ entity \| null, name, point, candidates, view: "2d" }`, the entity a click there selects |
+| `editor.gizmo_drag` | in 2D: `axis?` (`x` / `y` / `xy`), `translate?: [x, y]`, `rotate_deg?` (degrees about Z), `scale?: [x, y]`, `shift?`, `invert_grid?` | `{ moved, copies, pivot, view: "2d", translate, rotate_deg, snapped }` |
+| `editor.set_snap` | adds `pixel?`, `grid2d?`, `rotation2d_deg?` | adds `pixel`, `pixel_step`, `grid2d`, `grid2d_step`, `rotation2d_deg` |
+| `editor.handle2d_list` | `entity` | `{ entity, kinds, handles: [{ kind, id, at: [x, y] }] }` |
+| `editor.handle2d_drag` | `entity`, `kind` (`rect`), `handle` (`rect_right`, `rect_top_left`, …), `delta: [x, y]` | `{ entity, kind, handle, size, translation }` |
+
+**Picking.** A click picks the front-most sprite in draw order (higher z first, then the later
+entity) whose atlas texel under the point has alpha 128 or more, so clicks through transparent
+corners reach the sprite behind. Locked and hidden entities are not pickable. Clicking again
+within 2 pane pixels selects the next sprite under the point; `candidates` lists them front to back. `box`
+selects every sprite whose bounds meet the rectangle.
+
+**Gizmo and snapping.** In 2D the gizmo moves along X, Y or freely, rotates about Z and scales X and
+Y; a third translate or scale component, or a rotation about X or Y, is refused with
+`mode2d_axis_locked`. The moved position snaps to the grid when `grid2d` is on (Ctrl, or
+`invert_grid: true`, inverts that for one drag), otherwise to 1/`pixels_per_unit` when pixel snap is
+on (the default in pixel-art projects). With rotation snap on (`editor.set_snap {angle: true}`)
+rotation snaps to `rotation2d_deg` (15° by default), or 90° while Shift (`shift: true`) is held.
+
+**Rect handles.** The built-in `rect` kind's edge and corner handles resize
+`Sprite::size`, and the transform moves so the opposite edge stays where it was for the sprite's
+anchor. A 9-slice sprite never gets smaller than its border sums. Each drag is one undo entry.
+Collider, occluder and light handles join the same registry.
+
+**Play.** Play draws the game's active `Camera2d` (its virtual size and bars); `editor.screenshot`
+captures that frame while the game runs and the edit view otherwise. Stop restores the view's
+center, zoom and the selection.
+
+```text
+editor.set_viewport {"layout": "2d"}
+editor.view2d_set {"frame": "camera"}
+editor.pick {"x": 320, "y": 180}                          # front-most opaque sprite
+editor.pick {"x": 320, "y": 180}                          # the next one under the point
+world.pick {"view": "2d", "point": [2.5, 1.0]}
+editor.set_snap {"pixel": true, "rotation2d_deg": 15}
+editor.gizmo_drag {"axis": "x", "translate": [0.3, 0]}
+editor.handle2d_drag {"entity": 4294967301, "kind": "rect", "handle": "rect_right", "delta": [1, 0]}
+```
+
+| Code | Meaning |
+|---|---|
+| `mode2d_not_2d_view` | The method or parameter needs the 2D scene view, and it is off. |
+| `mode2d_axis_locked` | A Z component (translate, scale, rotation about X or Y, a 3-element delta) in the 2D view. |
+| `mode2d_bad_zoom` | `zoom` is not a finite number from 1/16 to 64. |
+| `mode2d_nothing_to_frame` | `frame: selection` with no selected sprite, or `level` with no sprite. |
+| `handle2d_unknown_kind` | No 2D handle kind of that name. |
+| `handle2d_not_applicable` | The entity has nothing that kind edits (no `Sprite`), or the handle id is unknown. |
+
+Acceptance: `cargo test -p regia_editor --test mode2d_scene_view`.
+
 ## Tileset editing (ADR-12836)
 
 | Method | Params | Result |
@@ -645,6 +715,8 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 editor.autotile_get
 editor.autotile_open {"path": "<path>"}
 editor.autotile_select
+editor.handle2d_list {"entity": 4294967301}
+editor.handle2d_drag {"entity": 4294967301, "kind": "rect", "handle": "rect_right", "delta": [1, 0]}
 editor.mode2d_guides {"tolerance": 0.01}
 editor.tilemap_tilesets {"op": "<op>", "to": 4294967301}
 editor.tile_pattern_delete {"name": "<name>"}
@@ -657,4 +729,6 @@ editor.tileset_remap {"entries": [{"from_gid": 2, "to_gid": 1}], "preview": true
 editor.tile_stamp {"action": "copy"}
 editor.tile_scene_tiles
 editor.tileset_editor
+editor.view2d_get
+editor.view2d_set {"zoom": 4}
 ```

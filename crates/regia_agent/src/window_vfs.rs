@@ -10,9 +10,9 @@
 
 use regia_app::prelude::*;
 use regia_platform::{
-    CursorGrab, CursorGrabState, CursorRelease, ExtraWindowRefused, MonitorSelector, MountPoint, PresentMode,
-    PrimaryWindow, RenderFramesSkipped, Vfs, VfsError, VfsPath, Window, WindowHandles, WindowMode,
-    WindowOcclusion, WindowStatus,
+    CursorGrab, CursorGrabState, CursorRelease, ExtraWindowRefused, MobileScreen, MobileScreenApplied,
+    MonitorSelector, MountPoint, PresentMode, PrimaryWindow, RenderFramesSkipped, ScreenOrientation, Vfs,
+    VfsError, VfsPath, Window, WindowHandles, WindowMode, WindowOcclusion, WindowStatus,
 };
 use serde_json::{Map, Value, json};
 
@@ -180,6 +180,50 @@ fn window_json(
     })
 }
 
+fn mobile_screen_json(screen: &MobileScreen) -> Value {
+    json!({
+        "orientation": screen.orientation.as_str(),
+        "defer_system_edge_gestures": screen.defer_system_edge_gestures,
+        "hide_home_indicator": screen.hide_home_indicator,
+    })
+}
+
+/// `window.set`'s `mobile_screen` object over the current settings; `None` when it is not given.
+fn mobile_screen_param(world: &World, params: &Value) -> Result<Option<MobileScreen>, RpcError> {
+    let Some(given) = params.get("mobile_screen").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let fields = given
+        .as_object()
+        .ok_or_else(|| RpcError::wrong_type("mobile_screen", "an object"))?;
+    let known = ["orientation", "defer_system_edge_gestures", "hide_home_indicator"];
+    if let Some(key) = fields.keys().find(|key| !known.contains(&key.as_str())) {
+        return Err(unknown_value("mobile_screen", key, &known.join(", ")));
+    }
+    let mut screen = world.get_resource::<MobileScreen>().copied().unwrap_or_default();
+    if let Some(name) = opt_str(given, "orientation")? {
+        screen.orientation = ScreenOrientation::parse(name)
+            .map_err(|_| unknown_value("orientation", name, "landscape, portrait, all"))?;
+    }
+    if let Some(defer) = opt_bool(given, "defer_system_edge_gestures")? {
+        screen.defer_system_edge_gestures = defer;
+    }
+    if let Some(hide) = opt_bool(given, "hide_home_indicator")? {
+        screen.hide_home_indicator = hide;
+    }
+    Ok(Some(screen))
+}
+
+/// Adds the full-screen settings of a mobile window: the requested ones, and those the open window
+/// has (`null` where the platform ignores them).
+fn with_mobile_screen(world: &World, mut body: Value) -> Value {
+    let requested = world.get_resource::<MobileScreen>().copied().unwrap_or_default();
+    let applied = world.get_resource::<MobileScreenApplied>().and_then(|a| a.0);
+    body["mobile_screen"] = mobile_screen_json(&requested);
+    body["mobile_screen_applied"] = applied.as_ref().map_or(Value::Null, mobile_screen_json);
+    body
+}
+
 /// Adds `extra_windows` to a `window.get` / `window.set` answer: every other `Window` entity in
 /// entity order, with its title, whether it has an OS window, and the typed refusal when the platform
 /// or the OS declined to open one (ADR-14074).
@@ -227,6 +271,7 @@ pub(crate) fn window_get(world: &mut World) -> Result<Value, RpcError> {
         occluded,
         skipped,
     );
+    let body = with_mobile_screen(world, body);
     Ok(with_extra_windows(world, entity, body))
 }
 
@@ -265,8 +310,8 @@ fn opt_edge(params: &Value, key: &str) -> Result<Option<f64>, RpcError> {
 }
 
 /// `window.set { title?, width?, height?, mode?, monitor?, present_mode?, resizable?,
-/// decorations?, cursor_visible?, cursor_grab?, ime_enabled? }`: every given field is checked
-/// before any is applied; returns the window as `window.get` does.
+/// decorations?, cursor_visible?, cursor_grab?, ime_enabled?, mobile_screen? }`: every given field
+/// is checked before any is applied; returns the window as `window.get` does.
 pub(crate) fn window_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let entity = primary_window(world)?;
     let title = opt_str(params, "title")?;
@@ -322,6 +367,7 @@ pub(crate) fn window_set(world: &mut World, params: &Value) -> Result<Value, Rpc
     let ime_enabled = opt_bool(params, "ime_enabled")?;
     let occluded = os_occluded(world, entity);
     let skipped = frames_skipped(world, entity);
+    let mobile_screen = mobile_screen_param(world, params)?;
     let mut window = world
         .get_mut::<Window>(entity)
         .ok_or_else(|| RpcError::internal("the primary window lost its Window component"))?;
@@ -358,6 +404,9 @@ pub(crate) fn window_set(world: &mut World, params: &Value) -> Result<Value, Rpc
     if let Some(b) = ime_enabled {
         window.ime_enabled = b;
     }
+    if let Some(screen) = mobile_screen {
+        world.insert_resource(screen);
+    }
     let window = world
         .get::<Window>(entity)
         .ok_or_else(|| RpcError::internal("the primary window lost its Window component"))?;
@@ -371,6 +420,7 @@ pub(crate) fn window_set(world: &mut World, params: &Value) -> Result<Value, Rpc
         occluded,
         skipped,
     );
+    let body = with_mobile_screen(world, body);
     Ok(with_extra_windows(world, entity, body))
 }
 
@@ -640,6 +690,51 @@ mod tests {
             assert_eq!(code(&err), want);
         }
         assert_eq!(call(&mut world, "window.get", json!({})).ok(), Some(set));
+    }
+
+    /// `window.set { mobile_screen }` changes only the given fields, and `mobile_screen_applied` is
+    /// what the platform layer says the open window has.
+    #[test]
+    fn kib_ios_lifecycle_platform_window_set_changes_the_mobile_screen() {
+        let mut world = World::new();
+        world.spawn((Window::default(), PrimaryWindow));
+        let default =
+            json!({ "orientation": "all", "defer_system_edge_gestures": true, "hide_home_indicator": true });
+        let got = call(&mut world, "window.get", json!({})).unwrap_or_else(|e| panic!("get: {e:?}"));
+        assert_eq!(got["mobile_screen"], default);
+        assert_eq!(got["mobile_screen_applied"], Value::Null);
+        let set = call(
+            &mut world,
+            "window.set",
+            json!({ "mobile_screen": { "orientation": "portrait", "hide_home_indicator": false } }),
+        )
+        .unwrap_or_else(|e| panic!("set: {e:?}"));
+        let want = json!({ "orientation": "portrait", "defer_system_edge_gestures": true, "hide_home_indicator": false });
+        assert_eq!(set["mobile_screen"], want);
+        assert_eq!(
+            set["mobile_screen_applied"],
+            Value::Null,
+            "nothing applied it yet"
+        );
+        // A refused field leaves everything, the title included, as it was.
+        for (bad, want) in [
+            (json!({ "orientation": "sideways" }), "window_value_unknown"),
+            (json!({ "brightness": 1 }), "window_value_unknown"),
+        ] {
+            let err = call(
+                &mut world,
+                "window.set",
+                json!({ "title": "x", "mobile_screen": bad }),
+            )
+            .expect_err("refused");
+            assert_eq!(code(&err), want);
+        }
+        call(&mut world, "window.set", json!({ "mobile_screen": [] })).expect_err("not an object");
+        world.insert_resource(MobileScreenApplied(world.get_resource::<MobileScreen>().copied()));
+        let got = call(&mut world, "window.get", json!({})).unwrap_or_else(|e| panic!("get: {e:?}"));
+        assert_eq!(got["title"], Window::default().title);
+        assert_eq!(got["mobile_screen"], want);
+        assert_eq!(got["mobile_screen_applied"], want);
     }
 
     /// `window.set { monitor }` selects the output a fullscreen window covers; `window.get`

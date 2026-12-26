@@ -1515,6 +1515,61 @@ fn replace_main_surface(dock: &mut DockState<Panel>, tree: &DockTree) {
     *dock.main_surface_mut() = std::mem::replace(fresh.main_surface_mut(), egui_dock::Tree::new(Vec::new()));
 }
 
+fn saved_closed_tab(panel: Panel, slot: &HiddenSlot) -> crate::editor_layout::SavedClosedTab {
+    use crate::editor_layout::{SavedClosedTab, SavedCollapsed, tab_id};
+    SavedClosedTab {
+        panel: tab_id(&panel),
+        tab_index: slot.tab_index,
+        was_active: slot.was_active,
+        before: slot.before.iter().map(tab_id).collect(),
+        after: slot.after.iter().map(tab_id).collect(),
+        collapsed: slot.collapsed.as_ref().map(|leaf| match leaf {
+            CollapsedLeaf::Split {
+                axis,
+                first,
+                fraction,
+                sibling_tabs,
+            } => SavedCollapsed::Split {
+                axis: *axis,
+                first: *first,
+                fraction: *fraction,
+                sibling_tabs: sibling_tabs.iter().map(tab_id).collect(),
+            },
+            CollapsedLeaf::Floating { rect } => SavedCollapsed::Floating { rect: *rect },
+        }),
+    }
+}
+
+fn panels_of_ids(ids: &[String]) -> Vec<Panel> {
+    ids.iter()
+        .filter_map(|id| crate::editor_layout::panel_of_tab(id))
+        .collect()
+}
+
+fn hidden_slot_from_saved(saved: &crate::editor_layout::SavedClosedTab) -> HiddenSlot {
+    use crate::editor_layout::SavedCollapsed;
+    HiddenSlot {
+        tab_index: saved.tab_index,
+        was_active: saved.was_active,
+        before: panels_of_ids(&saved.before),
+        after: panels_of_ids(&saved.after),
+        collapsed: saved.collapsed.as_ref().map(|leaf| match leaf {
+            SavedCollapsed::Split {
+                axis,
+                first,
+                fraction,
+                sibling_tabs,
+            } => CollapsedLeaf::Split {
+                axis: *axis,
+                first: *first,
+                fraction: *fraction,
+                sibling_tabs: panels_of_ids(sibling_tabs),
+            },
+            SavedCollapsed::Floating { rect } => CollapsedLeaf::Floating { rect: *rect },
+        }),
+    }
+}
+
 fn collect_subtree_tabs(tree: &egui_dock::Tree<Panel>, index: NodeIndex, out: &mut Vec<Panel>) {
     if index.0 >= tree.len() {
         return;
@@ -1725,6 +1780,12 @@ fn tab_id_static(panel: Panel) -> &'static str {
     match panel {
         Panel::UtilityPanel(id, _) => {
             crate::utility_panel::intern(&format!("{}{id}", crate::editor_layout::UTILITY_TAB_PREFIX))
+        }
+        Panel::ToolView(id) => {
+            crate::utility_panel::intern(&format!("{}{id}", crate::editor_layout::TOOL_VIEW_TAB_PREFIX))
+        }
+        Panel::ExtensionPanel(id, _) => {
+            crate::utility_panel::intern(&format!("{}{id}", crate::editor_layout::EXTENSION_TAB_PREFIX))
         }
         other => other.id(),
     }
@@ -1980,6 +2041,26 @@ impl DockViews {
         LayoutDoc::from_dock_with(&next, &positions)
     }
 
+    /// Closed-tab slots in save order, capped at [`crate::editor_layout::MAX_TABS`].
+    pub(crate) fn saved_closed_tabs(&self) -> Vec<crate::editor_layout::SavedClosedTab> {
+        self.closed_slots
+            .iter()
+            .take(crate::editor_layout::MAX_TABS)
+            .map(|(panel, slot)| saved_closed_tab(*panel, slot))
+            .collect()
+    }
+
+    /// Replaces this workspace's closed-tab slots with those read from a layout file.
+    pub(crate) fn import_closed_slots(&mut self, tabs: &[crate::editor_layout::SavedClosedTab]) {
+        self.closed_slots.clear();
+        for saved in tabs.iter().take(crate::editor_layout::MAX_TABS) {
+            let Some(panel) = crate::editor_layout::panel_of_tab(&saved.panel) else {
+                continue;
+            };
+            self.closed_slots.push((panel, hidden_slot_from_saved(saved)));
+        }
+    }
+
     pub(crate) fn persistent_snapshot(
         &self,
         dock: &DockState<Panel>,
@@ -1988,6 +2069,7 @@ impl DockViews {
     ) -> LayoutDoc {
         let mut doc = self.persistence_layout(dock, rects);
         populate_layout_instances(&mut doc, world);
+        crate::editor_layout::fill_saved_view_state(&mut doc, world, self.saved_closed_tabs());
         doc
     }
 
@@ -2187,6 +2269,7 @@ impl DockViews {
             }
         }
         populate_layout_instances(&mut doc, world);
+        crate::editor_layout::fill_saved_view_state(&mut doc, world, self.saved_closed_tabs());
         // The folder may not exist yet (the first override of this user config).
         let written = path
             .parent()
@@ -3297,7 +3380,7 @@ fn layouts_menu(ui: &mut egui::Ui, world: &mut World, naming: &mut LayoutNaming)
     let mut toast = None;
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut naming.new_name)
+            crate::controls::floor_singleline(ui, &mut naming.new_name)
                 .hint_text(tr!("ed-workspaces-layout-name", "Layout name"))
                 .desired_width(160.0),
         )
@@ -3358,7 +3441,7 @@ fn layouts_menu(ui: &mut egui::Ui, world: &mut World, naming: &mut LayoutNaming)
             crate::agent_parity::action_enabled(ui, false, &crate::agent_parity::VIEW_LAYOUT_EXPORT, None);
     }
     ui.add(
-        egui::TextEdit::singleline(&mut naming.rename_to)
+        crate::controls::floor_singleline(ui, &mut naming.rename_to)
             .hint_text(tr!("ed-workspaces-new-name-for-rename", "New name (for Rename)"))
             .desired_width(160.0),
     )
@@ -3393,7 +3476,13 @@ fn layouts_menu(ui: &mut egui::Ui, world: &mut World, naming: &mut LayoutNaming)
                 });
             }
             // `editor.layout_save_named { name, rename_from }`.
-            if ui.small_button(tr!("ed-workspaces-rename", "Rename")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-workspaces-rename", "Rename"),
+                ))
+                .clicked()
+            {
                 toast = Some(match rename_named_layout(&dir, &layout.name, &naming.rename_to) {
                     Ok(renamed) => tr!(
                         "ed-workspaces-layout-renamed",
@@ -3411,7 +3500,13 @@ fn layouts_menu(ui: &mut egui::Ui, world: &mut World, naming: &mut LayoutNaming)
                 toast = Some(message);
             }
             // `editor.layout_delete { name }`.
-            if ui.small_button(tr!("ed-workspaces-delete", "Delete")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-workspaces-delete", "Delete"),
+                ))
+                .clicked()
+            {
                 toast = Some(match delete_named_layout(&dir, &layout.name) {
                     Ok(_) => tr!(
                         "ed-workspaces-layout-deleted",
@@ -4070,6 +4165,17 @@ pub(crate) fn resolve_panel_id(world: &mut World, id: &str, open_utility: bool) 
                 "unknown_panel",
                 format!("no panel has the id {id:?}"),
                 "ids such as viewport, content, utility:starter/rename_with_prefix",
+            )
+        });
+    }
+    if id.starts_with(crate::editor_layout::TOOL_VIEW_TAB_PREFIX)
+        || id.starts_with(crate::editor_layout::EXTENSION_TAB_PREFIX)
+    {
+        return crate::editor_layout::panel_of_tab(id).ok_or_else(|| {
+            bad(
+                "unknown_panel",
+                format!("no panel has the id {id:?}"),
+                "ids such as viewport, content, tool:my-tool, ext:my.panel",
             )
         });
     }
@@ -5509,7 +5615,7 @@ mod tests {
         switch(&mut views, &mut dock, world, LEVEL_WORKSPACE);
         assert!(!file.exists(), "an unedited dock wrote an override");
 
-        // Back on Terrain: the shown tab, a game tab and an extension panel are not edits either.
+        // Back on Terrain: the shown tab and a transient game tab are not layout edits either.
         switch(&mut views, &mut dock, world, "terrain");
         assert!(!file.exists());
         let before = layout(&dock);
@@ -5517,8 +5623,6 @@ mod tests {
         let _ = dock.set_active_tab(dock.find_tab(&Panel::Viewport).expect("tab"));
         dock.main_surface_mut()
             .push_to_focused_leaf(Panel::GameView(crate::pie_process::ProcessRole::Server));
-        dock.main_surface_mut()
-            .push_to_focused_leaf(Panel::ExtensionPanel("test.tools", "Tools"));
         assert_ne!(
             crate::editor_layout::dock_extras_fingerprint(&dock),
             extras,

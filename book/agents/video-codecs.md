@@ -62,16 +62,24 @@ and `--json` (and so `agent.package`'s `result.report`, see [Cook and package](c
 - When a project manifest cannot be read, `codecs` carries `error` with the reason beside `default`,
   `opt_in` and `opt_in_asm`, and the dry-run line reads `codecs: unknown (...)`.
 
-The answer comes from the declared features of the crate the package builds (the project root, or
-`launcher/`; `server/` for a `--server` package of a split project), its path dependencies inside the
-project, their `[features]` tables (weak `x?/f` entries count once `x` is part of the build),
-`[workspace.dependencies]` (`workspace = true` inherits the entry's features, `path` and `package`), the
-`[target.<cfg>.dependencies]` tables that apply to the package's `--platform`, and the profile's
-`--features` and `--no-default-features`. A target table whose cfg the report cannot answer for the
-platform (`target_env`, `target_arch` on Linux when the answer depends on the build machine, or a target
-triple of the platform's own OS) is an error, as is an unreadable or invalid root `Cargo.toml`. Cargo unifies features across one build, so a
-crate from outside the project that enables `regia/media-codecs` itself would still turn the codecs on
-without showing here; `video.codecs` on the built binary is the ground truth.
+For a Cargo-resolvable project on disk, the answer comes from Cargo's unified normal dependency
+graph (`cargo tree --edges no-dev,no-build,no-proc-macro`) for the crate the package builds (the
+project root, or `launcher/`; `server/` for a `--server` package of a split project), the
+profile's `--features` and `--no-default-features`, and the package's target triple(s). External
+path, git and registry dependencies and direct `regia_media` dependencies unify identically to
+`cargo build`, while dev-dependencies, build-dependencies, proc-macros and unbuilt workspace
+members stay isolated, so the report agrees with `video.codecs` on the built binary. When an
+external dependency cannot be resolved or candidate target triples disagree on the linked codecs,
+`codecs` reports `error` (`codecs: unknown (...)` in `--dry-run`) rather than guessing `"off"`.
+
+For synthetic manifest-only fixtures (no source targets or placeholder engine paths), the static
+evaluator reads the built crate, its reachable path dependencies, `[workspace.dependencies]`
+(`workspace = true` inherits features, `path` and `package`), weak `x?/f` entries on active or
+required dependencies, and `[target.<cfg>.dependencies]` tables using Kleene strong three-valued
+logic: `cfg(all(..))` and `cfg(any(..))` short-circuit over unsupported keys such as `target_env`
+or `target_vendor` when another operand already decides the table, while non-decisive unknown keys,
+malformed `cfg(..)` syntax, architecture-dependent tables and unreadable or invalid root
+`Cargo.toml` files report `error`.
 
 ## Ask a build what it decodes
 

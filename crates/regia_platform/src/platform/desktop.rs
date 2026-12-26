@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Linux, Windows and macOS, and for now browsers (`wasm32`). OS-specific services live in `linux.rs`,
-//! `windows.rs`, `macos.rs` and `web.rs`; this module holds what they share.
+//! Linux, FreeBSD, Windows and macOS, and for now browsers (`wasm32`). OS-specific services live in
+//! `linux.rs` (shared with FreeBSD), `freebsd.rs`, `windows.rs`, `macos.rs` and `web.rs`; this module
+//! holds what they share.
 
 use std::time::Duration;
 
@@ -13,12 +14,16 @@ use super::EventLoopSetupError;
 use crate::services::{DisplayLuminance, SafeArea, ServiceError};
 use crate::vfs::{DirMount, MountPoint, Vfs, resolve_assets_root};
 
+#[cfg(target_os = "freebsd")]
+pub(crate) use super::freebsd::os_info;
 #[cfg(all(has_window, target_os = "ios"))]
 pub(crate) use super::ios::set_frame_rate_hint;
 #[cfg(target_os = "ios")]
 pub(crate) use super::ios::{open_url, os_info, set_keep_screen_on, system_locale};
-#[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))]
-pub(crate) use super::linux::{open_url, os_info, system_locale};
+#[cfg(target_os = "linux")]
+pub(crate) use super::linux::os_info;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) use super::linux::{open_url, system_locale};
 #[cfg(target_os = "macos")]
 pub(crate) use super::macos::{open_url, os_info, system_locale};
 #[cfg(windows)]
@@ -27,7 +32,7 @@ pub(crate) use super::windows::{open_url, os_info, system_captions, system_local
 #[cfg(target_arch = "wasm32")]
 pub(crate) use super::web::{open_url, os_info, system_locale};
 
-/// Desktop Linux and macOS have no setting for it.
+/// Desktop Linux, FreeBSD and macOS have no setting for it.
 #[cfg(not(windows))]
 pub(crate) fn system_captions() -> Option<bool> {
     None
@@ -51,7 +56,7 @@ pub(crate) fn build_event_loop(_world: &mut World) -> Result<EventLoop<()>, Even
     Ok(builder.build()?)
 }
 
-#[cfg(all(has_window, target_os = "linux"))]
+#[cfg(all(has_window, any(target_os = "linux", target_os = "freebsd")))]
 fn apply_winit_any_thread<T>(builder: &mut winit::event_loop::EventLoopBuilder<T>) {
     use winit::platform::wayland::EventLoopBuilderExtWayland;
     EventLoopBuilderExtWayland::with_any_thread(builder, true);
@@ -63,7 +68,7 @@ fn apply_winit_any_thread<T>(builder: &mut winit::event_loop::EventLoopBuilder<T
     builder.with_any_thread(true);
 }
 
-#[cfg(all(has_window, not(any(target_os = "linux", windows))))]
+#[cfg(all(has_window, not(any(target_os = "linux", target_os = "freebsd", windows))))]
 fn apply_winit_any_thread<T>(_builder: &mut winit::event_loop::EventLoopBuilder<T>) {}
 
 /// Nothing to set up on desktop.

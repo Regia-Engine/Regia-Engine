@@ -409,7 +409,7 @@ fn cell(text: &str) -> String {
 #[must_use]
 pub fn report_path(workspace: &Path, date: &str) -> PathBuf {
     workspace
-        .join(".claude/orchestration/reports")
+        .join("maintainer-scripts/reports")
         .join(format!("sweep-{date}.md"))
 }
 

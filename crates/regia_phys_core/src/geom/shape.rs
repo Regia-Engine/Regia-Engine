@@ -114,6 +114,8 @@ impl core::fmt::Display for CollisionModelShapeError {
 impl std::error::Error for CollisionModelShapeError {}
 
 /// A collision shape in body coordinates.
+// A height field is stored inline: a boxed one would add a pointer read to every terrain contact and query.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     /// A sphere.

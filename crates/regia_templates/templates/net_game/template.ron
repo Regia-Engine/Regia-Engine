@@ -1,0 +1,18 @@
+TemplateDescriptor(
+    format_version: 1,
+    id: "net_game",
+    aliases: ["net-game"],
+    title: "Net Game",
+    summary: "A networked game: a dedicated server and a client of one shared simulation, over encrypted UDP.",
+    kind: Networked,
+    dimension: "3d",
+    gameplay: [Rust],
+    gallery: false,
+    thumbnail: "assets/thumbnail.png",
+    platforms: ["linux", "windows", "macos", "deck"],
+    features: ["3d", "net"],
+    starter_default: None,
+    constraints: [],
+    smoke: Some("game/tests/hosted.rs"),
+    min_engine: "0.9.4",
+)

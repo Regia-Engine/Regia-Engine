@@ -139,6 +139,7 @@ fn map(width: u32, height: u32) -> TileMapAsset {
             spacing: 0,
             margin: 0,
             tiles: Vec::new(),
+            properties: std::collections::BTreeMap::new(),
         }],
         layers: vec![MapLayer::Tiles(TileLayer {
             name: "g".into(),

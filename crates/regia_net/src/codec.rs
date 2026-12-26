@@ -130,19 +130,10 @@ const ENTITY_LAYOUT: &str = "entity";
 
 /// Feeds a codec's shape into the protocol hash (spec 71 § 11: component list, order, audience
 /// variant and every field's codec).
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct LayoutHasher {
     hasher: blake3::Hasher,
     saw_entity: bool,
-}
-
-impl Default for LayoutHasher {
-    fn default() -> Self {
-        Self {
-            hasher: blake3::Hasher::new(),
-            saw_entity: false,
-        }
-    }
 }
 
 impl LayoutHasher {

@@ -2,7 +2,9 @@
 //! Embedded Lua 5.1 for mods (`docs/specs/84-lua-mods.md`, ADR-1751).
 //!
 //! Optional: the umbrella crate's `lua` feature (`regia = { features = ["lua"] }`) re-exports this
-//! crate as `regia::lua`. Without it no Lua is compiled.
+//! crate as `regia::lua` and builds Lua 5.1. The `luau` feature builds Luau instead (ADR-15578).
+//! Lua 5.1 stays the default. Enabling both features fails the build. Luau native code generation
+//! stays off. Without either feature no script VM is compiled.
 //!
 //! Every mod runs in its own sandboxed Lua state:
 //!
@@ -30,7 +32,7 @@
 //! (and [`ModWorldView`] for mods that set [`LuaModManifest::parallel_tick`]). The default `ecs` feature adds
 //! `EcsModWorld`, the ECS world, and `LuaModsPlugin`, which wires it into an app and registers the
 //! `lua.*` agent methods (`book/agents/lua-mods.md`). A game that owns its own simulation builds
-//! this crate with `default-features = false` and implements the two world traits over its own
+//! this crate with `default-features = false` and either `lua51` or `luau`, implementing the traits over its own
 //! state; that build links no ECS crate (`book/agents/lua-parallel-mods.md`, ADR-16218).
 //!
 //! A host runs on one side of a networked game ([`ScriptAuthority`], ADR-8466). On the host side
@@ -68,6 +70,7 @@ mod agent;
 mod authority;
 mod buffered;
 mod components;
+mod dialect;
 #[cfg(feature = "ecs")]
 mod ecs;
 mod error;
@@ -93,6 +96,10 @@ pub use authority::{
 pub use components::{
     ComponentDecl, LuaComponent, LuaValue, MAX_DECL_BYTES, MAX_DECLS_PER_MOD, MAX_ENUM_OPTION_BYTES,
     MAX_ENUM_OPTIONS, MAX_NAME_BYTES, MAX_PROPS_PER_DECL, PropDecl, PropType,
+};
+pub use dialect::{
+    DIALECT, LUAU_NATIVE_CODEGEN, SANDBOX_MODE, TypeCheckError, TypeCheckReport, regia_api_definitions,
+    type_check,
 };
 #[cfg(feature = "ecs")]
 pub use ecs::{EcsModWorld, LuaModsPlugin, LuaModsSet, LuaSpawned};
@@ -131,6 +138,30 @@ pub const API_VERSION: u32 = 1;
 /// The Lua 5.1.5 copyright and licence text, for a game's credits or notices screen (ADR-1751 § 10).
 pub const LUA_LICENSE_NOTICE: &str = "Lua 5.1.5\n\
 Copyright (C) 1994-2012 Lua.org, PUC-Rio.\n\
+\n\
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and \
+associated documentation files (the \"Software\"), to deal in the Software without restriction, \
+including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, \
+and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, \
+subject to the following conditions:\n\
+\n\
+The above copyright notice and this permission notice shall be included in all copies or substantial \
+portions of the Software.\n\
+\n\
+THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT \
+LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN \
+NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, \
+WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE \
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.\n";
+
+/// The Luau copyright and licence text, for a game's credits or notices screen (ADR-15578).
+///
+/// The words are the `LICENSE` file of `luau0-src` 0.22.0+luau740, the crate this build compiles.
+/// The en dash in the Lua.org copyright line is the character in that file.
+pub const LUAU_LICENSE_NOTICE: &str = "Luau\n\
+Copyright (c) 2022-2025 Aleksandr Orlenko (luau-src crate)\n\
+Copyright (c) 2019-2024 Roblox Corporation\n\
+Copyright (c) 1994–2019 Lua.org, PUC-Rio.\n\
 \n\
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and \
 associated documentation files (the \"Software\"), to deal in the Software without restriction, \

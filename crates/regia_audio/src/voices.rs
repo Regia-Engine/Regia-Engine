@@ -8,7 +8,7 @@
 //! and reviving kira handles is executed by [`crate::Audio`], which owns the backend.
 
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::id_hash::{IdMap, IdSet};
 use std::sync::Arc;
@@ -306,6 +306,81 @@ pub struct ReconcileActions {
     pub revive: Vec<SoundInstanceId>,
 }
 
+/// Default maximum number of source-captured voice lifecycle events buffered between drains.
+pub const VOICE_EVENT_LOG_CAP: usize = 4096;
+
+/// Lifecycle transition captured directly at [`VoiceManager`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceLifecycleKind {
+    /// The voice entered the registry.
+    Start,
+    /// The voice left the registry (completed, stopped, rolled back, or cleared).
+    Stop,
+}
+
+/// One voice start or stop captured at the registry source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceLifecycleEvent {
+    /// Monotonic 1-based sequence number within the current capture session.
+    pub seq: u64,
+    /// Whether the voice started or stopped.
+    pub kind: VoiceLifecycleKind,
+    /// The voice id.
+    pub id: SoundInstanceId,
+    /// Kind name (`one_shot`, `emitter`, `music`, `announcer`, `voice_chat`, `patch_layer`,
+    /// `protected_speech`).
+    pub voice_kind: &'static str,
+    /// Bus name.
+    pub bus: String,
+    /// Cue name, when started from a cue pick.
+    pub cue: Option<String>,
+    /// Sound asset label.
+    pub label: String,
+}
+
+/// Summary returned when draining source-captured voice lifecycle events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VoiceEventBatch {
+    /// Events dropped by the bounded source ring before this drain because the consumer fell
+    /// behind.
+    pub dropped_events: u64,
+}
+
+fn push_lifecycle_event(
+    log: &mut VecDeque<VoiceLifecycleEvent>,
+    cap: usize,
+    seq: &mut u64,
+    dropped: &mut u64,
+    kind: VoiceLifecycleKind,
+    entry: &VoiceEntry,
+) {
+    *seq = seq.saturating_add(1);
+    let cap = cap.max(1);
+    while log.len() >= cap {
+        log.pop_front();
+        *dropped = dropped.saturating_add(1);
+    }
+    log.push_back(VoiceLifecycleEvent {
+        seq: *seq,
+        kind,
+        id: entry.id,
+        voice_kind: crate::audio::voice_kind_name(&entry.kind),
+        bus: entry.bus.to_string(),
+        cue: entry.cue.as_ref().map(ToString::to_string),
+        label: entry.asset.label().to_string(),
+    });
+}
+
+fn voice_finished(entry: &VoiceEntry) -> bool {
+    if let Some(instance) = &entry.instance {
+        return instance.is_stopped();
+    }
+    // A virtual voice survives until its content runs out. Empty sounds never loop.
+    let duration = entry.asset.duration_secs();
+    entry.stopping
+        || !((entry.params.loop_region.is_some() && duration != 0.0) || entry.virtual_cursor_secs < duration)
+}
+
 /// Per-frame voice counts from [`VoiceManager::reconcile`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VoiceFrameCounts {
@@ -349,6 +424,12 @@ pub struct VoiceManager {
     threshold_gain: f32,
     /// Counts from the latest [`Self::reconcile`].
     frame_counts: VoiceFrameCounts,
+    event_log_enabled: bool,
+    event_log_cap: usize,
+    event_log_seq: u64,
+    event_log_dropped: u64,
+    event_log: VecDeque<VoiceLifecycleEvent>,
+    stop_logged: IdSet<SoundInstanceId>,
 }
 
 impl VoiceManager {
@@ -368,11 +449,116 @@ impl VoiceManager {
             limit: limit.max(1),
             threshold_gain,
             frame_counts: VoiceFrameCounts::default(),
+            event_log_enabled: false,
+            event_log_cap: VOICE_EVENT_LOG_CAP,
+            event_log_seq: 0,
+            event_log_dropped: 0,
+            event_log: VecDeque::new(),
+            stop_logged: IdSet::default(),
+        }
+    }
+
+    /// Enables or disables source-side lifecycle event recording, clearing any buffered events and
+    /// counters.
+    pub(crate) fn set_event_log(&mut self, enabled: bool) {
+        self.event_log_enabled = enabled;
+        self.event_log.clear();
+        self.stop_logged.clear();
+        self.event_log_seq = 0;
+        self.event_log_dropped = 0;
+    }
+
+    /// True while source-side lifecycle event recording is active.
+    #[must_use]
+    pub(crate) fn event_log_enabled(&self) -> bool {
+        self.event_log_enabled
+    }
+
+    /// Records visible completions before a later host operation can log another stop.
+    pub(crate) fn note_finished_events(&mut self) {
+        if !self.event_log_enabled {
+            return;
+        }
+        let _span = tracing::trace_span!("voice_log_completions").entered();
+        for entry in &self.entries {
+            if voice_finished(entry) && self.stop_logged.insert(entry.id) {
+                push_lifecycle_event(
+                    &mut self.event_log,
+                    self.event_log_cap,
+                    &mut self.event_log_seq,
+                    &mut self.event_log_dropped,
+                    VoiceLifecycleKind::Stop,
+                    entry,
+                );
+            }
+        }
+    }
+
+    /// Sets the bounded capacity of the source-side lifecycle event ring (clamped to at least 1).
+    pub(crate) fn set_event_log_capacity(&mut self, cap: usize) {
+        let cap = cap.max(1);
+        self.event_log_cap = cap;
+        while self.event_log.len() > cap {
+            self.event_log.pop_front();
+            self.event_log_dropped = self.event_log_dropped.saturating_add(1);
+        }
+    }
+
+    /// Records an explicit stop transition in causal order (called when `Audio::stop_voice` marks
+    /// a voice stopping) so subsequent pruning does not emit a duplicate stop.
+    pub(crate) fn note_stopping(&mut self, id: SoundInstanceId) {
+        if !self.event_log_enabled {
+            return;
+        }
+        let Some(slot) = self
+            .index
+            .get(&id)
+            .copied()
+            .filter(|&slot| self.entries.get(slot).is_some_and(|e| e.id == id))
+            .or_else(|| self.entries.iter().position(|e| e.id == id))
+        else {
+            return;
+        };
+        if self.stop_logged.insert(id) {
+            let entry = &self.entries[slot];
+            push_lifecycle_event(
+                &mut self.event_log,
+                self.event_log_cap,
+                &mut self.event_log_seq,
+                &mut self.event_log_dropped,
+                VoiceLifecycleKind::Stop,
+                entry,
+            );
+        }
+    }
+
+    /// Prunes finished/stopping voices and drains all buffered lifecycle events into `out`,
+    /// oldest first, returning how many overflowed since the previous drain.
+    pub(crate) fn drain_events(&mut self, out: &mut Vec<VoiceLifecycleEvent>) -> VoiceEventBatch {
+        self.prune_finished();
+        out.extend(self.event_log.drain(..));
+        VoiceEventBatch {
+            dropped_events: std::mem::take(&mut self.event_log_dropped),
         }
     }
 
     /// Drops every voice and its index. Activity keys stay, at zero.
     pub(crate) fn clear(&mut self) {
+        if self.event_log_enabled {
+            for entry in &self.entries {
+                if !self.stop_logged.remove(&entry.id) {
+                    push_lifecycle_event(
+                        &mut self.event_log,
+                        self.event_log_cap,
+                        &mut self.event_log_seq,
+                        &mut self.event_log_dropped,
+                        VoiceLifecycleKind::Stop,
+                        entry,
+                    );
+                }
+            }
+        }
+        self.stop_logged.clear();
         self.entries.clear();
         self.index.clear();
         self.real_bound = 0;
@@ -386,8 +572,32 @@ impl VoiceManager {
         &mut self,
         ids: &std::collections::HashSet<SoundInstanceId, S>,
     ) {
-        self.entries
-            .retain(|entry| ids.contains(&entry.id) && !entry.stopping);
+        let VoiceManager {
+            entries,
+            event_log_enabled,
+            event_log_cap,
+            event_log_seq,
+            event_log_dropped,
+            event_log,
+            stop_logged,
+            ..
+        } = self;
+        let log_on = *event_log_enabled;
+        let cap = *event_log_cap;
+        entries.retain(|entry| {
+            let keep = ids.contains(&entry.id) && !entry.stopping;
+            if !keep && log_on && !stop_logged.remove(&entry.id) {
+                push_lifecycle_event(
+                    event_log,
+                    cap,
+                    event_log_seq,
+                    event_log_dropped,
+                    VoiceLifecycleKind::Stop,
+                    entry,
+                );
+            }
+            keep
+        });
         self.reindex();
         self.recount_real();
         for count in self.activity.values_mut() {
@@ -427,6 +637,16 @@ impl VoiceManager {
         if entry.instance.is_some() {
             self.real_bound += 1;
         }
+        if self.event_log_enabled {
+            push_lifecycle_event(
+                &mut self.event_log,
+                self.event_log_cap,
+                &mut self.event_log_seq,
+                &mut self.event_log_dropped,
+                VoiceLifecycleKind::Start,
+                &entry,
+            );
+        }
         let slot = self.entries.len();
         self.entries.push(entry);
         self.index.insert(id, slot);
@@ -444,6 +664,16 @@ impl VoiceManager {
             && let Some(moved_slot) = self.index.get_mut(&moved.id)
         {
             *moved_slot = slot;
+        }
+        if self.event_log_enabled && !self.stop_logged.remove(&entry.id) {
+            push_lifecycle_event(
+                &mut self.event_log,
+                self.event_log_cap,
+                &mut self.event_log_seq,
+                &mut self.event_log_dropped,
+                VoiceLifecycleKind::Stop,
+                &entry,
+            );
         }
         Some(entry)
     }
@@ -671,25 +901,34 @@ impl VoiceManager {
         // The first slot a removal shifts; entries before it keep their slots.
         let mut first_removed = usize::MAX;
         let mut slot = 0usize;
-        let index = &mut self.index;
-        self.entries.retain(|entry| {
-            let keep = if entry.stopping {
-                entry.instance.as_ref().is_some_and(|i| !i.is_stopped())
-            } else {
-                match entry.instance.as_ref() {
-                    Some(instance) => !instance.is_stopped(),
-                    None => {
-                        // Virtual: survives until its (non-looping) content runs out. An empty
-                        // sound never loops (`checked_loop_region`), so it never survives on its
-                        // loop.
-                        (entry.params.loop_region.is_some() && entry.asset.duration_secs() != 0.0)
-                            || entry.virtual_cursor_secs < entry.asset.duration_secs()
-                    }
-                }
-            };
+        let VoiceManager {
+            entries,
+            index,
+            event_log_enabled,
+            event_log_cap,
+            event_log_seq,
+            event_log_dropped,
+            event_log,
+            stop_logged,
+            ..
+        } = self;
+        let log_on = *event_log_enabled;
+        let cap = *event_log_cap;
+        entries.retain(|entry| {
+            let keep = !voice_finished(entry);
             if !keep {
                 first_removed = first_removed.min(slot);
                 index.remove(&entry.id);
+                if log_on && !stop_logged.remove(&entry.id) {
+                    push_lifecycle_event(
+                        event_log,
+                        cap,
+                        event_log_seq,
+                        event_log_dropped,
+                        VoiceLifecycleKind::Stop,
+                        entry,
+                    );
+                }
             }
             slot += 1;
             keep

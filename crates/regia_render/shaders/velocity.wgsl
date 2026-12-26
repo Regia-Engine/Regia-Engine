@@ -71,7 +71,7 @@ struct FragmentOutput {
 // A material graph's world position offset moves the surface: the vector is the difference of
 // the displaced positions, this frame's offset at `graph[0].x` and last frame's at `graph[0].y`.
 struct GraphMaterial {
-    standard: array<vec4<f32>, 22>,
+    standard: array<vec4<f32>, 23>,
     graph: array<vec4<f32>, 16>,
     shared_bases: vec4<u32>,
 }

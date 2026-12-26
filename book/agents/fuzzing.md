@@ -117,7 +117,8 @@ tiled into 4- and 256-sample tiles with min and max), `import.atlas_ron` (an `.a
 `import.fbx` (ASCII FBX through the pre-scan, the `ufbx` scene copy, the GLB writer and the glTF import). The file-backed loaders
 write the input into a private scratch directory (`regia-fuzz-*` under the temp directory, removed after each call). `ufbx` is
 C: these runs fuzz Regia's wrapper, and an AddressSanitizer run (`cargo xtask fuzz run --target import.fbx`) covers the parser
-itself. A host can add more through the
+itself. `import.gltf_splat` and `import.spz` (ADR-16762) run the two Gaussian-splat readers: glTF with
+`KHR_gaussian_splatting`, and SPZ versions 1 to 4. A host can add more through the
 `regia_agent::fuzz_targets::FuzzTargetExtensions` resource.
 
 A few frozen formats live in crates the agent crate cannot reach, so their own crates fuzz them with the same
@@ -246,7 +247,7 @@ comes from the registry's own mutators, so value mutations that keep RON and JSO
 
 **Extra targets.** Beyond the registry: `lua.luamod`, `lua.luastate`, `import.gltf`, `import.obj`, and the loaders whose
 fixtures the registry leaves to per-crate tests, `pak.read`, `cooked.mesh`, `cooked.clip`, `save.payload` (the input is the
-save payload, framed with a valid CRC before the decoder sees it). `editor.prefs`, `editor.keymap` and `editor.layout` are not
+save payload, framed with a valid CRC before the decoder sees it). `alembic.read` reads an Alembic archive and its samples. `editor.prefs`, `editor.keymap` and `editor.layout` are not
 included: `regia_editor` is not in `xtask`'s crate graph. `fuzz.run` and the editor's tests cover them.
 
 **Findings.** `run` tries each input libFuzzer left again. One that fails again is minimized into
@@ -314,7 +315,7 @@ each through the loader the editor reads the file with:
 |---|---|---|
 | `editor.view_state` | `.regia/editor_view.ron` (cameras, bookmarks, locks per level); re-encoded | `view_state_parse: <why>` or `view_state_newer: <why>`; the editor keeps its default view |
 | `editor.autosave_index` | `.regia/autosave/docs/index.ron` (the document autosave index); re-encoded | `not an autosave index: <why>` or `index version N is not 1`; nothing is offered for recovery. A row whose `id` or `file` names a path outside the docs folder is dropped |
-| `editor.tool_manifest` | `<id>.tool.toml` (an editor tool's manifest); no writer, so no round trip | `TOML parse error: <why>`, `` `format = 1` is missing ``, `format N is newer than this editor reads (1)`, `invalid manifest: <why>`; the tool is listed with the error and never starts |
+| `editor.tool_manifest` | `<id>.tool.toml` (an editor tool's manifest); no writer, so no round trip | `TOML parse error: <why>`, `` `format = 2` is missing ``, `format N is newer than this editor reads (2)`, `invalid manifest: <why>`; the tool is listed with the error and never starts |
 
 ```json
 { "method": "fuzz.run", "params": { "target": "editor.autosave_index", "iterations": 200 } }

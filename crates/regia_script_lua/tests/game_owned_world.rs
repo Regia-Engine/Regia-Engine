@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Lua mods hosted by a game that owns its simulation (ADR-16218): a `Vec`-backed world with no
 //! ECS (`examples/support/match_world.rs`), eight player mods that tick in parallel and a serial
-//! referee that spawns and despawns. Builds and passes with `--no-default-features`.
+//! referee that spawns and despawns. Builds and passes with `--no-default-features --features lua51`.
 
 #[path = "../examples/support/match_world.rs"]
 mod match_world;

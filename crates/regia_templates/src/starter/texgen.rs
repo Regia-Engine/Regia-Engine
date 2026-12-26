@@ -434,10 +434,32 @@ pub fn encode_png(pixels: &[u8], side: usize, channels: u8) -> Result<Vec<u8>, S
     if channels != 1 && channels != 3 {
         return Err(format!("png channels must be 1 or 3, got {channels}"));
     }
-    let row = side
+    encode_png_rows(pixels, side, side, channels)
+}
+
+/// Encodes 8-bit rows of any size as a PNG (`channels` 1 = grey, 3 = RGB, 4 = RGBA), with the row
+/// filter and the DEFLATE stream of [`encode_png`].
+///
+/// # Errors
+///
+/// Returns the encoder's error text when `channels` is not 1, 3 or 4, the buffer length does not
+/// match the size, or a PNG chunk cannot be built.
+pub(crate) fn encode_png_rows(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    channels: u8,
+) -> Result<Vec<u8>, String> {
+    let color = match channels {
+        1 => png::ColorType::Grayscale,
+        3 => png::ColorType::Rgb,
+        4 => png::ColorType::Rgba,
+        _ => return Err(format!("png channels must be 1, 3 or 4, got {channels}")),
+    };
+    let row = width
         .checked_mul(usize::from(channels))
         .ok_or("png row length overflows")?;
-    let total = row.checked_mul(side).ok_or("png image length overflows")?;
+    let total = row.checked_mul(height).ok_or("png image length overflows")?;
     if pixels.len() != total {
         return Err(format!(
             "png pixel buffer is {} bytes, expected {total}",
@@ -449,13 +471,10 @@ pub fn encode_png(pixels: &[u8], side: usize, channels: u8) -> Result<Vec<u8>, S
     // keeps Adaptive: `set_compression` also writes the filter that the level implies.
     let mut fast = Vec::new();
     {
-        let side_u = u32::try_from(side).map_err(|e| e.to_string())?;
-        let mut encoder = png::Encoder::new(&mut fast, side_u, side_u);
-        encoder.set_color(if channels == 1 {
-            png::ColorType::Grayscale
-        } else {
-            png::ColorType::Rgb
-        });
+        let columns = u32::try_from(width).map_err(|e| e.to_string())?;
+        let lines = u32::try_from(height).map_err(|e| e.to_string())?;
+        let mut encoder = png::Encoder::new(&mut fast, columns, lines);
+        encoder.set_color(color);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
         encoder.set_filter(png::Filter::Adaptive);
@@ -473,7 +492,7 @@ pub fn encode_png(pixels: &[u8], side: usize, channels: u8) -> Result<Vec<u8>, S
     let filtered = if adaptive_filter_bytes(&inflated, row) {
         inflated
     } else {
-        adaptive_scanlines(pixels, side, usize::from(channels))
+        adaptive_scanlines(pixels, width, usize::from(channels))
     };
     let zlib = compress_filtered_zlib9(&filtered, row)?;
 
@@ -511,13 +530,11 @@ fn adaptive_filter_bytes(filtered: &[u8], row: usize) -> bool {
 /// of the filtered bytes, reading each byte as a signed 8-bit value (PNG book, chapter 9). The
 /// try order is Up, Sub, Average, Paeth, and a tie keeps the later filter, which is `png`'s
 /// adaptive rule. Bytes above the first row are 0.
-fn adaptive_scanlines(pixels: &[u8], side: usize, channels: usize) -> Vec<u8> {
-    let row = side * channels;
-    let mut out = vec![0u8; side * (row + 1)];
+fn adaptive_scanlines(pixels: &[u8], width: usize, channels: usize) -> Vec<u8> {
+    let row = (width * channels).max(1);
+    let mut out = vec![0u8; pixels.len() / row * (row + 1)];
     let mut previous = vec![0u8; row];
-    for y in 0..side {
-        let current = &pixels[y * row..(y + 1) * row];
-        let dest = &mut out[y * (row + 1)..(y + 1) * (row + 1)];
+    for (current, dest) in pixels.chunks_exact(row).zip(out.chunks_exact_mut(row + 1)) {
         dest[0] = choose_filter(channels, &previous, current, &mut dest[1..]);
         previous.copy_from_slice(current);
     }

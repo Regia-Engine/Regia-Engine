@@ -1,0 +1,32 @@
+(
+    format_version: 1,
+    dimensions: 2,
+    match_mode: "same",
+    tiles: [
+        (
+            name: "grass",
+            weight: 6.0,
+            sockets: (
+                east: "0",
+                south: "0",
+                west: "0",
+                north: "0",
+                up: "",
+                down: "",
+            ),
+        ),
+        (
+            name: "road_ew",
+            weight: 1.0,
+            sockets: (
+                east: "1",
+                south: "0",
+                west: "1",
+                north: "0",
+                up: "",
+                down: "",
+            ),
+        ),
+    ],
+    connections: [],
+)

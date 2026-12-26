@@ -95,6 +95,14 @@ fn screen_draws_key(draw_sig: u64, bent_on: bool, moments: bool) -> u64 {
     draw_sig ^ bent_draw ^ (u64::from(moments) << 62)
 }
 
+/// Mixes a silhouette-POM draw into the draw signature: `curvature` is the upload count of the
+/// curvature buffers when the draw's mesh has one, `None` for the flat march. Turning the march on
+/// or off, or giving the mesh another curvature stream, changes no mesh, material or object key.
+fn silhouette_draw_key(draw_sig: u64, curvature: Option<u64>) -> u64 {
+    let state = curvature.map_or(1, |epoch| epoch.wrapping_shl(2) | 3);
+    draw_sig.wrapping_mul(0x1000_0000_01b3).wrapping_add(state)
+}
+
 impl FrameRenderer {
     /// Keys the frame's screen-space inputs, counts held frames, and decides what the AO, SSGI
     /// and SSR passes reuse; records the screen report's cache hit.
@@ -179,6 +187,10 @@ impl FrameRenderer {
                 draw_sig = draw_sig
                     .wrapping_mul(0x1000_0000_01b3)
                     .wrapping_add(u64::from(draw.sort_bias.cast_unsigned()));
+            }
+            if draw.silhouette_pom {
+                let curved = self.curvature_buffers.contains_key(&draw.mesh);
+                draw_sig = silhouette_draw_key(draw_sig, curved.then_some(self.curvature_epoch));
             }
             for row in draw.model {
                 for value in row {
@@ -336,7 +348,7 @@ impl FrameRenderer {
 
 #[cfg(test)]
 mod tests {
-    use super::{screen_draws_key, shadow_and_bent_key};
+    use super::{screen_draws_key, shadow_and_bent_key, silhouette_draw_key};
 
     /// PCSS-lite with the sun's angular penumbra is mode 4 (`4 << 8`, bit 10). Bent normals
     /// were packed in that same bit, so a held view reused the other setting's AO / SSGI / SSR.
@@ -377,6 +389,24 @@ mod tests {
         for (i, a) in keys.iter().enumerate() {
             for (j, b) in keys.iter().enumerate().skip(i + 1) {
                 assert_ne!(a, b, "screen draw keys {i} and {j} collide ({a:#x})");
+            }
+        }
+    }
+
+    /// The geometric draw, the flat march and two curvature uploads each look different on a held
+    /// view, so no two of them may share a screen key.
+    #[test]
+    fn silhouette_draws_and_their_curvature_uploads_keep_distinct_screen_keys() {
+        let draw_sig = 0x0123_4567_89ab_cdef;
+        let keys = [
+            draw_sig,
+            silhouette_draw_key(draw_sig, None),
+            silhouette_draw_key(draw_sig, Some(1)),
+            silhouette_draw_key(draw_sig, Some(2)),
+        ];
+        for (i, a) in keys.iter().enumerate() {
+            for (j, b) in keys.iter().enumerate().skip(i + 1) {
+                assert_ne!(a, b, "silhouette screen keys {i} and {j} collide ({a:#x})");
             }
         }
     }

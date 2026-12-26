@@ -74,6 +74,16 @@ const RAY_CAR: &str = "rapier_ray_car";
 #[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
 const RAY_CAR: &str = "rapier_ray_car_rapier_backend";
 
+/// Name (and golden file stem) of the character-controller course. On `phys_v2` the character
+/// controller sweeps the dynamic BVH directly through `CoreQueryIndex` (ADR-15738); the legacy
+/// `rapier` backend still runs Rapier's `KinematicCharacterController`, so each keeps its own
+/// golden.
+#[cfg(all(feature = "phys_v2", not(feature = "rapier")))]
+const KCC_COURSE: &str = "rapier_kcc_course";
+/// Name (and golden file stem) of the character-controller course on the rapier backend.
+#[cfg(any(not(feature = "phys_v2"), feature = "rapier"))]
+const KCC_COURSE: &str = "rapier_kcc_course_rapier_backend";
+
 /// Prefix of the feature comparison line `the_feature_changes_the_digest_or_not` prints.
 const FEATURE_PREFIX: &str = "regia-rapier-feature ";
 /// Prefix of the field dump a diverged check prints (the fields at the first diverging step).
@@ -499,7 +509,7 @@ impl KccCourse {
 
 impl DetScenario for KccCourse {
     fn name(&self) -> &str {
-        "rapier_kcc_course"
+        KCC_COURSE
     }
     fn planted(&self) -> bool {
         PER_TARGET_PIN
@@ -777,7 +787,7 @@ fn rapier_chain_joints_matches_its_golden() {
 
 #[test]
 fn rapier_kcc_course_matches_its_golden() {
-    assert_matches("rapier_kcc_course");
+    assert_matches(KCC_COURSE);
 }
 
 #[test]

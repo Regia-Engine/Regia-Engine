@@ -79,7 +79,7 @@ pub const NO_CHILD_ID: u32 = u32::MAX;
 const CHILD_KEY_MARK: u64 = u64::from_le_bytes(*b"qhitchld");
 
 /// Small AABB inflation for coplanar ray-triangle queries, meters.
-const RAY_AABB_PAD: f32 = 1.0e-5;
+pub(crate) const RAY_AABB_PAD: f32 = 1.0e-5;
 
 /// Whether a [`QueryHit`] came from static world geometry or from a body.
 ///
@@ -705,7 +705,7 @@ fn aabb_contains_column(aabb: Aabb, xz: [f32; 2]) -> bool {
 
 /// Fold one body's bounds into a running [`BodyColumnExtent`].
 #[inline]
-fn fold_column_extent(acc: BodyColumnExtent, aabb: Aabb, xz: [f32; 2]) -> BodyColumnExtent {
+pub(crate) fn fold_column_extent(acc: BodyColumnExtent, aabb: Aabb, xz: [f32; 2]) -> BodyColumnExtent {
     if !aabb_contains_column(aabb, xz) {
         return acc;
     }
@@ -2010,12 +2010,12 @@ fn report_query(
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn transform_is_finite(xf: Transform) -> bool {
+pub(crate) fn transform_is_finite(xf: Transform) -> bool {
     xf.p.is_finite() && xf.q.v.is_finite() && xf.q.s.is_finite()
 }
 
 #[inline]
-fn inflate_aabb(aabb: Aabb, pad: f32) -> Aabb {
+pub(crate) fn inflate_aabb(aabb: Aabb, pad: f32) -> Aabb {
     let e = Vec3::new(pad, pad, pad);
     Aabb {
         lower: aabb.lower - e,
@@ -2024,7 +2024,7 @@ fn inflate_aabb(aabb: Aabb, pad: f32) -> Aabb {
 }
 
 #[inline]
-fn aabb_point_distance_sq(aabb: Aabb, p: Vec3) -> f32 {
+pub(crate) fn aabb_point_distance_sq(aabb: Aabb, p: Vec3) -> f32 {
     let cx = det_clamp(p.x, aabb.lower.x, aabb.upper.x);
     let cy = det_clamp(p.y, aabb.lower.y, aabb.upper.y);
     let cz = det_clamp(p.z, aabb.lower.z, aabb.upper.z);
@@ -2481,7 +2481,7 @@ fn convex_proxy<'a>(shape: &'a Shape, buf: &'a mut [Vec3; 2]) -> Option<ShapePro
     }
 }
 
-fn shape_cast_shape(
+pub(crate) fn shape_cast_shape(
     target: &Shape,
     target_xf: Transform,
     cast: &ShapeCastInput<'_>,
@@ -2686,7 +2686,7 @@ fn shape_cast_tri_source(
 // Overlap helpers
 // ---------------------------------------------------------------------------
 
-fn overlap_shape(
+pub(crate) fn overlap_shape(
     target: &Shape,
     target_xf: Transform,
     query: &OverlapQuery<'_>,
@@ -2862,7 +2862,7 @@ fn overlap_tri_source(
 // Closest-point helpers
 // ---------------------------------------------------------------------------
 
-fn closest_point_shape(
+pub(crate) fn closest_point_shape(
     target: &Shape,
     target_xf: Transform,
     input: ClosestPointInput,

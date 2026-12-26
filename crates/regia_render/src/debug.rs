@@ -93,6 +93,9 @@ pub enum DebugViewMode {
     /// The sun cascades' depth maps tiled 2 × 2 over the screen, near black to far white
     /// (ADR-10977).
     ShadowDepth,
+    /// Material-capture (matcap) shading indexed by view-space normal with normal maps applied,
+    /// bypassing scene lights, exposure and post-processing (ADR-15975).
+    Matcap,
 }
 
 /// One debug line segment.

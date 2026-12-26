@@ -90,12 +90,14 @@ pub mod rename_brand;
 pub mod replay_soak;
 pub mod repro_check;
 pub mod sbom;
+pub mod seat_parity;
 pub mod showcase_table;
 pub mod shuffle_check;
 pub mod smoke;
 pub mod soak;
 pub mod stream_bench;
 pub mod sweep;
+pub mod task_docs;
 pub mod templates_check;
 // `cargo xtask binary-size`: shipped-binary size by crate, with budgets (ADR-3188).
 pub mod binary_size;
@@ -177,6 +179,8 @@ pub mod test_shard;
 pub mod editor_soak;
 // `cargo xtask comment-lint`: comments say what the code does and why, no process narrative (ADR-12214).
 pub mod comment_lint;
+// `cargo xtask platform-cfg`: one cfg spelling per platform set, and the FreeBSD port inventory (ADR-15360).
+pub mod platform_cfg;
 // `cargo xtask check-partner-names`: no partner-game name in the tree, file names or a branch name (ADR-14223).
 pub mod partner_names;
 // `cargo xtask public-export --commit`: the export as a one-commit, parentless git repository (ADR-12412).
@@ -199,3 +203,7 @@ pub mod launch_to_play;
 pub mod dist_size;
 // `cargo xtask book-md`: page Markdown beside the built book, and llms.txt at the book output (ADR-16420).
 pub mod book_md;
+// `cargo xtask export-roundtrip`: sample glTF, OBJ and USDA re-import plus optional external checkers (ADR-15571).
+pub mod export_roundtrip;
+// `cargo xtask release-bump`: bump the workspace version right after each tag so RC commits never touch Cargo.toml/Cargo.lock (ADR-15887).
+pub mod release_bump;

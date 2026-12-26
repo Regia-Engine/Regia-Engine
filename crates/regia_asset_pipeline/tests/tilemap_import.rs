@@ -259,6 +259,7 @@ fn tiled_sample_renders_identically_to_its_lavapipe_golden() {
         pixel_perfect: None,
         snap: true,
         clear: None,
+        ..DrawSettings::default()
     };
     let background = [0x20, 0x30, 0x40, 0xff];
     let clear = background.map(|c| f64::from(c) / 255.0);

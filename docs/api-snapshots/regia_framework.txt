@@ -1070,6 +1070,7 @@ bird::Bird impl Debug	#[cfg(feature = "client")] derive(Debug)
 bird::Bird::parts	#[cfg(feature = "client")] pub fn parts(&self) -> &[Entity; BIRD_PARTS]
 bird::Bird::pose	#[cfg(feature = "client")] pub fn pose(&self) -> Option<&BirdPose>
 bird::Bird::sim	#[cfg(feature = "client")] pub fn sim(&self) -> &BirdSim
+bird::Bird::sim_mut	#[cfg(feature = "client")] pub fn sim_mut(&mut self) -> &mut BirdSim
 bird::BirdBody	#[cfg(feature = "client")] pub struct BirdBody { pub wingspan_m: f32, pub length_m: f32, pub flap_hz: f32, pub color: [f32; 3], pub wing_color: [f32; 3] }
 bird::BirdBody impl Clone	#[cfg(feature = "client")] derive(Clone)
 bird::BirdBody impl Copy	#[cfg(feature = "client")] derive(Copy)
@@ -1744,6 +1745,57 @@ camera::driver::CameraLayerEvent impl Clone	#[cfg(feature = "client")] derive(Cl
 camera::driver::CameraLayerEvent impl Debug	#[cfg(feature = "client")] derive(Debug)
 camera::driver::CameraLayerEvent impl Message	#[cfg(feature = "client")] derive(Message)
 camera::driver::CameraLayerEvent impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+camera::gimbal	#[cfg(feature = "client")] pub mod gimbal
+camera::gimbal::CameraGimbal	#[cfg(feature = "client")] pub struct CameraGimbal { .. }
+camera::gimbal::CameraGimbal impl Clone	#[cfg(feature = "client")] derive(Clone)
+camera::gimbal::CameraGimbal impl Component	#[cfg(feature = "client")] derive(Component)
+camera::gimbal::CameraGimbal impl Debug	#[cfg(feature = "client")] derive(Debug)
+camera::gimbal::CameraGimbal impl Default	#[cfg(feature = "client")] impl Default for CameraGimbal
+camera::gimbal::CameraGimbal impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+camera::gimbal::CameraGimbal impl Reflect	#[cfg(feature = "client")] derive(Reflect)
+camera::gimbal::CameraGimbal.aim	#[cfg(feature = "client")] pub aim: GimbalAimMode
+camera::gimbal::CameraGimbal.carrier	#[cfg(feature = "client")] pub carrier: Option<Entity>
+camera::gimbal::CameraGimbal.enabled	#[cfg(feature = "client")] pub enabled: bool
+camera::gimbal::CameraGimbal.horizon	#[cfg(feature = "client")] pub horizon: HorizonLockMode
+camera::gimbal::CameraGimbal.limits	#[cfg(feature = "client")] pub limits: GimbalLimits
+camera::gimbal::CameraGimbal.max_slew_rate_rad_s	#[cfg(feature = "client")] pub max_slew_rate_rad_s: f32
+camera::gimbal::CameraGimbal.mount_offset	#[cfg(feature = "client")] pub mount_offset: Vec3
+camera::gimbal::CameraGimbal.stabilization_speed	#[cfg(feature = "client")] pub stabilization_speed: f32
+camera::gimbal::CameraGimbal::reset_smoothing	#[cfg(feature = "client")] pub fn reset_smoothing(&mut self)
+camera::gimbal::CameraGimbal::step	#[cfg(feature = "client")] pub fn step(&mut self, _: f32, _: Vec3, _: Quat, _: Option<Vec3>) -> (Vec3, Quat)
+camera::gimbal::CameraGimbal::telemetry	#[cfg(feature = "client")] pub fn telemetry(&self) -> GimbalTelemetry
+camera::gimbal::GimbalAimMode	#[cfg(feature = "client")] pub enum GimbalAimMode { WorldAngles { yaw_rad: f32, pitch_rad: f32 }, TrackPoint(Vec3), TrackEntity { target: Entity, offset: Vec3 }, CarrierForward { yaw_offset_rad: f32, pitch_offset_rad: f32 } }
+camera::gimbal::GimbalAimMode impl Clone	#[cfg(feature = "client")] derive(Clone)
+camera::gimbal::GimbalAimMode impl Copy	#[cfg(feature = "client")] derive(Copy)
+camera::gimbal::GimbalAimMode impl Debug	#[cfg(feature = "client")] derive(Debug)
+camera::gimbal::GimbalAimMode impl Default	#[cfg(feature = "client")] impl Default for GimbalAimMode
+camera::gimbal::GimbalAimMode impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+camera::gimbal::GimbalAimMode impl Reflect	#[cfg(feature = "client")] derive(Reflect)
+camera::gimbal::GimbalAimMode::name	#[cfg(feature = "client")] pub fn name(&self) -> &'static str
+camera::gimbal::GimbalLimits	#[cfg(feature = "client")] pub struct GimbalLimits { pub yaw_rad: Option<(f32, f32)>, pub pitch_rad: (f32, f32), pub roll_rad: (f32, f32), pub soft_stop_rad: f32 }
+camera::gimbal::GimbalLimits impl Clone	#[cfg(feature = "client")] derive(Clone)
+camera::gimbal::GimbalLimits impl Copy	#[cfg(feature = "client")] derive(Copy)
+camera::gimbal::GimbalLimits impl Debug	#[cfg(feature = "client")] derive(Debug)
+camera::gimbal::GimbalLimits impl Default	#[cfg(feature = "client")] impl Default for GimbalLimits
+camera::gimbal::GimbalLimits impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+camera::gimbal::GimbalLimits impl Reflect	#[cfg(feature = "client")] derive(Reflect)
+camera::gimbal::GimbalLimits::unlimited	#[cfg(feature = "client")] pub fn unlimited() -> Self
+camera::gimbal::GimbalTelemetry	#[cfg(feature = "client")] pub struct GimbalTelemetry { pub local_yaw_rad: f32, pub local_pitch_rad: f32, pub local_roll_rad: f32, pub world_roll_rad: f32, pub yaw_limited: bool, pub pitch_limited: bool, pub roll_limited: bool, pub slew_limited: bool }
+camera::gimbal::GimbalTelemetry impl Clone	#[cfg(feature = "client")] derive(Clone)
+camera::gimbal::GimbalTelemetry impl Copy	#[cfg(feature = "client")] derive(Copy)
+camera::gimbal::GimbalTelemetry impl Debug	#[cfg(feature = "client")] derive(Debug)
+camera::gimbal::GimbalTelemetry impl Default	#[cfg(feature = "client")] derive(Default)
+camera::gimbal::GimbalTelemetry impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+camera::gimbal::GimbalTelemetry impl Reflect	#[cfg(feature = "client")] derive(Reflect)
+camera::gimbal::HorizonLockMode	#[cfg(feature = "client")] pub enum HorizonLockMode { Locked, LockedWithBank { bank_follow: f32, max_roll_rad: f32 }, Free }
+camera::gimbal::HorizonLockMode impl Clone	#[cfg(feature = "client")] derive(Clone)
+camera::gimbal::HorizonLockMode impl Copy	#[cfg(feature = "client")] derive(Copy)
+camera::gimbal::HorizonLockMode impl Debug	#[cfg(feature = "client")] derive(Debug)
+camera::gimbal::HorizonLockMode impl Default	#[cfg(feature = "client")] derive(Default)
+camera::gimbal::HorizonLockMode impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+camera::gimbal::HorizonLockMode impl Reflect	#[cfg(feature = "client")] derive(Reflect)
+camera::gimbal::HorizonLockMode::name	#[cfg(feature = "client")] pub fn name(&self) -> &'static str
+camera::gimbal::measure_world_roll_rad	#[cfg(feature = "client")] pub fn measure_world_roll_rad(_: Quat) -> f32
 camera::handheld	#[cfg(feature = "client")] pub mod handheld
 camera::handheld::Handheld	#[cfg(feature = "client")] pub struct Handheld { .. }
 camera::handheld::Handheld impl Clone	#[cfg(feature = "client")] derive(Clone)
@@ -1942,7 +1994,7 @@ camera::ortho::OrthoCamera	#[cfg(feature = "client")] pub use regia_2d::camera::
 camera::ortho::PixelPerfect	#[cfg(feature = "client")] pub use regia_2d::camera::PixelPerfect
 camera::ortho::Rect2	#[cfg(feature = "client")] pub use regia_2d::camera::Rect2
 camera::ortho::follow_camera2d	#[cfg(feature = "client")] pub fn follow_camera2d(_: Res<Time>, _: Query<&GlobalTransform>, _: Query<(&Camera2dFollow, &mut Transform), With<Camera2d>>)
-camera::ortho::write_view2d	#[cfg(feature = "client")] pub fn write_view2d(_: Query<(Entity, &Camera2d, &Transform)>, _: Option<ResMut<regia_2d::View2d>>)
+camera::ortho::write_view2d	#[cfg(feature = "client")] pub fn write_view2d(_: Query<(Entity, &Camera2d, &Transform)>, _: Option<ResMut<regia_2d::View2d>>, _: Option<ResMut<regia_2d::light::Light2dCamera>>)
 camera::photographic	#[cfg(feature = "client")] pub mod photographic
 camera::photographic::FocusPull	#[cfg(feature = "client")] pub struct FocusPull { pub from_m: f32, pub to_m: f32, pub duration_s: f32, pub elapsed_s: f32 }
 camera::photographic::FocusPull impl Clone	#[cfg(feature = "client")] derive(Clone)
@@ -2177,7 +2229,7 @@ camera::sensor::ShakeField::frame	#[cfg(feature = "client")] pub fn frame(&self)
 camera::sensor::ShakeField::next_seed	#[cfg(feature = "client")] pub fn next_seed(&self) -> u64
 camera::sensor::ShakeField::restart_seeds	#[cfg(feature = "client")] pub fn restart_seeds(&mut self)
 camera::sensor::ShakeField::restore_next_seed	#[cfg(feature = "client")] pub fn restore_next_seed(&mut self, _: u64)
-camera::sensor::ShakeKind	#[cfg(feature = "client")] pub enum ShakeKind { Noise(Shake), Mount(MountShock) }
+camera::sensor::ShakeKind	#[cfg(feature = "client")] pub enum ShakeKind { Noise(Shake), Mount(MountShock), ShockWave(ShockWaveShake) }
 camera::sensor::ShakeKind impl Clone	#[cfg(feature = "client")] derive(Clone)
 camera::sensor::ShakeKind impl Copy	#[cfg(feature = "client")] derive(Copy)
 camera::sensor::ShakeKind impl Debug	#[cfg(feature = "client")] derive(Debug)
@@ -2185,7 +2237,7 @@ camera::sensor::ShakeKind impl PartialEq	#[cfg(feature = "client")] derive(Parti
 camera::sensor::ShakeKind::duration_s	#[cfg(feature = "client")] pub fn duration_s(&self) -> f32
 camera::sensor::ShakeKind::name	#[cfg(feature = "client")] pub fn name(&self) -> &'static str
 camera::sensor::ShakeKind::peak	#[cfg(feature = "client")] pub fn peak(&self) -> f32
-camera::sensor::ShakePreset	#[cfg(feature = "client")] pub enum ShakePreset { Noise(Shake), Blast(ShockShake), Ground(GroundShock) }
+camera::sensor::ShakePreset	#[cfg(feature = "client")] pub enum ShakePreset { Noise(Shake), Blast(ShockShake), Ground(GroundShock), ShockWave(ShockWaveProfile) }
 camera::sensor::ShakePreset impl Clone	#[cfg(feature = "client")] derive(Clone)
 camera::sensor::ShakePreset impl Copy	#[cfg(feature = "client")] derive(Copy)
 camera::sensor::ShakePreset impl Debug	#[cfg(feature = "client")] derive(Debug)
@@ -2234,6 +2286,55 @@ camera::sensor::ShakeSensor::off	#[cfg(feature = "client")] pub fn off() -> Self
 camera::sensor::ShakeSensor::on_channels	#[cfg(feature = "client")] pub fn on_channels(_: u32) -> Self
 camera::sensor::effective_sensor	#[cfg(feature = "client")] pub fn effective_sensor(_: Option<&ShakeSensor>, _: bool, _: bool) -> Option<ShakeSensor>
 camera::sensor::named_shake	#[cfg(feature = "client")] pub fn named_shake(_: &str) -> Option<Shake>
+camera::shock_wave	#[cfg(feature = "client")] pub mod shock_wave
+camera::shock_wave::MAX_SHOCK_WAVE_DURATION_S	#[cfg(feature = "client")] pub const MAX_SHOCK_WAVE_DURATION_S: f32
+camera::shock_wave::MAX_TUMBLE_RAD	#[cfg(feature = "client")] pub const MAX_TUMBLE_RAD: f32
+camera::shock_wave::MIN_ONSET_S	#[cfg(feature = "client")] pub const MIN_ONSET_S: f32
+camera::shock_wave::ShockWaveEvent	#[cfg(feature = "client")] pub struct ShockWaveEvent { pub origin: Option<Vec3>, pub profile: ShockWaveProfile, pub channels: u32, pub falloff_radius_m: f32, pub seed: Option<u64> }
+camera::shock_wave::ShockWaveEvent impl Clone	#[cfg(feature = "client")] derive(Clone)
+camera::shock_wave::ShockWaveEvent impl Copy	#[cfg(feature = "client")] derive(Copy)
+camera::shock_wave::ShockWaveEvent impl Debug	#[cfg(feature = "client")] derive(Debug)
+camera::shock_wave::ShockWaveEvent impl Message	#[cfg(feature = "client")] derive(Message)
+camera::shock_wave::ShockWaveEvent impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+camera::shock_wave::ShockWaveEvent::at	#[cfg(feature = "client")] pub fn at(_: Vec3, _: ShockWaveProfile) -> Self
+camera::shock_wave::ShockWaveEvent::everywhere	#[cfg(feature = "client")] pub fn everywhere(_: ShockWaveProfile) -> Self
+camera::shock_wave::ShockWaveEvent::with_channels	#[cfg(feature = "client")] pub fn with_channels(mut self, _: u32) -> Self
+camera::shock_wave::ShockWaveEvent::with_falloff	#[cfg(feature = "client")] pub fn with_falloff(mut self, _: f32) -> Self
+camera::shock_wave::ShockWaveEvent::with_seed	#[cfg(feature = "client")] pub fn with_seed(mut self, _: u64) -> Self
+camera::shock_wave::ShockWaveProfile	#[cfg(feature = "client")] pub struct ShockWaveProfile { pub tumble_rad: [f32; 3], pub tumble_freq_hz: [f32; 3], pub translation_m: f32, pub onset_s: f32, pub tumble_decay_s: f32, pub rattle_rad: f32, pub rattle_freq_hz: f32, pub rattle_decay_s: f32, pub directional_kick: f32, pub reference_distance_m: f32, pub speed_m_s: f32 }
+camera::shock_wave::ShockWaveProfile impl Clone	#[cfg(feature = "client")] derive(Clone)
+camera::shock_wave::ShockWaveProfile impl Copy	#[cfg(feature = "client")] derive(Copy)
+camera::shock_wave::ShockWaveProfile impl Debug	#[cfg(feature = "client")] derive(Debug)
+camera::shock_wave::ShockWaveProfile impl Default	#[cfg(feature = "client")] impl Default for ShockWaveProfile
+camera::shock_wave::ShockWaveProfile impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+camera::shock_wave::ShockWaveProfile impl Reflect	#[cfg(feature = "client")] derive(Reflect)
+camera::shock_wave::ShockWaveProfile::crater_blast	#[cfg(feature = "client")] pub fn crater_blast() -> Self
+camera::shock_wave::ShockWaveProfile::delay_f64	#[cfg(feature = "client")] pub fn delay_f64(&self, _: f32) -> f64
+camera::shock_wave::ShockWaveProfile::distance_scale	#[cfg(feature = "client")] pub fn distance_scale(&self, _: f32) -> f32
+camera::shock_wave::ShockWaveProfile::sonic_boom	#[cfg(feature = "client")] pub fn sonic_boom() -> Self
+camera::shock_wave::ShockWaveProfile::to_shake	#[cfg(feature = "client")] pub fn to_shake(&self, _: f32, _: f32, _: Option<Vec3>, _: u64) -> Option<ShockWaveShake>
+camera::shock_wave::ShockWaveShake	#[cfg(feature = "client")] pub struct ShockWaveShake { .. }
+camera::shock_wave::ShockWaveShake impl Clone	#[cfg(feature = "client")] derive(Clone)
+camera::shock_wave::ShockWaveShake impl Copy	#[cfg(feature = "client")] derive(Copy)
+camera::shock_wave::ShockWaveShake impl Debug	#[cfg(feature = "client")] derive(Debug)
+camera::shock_wave::ShockWaveShake impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+camera::shock_wave::ShockWaveShake.direction_bias	#[cfg(feature = "client")] pub direction_bias: [f32; 3]
+camera::shock_wave::ShockWaveShake.onset_s	#[cfg(feature = "client")] pub onset_s: f32
+camera::shock_wave::ShockWaveShake.rattle_decay_s	#[cfg(feature = "client")] pub rattle_decay_s: f32
+camera::shock_wave::ShockWaveShake.rattle_freq_hz	#[cfg(feature = "client")] pub rattle_freq_hz: f32
+camera::shock_wave::ShockWaveShake.rattle_rad	#[cfg(feature = "client")] pub rattle_rad: f32
+camera::shock_wave::ShockWaveShake.seed	#[cfg(feature = "client")] pub seed: u64
+camera::shock_wave::ShockWaveShake.translation_m	#[cfg(feature = "client")] pub translation_m: f32
+camera::shock_wave::ShockWaveShake.tumble_decay_s	#[cfg(feature = "client")] pub tumble_decay_s: f32
+camera::shock_wave::ShockWaveShake.tumble_freq_hz	#[cfg(feature = "client")] pub tumble_freq_hz: [f32; 3]
+camera::shock_wave::ShockWaveShake.tumble_rad	#[cfg(feature = "client")] pub tumble_rad: [f32; 3]
+camera::shock_wave::ShockWaveShake::duration_s	#[cfg(feature = "client")] pub fn duration_s(&self) -> f32
+camera::shock_wave::ShockWaveShake::from_parts	#[cfg(feature = "client")] pub fn from_parts(_: ([f32; 3], [f32; 3]), _: f32, _: (f32, f32), _: (f32, f32, f32), _: [f32; 3], _: u64) -> Self
+camera::shock_wave::ShockWaveShake::peak	#[cfg(feature = "client")] pub fn peak(&self) -> f32
+camera::shock_wave::ShockWaveShake::peak_time_s	#[cfg(feature = "client")] pub fn peak_time_s(&self) -> f32
+camera::shock_wave::ShockWaveShake::pose	#[cfg(feature = "client")] pub fn pose(&self, _: f32) -> ShakePose
+camera::shock_wave::ShockWaveShake::strength	#[cfg(feature = "client")] pub fn strength(&self, _: f32) -> f32
+camera::shock_wave::double_exp_envelope	#[cfg(feature = "client")] pub fn double_exp_envelope(_: f32, _: f32, _: f32, _: f32) -> f32
 camera::walk_bob	#[cfg(feature = "client")] pub mod walk_bob
 camera::walk_bob::GRAVITY	#[cfg(feature = "client")] pub const GRAVITY: f32
 camera::walk_bob::MIN_STRIDE_M	#[cfg(feature = "client")] pub const MIN_STRIDE_M: f32
@@ -2273,6 +2374,87 @@ camera::walk_bob::WalkBobState::stance_foot	#[cfg(feature = "client")] pub fn st
 camera::walk_bob::cadence_steps_per_minute	#[cfg(feature = "client")] pub fn cadence_steps_per_minute(_: f32, _: f32) -> f32
 camera::walk_bob::froude	#[cfg(feature = "client")] pub fn froude(_: f32, _: f32) -> f32
 camera::walk_bob::stride_length	#[cfg(feature = "client")] pub fn stride_length(_: f32, _: f32) -> f32
+camera::zoom	#[cfg(feature = "client")] pub mod zoom
+camera::zoom::LensZoom	#[cfg(feature = "client")] pub struct LensZoom { .. }
+camera::zoom::LensZoom impl Clone	#[cfg(feature = "client")] derive(Clone)
+camera::zoom::LensZoom impl Component	#[cfg(feature = "client")] derive(Component)
+camera::zoom::LensZoom impl Debug	#[cfg(feature = "client")] derive(Debug)
+camera::zoom::LensZoom impl Default	#[cfg(feature = "client")] impl Default for LensZoom
+camera::zoom::LensZoom impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+camera::zoom::LensZoom impl Reflect	#[cfg(feature = "client")] derive(Reflect)
+camera::zoom::LensZoom.active	#[cfg(feature = "client")] pub active: bool
+camera::zoom::LensZoom.aperture_ramp	#[cfg(feature = "client")] pub aperture_ramp: Option<(f32, f32)>
+camera::zoom::LensZoom.curve	#[cfg(feature = "client")] pub curve: ZoomCurve
+camera::zoom::LensZoom.dof_mode	#[cfg(feature = "client")] pub dof_mode: Option<DepthOfFieldMode>
+camera::zoom::LensZoom.duration_s	#[cfg(feature = "client")] pub duration_s: f32
+camera::zoom::LensZoom.easing	#[cfg(feature = "client")] pub easing: ZoomEasing
+camera::zoom::LensZoom.elapsed_s	#[cfg(feature = "client")] pub elapsed_s: f32
+camera::zoom::LensZoom.exposure	#[cfg(feature = "client")] pub exposure: ZoomExposurePolicy
+camera::zoom::LensZoom.focus	#[cfg(feature = "client")] pub focus: ZoomFocusMode
+camera::zoom::LensZoom.hold_tracking	#[cfg(feature = "client")] pub hold_tracking: bool
+camera::zoom::LensZoom.min_focus_margin	#[cfg(feature = "client")] pub min_focus_margin: f32
+camera::zoom::LensZoom.start_focal_length_m	#[cfg(feature = "client")] pub start_focal_length_m: f32
+camera::zoom::LensZoom.target_focal_length_m	#[cfg(feature = "client")] pub target_focal_length_m: f32
+camera::zoom::LensZoom::current_ev100	#[cfg(feature = "client")] pub fn current_ev100(&self) -> f32
+camera::zoom::LensZoom::current_focal_length_m	#[cfg(feature = "client")] pub fn current_focal_length_m(&self) -> f32
+camera::zoom::LensZoom::current_fov_y_rad	#[cfg(feature = "client")] pub fn current_fov_y_rad(&self) -> f32
+camera::zoom::LensZoom::progress	#[cfg(feature = "client")] pub fn progress(&self) -> f32
+camera::zoom::LensZoom::start	#[cfg(feature = "client")] pub fn start(&mut self, _: f32, _: f32, _: f32) -> bool
+camera::zoom::LensZoom::step	#[cfg(feature = "client")] pub fn step(&mut self, _: f32, _: Vec3, _: Option<Vec3>, _: &mut PhysicalCamera, _: Option<&mut Camera>) -> ZoomSample
+camera::zoom::LensZoom::stop	#[cfg(feature = "client")] pub fn stop(&mut self)
+camera::zoom::LensZoom::zoom_to	#[cfg(feature = "client")] pub fn zoom_to(&mut self, _: f32, _: f32, _: f32) -> bool
+camera::zoom::MAX_APERTURE_F_STOPS	#[cfg(feature = "client")] pub const MAX_APERTURE_F_STOPS: f32
+camera::zoom::MAX_COMPENSATED_ISO	#[cfg(feature = "client")] pub const MAX_COMPENSATED_ISO: f32
+camera::zoom::MAX_FOCAL_LENGTH_M	#[cfg(feature = "client")] pub const MAX_FOCAL_LENGTH_M: f32
+camera::zoom::MAX_ZOOM_FOCUS_M	#[cfg(feature = "client")] pub const MAX_ZOOM_FOCUS_M: f32
+camera::zoom::MIN_APERTURE_F_STOPS	#[cfg(feature = "client")] pub const MIN_APERTURE_F_STOPS: f32
+camera::zoom::MIN_COMPENSATED_ISO	#[cfg(feature = "client")] pub const MIN_COMPENSATED_ISO: f32
+camera::zoom::MIN_FOCAL_LENGTH_M	#[cfg(feature = "client")] pub const MIN_FOCAL_LENGTH_M: f32
+camera::zoom::ZoomCurve	#[cfg(feature = "client")] pub enum ZoomCurve { Optical, Linear }
+camera::zoom::ZoomCurve impl Clone	#[cfg(feature = "client")] derive(Clone)
+camera::zoom::ZoomCurve impl Copy	#[cfg(feature = "client")] derive(Copy)
+camera::zoom::ZoomCurve impl Debug	#[cfg(feature = "client")] derive(Debug)
+camera::zoom::ZoomCurve impl Default	#[cfg(feature = "client")] derive(Default)
+camera::zoom::ZoomCurve impl Eq	#[cfg(feature = "client")] derive(Eq)
+camera::zoom::ZoomCurve impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+camera::zoom::ZoomCurve impl Reflect	#[cfg(feature = "client")] derive(Reflect)
+camera::zoom::ZoomCurve::from_name	#[cfg(feature = "client")] pub fn from_name(_: &str) -> Option<Self>
+camera::zoom::ZoomCurve::name	#[cfg(feature = "client")] pub fn name(self) -> &'static str
+camera::zoom::ZoomEasing	#[cfg(feature = "client")] pub enum ZoomEasing { SmoothStep, SmootherStep, Linear, EaseOut }
+camera::zoom::ZoomEasing impl Clone	#[cfg(feature = "client")] derive(Clone)
+camera::zoom::ZoomEasing impl Copy	#[cfg(feature = "client")] derive(Copy)
+camera::zoom::ZoomEasing impl Debug	#[cfg(feature = "client")] derive(Debug)
+camera::zoom::ZoomEasing impl Default	#[cfg(feature = "client")] derive(Default)
+camera::zoom::ZoomEasing impl Eq	#[cfg(feature = "client")] derive(Eq)
+camera::zoom::ZoomEasing impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+camera::zoom::ZoomEasing impl Reflect	#[cfg(feature = "client")] derive(Reflect)
+camera::zoom::ZoomEasing::eval	#[cfg(feature = "client")] pub fn eval(self, _: f32) -> f32
+camera::zoom::ZoomEasing::from_name	#[cfg(feature = "client")] pub fn from_name(_: &str) -> Option<Self>
+camera::zoom::ZoomEasing::name	#[cfg(feature = "client")] pub fn name(self) -> &'static str
+camera::zoom::ZoomExposurePolicy	#[cfg(feature = "client")] pub enum ZoomExposurePolicy { Preserve, CompensateIso { target_ev100: Option<f32> }, LockManualEv { ev100: f32 } }
+camera::zoom::ZoomExposurePolicy impl Clone	#[cfg(feature = "client")] derive(Clone)
+camera::zoom::ZoomExposurePolicy impl Copy	#[cfg(feature = "client")] derive(Copy)
+camera::zoom::ZoomExposurePolicy impl Debug	#[cfg(feature = "client")] derive(Debug)
+camera::zoom::ZoomExposurePolicy impl Default	#[cfg(feature = "client")] derive(Default)
+camera::zoom::ZoomExposurePolicy impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+camera::zoom::ZoomExposurePolicy impl Reflect	#[cfg(feature = "client")] derive(Reflect)
+camera::zoom::ZoomExposurePolicy::name	#[cfg(feature = "client")] pub fn name(&self) -> &'static str
+camera::zoom::ZoomFocusMode	#[cfg(feature = "client")] pub enum ZoomFocusMode { Parfocal, Rack { start_m: f32, target_m: f32 }, TrackTarget { target: Entity, offset: Vec3 }, Hyperfocal { circle_of_confusion_m: f32 } }
+camera::zoom::ZoomFocusMode impl Clone	#[cfg(feature = "client")] derive(Clone)
+camera::zoom::ZoomFocusMode impl Copy	#[cfg(feature = "client")] derive(Copy)
+camera::zoom::ZoomFocusMode impl Debug	#[cfg(feature = "client")] derive(Debug)
+camera::zoom::ZoomFocusMode impl Default	#[cfg(feature = "client")] derive(Default)
+camera::zoom::ZoomFocusMode impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+camera::zoom::ZoomFocusMode impl Reflect	#[cfg(feature = "client")] derive(Reflect)
+camera::zoom::ZoomFocusMode::name	#[cfg(feature = "client")] pub fn name(&self) -> &'static str
+camera::zoom::ZoomSample	#[cfg(feature = "client")] pub struct ZoomSample { pub progress: f32, pub focal_length_m: f32, pub fov_y_rad: f32, pub aperture_f_stops: f32, pub focal_distance_m: f32, pub ev100: f32, pub active: bool }
+camera::zoom::ZoomSample impl Clone	#[cfg(feature = "client")] derive(Clone)
+camera::zoom::ZoomSample impl Copy	#[cfg(feature = "client")] derive(Copy)
+camera::zoom::ZoomSample impl Debug	#[cfg(feature = "client")] derive(Debug)
+camera::zoom::ZoomSample impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+camera::zoom::hyperfocal_distance_m	#[cfg(feature = "client")] pub fn hyperfocal_distance_m(_: f32, _: f32, _: f32) -> f32
+camera::zoom::interpolate_focal_length	#[cfg(feature = "client")] pub fn interpolate_focal_length(_: f32, _: f32, _: f32, _: ZoomCurve) -> f32
+camera::zoom::iso_for_ev100	#[cfg(feature = "client")] pub fn iso_for_ev100(_: f32, _: f32, _: f32) -> f32
 camera_body	#[cfg(feature = "client")] pub mod camera_body
 camera_body::CAMERA_BODY_SPEC_VERSION	#[cfg(feature = "client")] pub const CAMERA_BODY_SPEC_VERSION: u32
 camera_body::CameraBody	#[cfg(feature = "client")] pub struct CameraBody { .. }
@@ -3173,6 +3355,7 @@ conversation::FrameVoicePlayer impl Clone	#[cfg(feature = "client")] derive(Clon
 conversation::FrameVoicePlayer impl Debug	#[cfg(feature = "client")] derive(Debug)
 conversation::FrameVoicePlayer impl VoicePlayer	#[cfg(feature = "client")] impl VoicePlayer for FrameVoicePlayer
 conversation::FrameVoicePlayer.frames	#[cfg(feature = "client")] pub frames: u64
+conversation::FrameVoicePlayer.offsets	#[cfg(feature = "client")] pub offsets: Vec<(u64, u64)>
 conversation::FrameVoicePlayer.played	#[cfg(feature = "client")] pub played: Vec<(u64, String)>
 conversation::FrameVoicePlayer.positions	#[cfg(feature = "client")] pub positions: Vec<(u64, Vec3)>
 conversation::FrameVoicePlayer.sample_rate	#[cfg(feature = "client")] pub sample_rate: u64
@@ -3303,12 +3486,24 @@ conversation::VoiceFallback impl Serialize	#[cfg(feature = "client")] derive(Ser
 conversation::VoicePlayer	#[cfg(feature = "client")] pub trait VoicePlayer: Send + Sync { fn play(&mut self, _: &str, _: Option<u64>) -> Option<VoiceStart>; fn playing(&self, _: u64) -> bool; fn stop(&mut self, _: u64, _: u32); .. }
 conversation::VoicePlayer::caption_now_us	#[cfg(feature = "client")] fn caption_now_us(&self) -> Option<u64> { .. }
 conversation::VoicePlayer::play_at	#[cfg(feature = "client")] fn play_at(&mut self, _: &str, _: Option<u64>, _: Vec3) -> Option<VoiceStart> { .. }
+conversation::VoicePlayer::play_from	#[cfg(feature = "client")] fn play_from(&mut self, _: &str, _: Option<u64>, _: u64) -> VoiceSeekResult { .. }
+conversation::VoicePlayer::supports_seek	#[cfg(feature = "client")] fn supports_seek(&self) -> bool { .. }
 conversation::VoiceResolution	#[cfg(feature = "client")] pub struct VoiceResolution { pub clip: Option<String>, pub locale: Option<String>, pub fallback: bool }
 conversation::VoiceResolution impl Clone	#[cfg(feature = "client")] derive(Clone)
 conversation::VoiceResolution impl Debug	#[cfg(feature = "client")] derive(Debug)
 conversation::VoiceResolution impl Default	#[cfg(feature = "client")] derive(Default)
 conversation::VoiceResolution impl Eq	#[cfg(feature = "client")] derive(Eq)
 conversation::VoiceResolution impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+conversation::VoiceSeekResult	#[cfg(feature = "client")] #[non_exhaustive] pub enum VoiceSeekResult { .. }
+conversation::VoiceSeekResult impl Clone	#[cfg(feature = "client")] derive(Clone)
+conversation::VoiceSeekResult impl Copy	#[cfg(feature = "client")] derive(Copy)
+conversation::VoiceSeekResult impl Debug	#[cfg(feature = "client")] derive(Debug)
+conversation::VoiceSeekResult impl Eq	#[cfg(feature = "client")] derive(Eq)
+conversation::VoiceSeekResult impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+conversation::VoiceSeekResult::Failed	#[cfg(feature = "client")] Failed
+conversation::VoiceSeekResult::PastEnd	#[cfg(feature = "client")] PastEnd
+conversation::VoiceSeekResult::Started	#[cfg(feature = "client")] Started(VoiceStart)
+conversation::VoiceSeekResult::Unsupported	#[cfg(feature = "client")] Unsupported
 conversation::VoiceSpec	#[cfg(feature = "client")] pub enum VoiceSpec { Auto, None, Explicit(BTreeMap<String, String>) }
 conversation::VoiceSpec impl Clone	#[cfg(feature = "client")] derive(Clone)
 conversation::VoiceSpec impl Debug	#[cfg(feature = "client")] derive(Debug)
@@ -3575,11 +3770,15 @@ conversation::net::NetConversationClient impl Resource	#[cfg(feature = "client")
 conversation::net::NetConversationClient::est_tick	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn est_tick(&self) -> u64
 conversation::net::NetConversationClient::history	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn history(&self) -> impl Iterator<Item = &PresentedLine>
 conversation::net::NetConversationClient::last_refusal	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn last_refusal(&self) -> Option<&WireRefused>
+conversation::net::NetConversationClient::last_voice_seek	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn last_voice_seek(&self) -> Option<&NetVoiceSeekRecord>
 conversation::net::NetConversationClient::pick	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn pick(&mut self, _: NetRunId, _: u32) -> Result<(), LocalPickError>
 conversation::net::NetConversationClient::run	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn run(&self, _: NetRunId) -> Option<&ClientRun>
 conversation::net::NetConversationClient::runs	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn runs(&self) -> Vec<ClientRun>
 conversation::net::NetConversationClient::send_raw_pick	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn send_raw_pick(&mut self, _: ConversationPick)
 conversation::net::NetConversationClient::stats	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn stats(&self) -> &NetConversationClientStats
+conversation::net::NetConversationClient::voice_seek_failed	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn voice_seek_failed(&self) -> u64
+conversation::net::NetConversationClient::voice_seek_past_end	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn voice_seek_past_end(&self) -> u64
+conversation::net::NetConversationClient::voice_seek_unsupported	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn voice_seek_unsupported(&self) -> u64
 conversation::net::NetConversationClientStats	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetConversationClientStats { pub runs: u64, pub lines_presented: u64, pub lines_late: u64, pub lines_missed: u64, pub lines_unknown: u64, pub choices: u64, pub picks_sent: u64, pub refusals: u64, pub stray_messages: u64 }
 conversation::net::NetConversationClientStats impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
 conversation::net::NetConversationClientStats impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
@@ -3682,6 +3881,24 @@ conversation::net::NetRunInfo impl Clone	#[cfg(feature = "client")] #[cfg(featur
 conversation::net::NetRunInfo impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
 conversation::net::NetRunInfo impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
 conversation::net::NetRunInfo impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::NetVoiceSeekOutcome	#[cfg(feature = "client")] #[cfg(feature = "net")] #[non_exhaustive] pub enum NetVoiceSeekOutcome { .. }
+conversation::net::NetVoiceSeekOutcome impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetVoiceSeekOutcome impl Copy	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Copy)
+conversation::net::NetVoiceSeekOutcome impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetVoiceSeekOutcome impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::NetVoiceSeekOutcome impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::NetVoiceSeekOutcome impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
+conversation::net::NetVoiceSeekOutcome::Failed	#[cfg(feature = "client")] #[cfg(feature = "net")] Failed
+conversation::net::NetVoiceSeekOutcome::PastEnd	#[cfg(feature = "client")] #[cfg(feature = "net")] PastEnd
+conversation::net::NetVoiceSeekOutcome::Started	#[cfg(feature = "client")] #[cfg(feature = "net")] Started
+conversation::net::NetVoiceSeekOutcome::Unsupported	#[cfg(feature = "client")] #[cfg(feature = "net")] Unsupported
+conversation::net::NetVoiceSeekOutcome::as_str	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn as_str(self) -> &'static str
+conversation::net::NetVoiceSeekRecord	#[cfg(feature = "client")] #[cfg(feature = "net")] pub struct NetVoiceSeekRecord { pub run: u32, pub clip: String, pub offset_us: u64, pub outcome: NetVoiceSeekOutcome }
+conversation::net::NetVoiceSeekRecord impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
+conversation::net::NetVoiceSeekRecord impl Debug	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Debug)
+conversation::net::NetVoiceSeekRecord impl Eq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Eq)
+conversation::net::NetVoiceSeekRecord impl PartialEq	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(PartialEq)
+conversation::net::NetVoiceSeekRecord impl Serialize	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Serialize)
 conversation::net::PickRefusal	#[cfg(feature = "client")] #[cfg(feature = "net")] #[non_exhaustive] pub enum PickRefusal { .. }
 conversation::net::PickRefusal impl Clone	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Clone)
 conversation::net::PickRefusal impl Copy	#[cfg(feature = "client")] #[cfg(feature = "net")] derive(Copy)
@@ -3883,6 +4100,123 @@ coroutine::WithWorld	pub struct WithWorld<T> { .. }
 coroutine::WithWorld impl Drop	impl<T> Drop for WithWorld<T>
 coroutine::WithWorld impl Future	impl<T: Send + 'static> Future for WithWorld<T>
 coroutine::start_coroutine	pub use prelude::start_coroutine
+crowd_placement	pub mod crowd_placement
+crowd_placement::ArchetypePickDef	pub enum ArchetypePickDef { Single(String), Weighted(Vec<(String, f32)>), ByTag(String) }
+crowd_placement::ArchetypePickDef impl Clone	derive(Clone)
+crowd_placement::ArchetypePickDef impl Debug	derive(Debug)
+crowd_placement::ArchetypePickDef impl Deserialize	derive(Deserialize)
+crowd_placement::ArchetypePickDef impl PartialEq	derive(PartialEq)
+crowd_placement::ArchetypePickDef impl Serialize	derive(Serialize)
+crowd_placement::AreaFacingDef	pub enum AreaFacingDef { Random, FixedYaw(f32), FacePoint((f32, f32, f32)), AlignSlopeDownhill }
+crowd_placement::AreaFacingDef impl Clone	derive(Clone)
+crowd_placement::AreaFacingDef impl Copy	derive(Copy)
+crowd_placement::AreaFacingDef impl Debug	derive(Debug)
+crowd_placement::AreaFacingDef impl Default	derive(Default)
+crowd_placement::AreaFacingDef impl Deserialize	derive(Deserialize)
+crowd_placement::AreaFacingDef impl PartialEq	derive(PartialEq)
+crowd_placement::AreaFacingDef impl Serialize	derive(Serialize)
+crowd_placement::AreaSamplingDef	pub enum AreaSamplingDef { BridsonPoisson, JitteredGrid { cell_m: f32, jitter: f32 } }
+crowd_placement::AreaSamplingDef impl Clone	derive(Clone)
+crowd_placement::AreaSamplingDef impl Copy	derive(Copy)
+crowd_placement::AreaSamplingDef impl Debug	derive(Debug)
+crowd_placement::AreaSamplingDef impl Default	derive(Default)
+crowd_placement::AreaSamplingDef impl Deserialize	derive(Deserialize)
+crowd_placement::AreaSamplingDef impl PartialEq	derive(PartialEq)
+crowd_placement::AreaSamplingDef impl Serialize	derive(Serialize)
+crowd_placement::CROWD_PLACE_FORMAT	pub const CROWD_PLACE_FORMAT: &str
+crowd_placement::CROWD_PLACE_FORMAT_VERSION	pub const CROWD_PLACE_FORMAT_VERSION: u32
+crowd_placement::CROWD_PLACE_SUFFIX	pub const CROWD_PLACE_SUFFIX: &str
+crowd_placement::CrowdGeneratorDef	pub struct CrowdGeneratorDef { pub name: String, pub enabled: bool, pub tier: Option<CrowdTierDef>, pub archetype: ArchetypePickDef, pub brain: Option<String>, pub motion_tree: Option<String>, pub initial_action: Option<String>, pub tags: Vec<String>, pub kind: GeneratorKindDef }
+crowd_placement::CrowdGeneratorDef impl Clone	derive(Clone)
+crowd_placement::CrowdGeneratorDef impl Debug	derive(Debug)
+crowd_placement::CrowdGeneratorDef impl Deserialize	derive(Deserialize)
+crowd_placement::CrowdGeneratorDef impl PartialEq	derive(PartialEq)
+crowd_placement::CrowdGeneratorDef impl Serialize	derive(Serialize)
+crowd_placement::CrowdLocatorDef	pub struct CrowdLocatorDef { pub name: String, pub position: (f32, f32, f32), pub yaw_deg: f32, pub archetype: String, pub tier: Option<CrowdTierDef>, pub brain: Option<String>, pub motion_tree: Option<String>, pub initial_action: Option<String>, pub smart_object_role: Option<String>, pub tags: Vec<String>, pub ignore_spacing: bool }
+crowd_placement::CrowdLocatorDef impl Clone	derive(Clone)
+crowd_placement::CrowdLocatorDef impl Debug	derive(Debug)
+crowd_placement::CrowdLocatorDef impl Deserialize	derive(Deserialize)
+crowd_placement::CrowdLocatorDef impl PartialEq	derive(PartialEq)
+crowd_placement::CrowdLocatorDef impl Serialize	derive(Serialize)
+crowd_placement::CrowdPlacementDef	pub struct CrowdPlacementDef { pub format_version: u32, pub name: String, pub seed: u64, pub default_tier: CrowdTierDef, pub snap_to: SnapModeDef, pub min_spacing_m: f32, pub max_slope_deg: f32, pub min_height_y: Option<f32>, pub max_height_y: Option<f32>, pub scale_range: (f32, f32), pub sync_phase: bool, pub default_brain: Option<String>, pub default_motion_tree: Option<String>, pub generators: Vec<CrowdGeneratorDef>, pub locators: Vec<CrowdLocatorDef> }
+crowd_placement::CrowdPlacementDef impl Clone	derive(Clone)
+crowd_placement::CrowdPlacementDef impl Debug	derive(Debug)
+crowd_placement::CrowdPlacementDef impl Deserialize	derive(Deserialize)
+crowd_placement::CrowdPlacementDef impl PartialEq	derive(PartialEq)
+crowd_placement::CrowdPlacementDef impl Serialize	derive(Serialize)
+crowd_placement::CrowdPlacementDef::from_ron	pub fn from_ron(_: &str) -> Result<Self, AuthoredError>
+crowd_placement::CrowdPlacementDef::to_ron_string	pub fn to_ron_string(&self) -> Result<String, AuthoredError>
+crowd_placement::CrowdPlacementDef::validate	pub fn validate(&self) -> Result<(), AuthoredError>
+crowd_placement::CrowdTierDef	pub enum CrowdTierDef { Gameplay, Ambient }
+crowd_placement::CrowdTierDef impl Clone	derive(Clone)
+crowd_placement::CrowdTierDef impl Copy	derive(Copy)
+crowd_placement::CrowdTierDef impl Debug	derive(Debug)
+crowd_placement::CrowdTierDef impl Default	derive(Default)
+crowd_placement::CrowdTierDef impl Deserialize	derive(Deserialize)
+crowd_placement::CrowdTierDef impl Eq	derive(Eq)
+crowd_placement::CrowdTierDef impl PartialEq	derive(PartialEq)
+crowd_placement::CrowdTierDef impl Serialize	derive(Serialize)
+crowd_placement::DensityMapDef	pub struct DensityMapDef { pub texture: String, pub world_min_xz: Option<(f32, f32)>, pub world_max_xz: Option<(f32, f32)>, pub invert: bool }
+crowd_placement::DensityMapDef impl Clone	derive(Clone)
+crowd_placement::DensityMapDef impl Debug	derive(Debug)
+crowd_placement::DensityMapDef impl Deserialize	derive(Deserialize)
+crowd_placement::DensityMapDef impl PartialEq	derive(PartialEq)
+crowd_placement::DensityMapDef impl Serialize	derive(Serialize)
+crowd_placement::FormationSourceDef	pub enum FormationSourceDef { Asset(String), Ring { radius: f32, spacing: f32 }, Line { spacing: f32, row_length: u32 }, Wedge { spacing: f32 } }
+crowd_placement::FormationSourceDef impl Clone	derive(Clone)
+crowd_placement::FormationSourceDef impl Debug	derive(Debug)
+crowd_placement::FormationSourceDef impl Deserialize	derive(Deserialize)
+crowd_placement::FormationSourceDef impl PartialEq	derive(PartialEq)
+crowd_placement::FormationSourceDef impl Serialize	derive(Serialize)
+crowd_placement::GeneratorKindDef	pub enum GeneratorKindDef { Area { polygon: Vec<(f32, f32)>, sampling: AreaSamplingDef, count: Option<u32>, density_per_m2: f32, density_map: Option<DensityMapDef>, facing: AreaFacingDef }, Spline { source: SplineSourceDef, spacing_m: f32, count: Option<u32>, band_width_m: f32, lateral_spacing_m: f32, jitter_m: f32, start_m: f32, end_m: f32, facing: SplineFacingDef }, Grid { origin: (f32, f32, f32), yaw_deg: f32, rows: u32, cols: u32, row_spacing_m: f32, col_spacing_m: f32, position_jitter_m: f32, yaw_jitter_deg: f32, occupancy: f32 }, Formation { anchor: (f32, f32, f32), yaw_deg: f32, source: FormationSourceDef, member_count: u32, role_archetypes: BTreeMap<String, String> } }
+crowd_placement::GeneratorKindDef impl Clone	derive(Clone)
+crowd_placement::GeneratorKindDef impl Debug	derive(Debug)
+crowd_placement::GeneratorKindDef impl Deserialize	derive(Deserialize)
+crowd_placement::GeneratorKindDef impl PartialEq	derive(PartialEq)
+crowd_placement::GeneratorKindDef impl Serialize	derive(Serialize)
+crowd_placement::MAX_FORMATION_MEMBERS	pub const MAX_FORMATION_MEMBERS: u32
+crowd_placement::MAX_GENERATORS	pub const MAX_GENERATORS: usize
+crowd_placement::MAX_GENERATOR_AGENTS	pub const MAX_GENERATOR_AGENTS: u32
+crowd_placement::MAX_LOCATORS	pub const MAX_LOCATORS: usize
+crowd_placement::MAX_PLACE_TAGS	pub const MAX_PLACE_TAGS: usize
+crowd_placement::MAX_POLYGON_VERTICES	pub const MAX_POLYGON_VERTICES: usize
+crowd_placement::MAX_SPLINE_POINTS	pub const MAX_SPLINE_POINTS: usize
+crowd_placement::MAX_TOTAL_VERTICES	pub const MAX_TOTAL_VERTICES: usize
+crowd_placement::MAX_WEIGHTED_ARCHETYPES	pub const MAX_WEIGHTED_ARCHETYPES: usize
+crowd_placement::SnapModeDef	pub enum SnapModeDef { Terrain, NavMesh, DetGrid, None }
+crowd_placement::SnapModeDef impl Clone	derive(Clone)
+crowd_placement::SnapModeDef impl Copy	derive(Copy)
+crowd_placement::SnapModeDef impl Debug	derive(Debug)
+crowd_placement::SnapModeDef impl Default	derive(Default)
+crowd_placement::SnapModeDef impl Deserialize	derive(Deserialize)
+crowd_placement::SnapModeDef impl Eq	derive(Eq)
+crowd_placement::SnapModeDef impl PartialEq	derive(PartialEq)
+crowd_placement::SnapModeDef impl Serialize	derive(Serialize)
+crowd_placement::SplineControlPointDef	pub struct SplineControlPointDef { pub position: (f32, f32, f32), pub tangent_in: Option<(f32, f32, f32)>, pub tangent_out: Option<(f32, f32, f32)> }
+crowd_placement::SplineControlPointDef impl Clone	derive(Clone)
+crowd_placement::SplineControlPointDef impl Copy	derive(Copy)
+crowd_placement::SplineControlPointDef impl Debug	derive(Debug)
+crowd_placement::SplineControlPointDef impl Deserialize	derive(Deserialize)
+crowd_placement::SplineControlPointDef impl PartialEq	derive(PartialEq)
+crowd_placement::SplineControlPointDef impl Serialize	derive(Serialize)
+crowd_placement::SplineFacingDef	pub enum SplineFacingDef { AlongTangent, OppositeTangent, LeftNormal, RightNormal, Random }
+crowd_placement::SplineFacingDef impl Clone	derive(Clone)
+crowd_placement::SplineFacingDef impl Copy	derive(Copy)
+crowd_placement::SplineFacingDef impl Debug	derive(Debug)
+crowd_placement::SplineFacingDef impl Default	derive(Default)
+crowd_placement::SplineFacingDef impl Deserialize	derive(Deserialize)
+crowd_placement::SplineFacingDef impl Eq	derive(Eq)
+crowd_placement::SplineFacingDef impl PartialEq	derive(PartialEq)
+crowd_placement::SplineFacingDef impl Serialize	derive(Serialize)
+crowd_placement::SplineSourceDef	pub enum SplineSourceDef { SceneEntity(String), Inline(Vec<SplineControlPointDef>) }
+crowd_placement::SplineSourceDef impl Clone	derive(Clone)
+crowd_placement::SplineSourceDef impl Debug	derive(Debug)
+crowd_placement::SplineSourceDef impl Deserialize	derive(Deserialize)
+crowd_placement::SplineSourceDef impl PartialEq	derive(PartialEq)
+crowd_placement::SplineSourceDef impl Serialize	derive(Serialize)
+crowd_placement::crowd_place_migration_sources	pub fn crowd_place_migration_sources() -> Vec<u32>
+crowd_placement::crowd_place_schema_fingerprint	pub fn crowd_place_schema_fingerprint() -> String
+crowd_placement::migrate_crowd_place_ron	pub fn migrate_crowd_place_ron(_: &str) -> Result<String, AuthoredError>
 crowd_promotion	pub mod crowd_promotion
 crowd_promotion::CODE_ALREADY_PROMOTED	pub const CODE_ALREADY_PROMOTED: &str
 crowd_promotion::CODE_CAP_REACHED	pub const CODE_CAP_REACHED: &str
@@ -5151,6 +5485,7 @@ det_hover::DetHoverId impl Hash	derive(Hash)
 det_hover::DetHoverId impl Ord	derive(Ord)
 det_hover::DetHoverId impl PartialEq	derive(PartialEq)
 det_hover::DetHoverId impl PartialOrd	derive(PartialOrd)
+det_hover::DetHoverId impl Reflect	derive(Reflect)
 det_hover::DetHoverInput	pub struct DetHoverInput { pub throttle: f32, pub strafe: f32, pub steer: f32, pub hop: bool, pub jump: bool }
 det_hover::DetHoverInput impl Clone	derive(Clone)
 det_hover::DetHoverInput impl Component	derive(Component)
@@ -5246,6 +5581,13 @@ det_hover::HoverHullParts impl Clone	derive(Clone)
 det_hover::HoverHullParts impl Debug	derive(Debug)
 det_hover::HoverHullParts impl PartialEq	derive(PartialEq)
 det_hover::HoverHullParts::handshake_bytes	pub fn handshake_bytes(&self, _: &HoverLimits, _: FlightMode) -> [u8; HULL_HANDSHAKE_BYTES]
+det_hover::SceneHoverHull	pub struct SceneHoverHull;
+det_hover::SceneHoverHull impl Clone	derive(Clone)
+det_hover::SceneHoverHull impl Component	derive(Component)
+det_hover::SceneHoverHull impl Copy	derive(Copy)
+det_hover::SceneHoverHull impl Debug	derive(Debug)
+det_hover::SceneHoverHull impl Default	derive(Default)
+det_hover::SceneHoverHull impl Reflect	derive(Reflect)
 det_hover::TerrainFloor	#[cfg(feature = "client")] pub struct TerrainFloor(pub regia_terrain::TerrainMap);
 det_hover::TerrainFloor impl Clone	#[cfg(feature = "client")] derive(Clone)
 det_hover::TerrainFloor impl Debug	#[cfg(feature = "client")] derive(Debug)
@@ -5430,6 +5772,109 @@ dials	pub mod dials
 dials::apply_framework_dials	pub fn apply_framework_dials(_: &mut World)
 dials::install	pub fn install(_: &mut World)
 dials::seed	pub fn seed(_: &mut TuneSet) -> Result<(), TuneError>
+drone	pub mod drone
+drone::BOOST_ACTION	pub const BOOST_ACTION: &str
+drone::CAMERA_TOGGLE_ACTION	pub const CAMERA_TOGGLE_ACTION: &str
+drone::CYCLIC_ACTION	pub const CYCLIC_ACTION: &str
+drone::DroneBindings	pub struct DroneBindings { .. }
+drone::DroneBindings impl Clone	derive(Clone)
+drone::DroneBindings impl Component	derive(Component)
+drone::DroneBindings impl Debug	derive(Debug)
+drone::DroneBindings impl Default	impl Default for DroneBindings
+drone::DroneBindings impl PartialEq	derive(PartialEq)
+drone::DroneBindings impl Reflect	derive(Reflect)
+drone::DroneBindings.boost	pub boost: String
+drone::DroneBindings.camera_toggle	pub camera_toggle: String
+drone::DroneBindings.cyclic	pub cyclic: String
+drone::DroneBindings.enabled	pub enabled: bool
+drone::DroneBindings.flip_and_burn	pub flip_and_burn: String
+drone::DroneBindings.forward_pitches_nose_down	pub forward_pitches_nose_down: bool
+drone::DroneBindings.look	pub look: String
+drone::DroneBindings.mode_toggle	pub mode_toggle: String
+drone::DroneBindings.mouse_gimbal_pitch_sensitivity	pub mouse_gimbal_pitch_sensitivity: f32
+drone::DroneBindings.mouse_yaw_sensitivity	pub mouse_yaw_sensitivity: f32
+drone::DroneBindings.player	pub player: u8
+drone::DroneBindings.throttle_yaw	pub throttle_yaw: String
+drone::DroneCameraController	pub struct DroneCameraController { pub target: Entity, pub view_mode: DroneViewMode, pub gimbal: DroneGimbal, pub chase: DroneChaseSettings }
+drone::DroneCameraController impl Clone	derive(Clone)
+drone::DroneCameraController impl Component	derive(Component)
+drone::DroneCameraController impl Copy	derive(Copy)
+drone::DroneCameraController impl Debug	derive(Debug)
+drone::DroneCameraController impl PartialEq	derive(PartialEq)
+drone::DroneCameraController impl Reflect	derive(Reflect)
+drone::DroneCameraController::new	pub fn new(_: Entity, _: DroneViewMode) -> Self
+drone::DroneCameraController::set_view_mode	pub fn set_view_mode(&mut self, _: DroneViewMode)
+drone::DroneCameraController::toggle	pub fn toggle(&mut self) -> DroneViewMode
+drone::DroneChaseSettings	pub struct DroneChaseSettings { pub distance: f32, pub height: f32, pub look_offset_y: f32, pub position_lag: f32, pub rotation_lag: f32, pub yaw_offset_rad: f32, pub pitch_offset_rad: f32, pub last_forward: Vec3, pub current_position: Vec3, pub current_rotation: Quat, pub initialized: bool }
+drone::DroneChaseSettings impl Clone	derive(Clone)
+drone::DroneChaseSettings impl Copy	derive(Copy)
+drone::DroneChaseSettings impl Debug	derive(Debug)
+drone::DroneChaseSettings impl Default	impl Default for DroneChaseSettings
+drone::DroneChaseSettings impl Deserialize	derive(Deserialize)
+drone::DroneChaseSettings impl PartialEq	derive(PartialEq)
+drone::DroneChaseSettings impl Reflect	derive(Reflect)
+drone::DroneChaseSettings impl Serialize	derive(Serialize)
+drone::DroneChaseSettings::step_pose	pub fn step_pose(&mut self, _: Vec3, _: Quat, _: Vec3, _: f32) -> (Vec3, Quat)
+drone::DroneGimbal	pub struct DroneGimbal { pub mount_offset: Vec3, pub pitch_rad: f32, pub yaw_offset_rad: f32, pub min_pitch_rad: f32, pub max_pitch_rad: f32, pub stabilize_roll: bool, pub stabilize_pitch: bool, pub follow_speed: f32, pub tumble_coupling: f32, pub last_heading_rad: f32, pub current_rotation: Quat, pub initialized: bool }
+drone::DroneGimbal impl Clone	derive(Clone)
+drone::DroneGimbal impl Copy	derive(Copy)
+drone::DroneGimbal impl Debug	derive(Debug)
+drone::DroneGimbal impl Default	impl Default for DroneGimbal
+drone::DroneGimbal impl Deserialize	derive(Deserialize)
+drone::DroneGimbal impl PartialEq	derive(PartialEq)
+drone::DroneGimbal impl Reflect	derive(Reflect)
+drone::DroneGimbal impl Serialize	derive(Serialize)
+drone::DroneGimbal::step_pose	pub fn step_pose(&mut self, _: Vec3, _: Quat, _: FlightPhase, _: f32) -> (Vec3, Quat)
+drone::DronePlugin	pub struct DronePlugin;
+drone::DronePlugin impl Plugin	impl Plugin for DronePlugin
+drone::DroneRotorVisual	pub struct DroneRotorVisual { pub drone: Entity, pub rotor_index: usize, pub angle_rad: f32 }
+drone::DroneRotorVisual impl Clone	derive(Clone)
+drone::DroneRotorVisual impl Component	derive(Component)
+drone::DroneRotorVisual impl Copy	derive(Copy)
+drone::DroneRotorVisual impl Debug	derive(Debug)
+drone::DroneRotorVisual impl PartialEq	derive(PartialEq)
+drone::DroneRotorVisual impl Reflect	derive(Reflect)
+drone::DroneViewMode	pub enum DroneViewMode { FirstPersonGimbal, ThirdPersonChase }
+drone::DroneViewMode impl Clone	derive(Clone)
+drone::DroneViewMode impl Copy	derive(Copy)
+drone::DroneViewMode impl Debug	derive(Debug)
+drone::DroneViewMode impl Default	derive(Default)
+drone::DroneViewMode impl Deserialize	derive(Deserialize)
+drone::DroneViewMode impl Eq	derive(Eq)
+drone::DroneViewMode impl Hash	derive(Hash)
+drone::DroneViewMode impl PartialEq	derive(PartialEq)
+drone::DroneViewMode impl Reflect	derive(Reflect)
+drone::DroneViewMode impl Serialize	derive(Serialize)
+drone::DroneViewMode::from_name	pub fn from_name(_: &str) -> Option<Self>
+drone::DroneViewMode::name	pub fn name(self) -> &'static str
+drone::DroneViewMode::toggled	pub fn toggled(self) -> Self
+drone::DroneVisualModel	pub struct DroneVisualModel { pub drone: Entity }
+drone::DroneVisualModel impl Clone	derive(Clone)
+drone::DroneVisualModel impl Component	derive(Component)
+drone::DroneVisualModel impl Copy	derive(Copy)
+drone::DroneVisualModel impl Debug	derive(Debug)
+drone::DroneVisualModel impl Eq	derive(Eq)
+drone::DroneVisualModel impl PartialEq	derive(PartialEq)
+drone::DroneVisualModel impl Reflect	derive(Reflect)
+drone::FLIP_BURN_ACTION	pub const FLIP_BURN_ACTION: &str
+drone::LOOK_ACTION	pub const LOOK_ACTION: &str
+drone::MODE_TOGGLE_ACTION	pub const MODE_TOGGLE_ACTION: &str
+drone::THROTTLE_YAW_ACTION	pub const THROTTLE_YAW_ACTION: &str
+drone::add_drone_bindings	pub fn add_drone_bindings(_: InputConfig) -> InputConfig
+drone::drone_input_config	pub fn drone_input_config() -> InputConfig
+drone::map_drone_input	pub fn map_drone_input(_: Option<Res<Actions>>, _: Option<Res<FixedTime>>, _: Query<(Entity, &mut DroneBindings, &mut MultirotorCommand)>, _: Query<&mut DroneCameraController>)
+drone::model	#[cfg(feature = "client")] pub mod model
+drone::model::SpawnedPlayableDrone	#[cfg(feature = "client")] pub struct SpawnedPlayableDrone { pub drone: Entity, pub camera: Entity, pub model: Entity, pub rotors: Vec<Entity> }
+drone::model::SpawnedPlayableDrone impl Clone	#[cfg(feature = "client")] derive(Clone)
+drone::model::SpawnedPlayableDrone impl Debug	#[cfg(feature = "client")] derive(Debug)
+drone::model::SpawnedPlayableDrone impl Eq	#[cfg(feature = "client")] derive(Eq)
+drone::model::SpawnedPlayableDrone impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+drone::model::build_drone_airframe_mesh	#[cfg(feature = "client")] pub fn build_drone_airframe_mesh(_: &MultirotorConfig) -> Arc<CpuMesh>
+drone::model::build_rotor_blade_mesh	#[cfg(feature = "client")] pub fn build_rotor_blade_mesh(_: f32) -> Arc<CpuMesh>
+drone::model::spawn_playable_drone	#[cfg(feature = "client")] pub fn spawn_playable_drone(_: &mut World, _: MultirotorConfig, _: Vec3, _: Quat, _: Vec3, _: DroneViewMode) -> Result<SpawnedPlayableDrone, MultirotorError>
+drone::spin_drone_rotors	pub fn spin_drone_rotors(_: Option<Res<Time>>, _: Query<&MultirotorTelemetry>, _: Query<(&mut DroneRotorVisual, &mut Transform)>)
+drone::sync_drone_visual_visibility	pub fn sync_drone_visual_visibility(_: Query<&DroneCameraController>, _: Query<(&DroneVisualModel, &mut Visibility)>)
+drone::update_drone_cameras	pub fn update_drone_cameras(_: Option<Res<Time>>, _: Query<(&Transform, Option<&MultirotorTelemetry>), Without<DroneCameraController>>, _: Query<(&mut DroneCameraController, &mut Transform)>)
 effect_input_drive	pub mod effect_input_drive
 effect_input_drive::EffectInputDrive	#[cfg(feature = "client")] pub struct EffectInputDrive { pub state: regia_vfx::inputs::EffectInputState }
 effect_input_drive::EffectInputDrive impl Clone	#[cfg(feature = "client")] derive(Clone)
@@ -5628,7 +6073,7 @@ extension::ExtensionEvent impl Message	#[cfg(feature = "client")] derive(Message
 extension::ExtensionEvent impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
 extension::ExtensionEvent impl Reflect	#[cfg(feature = "client")] derive(Reflect)
 extension::ExtensionEvent impl Serialize	#[cfg(feature = "client")] derive(Serialize)
-extension::ExtensionManifest	#[cfg(feature = "client")] pub struct ExtensionManifest { pub id: String, pub name: String, pub version: Version, pub publisher: String, pub licence: String, pub description: String, pub auto_enable: bool, pub provides: Vec<String>, pub replaces: Vec<String>, pub conflicts: Vec<String>, pub platforms: Option<Vec<String>>, pub profiles: Option<Vec<String>>, pub engine_min: Option<Version>, pub engine_max: Option<Version>, pub dependencies: Vec<Dependency>, pub code: Vec<CodeEntry>, pub capabilities: Vec<String>, pub load_capabilities: Vec<String>, pub content: Vec<String>, pub tools: Vec<ToolEntry>, pub warnings: Vec<String> }
+extension::ExtensionManifest	#[cfg(feature = "client")] pub struct ExtensionManifest { pub id: String, pub name: String, pub version: Version, pub publisher: String, pub licence: String, pub description: String, pub auto_enable: bool, pub provides: Vec<String>, pub replaces: Vec<String>, pub conflicts: Vec<String>, pub platforms: Option<Vec<String>>, pub profiles: Option<Vec<String>>, pub engine_min: Option<Version>, pub engine_max: Option<Version>, pub dependencies: Vec<Dependency>, pub code: Vec<CodeEntry>, pub capabilities: Vec<String>, pub load_capabilities: Vec<String>, pub content: Vec<String>, pub tools: Vec<ToolEntry>, pub editor_tools: Vec<String>, pub warnings: Vec<String> }
 extension::ExtensionManifest impl Clone	#[cfg(feature = "client")] derive(Clone)
 extension::ExtensionManifest impl Debug	#[cfg(feature = "client")] derive(Debug)
 extension::ExtensionManifest impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
@@ -5824,6 +6269,38 @@ extension::Severity impl Hash	#[cfg(feature = "client")] derive(Hash)
 extension::Severity impl Ord	#[cfg(feature = "client")] derive(Ord)
 extension::Severity impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
 extension::Severity impl PartialOrd	#[cfg(feature = "client")] derive(PartialOrd)
+extension::addons	#[cfg(feature = "client")] pub mod addons
+extension::addons::AddonError	#[cfg(feature = "client")] pub enum AddonError { Invalid(String), PathEscape(String), TooNew(String), AlreadyInstalled(String), NotInstalled(String), IdMismatch(String), Io(String), CheckFailed(String) }
+extension::addons::AddonError impl Clone	#[cfg(feature = "client")] derive(Clone)
+extension::addons::AddonError impl Debug	#[cfg(feature = "client")] derive(Debug)
+extension::addons::AddonError impl Eq	#[cfg(feature = "client")] derive(Eq)
+extension::addons::AddonError impl Error	#[cfg(feature = "client")] derive(Error)
+extension::addons::AddonError impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+extension::addons::AddonError::code	#[cfg(feature = "client")] pub fn code(&self) -> &'static str
+extension::addons::AddonError::detail	#[cfg(feature = "client")] pub fn detail(&self) -> &str
+extension::addons::EXTENSIONS_DIR	#[cfg(feature = "client")] pub const EXTENSIONS_DIR: &str
+extension::addons::InstallReport	#[cfg(feature = "client")] pub struct InstallReport { pub id: String, pub version: String, pub publisher: String, pub package_hash: String, pub path: PathBuf, pub warnings: Vec<String> }
+extension::addons::InstallReport impl Clone	#[cfg(feature = "client")] derive(Clone)
+extension::addons::InstallReport impl Debug	#[cfg(feature = "client")] derive(Debug)
+extension::addons::InstallReport impl Eq	#[cfg(feature = "client")] derive(Eq)
+extension::addons::InstallReport impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+extension::addons::InstalledAddon	#[cfg(feature = "client")] pub struct InstalledAddon { pub id: String, pub version: String, pub publisher: String, pub package_hash: String }
+extension::addons::InstalledAddon impl Clone	#[cfg(feature = "client")] derive(Clone)
+extension::addons::InstalledAddon impl Debug	#[cfg(feature = "client")] derive(Debug)
+extension::addons::InstalledAddon impl Deserialize	#[cfg(feature = "client")] derive(Deserialize)
+extension::addons::InstalledAddon impl Eq	#[cfg(feature = "client")] derive(Eq)
+extension::addons::InstalledAddon impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+extension::addons::InstalledAddon impl Serialize	#[cfg(feature = "client")] derive(Serialize)
+extension::addons::RECORD_FILE	#[cfg(feature = "client")] pub const RECORD_FILE: &str
+extension::addons::RECORD_FORMAT	#[cfg(feature = "client")] pub const RECORD_FORMAT: u32
+extension::addons::check_package	#[cfg(feature = "client")] pub fn check_package(_: &Path) -> Result<ExtensionManifest, AddonError>
+extension::addons::default_user_dir	#[cfg(feature = "client")] pub fn default_user_dir() -> Option<PathBuf>
+extension::addons::install	#[cfg(feature = "client")] pub fn install(_: &Path, _: &Path) -> Result<InstallReport, AddonError>
+extension::addons::install_blocks	#[cfg(feature = "client")] pub fn install_blocks(_: &str) -> bool
+extension::addons::package_hash	#[cfg(feature = "client")] pub fn package_hash(_: &Path) -> Result<String, AddonError>
+extension::addons::read_record	#[cfg(feature = "client")] pub fn read_record(_: &Path) -> Result<Vec<InstalledAddon>, AddonError>
+extension::addons::uninstall	#[cfg(feature = "client")] pub fn uninstall(_: &Path, _: &str) -> Result<(), AddonError>
+extension::addons::update	#[cfg(feature = "client")] pub fn update(_: &Path, _: &str, _: &Path) -> Result<InstallReport, AddonError>
 extension::cache	#[cfg(feature = "client")] pub mod cache
 extension::cache::CACHE_FILE	#[cfg(feature = "client")] pub const CACHE_FILE: &str
 extension::cache::CACHE_FORMAT_VERSION	#[cfg(feature = "client")] pub const CACHE_FORMAT_VERSION: u32
@@ -6771,6 +7248,14 @@ fog_view::widened_sight	pub fn widened_sight(_: &FogRules, _: f32) -> FogRules
 foliage_breaks	#[cfg(feature = "client")] pub mod foliage_breaks
 foliage_breaks::FOLIAGE_DEBRIS_FX_TAG	#[cfg(feature = "client")] pub const FOLIAGE_DEBRIS_FX_TAG: &str
 foliage_breaks::FOLIAGE_DEBRIS_PATTERN_ID	#[cfg(feature = "client")] pub const FOLIAGE_DEBRIS_PATTERN_ID: &str
+foliage_breaks::FoliageBlowdownTotals	#[cfg(feature = "client")] pub struct FoliageBlowdownTotals { pub fractures_emitted: u64, pub debris_budget_dropped: u64, pub forest_debris_spawned: u64, pub audio_fx_sent: u64 }
+foliage_breaks::FoliageBlowdownTotals impl Clone	#[cfg(feature = "client")] derive(Clone)
+foliage_breaks::FoliageBlowdownTotals impl Copy	#[cfg(feature = "client")] derive(Copy)
+foliage_breaks::FoliageBlowdownTotals impl Debug	#[cfg(feature = "client")] derive(Debug)
+foliage_breaks::FoliageBlowdownTotals impl Default	#[cfg(feature = "client")] derive(Default)
+foliage_breaks::FoliageBlowdownTotals impl Eq	#[cfg(feature = "client")] derive(Eq)
+foliage_breaks::FoliageBlowdownTotals impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+foliage_breaks::FoliageBlowdownTotals impl Resource	#[cfg(feature = "client")] derive(Resource)
 foliage_breaks::FoliageBreakError	#[cfg(feature = "client")] pub enum FoliageBreakError { Asset(DestructibleError), Destruction(DestructionError) }
 foliage_breaks::FoliageBreakError impl Debug	#[cfg(feature = "client")] derive(Debug)
 foliage_breaks::FoliageBreakError impl Error	#[cfg(feature = "client")] derive(Error)
@@ -6803,6 +7288,12 @@ foliage_breaks::FoliageDebrisDraw impl PartialEq	#[cfg(feature = "client")] deri
 foliage_breaks::FoliageDebrisDraws	#[cfg(feature = "client")] pub struct FoliageDebrisDraws { .. }
 foliage_breaks::FoliageDebrisDraws impl Default	#[cfg(feature = "client")] derive(Default)
 foliage_breaks::FoliageDebrisDraws impl Resource	#[cfg(feature = "client")] derive(Resource)
+foliage_breaks::FoliageFractureEvent	#[cfg(feature = "client")] pub struct FoliageFractureEvent { pub entity: Option<Entity>, pub forest_instance: Option<u32>, pub instance_key: u64, pub bone: u16, pub is_trunk: bool, pub position: [f32; 3], pub size_m: f32, pub mass_kg: f32, pub species: String, pub direction: [f32; 3], pub overload: f32, pub tick: u64, pub seed: u64 }
+foliage_breaks::FoliageFractureEvent impl Clone	#[cfg(feature = "client")] derive(Clone)
+foliage_breaks::FoliageFractureEvent impl Debug	#[cfg(feature = "client")] derive(Debug)
+foliage_breaks::FoliageFractureEvent impl From	#[cfg(feature = "client")] impl From<FoliageFractureRecord> for FoliageFractureEvent
+foliage_breaks::FoliageFractureEvent impl Message	#[cfg(feature = "client")] derive(Message)
+foliage_breaks::FoliageFractureEvent impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
 foliage_breaks::FoliageWeatherIo	#[cfg(feature = "client")] pub struct FoliageWeatherIo<'w, 's> { .. }
 foliage_breaks::FoliageWeatherIo impl SystemParam	#[cfg(feature = "client")] derive(SystemParam)
 foliage_breaks::FoliageWeatherPlugin	#[cfg(feature = "client")] pub struct FoliageWeatherPlugin;
@@ -6827,6 +7318,7 @@ foliage_breaks::foliage_break_authority	#[cfg(feature = "client")] pub fn foliag
 foliage_breaks::foliage_breaks_net_client	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn foliage_breaks_net_client(_: Option<ResMut<FoliageDynamicsRuntime>>, _: Option<Res<NetMessages<FoliageBreaksMessage>>>, _: Option<Res<NetMode>>, _: Query<(Entity, &NetId)>)
 foliage_breaks::foliage_breaks_net_server	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn foliage_breaks_net_server(_: ResMut<FoliageBreaksNet>, _: Option<Res<FoliageDynamicsRuntime>>, _: Option<Res<NetMode>>, _: Query<&NetId>, _: NetSender)
 foliage_breaks::foliage_weather_sync	#[cfg(feature = "client")] pub fn foliage_weather_sync(_: FoliageWeatherIo<'_, '_>)
+foliage_breaks::forest_fracture_debris	#[cfg(feature = "client")] pub fn forest_fracture_debris(_: &FoliageFractureRecord) -> BreakDebris
 foliage_breaks::install_foliage_breaks_net	#[cfg(feature = "client")] #[cfg(feature = "net")] pub fn install_foliage_breaks_net(_: &mut World)
 foliage_breaks::spawn_break_debris	#[cfg(feature = "client")] pub fn spawn_break_debris(_: &mut DestructionWorld, _: &mut DestructionPhysics, _: &mut PhysicsWorld, _: &BreakDebris, _: DestructiblePose, _: [f32; 3], _: u64) -> Result<DestructibleId, FoliageBreakError>
 foliage_contact	#[cfg(feature = "client")] pub mod foliage_contact
@@ -6877,6 +7369,224 @@ footsteps::FootstepWalker impl PartialEq	#[cfg(feature = "client")] derive(Parti
 footsteps::play_footsteps	#[cfg(feature = "client")] pub fn play_footsteps(_: &mut World, _: Local<MessageCursor<AnimNotify>>)
 footsteps::stride_speed	#[cfg(feature = "client")] pub fn stride_speed(_: Option<(Vec3, f64)>, _: Vec3, _: f64) -> Option<f32>
 footsteps::terrain_layer_at	#[cfg(feature = "client")] pub fn terrain_layer_at<'a>(_: impl IntoIterator<Item = &'a Terrain>, _: f32, _: f32) -> Option<&'a str>
+fps_kit	pub mod fps_kit
+fps_kit::AdsParams	pub struct AdsParams { pub ads_in_secs: f32, pub ads_out_secs: f32, pub hip_world_fov_y: f32, pub ads_world_fov_y: f32, pub hip_view_model_fov_y: f32, pub ads_view_model_fov_y: f32, pub sway_scale: f32, pub recoil_scale: f32, pub sensitivity_scale: f32 }
+fps_kit::AdsParams impl Clone	derive(Clone)
+fps_kit::AdsParams impl Copy	derive(Copy)
+fps_kit::AdsParams impl Debug	derive(Debug)
+fps_kit::AdsParams impl Default	impl Default for AdsParams
+fps_kit::AdsParams impl Deserialize	derive(Deserialize)
+fps_kit::AdsParams impl PartialEq	derive(PartialEq)
+fps_kit::AdsParams impl Reflect	derive(Reflect)
+fps_kit::AdsParams impl Serialize	derive(Serialize)
+fps_kit::AdsParams::sanitized	pub fn sanitized(&self) -> Self
+fps_kit::AdsState	pub struct AdsState { pub raw_alpha: f32, pub alpha: f32, pub sway_scale: f32, pub recoil_scale: f32, pub sensitivity_scale: f32, pub world_fov_y: f32, pub view_model_fov_y: f32 }
+fps_kit::AdsState impl Clone	derive(Clone)
+fps_kit::AdsState impl Copy	derive(Copy)
+fps_kit::AdsState impl Debug	derive(Debug)
+fps_kit::AdsState impl Default	impl Default for AdsState
+fps_kit::AdsState impl PartialEq	derive(PartialEq)
+fps_kit::AdsState impl Reflect	derive(Reflect)
+fps_kit::AdsState::step	pub fn step(&mut self, _: &AdsParams, _: bool, _: f32) -> f32
+fps_kit::AdsState::weapon_pose	pub fn weapon_pose(&self, _: Transform, _: Transform, _: f32) -> Transform
+fps_kit::CriticallyDampedSpring	pub struct CriticallyDampedSpring { pub value: f32, pub velocity: f32 }
+fps_kit::CriticallyDampedSpring impl Clone	derive(Clone)
+fps_kit::CriticallyDampedSpring impl Copy	derive(Copy)
+fps_kit::CriticallyDampedSpring impl Debug	derive(Debug)
+fps_kit::CriticallyDampedSpring impl Default	derive(Default)
+fps_kit::CriticallyDampedSpring impl Deserialize	derive(Deserialize)
+fps_kit::CriticallyDampedSpring impl PartialEq	derive(PartialEq)
+fps_kit::CriticallyDampedSpring impl Reflect	derive(Reflect)
+fps_kit::CriticallyDampedSpring impl Serialize	derive(Serialize)
+fps_kit::CriticallyDampedSpring::reset	pub fn reset(&mut self)
+fps_kit::CriticallyDampedSpring::step	pub fn step(&mut self, _: f32, _: f32, _: f32) -> f32
+fps_kit::FpsHandIkConfig	pub struct FpsHandIkConfig { pub left_chain: Option<[u32; 3]>, pub left_pole: Option<Vec3>, pub left_weight: f32, pub right_chain: Option<[u32; 3]>, pub right_pole: Option<Vec3>, pub right_weight: f32 }
+fps_kit::FpsHandIkConfig impl Clone	derive(Clone)
+fps_kit::FpsHandIkConfig impl Copy	derive(Copy)
+fps_kit::FpsHandIkConfig impl Debug	derive(Debug)
+fps_kit::FpsHandIkConfig impl Default	derive(Default)
+fps_kit::FpsHandIkConfig impl PartialEq	derive(PartialEq)
+fps_kit::FpsHandIkConfig impl Reflect	derive(Reflect)
+fps_kit::FpsMontageAction	pub enum FpsMontageAction { None, Fire, Reload, Equip }
+fps_kit::FpsMontageAction impl Clone	derive(Clone)
+fps_kit::FpsMontageAction impl Copy	derive(Copy)
+fps_kit::FpsMontageAction impl Debug	derive(Debug)
+fps_kit::FpsMontageAction impl Default	derive(Default)
+fps_kit::FpsMontageAction impl Deserialize	derive(Deserialize)
+fps_kit::FpsMontageAction impl Eq	derive(Eq)
+fps_kit::FpsMontageAction impl PartialEq	derive(PartialEq)
+fps_kit::FpsMontageAction impl Reflect	derive(Reflect)
+fps_kit::FpsMontageAction impl Serialize	derive(Serialize)
+fps_kit::FpsMontageAction::as_str	pub const fn as_str(self) -> &'static str
+fps_kit::FpsWeaponInput	pub struct FpsWeaponInput { pub look_delta: Vec2, pub recoil_counter_delta: Vec2, pub move_local: Vec2, pub move_speed: f32, pub gait_phase: f32, pub use_walk_bob_gait: bool, pub aiming: bool, pub pending_shots: u32 }
+fps_kit::FpsWeaponInput impl Clone	derive(Clone)
+fps_kit::FpsWeaponInput impl Component	derive(Component)
+fps_kit::FpsWeaponInput impl Copy	derive(Copy)
+fps_kit::FpsWeaponInput impl Debug	derive(Debug)
+fps_kit::FpsWeaponInput impl Default	impl Default for FpsWeaponInput
+fps_kit::FpsWeaponInput impl PartialEq	derive(PartialEq)
+fps_kit::FpsWeaponInput impl Reflect	derive(Reflect)
+fps_kit::FpsWeaponMontages	pub struct FpsWeaponMontages { pub fire: Option<Arc<Montage>>, pub fire_options: PlayOptions, pub reload: Option<Arc<Montage>>, pub reload_options: PlayOptions, pub equip: Option<Arc<Montage>>, pub equip_options: PlayOptions, pub pending_action: Option<FpsMontageAction> }
+fps_kit::FpsWeaponMontages impl Clone	derive(Clone)
+fps_kit::FpsWeaponMontages impl Component	derive(Component)
+fps_kit::FpsWeaponMontages impl Debug	derive(Debug)
+fps_kit::FpsWeaponMontages impl Default	derive(Default)
+fps_kit::FpsWeaponMontages::play_action	pub fn play_action(&self, _: FpsMontageAction, _: &mut MontagePlayer) -> bool
+fps_kit::FpsWeaponMontages::trigger_equip	pub fn trigger_equip(&mut self)
+fps_kit::FpsWeaponMontages::trigger_fire	pub fn trigger_fire(&mut self)
+fps_kit::FpsWeaponMontages::trigger_reload	pub fn trigger_reload(&mut self)
+fps_kit::FpsWeaponPlugin	pub struct FpsWeaponPlugin;
+fps_kit::FpsWeaponPlugin impl Default	derive(Default)
+fps_kit::FpsWeaponPlugin impl Plugin	impl Plugin for FpsWeaponPlugin
+fps_kit::FpsWeaponRecoil	pub struct FpsWeaponRecoil { pub pattern: RecoilPattern, pub tick_hz: u32, pub aim: RecoilAimState, pub visual_params: RecoilVisualParams, pub visual: RecoilVisualState }
+fps_kit::FpsWeaponRecoil impl Clone	derive(Clone)
+fps_kit::FpsWeaponRecoil impl Component	derive(Component)
+fps_kit::FpsWeaponRecoil impl Debug	derive(Debug)
+fps_kit::FpsWeaponRecoil impl Default	impl Default for FpsWeaponRecoil
+fps_kit::FpsWeaponRecoil impl PartialEq	derive(PartialEq)
+fps_kit::FpsWeaponRecoil impl Reflect	derive(Reflect)
+fps_kit::FpsWeaponRecoil::with_pattern_and_seed	pub fn with_pattern_and_seed(_: RecoilPattern, _: u64) -> Self
+fps_kit::FpsWeaponRig	pub struct FpsWeaponRig { pub enabled: bool, pub camera: Entity, pub view_model: Option<Entity>, pub arms_rig: Option<Entity>, pub hip_pose: Transform, pub sight_socket: Transform, pub eye_relief_m: f32, pub left_hand_socket: Option<Transform>, pub right_hand_socket: Option<Transform>, pub hand_ik: FpsHandIkConfig, pub sway: WeaponSwayParams, pub ads: AdsParams }
+fps_kit::FpsWeaponRig impl Clone	derive(Clone)
+fps_kit::FpsWeaponRig impl Component	derive(Component)
+fps_kit::FpsWeaponRig impl Debug	derive(Debug)
+fps_kit::FpsWeaponRig impl Default	impl Default for FpsWeaponRig
+fps_kit::FpsWeaponRig impl PartialEq	derive(PartialEq)
+fps_kit::FpsWeaponRig impl Reflect	derive(Reflect)
+fps_kit::FpsWeaponSet	pub enum FpsWeaponSet { Presentation }
+fps_kit::FpsWeaponSet impl Clone	derive(Clone)
+fps_kit::FpsWeaponSet impl Copy	derive(Copy)
+fps_kit::FpsWeaponSet impl Debug	derive(Debug)
+fps_kit::FpsWeaponSet impl Eq	derive(Eq)
+fps_kit::FpsWeaponSet impl Hash	derive(Hash)
+fps_kit::FpsWeaponSet impl PartialEq	derive(PartialEq)
+fps_kit::FpsWeaponSet impl SystemSet	derive(SystemSet)
+fps_kit::FpsWeaponState	pub struct FpsWeaponState { pub sway_state: WeaponSwayState, pub ads_state: AdsState, pub sway_translation: Vec3, pub sway_rotation_euler: Vec3, pub recoil_aim_pitch: f32, pub recoil_aim_yaw: f32, pub recoil_shot_index: u32, pub recoil_total_shots: u64, pub recoil_visual_translation: Vec3, pub recoil_visual_rotation_euler: Vec3, pub ads_raw_alpha: f32, pub ads_alpha: f32, pub sensitivity_scale: f32, pub world_fov_y: f32, pub view_model_fov_y: f32, pub weapon_local_translation: Vec3, pub weapon_local_rotation: Quat, pub left_hand_target_world: Vec3, pub right_hand_target_world: Vec3, pub last_montage_action: FpsMontageAction, pub montage_trigger_count: u64 }
+fps_kit::FpsWeaponState impl Clone	derive(Clone)
+fps_kit::FpsWeaponState impl Component	derive(Component)
+fps_kit::FpsWeaponState impl Copy	derive(Copy)
+fps_kit::FpsWeaponState impl Debug	derive(Debug)
+fps_kit::FpsWeaponState impl Default	derive(Default)
+fps_kit::FpsWeaponState impl PartialEq	derive(PartialEq)
+fps_kit::FpsWeaponState impl Reflect	derive(Reflect)
+fps_kit::FpsWeaponState::effective_look_delta	pub fn effective_look_delta(&self, _: Vec2) -> Vec2
+fps_kit::RECOIL_PATTERN_FORMAT_VERSION	pub const RECOIL_PATTERN_FORMAT_VERSION: u32
+fps_kit::RecoilAimState	pub struct RecoilAimState { pub accumulated_pitch: f32, pub accumulated_yaw: f32, pub shot_index: u32, pub total_shots: u64, pub ticks_since_shot: u32, pub seed: u64, pub rng_state: u64, pub rng_inc: u64 }
+fps_kit::RecoilAimState impl Clone	derive(Clone)
+fps_kit::RecoilAimState impl Debug	derive(Debug)
+fps_kit::RecoilAimState impl Default	impl Default for RecoilAimState
+fps_kit::RecoilAimState impl PartialEq	derive(PartialEq)
+fps_kit::RecoilAimState impl Reflect	derive(Reflect)
+fps_kit::RecoilAimState::apply_player_counter	pub fn apply_player_counter(&mut self, _: f32, _: f32)
+fps_kit::RecoilAimState::new	pub fn new(_: u64) -> Self
+fps_kit::RecoilAimState::reset	pub fn reset(&mut self, _: u64)
+fps_kit::RecoilAimState::step_tick	pub fn step_tick(&mut self, _: &RecoilPattern, _: u32, _: bool, _: f32) -> RecoilAimStep
+fps_kit::RecoilAimStep	pub struct RecoilAimStep { pub delta_pitch: f32, pub delta_yaw: f32, pub fired_visual: Option<RecoilShot> }
+fps_kit::RecoilAimStep impl Clone	derive(Clone)
+fps_kit::RecoilAimStep impl Copy	derive(Copy)
+fps_kit::RecoilAimStep impl Debug	derive(Debug)
+fps_kit::RecoilAimStep impl Default	derive(Default)
+fps_kit::RecoilAimStep impl PartialEq	derive(PartialEq)
+fps_kit::RecoilPattern	pub struct RecoilPattern { pub version: u32, pub name: String, pub shots: Vec<RecoilShot>, pub repeat_tail: bool, pub recovery_delay_ticks: u32, pub recovery_rate_rad_per_sec: f32 }
+fps_kit::RecoilPattern impl Clone	derive(Clone)
+fps_kit::RecoilPattern impl Debug	derive(Debug)
+fps_kit::RecoilPattern impl Default	impl Default for RecoilPattern
+fps_kit::RecoilPattern impl Deserialize	derive(Deserialize)
+fps_kit::RecoilPattern impl PartialEq	derive(PartialEq)
+fps_kit::RecoilPattern impl Reflect	derive(Reflect)
+fps_kit::RecoilPattern impl Serialize	derive(Serialize)
+fps_kit::RecoilPattern::from_ron	pub fn from_ron(_: &str) -> Result<Self, RecoilPatternError>
+fps_kit::RecoilPattern::load	pub fn load(_: &Path) -> Result<Self, RecoilPatternError>
+fps_kit::RecoilPattern::shot_at	pub fn shot_at(&self, _: u32) -> RecoilShot
+fps_kit::RecoilPattern::to_ron	pub fn to_ron(&self) -> Result<String, RecoilPatternError>
+fps_kit::RecoilPattern::validate	pub fn validate(&self) -> Result<(), RecoilPatternError>
+fps_kit::RecoilPatternError	pub enum RecoilPatternError { Io(std::io::Error), Parse(ron::error::SpannedError), Serialize(ron::Error), Version { found: u32, expected: u32 }, Invalid(String) }
+fps_kit::RecoilPatternError impl Debug	derive(Debug)
+fps_kit::RecoilPatternError impl Error	derive(Error)
+fps_kit::RecoilShot	pub struct RecoilShot { pub pitch_rad: f32, pub yaw_rad: f32, pub pitch_jitter_rad: f32, pub yaw_jitter_rad: f32, pub visual_kick_back: f32, pub visual_kick_up: f32, pub visual_kick_pitch: f32, pub visual_kick_roll: f32 }
+fps_kit::RecoilShot impl Clone	derive(Clone)
+fps_kit::RecoilShot impl Copy	derive(Copy)
+fps_kit::RecoilShot impl Debug	derive(Debug)
+fps_kit::RecoilShot impl Default	impl Default for RecoilShot
+fps_kit::RecoilShot impl Deserialize	derive(Deserialize)
+fps_kit::RecoilShot impl PartialEq	derive(PartialEq)
+fps_kit::RecoilShot impl Reflect	derive(Reflect)
+fps_kit::RecoilShot impl Serialize	derive(Serialize)
+fps_kit::RecoilVisualParams	pub struct RecoilVisualParams { pub translation_spring_hz: f32, pub rotation_spring_hz: f32, pub kick_velocity_gain: f32, pub max_back_m: f32, pub max_up_m: f32, pub max_pitch_rad: f32, pub max_roll_rad: f32 }
+fps_kit::RecoilVisualParams impl Clone	derive(Clone)
+fps_kit::RecoilVisualParams impl Copy	derive(Copy)
+fps_kit::RecoilVisualParams impl Debug	derive(Debug)
+fps_kit::RecoilVisualParams impl Default	impl Default for RecoilVisualParams
+fps_kit::RecoilVisualParams impl Deserialize	derive(Deserialize)
+fps_kit::RecoilVisualParams impl PartialEq	derive(PartialEq)
+fps_kit::RecoilVisualParams impl Reflect	derive(Reflect)
+fps_kit::RecoilVisualParams impl Serialize	derive(Serialize)
+fps_kit::RecoilVisualParams::sanitized	pub fn sanitized(&self) -> Self
+fps_kit::RecoilVisualState	pub struct RecoilVisualState { pub back: CriticallyDampedSpring, pub up: CriticallyDampedSpring, pub pitch: CriticallyDampedSpring, pub roll: CriticallyDampedSpring, pub translation: Vec3, pub rotation_euler: Vec3, pub rotation: Quat }
+fps_kit::RecoilVisualState impl Clone	derive(Clone)
+fps_kit::RecoilVisualState impl Copy	derive(Copy)
+fps_kit::RecoilVisualState impl Debug	derive(Debug)
+fps_kit::RecoilVisualState impl Default	derive(Default)
+fps_kit::RecoilVisualState impl PartialEq	derive(PartialEq)
+fps_kit::RecoilVisualState impl Reflect	derive(Reflect)
+fps_kit::RecoilVisualState::add_impulse	pub fn add_impulse(&mut self, _: &RecoilShot, _: &RecoilVisualParams, _: f32)
+fps_kit::RecoilVisualState::reset	pub fn reset(&mut self)
+fps_kit::RecoilVisualState::step	pub fn step(&mut self, _: &RecoilVisualParams, _: f32)
+fps_kit::SwaySample	pub struct SwaySample { pub translation: Vec3, pub rotation_euler: Vec3, pub rotation: Quat }
+fps_kit::SwaySample impl Clone	derive(Clone)
+fps_kit::SwaySample impl Copy	derive(Copy)
+fps_kit::SwaySample impl Debug	derive(Debug)
+fps_kit::SwaySample impl Default	derive(Default)
+fps_kit::SwaySample impl PartialEq	derive(PartialEq)
+fps_kit::SwaySample impl Reflect	derive(Reflect)
+fps_kit::SwayStepInput	pub struct SwayStepInput { pub look_rate: Vec2, pub move_local: Vec2, pub gait_phase: f32, pub move_speed: f32, pub scale: f32 }
+fps_kit::SwayStepInput impl Clone	derive(Clone)
+fps_kit::SwayStepInput impl Copy	derive(Copy)
+fps_kit::SwayStepInput impl Debug	derive(Debug)
+fps_kit::SwayStepInput impl Default	derive(Default)
+fps_kit::SwayStepInput impl PartialEq	derive(PartialEq)
+fps_kit::WeaponSwayParams	pub struct WeaponSwayParams { pub look_spring_hz: f32, pub look_scale_x: f32, pub look_scale_y: f32, pub look_rot_pitch: f32, pub look_rot_yaw: f32, pub look_max_translation: f32, pub look_max_rotation: f32, pub strafe_spring_hz: f32, pub strafe_tilt_rad: f32, pub strafe_offset_x: f32, pub walk_sway_x: f32, pub walk_sway_y: f32, pub walk_sway_roll: f32, pub walk_reference_speed: f32, pub walk_max_gain: f32, pub breath_amplitude_y: f32, pub breath_amplitude_x: f32, pub breath_amplitude_pitch: f32, pub breath_freq_hz: f32 }
+fps_kit::WeaponSwayParams impl Clone	derive(Clone)
+fps_kit::WeaponSwayParams impl Copy	derive(Copy)
+fps_kit::WeaponSwayParams impl Debug	derive(Debug)
+fps_kit::WeaponSwayParams impl Default	impl Default for WeaponSwayParams
+fps_kit::WeaponSwayParams impl Deserialize	derive(Deserialize)
+fps_kit::WeaponSwayParams impl PartialEq	derive(PartialEq)
+fps_kit::WeaponSwayParams impl Reflect	derive(Reflect)
+fps_kit::WeaponSwayParams impl Serialize	derive(Serialize)
+fps_kit::WeaponSwayParams::sanitized	pub fn sanitized(&self) -> Self
+fps_kit::WeaponSwayState	pub struct WeaponSwayState { pub look_x: CriticallyDampedSpring, pub look_y: CriticallyDampedSpring, pub look_pitch: CriticallyDampedSpring, pub look_yaw: CriticallyDampedSpring, pub strafe: CriticallyDampedSpring, pub breath_time: f32, pub last: SwaySample }
+fps_kit::WeaponSwayState impl Clone	derive(Clone)
+fps_kit::WeaponSwayState impl Copy	derive(Copy)
+fps_kit::WeaponSwayState impl Debug	derive(Debug)
+fps_kit::WeaponSwayState impl Default	derive(Default)
+fps_kit::WeaponSwayState impl PartialEq	derive(PartialEq)
+fps_kit::WeaponSwayState impl Reflect	derive(Reflect)
+fps_kit::WeaponSwayState::reset	pub fn reset(&mut self)
+fps_kit::WeaponSwayState::step	pub fn step(&mut self, _: &WeaponSwayParams, _: SwayStepInput, _: f32) -> SwaySample
+fps_kit::ads	pub mod ads
+fps_kit::ads::AdsParams	pub use fps_kit::AdsParams
+fps_kit::ads::AdsState	pub use fps_kit::AdsState
+fps_kit::ads::ads_align_weapon_pose	pub use fps_kit::ads_align_weapon_pose
+fps_kit::ads::smoothstep	pub use fps_kit::smoothstep
+fps_kit::ads_align_weapon_pose	pub fn ads_align_weapon_pose(_: Transform, _: f32) -> Transform
+fps_kit::recoil	pub mod recoil
+fps_kit::recoil::FpsWeaponRecoil	pub use fps_kit::FpsWeaponRecoil
+fps_kit::recoil::RECOIL_PATTERN_FORMAT_VERSION	pub use fps_kit::RECOIL_PATTERN_FORMAT_VERSION
+fps_kit::recoil::RecoilAimState	pub use fps_kit::RecoilAimState
+fps_kit::recoil::RecoilAimStep	pub use fps_kit::RecoilAimStep
+fps_kit::recoil::RecoilPattern	pub use fps_kit::RecoilPattern
+fps_kit::recoil::RecoilPatternError	pub use fps_kit::RecoilPatternError
+fps_kit::recoil::RecoilShot	pub use fps_kit::RecoilShot
+fps_kit::recoil::RecoilVisualParams	pub use fps_kit::RecoilVisualParams
+fps_kit::recoil::RecoilVisualState	pub use fps_kit::RecoilVisualState
+fps_kit::smoothstep	pub fn smoothstep(_: f32) -> f32
+fps_kit::sway	pub mod sway
+fps_kit::sway::CriticallyDampedSpring	pub use fps_kit::CriticallyDampedSpring
+fps_kit::sway::SwaySample	pub use fps_kit::SwaySample
+fps_kit::sway::SwayStepInput	pub use fps_kit::SwayStepInput
+fps_kit::sway::WeaponSwayParams	pub use fps_kit::WeaponSwayParams
+fps_kit::sway::WeaponSwayState	pub use fps_kit::WeaponSwayState
 functional	#[cfg(feature = "functional-tests")] pub mod functional
 functional::BodyRegistry	#[cfg(feature = "functional-tests")] pub struct BodyRegistry { .. }
 functional::BodyRegistry impl Default	#[cfg(feature = "functional-tests")] derive(Default)
@@ -7571,6 +8281,18 @@ ground_shock::WaveKind impl Debug	derive(Debug)
 ground_shock::WaveKind impl Eq	derive(Eq)
 ground_shock::WaveKind impl PartialEq	derive(PartialEq)
 ground_shock::angle_to_pixels	pub fn angle_to_pixels(_: f32, _: f32, _: f32) -> f32
+hover_drive_audio	#[cfg(feature = "client")] pub mod hover_drive_audio
+hover_drive_audio::DEFAULT_DRIVE_PATCH	#[cfg(feature = "client")] pub const DEFAULT_DRIVE_PATCH: &str
+hover_drive_audio::HoverDriveAudioPlugin	#[cfg(feature = "client")] pub struct HoverDriveAudioPlugin { pub assets: Option<PathBuf> }
+hover_drive_audio::HoverDriveAudioPlugin impl Default	#[cfg(feature = "client")] derive(Default)
+hover_drive_audio::HoverDriveAudioPlugin impl Plugin	#[cfg(feature = "client")] impl Plugin for HoverDriveAudioPlugin
+hover_drive_audio::HoverDriveSound	#[cfg(feature = "client")] pub struct HoverDriveSound { pub patch: String, pub energy: f32, pub spool_up_secs: f32, pub spool_down_secs: f32, pub range_m: f32 }
+hover_drive_audio::HoverDriveSound impl Clone	#[cfg(feature = "client")] derive(Clone)
+hover_drive_audio::HoverDriveSound impl Component	#[cfg(feature = "client")] derive(Component)
+hover_drive_audio::HoverDriveSound impl Debug	#[cfg(feature = "client")] derive(Debug)
+hover_drive_audio::HoverDriveSound impl Default	#[cfg(feature = "client")] impl Default for HoverDriveSound
+hover_drive_audio::HoverDriveSound impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+hover_drive_audio::HoverDriveSound impl Reflect	#[cfg(feature = "client")] derive(Reflect)
 impact_dials	pub mod impact_dials
 impact_dials::ImpactDialCopy	pub struct ImpactDialCopy { .. }
 impact_dials::ImpactDialCopy impl Resource	derive(Resource)
@@ -9703,7 +10425,7 @@ photo_mode::sanitize_token	pub fn sanitize_token(_: &str, _: &str) -> String
 photo_mode::view_dir	pub fn view_dir(_: f32, _: f32) -> [f32; 3]
 photo_mode::write_capture_png	#[cfg(feature = "client")] pub fn write_capture_png(_: &Path, _: &str, _: &str, _: u64, _: u32, _: u32) -> Result<(String, PathBuf), CaptureError>
 physics_audio	#[cfg(feature = "client")] pub mod physics_audio
-physics_audio::PairVoice	#[cfg(feature = "client")] pub struct PairVoice { pub a: Entity, pub b: Entity, pub a_first: bool, pub kind: ContactLoop, pub level_db: f32, pub pitch: f32, pub gain: f32, pub last_active_step: u64, pub position: Vec3, pub voice: Option<SoundInstanceId>, pub sound: Option<String>, pub sent_db: f32, pub sent_pitch: f32, pub failed_step: Option<u64>, pub voiced: bool }
+physics_audio::PairVoice	#[cfg(feature = "client")] pub struct PairVoice { pub a: Entity, pub b: Entity, pub a_first: bool, pub kind: ContactLoop, pub asset_entities: [(Entity, Option<Entity>); 2], pub selection: Option<(ImpactSource, ImpactSetName)>, pub level_db: f32, pub pitch: f32, pub gain: f32, pub last_active_step: u64, pub position: Vec3, pub voice: Option<SoundInstanceId>, pub sound: Option<String>, pub sent_db: f32, pub sent_pitch: f32, pub failed_step: Option<u64>, pub voiced: bool }
 physics_audio::PairVoice impl Clone	#[cfg(feature = "client")] derive(Clone)
 physics_audio::PairVoice impl Debug	#[cfg(feature = "client")] derive(Debug)
 physics_audio::PairVoice impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
@@ -9739,7 +10461,7 @@ physics_audio::PhysicsFootstepSurfaces impl PartialEq	#[cfg(feature = "client")]
 physics_audio::PhysicsFootstepSurfaces impl Resource	#[cfg(feature = "client")] derive(Resource)
 physics_audio::PhysicsFootstepSurfaces::surface_for	#[cfg(feature = "client")] pub fn surface_for<'a>(&'a self, _: &'a str) -> &'a str
 physics_audio::install_physics_footstep_probe	#[cfg(feature = "client")] pub fn install_physics_footstep_probe(_: &mut App)
-physics_audio::physics_audio_step	#[cfg(feature = "client")] pub fn physics_audio_step(_: ContactInput<'_, '_>, _: Option<Res<PhysicsWorld>>, _: Option<Res<FixedTime>>, _: ContactOutput<'_>, _: ResMut<PhysicsAudioState>, _: Query<&PhysicsMaterialRef>, _: Query<Entity, With<Collider>>)
+physics_audio::physics_audio_step	#[cfg(feature = "client")] pub fn physics_audio_step(_: ContactInput<'_, '_>, _: Option<Res<PhysicsWorld>>, _: Option<Res<FixedTime>>, _: ContactOutput<'_>, _: ResMut<PhysicsAudioState>, _: (Query<&PhysicsMaterialRef>, Query<Entity, With<Collider>>), _: AssetQueries)
 physics_audio::refresh_physics_footstep_surfaces	#[cfg(feature = "client")] pub fn refresh_physics_footstep_surfaces(_: (Option<Res<PhysicsFootstepSurfaces>>, Option<Res<PhysicsFootstepCache>>), _: Option<Res<PhysicsWorld>>, _: Option<Res<PhysicsLayers>>, _: Query<(Entity, &FootstepWalker, &GlobalTransform)>, _: Query<&PhysicsMaterialRef>, _: (Query<&ChildOf>, Query<&RigidBodyHandle>))
 physics_wind	pub mod physics_wind
 physics_wind::AirDensity	pub struct AirDensity(pub f32);
@@ -10637,6 +11359,26 @@ prelude::RotationMode impl PartialEq	derive(PartialEq)
 prelude::RotationMode impl Reflect	derive(Reflect)
 prelude::RulesCtx	pub use rules::RulesCtx
 prelude::RulesPlugin	pub use rules::RulesPlugin
+prelude::RuntimeSaveId	pub struct RuntimeSaveId(pub u32);
+prelude::RuntimeSaveId impl Clone	derive(Clone)
+prelude::RuntimeSaveId impl Component	derive(Component)
+prelude::RuntimeSaveId impl Copy	derive(Copy)
+prelude::RuntimeSaveId impl Debug	derive(Debug)
+prelude::RuntimeSaveId impl Eq	derive(Eq)
+prelude::RuntimeSaveId impl Hash	derive(Hash)
+prelude::RuntimeSaveId impl Ord	derive(Ord)
+prelude::RuntimeSaveId impl PartialEq	derive(PartialEq)
+prelude::RuntimeSaveId impl PartialOrd	derive(PartialOrd)
+prelude::RuntimeSaveId::id	pub const fn id(self) -> u32
+prelude::RuntimeSaveIds	pub struct RuntimeSaveIds { .. }
+prelude::RuntimeSaveIds impl Clone	derive(Clone)
+prelude::RuntimeSaveIds impl Copy	derive(Copy)
+prelude::RuntimeSaveIds impl Debug	derive(Debug)
+prelude::RuntimeSaveIds impl Default	derive(Default)
+prelude::RuntimeSaveIds impl Eq	derive(Eq)
+prelude::RuntimeSaveIds impl PartialEq	derive(PartialEq)
+prelude::RuntimeSaveIds impl Resource	derive(Resource)
+prelude::RuntimeSaveIds::next_id	pub const fn next_id(&self) -> u32
 prelude::SaveBlobs	pub struct SaveBlobs { pub entries: BTreeMap<String, Vec<u8>> }
 prelude::SaveBlobs impl Clone	derive(Clone)
 prelude::SaveBlobs impl Debug	derive(Debug)
@@ -11844,6 +12586,9 @@ ruleset_file::rules_ron_migration_sources	pub fn rules_ron_migration_sources() -
 ruleset_file::rules_ron_schema_fingerprint	pub fn rules_ron_schema_fingerprint() -> String
 ruleset_file::rules_ron_text	pub fn rules_ron_text(_: &RuleSet) -> Result<String, String>
 save_entity_refs	pub mod save_entity_refs
+save_entity_refs::RuntimeSaveId	pub use prelude::RuntimeSaveId
+save_entity_refs::RuntimeSaveIds	pub use prelude::RuntimeSaveIds
+save_entity_refs::SAVE_ENTITY_HIERARCHY_CYCLE	pub const SAVE_ENTITY_HIERARCHY_CYCLE: &str
 save_entity_refs::SAVE_ENTITY_IDS_INVALID	pub const SAVE_ENTITY_IDS_INVALID: &str
 save_entity_refs::SAVE_ENTITY_REF_CLEARED	pub const SAVE_ENTITY_REF_CLEARED: &str
 save_entity_refs::SAVE_ENTITY_REF_MISSING	pub const SAVE_ENTITY_REF_MISSING: &str
@@ -11890,6 +12635,7 @@ save_entity_refs::SavedEntityRefs impl Clone	derive(Clone)
 save_entity_refs::SavedEntityRefs impl Debug	derive(Debug)
 save_entity_refs::SavedEntityRefs impl Eq	derive(Eq)
 save_entity_refs::SavedEntityRefs impl PartialEq	derive(PartialEq)
+save_entity_refs::inferred_next_runtime_id	pub fn inferred_next_runtime_id(_: &[SaveEntityId]) -> u32
 save_entity_refs::inspect_refs	pub fn inspect_refs(_: &SaveFileRaw, _: &TypeRegistry) -> Vec<SavedEntityRefs>
 save_entity_refs::parse_save_bytes	pub fn parse_save_bytes(_: &mut World, _: &[u8]) -> Result<SaveFileRaw, SaveError>
 save_entity_refs::upgrade_save_bytes	pub fn upgrade_save_bytes(_: &[u8]) -> Result<Vec<u8>, SaveError>
@@ -11933,6 +12679,8 @@ save_game::MAX_SAVE_FILE_BYTES	pub const MAX_SAVE_FILE_BYTES: u64
 save_game::MigrationCtx	pub use prelude::MigrationCtx
 save_game::MigrationFn	pub type MigrationFn = fn(&MigrationCtx<'_>, &mut SaveFileRaw)
 save_game::RegisterSaveableExt	pub use prelude::RegisterSaveableExt
+save_game::RuntimeSaveId	pub use prelude::RuntimeSaveId
+save_game::RuntimeSaveIds	pub use prelude::RuntimeSaveIds
 save_game::SAVE_FORMAT_VERSION	pub const SAVE_FORMAT_VERSION: u32
 save_game::SAVE_MAGIC	pub const SAVE_MAGIC: &[u8; 4]
 save_game::SAVE_PREVIOUS_EXTENSION	pub const SAVE_PREVIOUS_EXTENSION: &str
@@ -11955,6 +12703,7 @@ save_game::SaveFileRaw.engine_version	pub engine_version: String
 save_game::SaveFileRaw.entities	pub entities: Vec<SavedEntity>
 save_game::SaveFileRaw.entity_ids	pub entity_ids: Vec<crate::save_entity_refs::SaveEntityId>
 save_game::SaveFileRaw.game_version	pub game_version: String
+save_game::SaveFileRaw.next_runtime_id	pub next_runtime_id: u32
 save_game::SaveFileRaw.resources	pub resources: Vec<SavedResource>
 save_game::SaveFileRaw.thumbnail	pub thumbnail: Option<Vec<u8>>
 save_game::SaveFileRaw.timestamp_secs	pub timestamp_secs: f64
@@ -11998,7 +12747,7 @@ save_game::write_atomic_keep_previous	pub fn write_atomic_keep_previous(_: &std:
 script	pub mod script
 script::MessageEnvelope	pub trait MessageEnvelope: Send + Sync { fn deliver(&mut self, _: &mut dyn Script, _: &mut ScriptCtx); fn type_path(&self) -> &'static str; .. }
 script::PartialReflect	pub use regia_ecs::reflect::PartialReflect
-script::ReflectScript	pub trait ReflectScript: Send + Sync + 'static { fn construct() -> Box<dyn Script> where Self: Sized; fn order() -> i32 where Self: Sized; fn script_type_path() -> &'static str where Self: Sized; .. }
+script::ReflectScript	pub trait ReflectScript: Script + PartialReflect { fn construct() -> Box<dyn Script> where Self: Sized; fn order() -> i32 where Self: Sized; fn script_type_path() -> &'static str where Self: Sized; .. }
 script::ReflectScript::reflect_script	fn reflect_script(_: &dyn Script) -> Option<&dyn PartialReflect> where Self: Sized { .. }
 script::ReflectScript::reflect_script_mut	fn reflect_script_mut(_: &mut dyn Script) -> Option<&mut dyn PartialReflect> where Self: Sized { .. }
 script::RegisterScriptExt	pub trait RegisterScriptExt { fn register_script<T: ReflectScript>(&mut self) -> &mut Self; .. }
@@ -12558,6 +13307,7 @@ sequencer::SequenceClips::is_empty	#[cfg(feature = "client")] pub fn is_empty(&s
 sequencer::SequenceClips::len	#[cfg(feature = "client")] pub fn len(&self) -> usize
 sequencer::SequenceClips::names	#[cfg(feature = "client")] pub fn names(&self) -> impl Iterator<Item = &str>
 sequencer::SequenceClips::remove	#[cfg(feature = "client")] pub fn remove(&mut self, _: &str) -> bool
+sequencer::SequenceClips::revision	#[cfg(feature = "client")] pub fn revision(&self) -> u64
 sequencer::SequenceEffects	#[cfg(feature = "client")] pub struct SequenceEffects { .. }
 sequencer::SequenceEffects impl Default	#[cfg(feature = "client")] derive(Default)
 sequencer::SequenceEffects impl Resource	#[cfg(feature = "client")] derive(Resource)
@@ -13821,6 +14571,12 @@ shock_shake::PendingShock impl Copy	#[cfg(feature = "client")] derive(Copy)
 shock_shake::PendingShock impl Debug	#[cfg(feature = "client")] derive(Debug)
 shock_shake::PendingShock impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
 shock_shake::SPEED_OF_SOUND_M_S	#[cfg(feature = "client")] pub const SPEED_OF_SOUND_M_S: f32
+shock_shake::ShockArrived	#[cfg(feature = "client")] pub struct ShockArrived { pub kind: ShockWaveKind, pub blast_frame: u64, pub arrival_frame: u64, pub distance_m: f32, pub amplitude: f32, pub duration_s: f32, pub position: Option<Vec3> }
+shock_shake::ShockArrived impl Clone	#[cfg(feature = "client")] derive(Clone)
+shock_shake::ShockArrived impl Copy	#[cfg(feature = "client")] derive(Copy)
+shock_shake::ShockArrived impl Debug	#[cfg(feature = "client")] derive(Debug)
+shock_shake::ShockArrived impl Message	#[cfg(feature = "client")] derive(Message)
+shock_shake::ShockArrived impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
 shock_shake::ShockShake	#[cfg(feature = "client")] pub struct ShockShake { pub energy: f32, pub speed_m_s: f32, pub reference_distance_m: f32, pub max_amplitude: f32, pub duration_s: f32 }
 shock_shake::ShockShake impl Clone	#[cfg(feature = "client")] derive(Clone)
 shock_shake::ShockShake impl Copy	#[cfg(feature = "client")] derive(Copy)
@@ -13848,8 +14604,25 @@ shock_shake::ShockShakeSchedule::ground_fired	#[cfg(feature = "client")] pub fn 
 shock_shake::ShockShakeSchedule::ground_pending	#[cfg(feature = "client")] pub fn ground_pending(&self) -> &[PendingGround]
 shock_shake::ShockShakeSchedule::pending	#[cfg(feature = "client")] pub fn pending(&self) -> &[PendingShock]
 shock_shake::ShockShakeSchedule::schedule	#[cfg(feature = "client")] pub fn schedule(&mut self, _: &ShockShake, _: f32, _: u64) -> Option<u64>
+shock_shake::ShockShakeSchedule::schedule_at	#[cfg(feature = "client")] pub fn schedule_at(&mut self, _: &ShockShake, _: f32, _: u64, _: Option<Vec3>) -> Option<u64>
 shock_shake::ShockShakeSchedule::schedule_ground	#[cfg(feature = "client")] pub fn schedule_ground(&mut self, _: &GroundShock, _: f32, _: u64) -> (Option<u64>, Option<u64>)
+shock_shake::ShockShakeSchedule::set_fire_without_director	#[cfg(feature = "client")] pub fn set_fire_without_director(&mut self, _: bool)
 shock_shake::ShockShakeSchedule::set_frame	#[cfg(feature = "client")] pub fn set_frame(&mut self, _: u64)
+shock_shake::ShockShakeSet	#[cfg(feature = "client")] pub struct ShockShakeSet;
+shock_shake::ShockShakeSet impl Clone	#[cfg(feature = "client")] derive(Clone)
+shock_shake::ShockShakeSet impl Copy	#[cfg(feature = "client")] derive(Copy)
+shock_shake::ShockShakeSet impl Debug	#[cfg(feature = "client")] derive(Debug)
+shock_shake::ShockShakeSet impl Eq	#[cfg(feature = "client")] derive(Eq)
+shock_shake::ShockShakeSet impl Hash	#[cfg(feature = "client")] derive(Hash)
+shock_shake::ShockShakeSet impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+shock_shake::ShockShakeSet impl SystemSet	#[cfg(feature = "client")] derive(SystemSet)
+shock_shake::ShockWaveKind	#[cfg(feature = "client")] pub enum ShockWaveKind { Blast, Seismic, Airblast }
+shock_shake::ShockWaveKind impl Clone	#[cfg(feature = "client")] derive(Clone)
+shock_shake::ShockWaveKind impl Copy	#[cfg(feature = "client")] derive(Copy)
+shock_shake::ShockWaveKind impl Debug	#[cfg(feature = "client")] derive(Debug)
+shock_shake::ShockWaveKind impl Eq	#[cfg(feature = "client")] derive(Eq)
+shock_shake::ShockWaveKind impl Hash	#[cfg(feature = "client")] derive(Hash)
+shock_shake::ShockWaveKind impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
 shots	pub mod shots
 shots::CameraPath	pub struct CameraPath { pub interp: PathInterp, pub keys: Vec<PathKey>, pub look_at: LookAt }
 shots::CameraPath impl Clone	derive(Clone)
@@ -14303,6 +15076,168 @@ sim_coords::rendered_xz	pub fn rendered_xz(_: f32, _: f32) -> [f32; 2]
 sim_coords::seat_delta	pub fn seat_delta(_: f32, _: f32, _: f32) -> f32
 sim_coords::seat_deltas	pub fn seat_deltas(_: &[[f32; 2]], _: &[f32], _: f32, _: impl FnMut(f32, f32) -> Option<f32>) -> Vec<f32>
 sim_coords::yaw	pub fn yaw(_: f32) -> f32
+sim_event_audio	#[cfg(feature = "client")] pub mod sim_event_audio
+sim_event_audio::AirWakeEvent	#[cfg(feature = "client")] pub struct AirWakeEvent { pub source_id: u64, pub position: Vec3, pub speed_m_s: f32, pub gust_m_s: f32 }
+sim_event_audio::AirWakeEvent impl Clone	#[cfg(feature = "client")] derive(Clone)
+sim_event_audio::AirWakeEvent impl Copy	#[cfg(feature = "client")] derive(Copy)
+sim_event_audio::AirWakeEvent impl Debug	#[cfg(feature = "client")] derive(Debug)
+sim_event_audio::AirWakeEvent impl Message	#[cfg(feature = "client")] derive(Message)
+sim_event_audio::AirWakeEvent impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+sim_event_audio::AirWakeSource	#[cfg(feature = "client")] pub struct AirWakeSource { pub wake: WakeShape, pub velocity_override: Option<Vec3>, pub enabled: bool }
+sim_event_audio::AirWakeSource impl Clone	#[cfg(feature = "client")] derive(Clone)
+sim_event_audio::AirWakeSource impl Component	#[cfg(feature = "client")] derive(Component)
+sim_event_audio::AirWakeSource impl Debug	#[cfg(feature = "client")] derive(Debug)
+sim_event_audio::AirWakeSource impl Default	#[cfg(feature = "client")] impl Default for AirWakeSource
+sim_event_audio::AirWakeSource impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+sim_event_audio::CoolingTickEmitter	#[cfg(feature = "client")] pub struct CoolingTickEmitter { pub spec: CoolingTickSpec, pub temperature_c: f32, pub auto_cool: bool, pub seed: u64, pub enabled: bool }
+sim_event_audio::CoolingTickEmitter impl Clone	#[cfg(feature = "client")] derive(Clone)
+sim_event_audio::CoolingTickEmitter impl Component	#[cfg(feature = "client")] derive(Component)
+sim_event_audio::CoolingTickEmitter impl Debug	#[cfg(feature = "client")] derive(Debug)
+sim_event_audio::CoolingTickEmitter impl Default	#[cfg(feature = "client")] impl Default for CoolingTickEmitter
+sim_event_audio::CoolingTickEmitter impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+sim_event_audio::CreatureStartleState	#[cfg(feature = "client")] pub enum CreatureStartleState { Idle, Fleeing { direction: Vec3, speed_m_s: f32, climb_speed_m_s: f32, elapsed_s: f32, cause: StartleCause, triggered_step: u64 } }
+sim_event_audio::CreatureStartleState impl Clone	#[cfg(feature = "client")] derive(Clone)
+sim_event_audio::CreatureStartleState impl Copy	#[cfg(feature = "client")] derive(Copy)
+sim_event_audio::CreatureStartleState impl Debug	#[cfg(feature = "client")] derive(Debug)
+sim_event_audio::CreatureStartleState impl Default	#[cfg(feature = "client")] derive(Default)
+sim_event_audio::CreatureStartleState impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+sim_event_audio::CreatureStartled	#[cfg(feature = "client")] pub struct CreatureStartled { pub entity: Entity, pub step: u64, pub kind: String, pub cause: StartleCause, pub position: Vec3, pub stimulus_position: Vec3, pub flee_direction: Vec3, pub cue: String, pub started: bool }
+sim_event_audio::CreatureStartled impl Clone	#[cfg(feature = "client")] derive(Clone)
+sim_event_audio::CreatureStartled impl Debug	#[cfg(feature = "client")] derive(Debug)
+sim_event_audio::CreatureStartled impl Message	#[cfg(feature = "client")] derive(Message)
+sim_event_audio::CreatureStartled impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+sim_event_audio::FireResolveWorld	#[cfg(feature = "client")] pub struct FireResolveWorld<'a> { pub input_drive: Option<&'a EffectInputDrive>, pub vfx_scene: Option<&'a VfxScene>, pub fire_lights: Option<&'a FireLights>, pub wind_field: Option<&'a WindField>, pub scene_wind: Option<&'a SceneWind>, pub camera_body: Option<&'a CameraBody> }
+sim_event_audio::FireResolveWorld impl Clone	#[cfg(feature = "client")] derive(Clone)
+sim_event_audio::FireResolveWorld impl Copy	#[cfg(feature = "client")] derive(Copy)
+sim_event_audio::FireResolveWorld impl Default	#[cfg(feature = "client")] derive(Default)
+sim_event_audio::FireSoundEmitter	#[cfg(feature = "client")] pub struct FireSoundEmitter { pub spec: FireSoundSpec, pub binding: FireVfxBinding, pub fire_size_m: f32, pub airspeed_m_s: f32, pub use_world_airspeed: bool, pub seed: u64, pub enabled: bool }
+sim_event_audio::FireSoundEmitter impl Clone	#[cfg(feature = "client")] derive(Clone)
+sim_event_audio::FireSoundEmitter impl Component	#[cfg(feature = "client")] derive(Component)
+sim_event_audio::FireSoundEmitter impl Debug	#[cfg(feature = "client")] derive(Debug)
+sim_event_audio::FireSoundEmitter impl Default	#[cfg(feature = "client")] impl Default for FireSoundEmitter
+sim_event_audio::FireSoundEmitter impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+sim_event_audio::FireVfxBinding	#[cfg(feature = "client")] pub enum FireVfxBinding { Manual, VfxInstance { instance_id: u64, size_scale: f32 }, EffectInputs { size_input: String, airspeed_input: Option<String> }, FireLight { index: usize, radius_to_size: f32 } }
+sim_event_audio::FireVfxBinding impl Clone	#[cfg(feature = "client")] derive(Clone)
+sim_event_audio::FireVfxBinding impl Debug	#[cfg(feature = "client")] derive(Debug)
+sim_event_audio::FireVfxBinding impl Default	#[cfg(feature = "client")] derive(Default)
+sim_event_audio::FireVfxBinding impl Deserialize	#[cfg(feature = "client")] derive(Deserialize)
+sim_event_audio::FireVfxBinding impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+sim_event_audio::FireVfxBinding impl Serialize	#[cfg(feature = "client")] derive(Serialize)
+sim_event_audio::LimbBendEvent	#[cfg(feature = "client")] pub struct LimbBendEvent { pub source_id: u64, pub bone: u16, pub position: Vec3, pub bend_rad: f32, pub bend_rate_rad_s: f32, pub stress_ratio: f32, pub radius_m: f32 }
+sim_event_audio::LimbBendEvent impl Clone	#[cfg(feature = "client")] derive(Clone)
+sim_event_audio::LimbBendEvent impl Copy	#[cfg(feature = "client")] derive(Copy)
+sim_event_audio::LimbBendEvent impl Debug	#[cfg(feature = "client")] derive(Debug)
+sim_event_audio::LimbBendEvent impl Message	#[cfg(feature = "client")] derive(Message)
+sim_event_audio::LimbBendEvent impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+sim_event_audio::SimEventAudioPlugin	#[cfg(feature = "client")] pub struct SimEventAudioPlugin;
+sim_event_audio::SimEventAudioPlugin impl Clone	#[cfg(feature = "client")] derive(Clone)
+sim_event_audio::SimEventAudioPlugin impl Copy	#[cfg(feature = "client")] derive(Copy)
+sim_event_audio::SimEventAudioPlugin impl Debug	#[cfg(feature = "client")] derive(Debug)
+sim_event_audio::SimEventAudioPlugin impl Default	#[cfg(feature = "client")] derive(Default)
+sim_event_audio::SimEventAudioPlugin impl Plugin	#[cfg(feature = "client")] impl Plugin for SimEventAudioPlugin
+sim_event_audio::SimEventAudioSet	#[cfg(feature = "client")] pub struct SimEventAudioSet;
+sim_event_audio::SimEventAudioSet impl Clone	#[cfg(feature = "client")] derive(Clone)
+sim_event_audio::SimEventAudioSet impl Copy	#[cfg(feature = "client")] derive(Copy)
+sim_event_audio::SimEventAudioSet impl Debug	#[cfg(feature = "client")] derive(Debug)
+sim_event_audio::SimEventAudioSet impl Eq	#[cfg(feature = "client")] derive(Eq)
+sim_event_audio::SimEventAudioSet impl Hash	#[cfg(feature = "client")] derive(Hash)
+sim_event_audio::SimEventAudioSet impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+sim_event_audio::SimEventAudioSet impl SystemSet	#[cfg(feature = "client")] derive(SystemSet)
+sim_event_audio::SimEventAudioState	#[cfg(feature = "client")] pub struct SimEventAudioState { .. }
+sim_event_audio::SimEventAudioState impl Debug	#[cfg(feature = "client")] derive(Debug)
+sim_event_audio::SimEventAudioState impl Default	#[cfg(feature = "client")] derive(Default)
+sim_event_audio::SimEventAudioState impl Resource	#[cfg(feature = "client")] derive(Resource)
+sim_event_audio::SimEventAudioState::cooling_eval	#[cfg(feature = "client")] pub fn cooling_eval(&self, _: Entity) -> Option<CoolingTickEval>
+sim_event_audio::SimEventAudioState::cooling_ticks	#[cfg(feature = "client")] pub fn cooling_ticks(&self, _: Entity) -> u64
+sim_event_audio::SimEventAudioState::fire_crackles	#[cfg(feature = "client")] pub fn fire_crackles(&self, _: Entity) -> u64
+sim_event_audio::SimEventAudioState::fire_eval	#[cfg(feature = "client")] pub fn fire_eval(&self, _: Entity) -> Option<FireSoundEval>
+sim_event_audio::SimEventAudioState::fire_roar_playing	#[cfg(feature = "client")] pub fn fire_roar_playing(&self, _: Entity) -> bool
+sim_event_audio::SimEventAudioState::recent	#[cfg(feature = "client")] pub fn recent(&self) -> impl Iterator<Item = &SimEventRecord>
+sim_event_audio::SimEventAudioState::reset_stats	#[cfg(feature = "client")] pub fn reset_stats(&mut self)
+sim_event_audio::SimEventAudioState::stats	#[cfg(feature = "client")] pub fn stats(&self) -> SimEventAudioStats
+sim_event_audio::SimEventAudioState::step	#[cfg(feature = "client")] pub fn step(&self) -> u64
+sim_event_audio::SimEventAudioStats	#[cfg(feature = "client")] pub struct SimEventAudioStats { pub steps: u64, pub fire_crackles: u64, pub cooling_ticks: u64, pub air_wake_cues: u64, pub startle_cues: u64, pub shock_cues: u64, pub limb_creak_cues: u64, pub voices_started: u64, pub dropped_by_budget: u64, pub cooled_down: u64 }
+sim_event_audio::SimEventAudioStats impl Clone	#[cfg(feature = "client")] derive(Clone)
+sim_event_audio::SimEventAudioStats impl Copy	#[cfg(feature = "client")] derive(Copy)
+sim_event_audio::SimEventAudioStats impl Debug	#[cfg(feature = "client")] derive(Debug)
+sim_event_audio::SimEventAudioStats impl Default	#[cfg(feature = "client")] derive(Default)
+sim_event_audio::SimEventAudioStats impl Eq	#[cfg(feature = "client")] derive(Eq)
+sim_event_audio::SimEventAudioStats impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+sim_event_audio::StartleCause	#[cfg(feature = "client")] pub enum StartleCause { Proximity, FastApproach, Loud, Wake }
+sim_event_audio::StartleCause impl Clone	#[cfg(feature = "client")] derive(Clone)
+sim_event_audio::StartleCause impl Copy	#[cfg(feature = "client")] derive(Copy)
+sim_event_audio::StartleCause impl Debug	#[cfg(feature = "client")] derive(Debug)
+sim_event_audio::StartleCause impl Deserialize	#[cfg(feature = "client")] derive(Deserialize)
+sim_event_audio::StartleCause impl Eq	#[cfg(feature = "client")] derive(Eq)
+sim_event_audio::StartleCause impl Hash	#[cfg(feature = "client")] derive(Hash)
+sim_event_audio::StartleCause impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+sim_event_audio::StartleCause impl Serialize	#[cfg(feature = "client")] derive(Serialize)
+sim_event_audio::StartleCause::as_str	#[cfg(feature = "client")] pub const fn as_str(self) -> &'static str
+sim_event_audio::StartleStimulator	#[cfg(feature = "client")] pub struct StartleStimulator { pub loudness_db: f32, pub min_speed_m_s: f32, pub velocity_override: Option<Vec3>, pub max_range_m: Option<f32>, pub enabled: bool }
+sim_event_audio::StartleStimulator impl Clone	#[cfg(feature = "client")] derive(Clone)
+sim_event_audio::StartleStimulator impl Component	#[cfg(feature = "client")] derive(Component)
+sim_event_audio::StartleStimulator impl Copy	#[cfg(feature = "client")] derive(Copy)
+sim_event_audio::StartleStimulator impl Debug	#[cfg(feature = "client")] derive(Debug)
+sim_event_audio::StartleStimulator impl Default	#[cfg(feature = "client")] impl Default for StartleStimulator
+sim_event_audio::StartleStimulator impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+sim_event_audio::StartleStimulus	#[cfg(feature = "client")] pub struct StartleStimulus { pub source_id: u64, pub position: Vec3, pub velocity: Vec3, pub loudness_db: f32, pub max_range_m: Option<f32> }
+sim_event_audio::StartleStimulus impl Clone	#[cfg(feature = "client")] derive(Clone)
+sim_event_audio::StartleStimulus impl Copy	#[cfg(feature = "client")] derive(Copy)
+sim_event_audio::StartleStimulus impl Debug	#[cfg(feature = "client")] derive(Debug)
+sim_event_audio::StartleStimulus impl Message	#[cfg(feature = "client")] derive(Message)
+sim_event_audio::StartleStimulus impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+sim_event_audio::StartleableCreature	#[cfg(feature = "client")] pub struct StartleableCreature { pub kind: String, pub flee_cue: String, pub distance_m: f32, pub alert_distance_m: f32, pub closing_speed_m_s: f32, pub loudness_threshold_db: f32, pub gust_m_s: f32, pub flee_speed_m_s: f32, pub climb_speed_m_s: f32, pub flee_duration_s: f32, pub cooldown_steps: u64, pub seed: u64, pub state: CreatureStartleState }
+sim_event_audio::StartleableCreature impl Clone	#[cfg(feature = "client")] derive(Clone)
+sim_event_audio::StartleableCreature impl Component	#[cfg(feature = "client")] derive(Component)
+sim_event_audio::StartleableCreature impl Debug	#[cfg(feature = "client")] derive(Debug)
+sim_event_audio::StartleableCreature impl Default	#[cfg(feature = "client")] impl Default for StartleableCreature
+sim_event_audio::StartleableCreature impl PartialEq	#[cfg(feature = "client")] derive(PartialEq)
+sim_event_audio::StartleableCreature::is_fleeing	#[cfg(feature = "client")] pub fn is_fleeing(&self) -> bool
+sim_event_audio::drain_limb_creak_sounds	#[cfg(feature = "client")] pub fn drain_limb_creak_sounds(_: HookAudioIo<'_>, _: ResMut<SimEventAudioState>, _: Option<ResMut<FoliageDynamicsRuntime>>, _: MessageReader<LimbBendEvent>)
+sim_event_audio::emitters	#[cfg(feature = "client")] pub mod emitters
+sim_event_audio::emitters::CoolingTickEmitter	#[cfg(feature = "client")] pub use sim_event_audio::CoolingTickEmitter
+sim_event_audio::emitters::FireAudioEnv	#[cfg(feature = "client")] pub struct FireAudioEnv<'w> { .. }
+sim_event_audio::emitters::FireAudioEnv impl SystemParam	#[cfg(feature = "client")] derive(SystemParam)
+sim_event_audio::emitters::FireResolveWorld	#[cfg(feature = "client")] pub use sim_event_audio::FireResolveWorld
+sim_event_audio::emitters::FireSoundEmitter	#[cfg(feature = "client")] pub use sim_event_audio::FireSoundEmitter
+sim_event_audio::emitters::FireVfxBinding	#[cfg(feature = "client")] pub use sim_event_audio::FireVfxBinding
+sim_event_audio::emitters::local_wind_at	#[cfg(feature = "client")] pub use sim_event_audio::local_wind_at
+sim_event_audio::emitters::resolve_fire_parameters	#[cfg(feature = "client")] pub use sim_event_audio::resolve_fire_parameters
+sim_event_audio::emitters::step_cooling_tick_emitters	#[cfg(feature = "client")] pub use sim_event_audio::step_cooling_tick_emitters
+sim_event_audio::emitters::step_fire_sound_emitters	#[cfg(feature = "client")] pub use sim_event_audio::step_fire_sound_emitters
+sim_event_audio::hooks	#[cfg(feature = "client")] pub mod hooks
+sim_event_audio::hooks::AirWakeEvent	#[cfg(feature = "client")] pub use sim_event_audio::AirWakeEvent
+sim_event_audio::hooks::AirWakeInputs	#[cfg(feature = "client")] pub struct AirWakeInputs<'w, 's> { .. }
+sim_event_audio::hooks::AirWakeInputs impl SystemParam	#[cfg(feature = "client")] derive(SystemParam)
+sim_event_audio::hooks::AirWakeSource	#[cfg(feature = "client")] pub use sim_event_audio::AirWakeSource
+sim_event_audio::hooks::CreatureStartleState	#[cfg(feature = "client")] pub use sim_event_audio::CreatureStartleState
+sim_event_audio::hooks::CreatureStartled	#[cfg(feature = "client")] pub use sim_event_audio::CreatureStartled
+sim_event_audio::hooks::HookAudioIo	#[cfg(feature = "client")] pub struct HookAudioIo<'w> { .. }
+sim_event_audio::hooks::HookAudioIo impl SystemParam	#[cfg(feature = "client")] derive(SystemParam)
+sim_event_audio::hooks::LimbBendEvent	#[cfg(feature = "client")] pub use sim_event_audio::LimbBendEvent
+sim_event_audio::hooks::StartleCause	#[cfg(feature = "client")] pub use sim_event_audio::StartleCause
+sim_event_audio::hooks::StartleStimulator	#[cfg(feature = "client")] pub use sim_event_audio::StartleStimulator
+sim_event_audio::hooks::StartleStimulus	#[cfg(feature = "client")] pub use sim_event_audio::StartleStimulus
+sim_event_audio::hooks::StartleWorld	#[cfg(feature = "client")] pub struct StartleWorld<'w, 's> { .. }
+sim_event_audio::hooks::StartleWorld impl SystemParam	#[cfg(feature = "client")] derive(SystemParam)
+sim_event_audio::hooks::StartleableCreature	#[cfg(feature = "client")] pub use sim_event_audio::StartleableCreature
+sim_event_audio::hooks::attenuated_loudness_db	#[cfg(feature = "client")] pub fn attenuated_loudness_db(_: f32, _: f32) -> f32
+sim_event_audio::hooks::drain_limb_creak_sounds	#[cfg(feature = "client")] pub use sim_event_audio::drain_limb_creak_sounds
+sim_event_audio::hooks::evaluate_startle_stimulus	#[cfg(feature = "client")] pub fn evaluate_startle_stimulus(_: Vec3, _: f32, _: f32, _: f32, _: f32, _: &StartleStimulus) -> Option<StartleCause>
+sim_event_audio::hooks::observe_bird_startles	#[cfg(feature = "client")] pub use sim_event_audio::observe_bird_startles
+sim_event_audio::hooks::step_air_wake_sounds	#[cfg(feature = "client")] pub use sim_event_audio::step_air_wake_sounds
+sim_event_audio::hooks::step_shock_shake_sounds	#[cfg(feature = "client")] pub use sim_event_audio::step_shock_shake_sounds
+sim_event_audio::hooks::step_startle_events	#[cfg(feature = "client")] pub use sim_event_audio::step_startle_events
+sim_event_audio::hooks::sync_limb_creak_threshold	#[cfg(feature = "client")] pub use sim_event_audio::sync_limb_creak_threshold
+sim_event_audio::local_wind_at	#[cfg(feature = "client")] pub fn local_wind_at(_: Vec3, _: Option<&WindField>, _: Option<&SceneWind>, _: Option<&VfxScene>, _: Option<&CameraBody>) -> Vec3
+sim_event_audio::observe_bird_startles	#[cfg(feature = "client")] pub fn observe_bird_startles(_: HookAudioIo<'_>, _: ResMut<SimEventAudioState>, _: MessageWriter<CreatureStartled>, _: Query<(Entity, &Bird)>)
+sim_event_audio::resolve_fire_parameters	#[cfg(feature = "client")] pub fn resolve_fire_parameters(_: &FireSoundEmitter, _: Vec3, _: Vec3, _: &FireResolveWorld<'_>) -> (Vec3, f32, f32)
+sim_event_audio::step_air_wake_sounds	#[cfg(feature = "client")] pub fn step_air_wake_sounds(_: AirWakeInputs<'_, '_>, _: HookAudioIo<'_>, _: ResMut<SimEventAudioState>)
+sim_event_audio::step_cooling_tick_emitters	#[cfg(feature = "client")] pub fn step_cooling_tick_emitters(_: Option<Res<FixedTime>>, _: Option<Res<SimEventAudioBank>>, _: Option<ResMut<Audio>>, _: Option<Res<CueAssets>>, _: Option<Res<SoundAssets>>, _: ResMut<SimEventAudioState>, _: Query<(Entity, &mut CoolingTickEmitter, Option<&GlobalTransform>, Option<&Transform>)>)
+sim_event_audio::step_fire_sound_emitters	#[cfg(feature = "client")] pub fn step_fire_sound_emitters(_: FireAudioEnv<'_>, _: ResMut<SimEventAudioState>, _: Query<FireEmitterRow<'_>>)
+sim_event_audio::step_shock_shake_sounds	#[cfg(feature = "client")] pub fn step_shock_shake_sounds(_: HookAudioIo<'_>, _: ResMut<SimEventAudioState>, _: MessageReader<ShockArrived>, _: MessageWriter<StartleStimulus>)
+sim_event_audio::step_startle_events	#[cfg(feature = "client")] pub fn step_startle_events(_: StartleWorld<'_, '_>, _: HookAudioIo<'_>, _: ResMut<SimEventAudioState>)
+sim_event_audio::sync_limb_creak_threshold	#[cfg(feature = "client")] pub fn sync_limb_creak_threshold(_: Res<SimEventAudioBank>, _: Option<ResMut<FoliageDynamicsRuntime>>)
 sim_host	pub mod sim_host
 sim_host::DEFAULT_FP_CHECK_EVERY	pub const DEFAULT_FP_CHECK_EVERY: u32
 sim_host::DEFAULT_FRAME_QUEUE_CAP	pub const DEFAULT_FRAME_QUEUE_CAP: usize

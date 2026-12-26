@@ -71,7 +71,7 @@ const JOB: &str = "(version: 2, name: \"mix\", sequence: Some(\"cine/main.seq.ro
      takes: [(name: \"all\", range: Frames(start: 0, end: 15))])";
 
 fn run(tag: &str, main: &str) -> Vec<u8> {
-    let project = regia_test_utils::unique_temp_dir(&format!("render-out-seq-audio-{tag}"));
+    let project = regia_test_utils::unique_drive_project(&format!("render-out-seq-audio-{tag}"));
     std::fs::create_dir_all(project.join("cine")).expect("cine dir");
     std::fs::write(project.join("cine/main.seq.ron"), main).expect("main");
     std::fs::write(project.join("cine/sound.seq.ron"), SOUND).expect("sub");

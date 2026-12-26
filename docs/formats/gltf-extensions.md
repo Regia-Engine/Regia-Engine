@@ -110,6 +110,7 @@ convention (`hull_Rem`, `hull_A52`, [gltf-conventions.md](gltf-conventions.md)) 
 | `KHR_materials_iridescence` | `MaterialAssetRon::thin_film` = `{ factor, factor_map, ior, thickness_min, thickness_max, thickness_map }` when `iridescenceFactor > 0` (ADR-1977) | thin film over the base specular (`LabMaterial::thin_film`; [the agent page](../../book/agents/thin-film.md) lists what it does not cover) |
 | `KHR_materials_ior`, `_transmission`, `_volume` | as before (ADR-069 and later); `transmissionTexture` is not read (one warning per material) | yes |
 | A transmissive material's `extras.regia_transmission_roughness` | `MaterialAssetRon::transmission_roughness`: `true` takes `roughnessFactor`, a number is that roughness clamped to 0..=1 (ADR-2732) | frosted transmission (`LabMaterial::transmission_roughness`) |
+| A material's `extras.real_size_mm` | `MaterialAssetRon::real_size_mm`: `[width_mm, height_mm]` finite positive millimeters per UV tile (ADR-15974); invalid values warn and read as `None` | carried to `StandardMaterial::real_size_mm` / `LabMaterial::real_size_mm` and `world_uv_scale()` (importer revision 1.17.0) |
 | `REGIA_materials_detail`, or the material's `extras.regia_detail` | `HardSurfaceParams::detail` (`DetailMapParams`) | the tiling detail layer |
 
 Strength, factors and roughness are clamped to their glTF ranges; a non-finite number reads as the

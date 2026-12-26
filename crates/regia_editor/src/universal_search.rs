@@ -1628,7 +1628,7 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
                                     rerun = Some(entry.clone());
                                 }
                                 if ui
-                                    .small_button(tr!("ed-universal-search-delete", "Delete"))
+                                    .add(crate::controls::floor_button(ui, tr!("ed-universal-search-delete", "Delete")))
                                     .on_hover_text(tr!(
                                         "ed-universal-search-delete-the-saved-search",
                                         "Delete the saved search { $name }",
@@ -1649,7 +1649,7 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
                     }
                     ui.separator();
                     ui.add(
-                        egui::TextEdit::singleline(&mut search.save_name)
+                        crate::controls::floor_singleline(ui, &mut search.save_name)
                             .hint_text(tr!("ed-universal-search-name", "Name"))
                             .desired_width(150.0),
                     );
@@ -1671,7 +1671,7 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
                 ui.separator();
                 ui.vertical(|ui| {
                     let edit = ui.add(
-                        egui::TextEdit::singleline(&mut search.query)
+                        crate::controls::floor_singleline(ui, &mut search.query)
                             .id(query_id)
                             .hint_text(tr!(
                                 "ed-universal-search-search-assets-entities-commands-settings",

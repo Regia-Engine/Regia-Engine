@@ -2530,6 +2530,390 @@ fn fullscreen_video_section_publishes_a_frame_in_preview() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Entities the level holds (resources live on their own entities and are not counted).
+fn level_entities(world: &mut World) -> Vec<Entity> {
+    let mut query = world.query_filtered::<Entity, Without<regia_ecs::ecs::resource::IsResource>>();
+    let mut all: Vec<Entity> = query.iter(world).collect();
+    all.sort_unstable();
+    all
+}
+
+fn video_row<'a>(out: &'a Value, track: &str) -> &'a Value {
+    out["videos"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["track"] == track))
+        .unwrap_or_else(|| panic!("no video row {track}: {out}"))
+}
+
+/// KI-AU-014 / KI-ED-091: a UI image section shows the section frame on the bound node.
+/// Stop puts the node's image back, including a node that had none. An unbound name is
+/// `unbound`. The edit world gains no entity. A save does not observe the preview image.
+#[test]
+fn kib_sequence_media_preview_ui_image_shows_the_section_frame_and_restores_on_stop() {
+    use regia_framework::sequencer::{Binding, Channel, SequenceBindings, Track, VideoSection, VideoTarget};
+    use regia_ui::video::{UiVideo, UiVideoShown, VIDEO_IMAGE_BASE};
+    use regia_ui::{UiColor, UiImage};
+
+    let (mut app, root, _open, guid, own) = video_preview_app("kib-seq-media-ui-show");
+    let world = app.world_mut();
+    let tv = entity_of(world, guid).expect("tv");
+    let authored = UiImage {
+        id: 11,
+        ..UiImage::default()
+    };
+    let other_image = UiImage {
+        id: 22,
+        uv: [0.0, 0.0, 1.0, 1.0],
+        tint: UiColor::WHITE,
+        preserve_aspect: true,
+    };
+    let slate = world.spawn((Transform::default(), authored)).id();
+    let other = world.spawn((Transform::default(), other_image)).id();
+    let player = {
+        let mut players = world.query::<(Entity, &mut SequencePlayer)>();
+        let (player, mut sequence_player) = players.iter_mut(world).next().expect("player");
+        let mut sequence = sequence_player.sequence().clone();
+        let mut shown = VideoSection::new("movies/a.webm", 1.0, 2.6);
+        shown.target = VideoTarget::UiImage("slate".into());
+        let mut missing = VideoSection::new("movies/a.webm", 1.0, 2.6);
+        missing.target = VideoTarget::UiImage("missing".into());
+        sequence.tracks.clear();
+        sequence.tracks.push(Track {
+            name: "slate".into(),
+            target: String::new(),
+            property: String::new(),
+            keys: Channel::Video(vec![shown]),
+            enabled: true,
+            locked: false,
+            folder: None,
+            pre_extrap: Default::default(),
+            post_extrap: Default::default(),
+        });
+        sequence.tracks.push(Track {
+            name: "missing".into(),
+            target: String::new(),
+            property: String::new(),
+            keys: Channel::Video(vec![missing]),
+            enabled: true,
+            locked: false,
+            folder: None,
+            pre_extrap: Default::default(),
+            post_extrap: Default::default(),
+        });
+        sequence_player.replace_sequence(sequence);
+        player
+    };
+    world
+        .get_mut::<SequenceBindings>(player)
+        .expect("bindings")
+        .bind("slate", Binding::Entity(slate));
+    let before = level_entities(world);
+    let out = seq_preview(world, &json!({ "on": true, "time": 1.5 })).expect("preview");
+    let shown = video_row(&out, "slate");
+    assert_eq!(shown["target"], "ui_image", "{shown}");
+    assert_eq!(shown["error"], Value::Null, "{shown}");
+    assert_eq!(shown["message"], Value::Null, "{shown}");
+    assert_eq!(shown["frame"], 12, "0.5 s into the 25 fps clip: {shown}");
+    assert!(shown["pts_ns"].as_i64().is_some(), "{shown}");
+    assert!(shown["publishes"].as_u64().unwrap_or(0) >= 1, "{shown}");
+    assert_eq!(out["video_opens"], 1, "{out}");
+    let missing = video_row(&out, "missing");
+    assert_eq!(missing["error"], "unbound", "{missing}");
+    assert_eq!(missing["frame"], Value::Null, "{missing}");
+    let image_id = VIDEO_IMAGE_BASE | (slate.to_bits() & 0xFFFF_FFFF);
+    let image = world.get::<UiImage>(slate).copied();
+    assert_eq!(image.map(|image| image.id), Some(image_id), "{image:?}");
+    let video = world.get::<UiVideo>(slate).copied();
+    assert!(video.is_some_and(|video| video.player != 0), "{video:?}");
+    let shown_state = world.get::<UiVideoShown>(slate).copied();
+    assert!(
+        shown_state.is_some_and(|state| state.image == image_id && state.pts_ns.is_some()),
+        "{shown_state:?}"
+    );
+    assert_eq!(world.get::<UiImage>(other).copied(), Some(other_image));
+    assert!(
+        world.get::<UiVideo>(other).is_none(),
+        "the other node is not a target"
+    );
+    assert_eq!(level_entities(world), before, "the edit world gains no entity");
+    assert_eq!(world.get::<regia_media::VideoPlayer>(tv), Some(&own));
+    with_preview_lifted(world, |world| {
+        assert!(
+            world.get::<UiVideo>(slate).is_none(),
+            "a save must not see the preview video"
+        );
+        assert_eq!(
+            world.get::<UiImage>(slate).copied(),
+            Some(authored),
+            "a save sees the authored image"
+        );
+    });
+    assert_eq!(
+        seq_preview(world, &json!({ "on": true })).expect("state")["video_opens"],
+        1,
+        "lifting a save does not re-open the session"
+    );
+    assert!(
+        world.get::<UiVideo>(slate).is_some(),
+        "the preview is showing again"
+    );
+    seq_preview(world, &json!({ "on": false })).expect("stop");
+    assert_eq!(world.get::<UiImage>(slate).copied(), Some(authored));
+    assert!(world.get::<UiVideo>(slate).is_none());
+    assert!(world.get::<UiVideoShown>(slate).is_none());
+    assert_eq!(world.get::<UiImage>(other).copied(), Some(other_image));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// KI-AU-014 / KI-ED-091: a seek repositions the UI session without opening it again, pause
+/// holds that frame, and removing one section restores only that node.
+#[test]
+fn kib_sequence_media_preview_seek_pause_and_removal_touch_only_that_ui_session() {
+    use regia_framework::sequencer::{Binding, Channel, SequenceBindings, Track, VideoSection, VideoTarget};
+    use regia_ui::UiImage;
+    use regia_ui::video::UiVideo;
+
+    let (mut app, root, _open, _guid, _own) = video_preview_app("kib-seq-media-ui-seek");
+    let world = app.world_mut();
+    let image_a = UiImage {
+        id: 31,
+        ..UiImage::default()
+    };
+    let image_b = UiImage {
+        id: 32,
+        ..UiImage::default()
+    };
+    let node_a = world.spawn((Transform::default(), image_a)).id();
+    let node_b = world.spawn((Transform::default(), image_b)).id();
+    let track = |name: &str, binding: &str| Track {
+        name: name.into(),
+        target: String::new(),
+        property: String::new(),
+        keys: Channel::Video({
+            let mut section = VideoSection::new("movies/a.webm", 1.0, 2.6);
+            section.target = VideoTarget::UiImage(binding.into());
+            vec![section]
+        }),
+        enabled: true,
+        locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
+    };
+    let player = {
+        let mut players = world.query::<(Entity, &mut SequencePlayer)>();
+        let (player, mut sequence_player) = players.iter_mut(world).next().expect("player");
+        let mut sequence = sequence_player.sequence().clone();
+        sequence.tracks.clear();
+        sequence.tracks.push(track("a", "node_a"));
+        sequence.tracks.push(track("b", "node_b"));
+        sequence_player.replace_sequence(sequence);
+        player
+    };
+    let mut bindings = world.get_mut::<SequenceBindings>(player).expect("bindings");
+    bindings.bind("node_a", Binding::Entity(node_a));
+    bindings.bind("node_b", Binding::Entity(node_b));
+    let frame = |out: &Value, name: &str| video_row(out, name)["frame"].clone();
+    let out = seq_preview(world, &json!({ "on": true, "time": 1.5 })).expect("preview");
+    assert_eq!(frame(&out, "a"), json!(12), "{out}");
+    assert_eq!(frame(&out, "b"), json!(12), "{out}");
+    assert_eq!(video_row(&out, "a")["error"], Value::Null, "{out}");
+    assert_eq!(out["video_opens"], 2, "{out}");
+    let out = seq_preview(world, &json!({ "on": true, "time": 2.0 })).expect("seek");
+    assert_eq!(frame(&out, "a"), json!(25), "1.0 s into the 25 fps clip: {out}");
+    assert_eq!(frame(&out, "b"), json!(25), "{out}");
+    assert_eq!(out["video_opens"], 2, "a seek does not re-open: {out}");
+    assert_ne!(world.get::<UiImage>(node_a).map(|image| image.id), Some(31));
+    call(world, "editor.seq_transport", json!({ "op": "pause" }));
+    let out = seq_preview(world, &json!({ "on": true })).expect("paused state");
+    assert_eq!(frame(&out, "a"), json!(25), "pause holds the frame: {out}");
+    assert_eq!(out["video_opens"], 2, "{out}");
+    {
+        let mut players = world.query::<&mut SequencePlayer>();
+        for mut sequence_player in players.iter_mut(world) {
+            let mut sequence = sequence_player.sequence().clone();
+            sequence.tracks.retain(|track| track.name != "a");
+            sequence_player.replace_sequence(sequence);
+        }
+    }
+    let out = seq_preview(world, &json!({ "on": true, "time": 2.0 })).expect("after removal");
+    assert!(
+        out["videos"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().all(|row| row["track"] != "a")),
+        "the removed section is gone: {out}"
+    );
+    assert_eq!(frame(&out, "b"), json!(25), "{out}");
+    assert_eq!(
+        out["video_opens"], 2,
+        "removal does not re-open the other session: {out}"
+    );
+    assert_eq!(world.get::<UiImage>(node_a).copied(), Some(image_a));
+    assert!(
+        world.get::<UiVideo>(node_a).is_none(),
+        "the removed target is restored"
+    );
+    assert!(world.get::<UiVideo>(node_b).is_some(), "the other session stays");
+    assert_ne!(world.get::<UiImage>(node_b).map(|image| image.id), Some(32));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn sound_row<'a>(out: &'a Value, track: &str) -> &'a Value {
+    out["sounds"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["track"] == track))
+        .unwrap_or_else(|| panic!("no sound row {track}: {out}"))
+}
+
+/// KI-AU-014 / KIF-0882: the occlusion mirror is built once. A seek or a pause that leaves
+/// colliders alone patches nothing. Moving, removing or adding one collider patches that
+/// body and leaves the other wall's occlusion in place.
+#[test]
+fn kib_sequence_media_preview_one_collider_change_patches_only_that_mirror_body() {
+    use regia_core::math::Vec3;
+    use regia_framework::sequencer::{
+        AudioSection, AudioSpatial, Binding, Channel, Ease, SequenceBindings, SoundSource, Track, Vec3Key,
+    };
+    use regia_physics::{Collider, ColliderShape, RigidBody};
+
+    let camera = crate::viewport::EditorCamera {
+        target: Vec3::ZERO,
+        distance: 5.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        ..crate::viewport::EditorCamera::default()
+    };
+    let eye = camera.eye();
+    let ahead_at = eye + camera.forward() * 12.0;
+    let wall_ahead = eye + camera.forward() * 6.0;
+    let side_at = eye + camera.right() * 12.0;
+    let wall_side = eye + camera.right() * 6.0;
+    let far = eye + Vec3::Y * 80.0;
+    let wall = |at: Vec3| {
+        (
+            Transform::from_translation(at),
+            RigidBody::static_body(),
+            Collider {
+                shape: ColliderShape::Box {
+                    half_extents: Vec3::new(4.0, 4.0, 4.0) * 0.5,
+                },
+                ..Collider::default()
+            },
+        )
+    };
+    let spatial = |at: Vec3| {
+        let mut spatial = AudioSpatial::new(SoundSource::Position(at.to_array()));
+        spatial.occlusion = true;
+        spatial.max_distance = 100.0;
+        spatial
+    };
+    let section = |at: Vec3| {
+        let mut section = AudioSection::new("tone", 0.0, 4.0);
+        section.spatial = Some(spatial(at));
+        section
+    };
+    let mut world = sound_world();
+    world
+        .resource_mut::<regia_audio::SoundAssets>()
+        .add("tone", sine_asset(440.0, 6.0));
+    world.insert_resource(camera);
+    let wall_a = world.spawn(wall(wall_ahead)).id();
+    let wall_b = world.spawn(wall(wall_side)).id();
+    let mut sequence = tracks::new_sequence("walls", 4.0, 30.0).expect("new");
+    sequence.tracks.push(Track {
+        name: "wall".into(),
+        target: "wall_a".into(),
+        property: "transform.position".into(),
+        keys: Channel::Vec3(vec![
+            Vec3Key::new(0.0, wall_ahead.to_array(), Ease::Linear),
+            Vec3Key::new(2.0, far.to_array(), Ease::Linear),
+        ]),
+        enabled: true,
+        locked: false,
+        folder: None,
+        pre_extrap: Default::default(),
+        post_extrap: Default::default(),
+    });
+    sequence
+        .tracks
+        .push(sound_track("ahead", vec![section(ahead_at)]));
+    sequence.tracks.push(sound_track("side", vec![section(side_at)]));
+    world.spawn((
+        SequencePlayer::new(sequence),
+        SequenceBindings::default().with("wall_a", Binding::Entity(wall_a)),
+    ));
+    let builds = |out: &Value| out["media"]["occlusion_mirror_builds"].as_u64();
+    let patched = |out: &Value| out["media"]["occlusion_mirror_patched"].as_u64();
+    let occlusion = |out: &Value, track: &str| sound_row(out, track)["occlusion"].as_f64();
+
+    let out = seq_preview(&mut world, &json!({ "on": true, "time": 0.0 })).expect("preview");
+    assert_eq!(builds(&out), Some(1), "{out}");
+    assert!(occlusion(&out, "ahead").unwrap_or(0.0) > 0.5, "{out}");
+    assert!(occlusion(&out, "side").unwrap_or(0.0) > 0.5, "{out}");
+    let out = seq_preview(&mut world, &json!({ "on": true, "time": 0.0 })).expect("again");
+    assert_eq!(
+        builds(&out),
+        Some(1),
+        "an unchanged snapshot does not rebuild: {out}"
+    );
+    assert_eq!(patched(&out), Some(0), "{out}");
+    call(&mut world, "editor.seq_transport", json!({ "op": "pause" }));
+    let out = seq_preview(&mut world, &json!({ "on": true })).expect("paused");
+    assert_eq!(builds(&out), Some(1), "pause does not rebuild: {out}");
+    assert_eq!(patched(&out), Some(0), "{out}");
+
+    let out = seq_preview(&mut world, &json!({ "on": true, "time": 2.0 })).expect("seek");
+    let moved = world.get::<Transform>(wall_a).map(|t| t.translation);
+    assert!(
+        moved.is_some_and(|at| (at - far).length() < 1.0e-3),
+        "the seek moved one wall: {moved:?}"
+    );
+    assert_eq!(builds(&out), Some(1), "one pose change does not rebuild: {out}");
+    assert_eq!(patched(&out), Some(1), "{out}");
+    assert_eq!(
+        occlusion(&out, "ahead"),
+        Some(0.0),
+        "the moved wall no longer occludes: {out}"
+    );
+    assert!(
+        occlusion(&out, "side").unwrap_or(0.0) > 0.5,
+        "the other wall still occludes: {out}"
+    );
+
+    world.entity_mut(wall_b).remove::<Collider>();
+    let out = seq_preview(&mut world, &json!({ "on": true, "time": 2.0 })).expect("removed");
+    assert_eq!(
+        builds(&out),
+        Some(1),
+        "removing one collider does not rebuild: {out}"
+    );
+    assert_eq!(patched(&out), Some(1), "{out}");
+    assert_eq!(occlusion(&out, "side"), Some(0.0), "{out}");
+    assert_eq!(occlusion(&out, "ahead"), Some(0.0), "{out}");
+
+    world.spawn(wall(wall_side));
+    let out = seq_preview(&mut world, &json!({ "on": true, "time": 2.0 })).expect("added");
+    assert_eq!(
+        builds(&out),
+        Some(1),
+        "adding one collider does not rebuild: {out}"
+    );
+    assert_eq!(patched(&out), Some(1), "{out}");
+    assert!(
+        occlusion(&out, "side").unwrap_or(0.0) > 0.5,
+        "the new wall occludes: {out}"
+    );
+    assert_eq!(occlusion(&out, "ahead"), Some(0.0), "{out}");
+
+    let out = seq_preview(&mut world, &json!({ "on": true, "time": 2.0 })).expect("settled");
+    assert_eq!(builds(&out), Some(1), "{out}");
+    assert_eq!(
+        patched(&out),
+        Some(0),
+        "a seek-free re-apply patches nothing: {out}"
+    );
+}
+
 /// The long-range path: a pitch-preserving section whose range of
 /// sound is longer than `STRETCH_INLINE_SECS` renders off the UI thread (the async compute pool):
 /// the apply that lands in it lists it `stretch_pending` and starts no voice; once the render is

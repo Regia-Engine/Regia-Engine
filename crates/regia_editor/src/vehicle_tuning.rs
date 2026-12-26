@@ -27,7 +27,9 @@
 //!   slope, bump_strip); `editor.vehicle_tuning_fly` trims the open aircraft and flies the trim.
 //! - **Bikes and hover hulls** (ADR-8630): a `.bike.ron` and a `.hoverhull.ron` open the same way
 //!   (`asset: "bike"` / `"hoverhull"`); `editor.vehicle_tuning_ride` spawns one on the proving ground
-//!   and steps it a counted number of fixed steps. The riding bike or hover craft reads the document
+//!   and steps it a counted number of fixed steps. A hover ride samples the named proving track
+//!   (`track`: flat, ramp, slope, bump_strip; omitted keeps the current track) and steps the file's
+//!   limits and flight. A bike stays on the plane. The riding bike or hover craft reads the document
 //!   at every step, so an edit reaches it at its next step without a respawn.
 //! - **Hover hull tuning** (ADR-8685, [`hover`]): the hull's `params`, `limits` and `flight` by dotted
 //!   path with units and ranges, target bands saved in its `notes`, A/B runs of the probe and feel
@@ -836,8 +838,13 @@ impl VehicleTuning {
     /// Rides the open bike (`kind` [`AssetKind::Bike`]) or hover hull ([`AssetKind::HoverHull`]) on the
     /// proving ground for `steps` fixed steps with `input` held. The first ride, or one with
     /// `respawn`, spawns it at rest; later rides carry on from where the last one stopped, stepping the
-    /// document's configuration as it is now (an edit since the last ride reaches it at once). Returns
-    /// the ride's state with `asset`, `steps`, `spawned` and the `config` it stepped.
+    /// document's configuration as it is now (an edit since the last ride reaches it at once).
+    ///
+    /// `track` selects the hover ride's proving feature. `None` keeps the ride's current track, or
+    /// [`ProvingTrack::Flat`] when nothing is riding yet. A respawn keeps that track and returns the
+    /// lane cursor to 0. A bike has no floor height, so `track` does not change its step.
+    ///
+    /// Returns the ride's state with `asset`, `steps`, `spawned` and the `config` it stepped.
     ///
     /// # Errors
     /// `vehicle_tuning_bad_asset` for another kind, `vehicle_tuning_bad_steps` outside
@@ -849,6 +856,7 @@ impl VehicleTuning {
         steps: u32,
         input: RideInput,
         respawn: bool,
+        track: Option<ProvingTrack>,
     ) -> Result<Value, TuningError> {
         if !matches!(kind, AssetKind::Bike | AssetKind::HoverHull) {
             return Err(TuningError::new(
@@ -894,9 +902,25 @@ impl VehicleTuning {
         } else {
             let hull = self.others.hoverhull.current()?.clone();
             let spawned = respawn || self.others.hover_ride.is_none();
-            let mut ride = match self.others.hover_ride {
-                Some(ride) if !spawned => ride,
-                _ => HoverRide::spawn(&hull.params),
+            let mut ride = match (self.others.hover_ride, spawned) {
+                (Some(mut existing), false) => {
+                    if let Some(track) = track {
+                        existing.track = track;
+                    }
+                    existing
+                }
+                (Some(existing), true) => {
+                    let mut spawned_ride = HoverRide::spawn(&hull.params);
+                    spawned_ride.track = track.unwrap_or(existing.track);
+                    spawned_ride
+                }
+                (None, _) => {
+                    let mut spawned_ride = HoverRide::spawn(&hull.params);
+                    if let Some(track) = track {
+                        spawned_ride.track = track;
+                    }
+                    spawned_ride
+                }
             };
             ride.ride(&hull, steps, input);
             self.others.hover_ride = Some(ride);
@@ -1389,9 +1413,9 @@ pub(crate) fn with_panel_frame<T>(
         if let Some(frame) = frame {
             crate::command::navigate_world_once(world, frame, redo);
         } else if redo {
-            crate::command::redo_world(world);
+            crate::command::redo_world_feedback(world);
         } else {
-            crate::command::undo_world(world);
+            crate::command::undo_world_feedback(world);
         }
     }
     out
@@ -1878,8 +1902,18 @@ fn tuning_ride(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         strafe: number_param(params, "strafe", 0.0)?,
     };
     let respawn = params.get("respawn").and_then(Value::as_bool) == Some(true);
+    let track = match string_param(params, "track")? {
+        None => None,
+        Some(name) => Some(ProvingTrack::from_name(name).ok_or_else(|| {
+            TuningError::new(
+                "vehicle_tuning_bad_track",
+                format!("unknown track `{name}`: flat, ramp, slope or bump_strip"),
+            )
+            .rpc()
+        })?),
+    };
     with_panel(world, |panel, _| {
-        panel.ride(kind, steps, input, respawn).map_err(|e| {
+        panel.ride(kind, steps, input, respawn, track).map_err(|e| {
             panel.refuse_in(kind, e.clone());
             e.rpc()
         })
@@ -2098,11 +2132,19 @@ const RIDE_PARAMS: &[ParamSchema] = &[
         false,
         "Spawn a new one at rest first instead of riding on.",
     ),
+    param(
+        "track",
+        "string",
+        false,
+        "Hover ride only: flat, ramp, slope or bump_strip. Omitted keeps the current ride's track (flat \
+         when nothing is riding). A bike stays on the plane. An unknown name is vehicle_tuning_bad_track \
+         and changes nothing.",
+    ),
 ];
 
 const RIDE: &str = "{ asset, steps, spawned, total_steps, config, state: { bike: lean, steer, speed, drive, \
     front_contact, rear_contact, fallen | hoverhull: velocity, yaw, yaw_rate, altitude, airborne, roll, pitch }, \
-    digest (bike), recoveries (hoverhull) }";
+    digest (bike), recoveries (hoverhull), track (hoverhull) }";
 
 const FLIGHT: &str = "{ label, speed, altitude, seconds, alpha_deg, pitch_deg, throttle, pitch_input, stalled, \
     max_altitude_change_m, max_speed_change_pct, max_bank_deg, digest, mass }";
@@ -2271,7 +2313,9 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 "Ride the open bike or hover hull on the proving ground for a counted number of fixed steps \
                  with a held input. The first ride (or respawn) spawns it at rest; later rides carry on and \
                  step the document as it is now, so an edit reaches the riding bike or hover craft at its \
-                 next step.",
+                 next step. A hover ride takes track (flat, ramp, slope, bump_strip) and steps that floor; \
+                 omitted, it keeps the current track. A bike stays on the plane. An unknown track is refused \
+                 and leaves the ride unchanged.",
                 RIDE_PARAMS,
                 RIDE,
                 true,
@@ -2300,3 +2344,7 @@ mod tests_hover;
 #[cfg(test)]
 #[path = "vehicle_tuning/tests_apply.rs"]
 mod tests_apply;
+
+#[cfg(test)]
+#[path = "vehicle_tuning/tests_preview.rs"]
+mod tests_preview;

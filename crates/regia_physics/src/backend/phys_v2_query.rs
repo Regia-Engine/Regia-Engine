@@ -108,6 +108,15 @@ pub(crate) struct CoreQueryIndex {
     /// Core narrow-phase shapes of each collider in its own frame, built on first use by the
     /// contact queries (ADR-16082).
     pub(super) geometry: super::phys_v2_contacts::GeometryCache,
+    /// Full reconciliations over every collider.
+    #[cfg(test)]
+    pub(super) full_syncs: usize,
+    /// Syncs that applied only a recorded delta.
+    #[cfg(test)]
+    pub(super) incremental_syncs: usize,
+    /// Colliders whose proxy an incremental sync moved.
+    #[cfg(test)]
+    pub(super) incremental_updated_colliders: usize,
 }
 
 /// One changed or newly added collider prepared by [`sync_if_dirty_parallel`].
@@ -296,6 +305,10 @@ impl CoreQueryIndex {
     /// Synchronizes the tree with every enabled collider's authoritative pose and AABB.
     fn sync_full(&mut self, physics: &PhysicsWorld, state: &V2State, colliders: &ColliderSet) {
         let _span = tracing::trace_span!("phys_v2.query_index").entered();
+        #[cfg(test)]
+        {
+            self.full_syncs += 1;
+        }
         self.remove_stale(colliders);
         for (handle, co) in colliders.iter() {
             if !co.is_enabled() {
@@ -345,6 +358,10 @@ impl CoreQueryIndex {
         delta: &super::phys_v2::QueryIndexDelta,
     ) {
         let _span = tracing::trace_span!("phys_v2.query_index").entered();
+        #[cfg(test)]
+        {
+            self.incremental_syncs += 1;
+        }
         self.remove_handles(&delta.removed);
         let mut moving_changed = false;
         if delta.stepped {
@@ -366,6 +383,10 @@ impl CoreQueryIndex {
                     entry.aabb = aabb;
                     let proxy_id = entry.proxy_id;
                     self.tree.move_proxy(proxy_id, aabb, false);
+                    #[cfg(test)]
+                    {
+                        self.incremental_updated_colliders += 1;
+                    }
                 }
             }
             self.moving = moving;
@@ -400,6 +421,10 @@ impl CoreQueryIndex {
                     entry.local_aabb = local_aabb;
                     let proxy_id = entry.proxy_id;
                     self.tree.move_proxy(proxy_id, aabb, false);
+                    #[cfg(test)]
+                    {
+                        self.incremental_updated_colliders += 1;
+                    }
                 } else {
                     let aabb = rapier_aabb_to_core(co.shape().compute_aabb(&world_pose));
                     let proxy_id = self.tree.create_proxy(aabb, 1, pack_collider(handle), false);
@@ -545,6 +570,21 @@ pub(crate) fn with_query_index<R>(physics: &PhysicsWorld, f: impl FnOnce(QueryVi
             index: &index,
             colliders,
         })
+    })
+}
+
+/// Runs `f` over the committed state, the synchronized [`CoreQueryIndex`] and the untracked
+/// [`ColliderSet`], for sweeps that also read body motion. The index lock is held, as in
+/// [`with_query_index`].
+pub(super) fn with_query_index_state<R>(
+    physics: &PhysicsWorld,
+    f: impl FnOnce(&V2State, &CoreQueryIndex, &ColliderSet) -> R,
+) -> R {
+    let state = physics.backend.v2.read();
+    physics.colliders.with_untracked(|colliders| {
+        let mut index = state.lock_query_index();
+        sync_if_dirty(physics, &state, colliders, &mut index);
+        f(&state, &index, colliders)
     })
 }
 

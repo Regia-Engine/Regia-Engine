@@ -141,6 +141,101 @@ box, rotations with angle drags, color-named arrays with a color button and chan
 `agent_parity_routes` test proves that route for each widget kind. `editor.actions` returns a row's `note`
 when it has one, so `editor.actions { class: "gap" }` lists the open value-editor gaps with their reasons.
 
+## Seat parity: `cargo xtask seat-parity`
+
+The parity rule has two halves: every editor action a maker can take has an agent method (the UI parity
+above), and every agent method that changes or shows project state has a UI path. `cargo xtask seat-parity`
+checks both and puts them in one report; `cargo xtask book-check` runs the same check.
+
+A method is *named* when an `agent-parity-allow.ron` row (`method`, `os_dialog` or `confirm`), an action
+registry entry or a menu item gives it as its path. Every other method of the editor snapshot
+(`docs/api-snapshots/editor-agent-methods.txt`) and of the runtime schema (`regia_agent::schema::METHODS`)
+has one row in `crates/regia_editor/agent-ui-paths.ron`:
+
+```ron
+// ratchet: ui_to_agent_gap = 0, agent_to_ui_gap = 0
+[
+    (method: "editor.gizmo_drag", class: gesture, ui: "Viewport: drag a gizmo handle"),
+    (method: "editor.layout_save", class: shortcut, ui: "layout.save"),
+    (method: "editor.autosave_state", class: panel, ui: "Preferences: autosave"),
+    (method: "editor.transaction_begin", class: protocol_only, note: "groups the caller's later edits into one undo step; changes no state by itself"),
+    (method: "release.diff", class: cli, ui: "regia release diff"),
+    (method: "editor.model_new", class: protocol_only, note: "agent-only (ADR-15328): opens a modeling session document for the agent; writes no project file until exported"),
+]
+```
+
+| Class | `ui` / `note` |
+|---|---|
+| `panel` | a panel shows or edits the same data; `ui` starts with the panel's title or id (`Outliner`, `World Settings: wind`), or with a menu path |
+| `menu` | a menu item does it; `ui` is the menu path, `File ▸ Save` |
+| `shortcut` | a key or a command palette entry does it; `ui` names the chord or the command id, `H (view.hide_selection)` |
+| `gesture` | a drag, click, drop, stroke or other direct manipulation does it; `ui` says where |
+| `cli` | a `regia` command does it; `ui` is the command |
+| `protocol_only` | session plumbing that reads or changes no project state, or a method an ADR keeps agent-only (`agent-only (ADR-N): …`); `note` says why |
+| `gap` | a person cannot do it yet; `note` carries `follow-up: <lane id>` or `follow-up: KI-<n>` |
+
+Runtime methods follow their schema (ADR-15293). A read-only method whose system's data a panel shows is a
+`panel` row (`terrain.*` reads: `Terrain`; `net.*` reads: `Net`). Other read-only methods, and mutating
+methods with the `play` permission, read or drive the running game's live state and are `protocol_only`.
+A mutating method with the `edit_scene`, `assets`, `build` or `review` permission that no control names is a
+`gap` until a control for it is verified, so the first runtime gap count is an upper bound that falls as
+those rows are checked.
+
+Every runtime and editor method in the file was then checked against the editor's code (ADR-15328): a row
+gets a UI class only when a control writes, or for a reader shows, the same resource, component field or
+file as the method's handler (the editor console line, which runs any method by name, does not count). An
+Inspector field counts when the method writes a registered component the Inspector edits. Methods without
+such a control stay agent-only by that ADR: live renderer and running-world switches that write no project
+file, agent reports and automation, player settings, and 23 methods that write project files but have no
+control yet (listed in the ADR and the release notes; their notes say so).
+
+The check reads the method snapshot, the runtime schema, the allowlist and
+`docs/api-snapshots/editor-actions.txt`: the action registry, the menu tree, the command palette with its
+keys, the fixed editor keys and the built-in panels. The test `editor_actions_snapshot` keeps that file
+current; `REGIA_UPDATE_EDITOR_ACTIONS=1 cargo test -p regia_editor --test editor_actions_snapshot` rewrites
+it after a change to any of them.
+
+| Code | Direction | Fails when |
+|---|---|---|
+| `unclassified` | `agent_to_ui` | a method is neither named by a control nor listed |
+| `stale_row` | `agent_to_ui` | a row names a method that is no longer shipped, that a control now names, or that another row already lists |
+| `gap_without_follow_up` | `agent_to_ui` | a `gap` row's note has no `follow-up:` id |
+| `ui_path_unknown` | `agent_to_ui` | a `panel`, `menu` or `shortcut` row names a panel, menu path, command or chord the editor does not have |
+| `ratchet_grew` | either | a direction's `gap` count is above the count in the file's `// ratchet:` header |
+
+The ratchet only falls. When a change closes a gap, lower the header count in the same change; the check
+prints a `hint:` line while the stored count is higher than the real one.
+
+```text
+$ cargo xtask seat-parity
+seat-parity: ui_to_agent: command 69, confirm 35, method 3459, os_dialog 30, view_only 563
+seat-parity: agent_to_ui: cli 19, gap 0, gesture 112, menu 14, named 727, panel 729, protocol_only 1014, shortcut 37
+seat-parity: ok
+```
+
+`--json` prints the same report (`format_version: 1`); `counts.agent_to_ui.named` is the number of methods a
+control names, and `ratchet` repeats the header:
+
+```json
+{
+  "format_version": 1,
+  "ok": false,
+  "counts": { "ui_to_agent": { "method": 3459 }, "agent_to_ui": { "gap": 0, "named": 727 } },
+  "ratchet": { "ui_to_agent_gap": 0, "agent_to_ui_gap": 0 },
+  "findings": [
+    {
+      "direction": "agent_to_ui",
+      "code": "unclassified",
+      "subject": "editor.new_method",
+      "message": "no UI control names `editor.new_method` and crates/regia_editor/agent-ui-paths.ron has no row for it; add one (panel, menu, shortcut, gesture, cli, protocol_only with a note, or gap with a follow-up)"
+    }
+  ]
+}
+```
+
+A new agent method therefore ships with its control (and its allowlist or registry row), or with a row here.
+To list what is left: `cargo xtask seat-parity --json | jq '.counts'`, and the `class: gap` rows of the file.
+
 ## Level changed on disk: `editor.level_reload_resolve` (ADR-7747)
 
 When the open level's file changes on disk while the level has unsaved edits, the editor does not reload it

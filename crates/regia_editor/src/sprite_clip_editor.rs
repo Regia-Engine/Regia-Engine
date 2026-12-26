@@ -721,6 +721,7 @@ fn doc_json(world: &World) -> Value {
         "offset": clip.sheet_offset,
         "spacing": clip.spacing,
         "looping": clip.looping,
+        "fps": clip.fps,
         "frame_count": clip.frames.len(),
         "cycle_ms": clip.cycle_ms(),
         "frames": clip.frames.iter().enumerate().map(|(i, f)| frame_json(clip, i, f)).collect::<Vec<_>>(),
@@ -1167,7 +1168,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 or put it on a sprite entity (one undo step).",
             params: EDIT_PARAMS,
             result: "{ open, path, dirty, saved, sheet, cell_size: [w, h], offset: [x, y], spacing: [x, y], \
-                looping, frame_count, cycle_ms, frames: [{ column, row, duration_ms, rect: [x, y, w, h], \
+                looping, fps, frame_count, cycle_ms, frames: [{ column, row, duration_ms, rect: [x, y, w, h], \
                 start_ms }], preview: { time_ms, playing, frame, rect, finished }, open_clips, undo_depth, \
                 changed?, written?, entity? }",
             mutating: true,

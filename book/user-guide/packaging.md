@@ -517,7 +517,9 @@ icon = "assets/branding/icon.png"
 The icon is a PNG, square and 256 pixels or larger for the sharpest result. The build script turns
 it into an `.ico` with 16, 32, 48 and 256 pixel images (a smaller or non-square PNG is scaled and
 centred). Without `[platforms.windows] icon` it uses `assets/branding/icon.png` or `assets/icon.png`.
-With none of these the exe gets a placeholder icon and release builds print a cargo warning. The
+With none of these the exe gets a placeholder icon and release builds print a cargo warning. A
+configured `icon` that is missing, is not a readable PNG or is empty fails the Windows build with an
+error that names the file; correct the path or remove the line. The
 `winresource` crate compiles the resources. That needs the Windows SDK's `rc.exe` (installed with the
 MSVC build tools) or, when cross-compiling from Linux, `llvm-rc` on `PATH` (set `RC_PATH` to use
 another one). Without a resource compiler the build prints a warning and continues, and the exe has

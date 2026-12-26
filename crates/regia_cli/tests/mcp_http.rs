@@ -27,6 +27,8 @@ fn start_fake_app(project: &Path) {
         app: "mcp-http-test".into(),
     };
     endpoint::write(&agent_dir, &advertised, token).expect("endpoint");
+    regia_agent::endpoint::write_owner_only(&agent_dir, "assistant-token", token.as_bytes())
+        .expect("assistant fixture credential");
     let inbox = srv.inbox.clone();
     std::thread::spawn(move || {
         let _keep = srv;

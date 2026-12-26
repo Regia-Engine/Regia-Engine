@@ -2807,7 +2807,22 @@ impl DetState for MeshData {
                 &mut normals,
             )
             .ok_or_else(bad)?;
-            if derived_flags != flags || angles != edge_angles || derived_vertex_flags != vertex_flags {
+            if (derived_flags != flags || angles != edge_angles || derived_vertex_flags != vertex_flags)
+                && !planar_outline_ghost_patch_valid(
+                    &vertices,
+                    &triangles,
+                    MeshAdjacencyView {
+                        flags: &derived_flags,
+                        edge_angles: &angles,
+                        vertex_flags: &derived_vertex_flags,
+                    },
+                    MeshAdjacencyView {
+                        flags: &flags,
+                        edge_angles: &edge_angles,
+                        vertex_flags: &vertex_flags,
+                    },
+                )
+            {
                 return Err(bad());
             }
             let (starts, cliffs, entries) =
@@ -2852,6 +2867,77 @@ impl DetState for MeshData {
             vertex_ring_entries,
         })
     }
+}
+
+struct MeshAdjacencyView<'a> {
+    flags: &'a [u8],
+    edge_angles: &'a [i8],
+    vertex_flags: &'a [u8],
+}
+
+/// Validates that any difference between `derived` and `stored` adjacency comes strictly from
+/// planar-outline ghost boundary patches on vertical boundary edges (ADR-15433, ADR-15739).
+fn planar_outline_ghost_patch_valid(
+    vertices: &[Vec3],
+    triangles: &[MeshTriangle],
+    derived: MeshAdjacencyView<'_>,
+    stored: MeshAdjacencyView<'_>,
+) -> bool {
+    let mut expected_flags = derived.flags.to_vec();
+    let mut expected_vflags = derived.vertex_flags.to_vec();
+    for (tri_idx, tri) in triangles.iter().enumerate() {
+        let a = vertices[tri.index1 as usize];
+        let b = vertices[tri.index2 as usize];
+        let c = vertices[tri.index3 as usize];
+        let is_lower =
+            a.z < 0.0 && b.z < 0.0 && c.z > 0.0 && a.z == b.z && c.z == -a.z && b.x == c.x && b.y == c.y;
+        let is_upper =
+            a.z < 0.0 && b.z > 0.0 && c.z > 0.0 && b.z == c.z && b.z == -a.z && a.x == c.x && a.y == c.y;
+        if !is_lower && !is_upper {
+            return false;
+        }
+        let (ghost_edge, va, vb, concave_bit, inv_bit) = if is_lower {
+            (
+                1usize,
+                tri.index2 as usize,
+                tri.index3 as usize,
+                CONCAVE_EDGE_2,
+                INVERSE_CONCAVE_EDGE_2,
+            )
+        } else {
+            (
+                2usize,
+                tri.index1 as usize,
+                tri.index3 as usize,
+                CONCAVE_EDGE_3,
+                INVERSE_CONCAVE_EDGE_3,
+            )
+        };
+        let base = 3 * tri_idx;
+        for e in 0..3 {
+            if e != ghost_edge && stored.edge_angles[base + e] != derived.edge_angles[base + e] {
+                return false;
+            }
+        }
+        let stored_q = stored.edge_angles[base + ghost_edge];
+        let derived_q = derived.edge_angles[base + ghost_edge];
+        if stored_q != derived_q {
+            if derived_q != BOUNDARY_EDGE_ANGLE || stored_q == BOUNDARY_EDGE_ANGLE {
+                return false;
+            }
+            let flat_bits = concave_bit | inv_bit;
+            if (stored.flags[tri_idx] & flat_bits) == flat_bits && stored_q.unsigned_abs() <= 4 {
+                expected_flags[tri_idx] |= flat_bits;
+                expected_vflags[va] |= VERTEX_FLAT;
+                expected_vflags[vb] |= VERTEX_FLAT;
+            } else if stored_q < 0 {
+                expected_flags[tri_idx] |= concave_bit;
+                expected_vflags[va] |= VERTEX_CONCAVE;
+                expected_vflags[vb] |= VERTEX_CONCAVE;
+            }
+        }
+    }
+    expected_flags == stored.flags && expected_vflags == stored.vertex_flags
 }
 
 impl DetState for Mesh {

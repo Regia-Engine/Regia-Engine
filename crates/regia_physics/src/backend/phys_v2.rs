@@ -538,6 +538,12 @@ impl V2State {
         self.query_index_dirty.load(Ordering::Acquire)
     }
 
+    /// Whether `handle` is committed in the core simulation store.
+    #[inline]
+    pub(crate) fn has_committed_body(&self, handle: RigidBodyHandle) -> bool {
+        body_get(&self.bodies, key(handle)).is_some_and(|binding| self.world.is_alive(binding.id))
+    }
+
     #[inline]
     pub(crate) fn lock_query_index(&self) -> MutexGuard<'_, Arc<CoreQueryIndex>> {
         self.query_index.lock().unwrap_or_else(|e| e.into_inner())
@@ -660,6 +666,74 @@ impl V2State {
         physics
             .bodies
             .with_untracked(|store| store.set.get(handle).is_some_and(RigidBody::is_fixed))
+    }
+
+    /// Whether a body is kinematic (checking committed bindings first, then untracked staged set).
+    pub(crate) fn is_body_kinematic_or_untracked(
+        &self,
+        physics: &PhysicsWorld,
+        handle: RigidBodyHandle,
+    ) -> bool {
+        if !physics.bodies.has_pending_change_for(handle)
+            && let Some(binding) = body_get(&self.bodies, key(handle))
+            && self.world.is_alive(binding.id)
+        {
+            return self.world.body_type(binding.id) == BodyType::Kinematic;
+        }
+        physics
+            .bodies
+            .with_untracked(|store| store.set.get(handle).is_some_and(RigidBody::is_kinematic))
+    }
+
+    /// Reads a dynamic body's push-impulse mass properties directly from committed state or the
+    /// untracked compatibility set without materializing `PhysicsWorld::bodies`:
+    /// `(inv_mass, world_com, world_rot, inv_principal_inertia, principal_frame, locked_axes)`.
+    pub(crate) fn dynamic_body_push_props(
+        &self,
+        physics: &PhysicsWorld,
+        handle: RigidBodyHandle,
+    ) -> Option<(f32, Vec3, Quat, Vec3, Quat, LockedAxes)> {
+        let k = key(handle);
+        if !physics.bodies.has_pending_change_for(handle)
+            && let Some(binding) = body_get(&self.bodies, k)
+            && self.world.is_alive(binding.id)
+        {
+            if self.world.body_type(binding.id) != BodyType::Dynamic {
+                return None;
+            }
+            let overlay = self.pending_overlays.get(&k);
+            let (world_com, world_rot) = if let Some((t, r)) = overlay.and_then(|o| o.pose) {
+                (t + quat_rotate(r, binding.local_com), r)
+            } else {
+                (
+                    from_rapier_vec3(rv(self.world.center_of_mass(binding.id))),
+                    from_rapier_rotation(rq(self.world.rotation(binding.id))),
+                )
+            };
+            return Some((
+                binding.inv_mass,
+                world_com,
+                world_rot,
+                binding.inv_principal_inertia,
+                binding.principal_frame,
+                binding.locked_axes,
+            ));
+        }
+        physics.bodies.with_untracked(|store| {
+            let rb = store.set.get(handle)?;
+            if !rb.is_dynamic() {
+                return None;
+            }
+            let local = &rb.mass_properties().local_mprops;
+            Some((
+                local.inv_mass,
+                from_rapier_vec3(rb.center_of_mass()),
+                from_rapier_rotation(*rb.rotation()),
+                from_rapier_vec3(local.inv_principal_inertia),
+                from_rapier_rotation(local.principal_inertia_local_frame),
+                rb.locked_axes(),
+            ))
+        })
     }
 
     /// Reads inverse mass directly from the committed binding without touching rapier bodies.

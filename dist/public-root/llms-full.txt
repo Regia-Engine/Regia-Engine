@@ -110,6 +110,9 @@ Everything the assistant does is in [Installing Regia Engine](book/start/install
 [Your first project](book/getting-started.md). For assistants and the curious, the full flow, the consents and the
 fixes for common failures are in [Onboarding: setting Regia up (agents)](book/agents/onboarding.md).
 
+See [Agent seat](book/agents/agent-seat.md) to choose drive, assist or off, review proposals, and
+control a connecting assistant. Setup connect respects the project seat and refuses to connect while off.
+
 <!-- source: book/start/install.md -->
 # Installing Regia Engine
 
@@ -394,9 +397,12 @@ $ regia run
 `regia run` cooks the assets, builds the launcher and starts it (`regia run --dev` also reloads
 assets you save while it runs); `cargo run -p my_game_launcher` builds and runs it without the
 cook. The `<name>_launcher` crate comes with the `blank`, `first_person`, `third_person` and
-`top_down` templates; a `quick` app has none (use plain `cargo build` and `cargo run`), and a
-`net_game` project builds with plain `cargo build` and runs its `<name>_server` and `<name>_client`
-crates as its `README.md` says.
+`top_down` templates; a `quick` app has none (use plain `cargo build` and `cargo run`). A `net_game`
+project builds with plain `cargo build`; there `regia run` starts its `<name>_client` crate, and
+`cargo run -p <name>_server` starts the server it joins, as its `README.md` says.
+
+`regia new` ends with `cargo fetch` in the new project, so later builds work offline
+(`--no-fetch` skips it).
 
 The first build compiles the engine, which takes a few minutes; later builds only compile your
 crates. A window opens. It is empty: the blank `Game` plugin adds no systems, there is no camera
@@ -804,6 +810,17 @@ $ cd my_game
 `blank`: an empty game plugin and a startup level with two entities. Other templates are
 `--template first_person`, `third_person`, `top_down`, `quick` and `net-game`. The table and the
 naming rules are in [Your first project](book/getting-started.md).
+
+`regia new` with no name asks six questions in order: template, gameplay, starter content,
+platforms, agent seat and name. Enter takes the default shown in brackets (First Person, starter
+content on, this computer's platform, agent seat `assist`, `My Game`). The same choices are flags:
+`--gameplay`, `--starter on|off`, `--platforms linux,android` and `--seat drive|assist|off`.
+
+In the editor, the project browser's New project wizard asks the same questions on three pages:
+pick a template card (Left and Right move, Enter picks; **More** shows Top Down and Net Game), set
+the options (each has a **Learn more** link), then name the project, choose its folder and press
+**Create project**. The editor opens the new project's startup level.
+[Project creation](book/agents/project-creation.md) describes every choice.
 
 ## 3. Run it
 
@@ -1416,7 +1433,8 @@ This runs the registered migrators and rewrites assets in place (specs/12 § 4a)
 the new source and stamps the new line, with a `.bak` of every file it rewrites (a later run keeps it and writes
 `.bak.2`). Every format change ships with its
 migrator, so an older project upgrades cleanly. Run it after every engine update, patch releases too: it changes
-nothing when nothing is needed. It refuses, and writes nothing, when the project needs a newer engine or is older
+nothing when nothing is needed. It also replaces the Windows icon `build.rs` files earlier templates wrote, when you
+have not edited them. It refuses, and writes nothing, when the project needs a newer engine or is older
 than the oldest line this `regia` still upgrades. Then read the Upgrade section of the release notes of each line
 it lists; API changes in your own code are yours to make. The policy and every status code are in
 [Distribution and upgrade (agents)](book/agents/distribution-upgrade.md).
@@ -1448,6 +1466,9 @@ naga = { git = "<engine repository URL>", tag = "v0.8.3" }
 wgpu-hal = { git = "<engine repository URL>", tag = "v0.8.3" }
 winit = { git = "<engine repository URL>", tag = "v0.8.3" }
 ```
+
+An extension under `extensions/` is a build of its own, so its `Cargo.toml` needs the table too; `regia plugin new`
+writes it.
 
 A project without the table does not build for desktop or mobile targets: `regia_render`'s build script stops with
 `engine_patch_table_missing`, the list of what the game would lose and these lines. Add the table with one command
@@ -3894,7 +3915,7 @@ a partner game's chase this way.
 Regia Engine's 2D toolkit ([spec 22](docs/specs/22-tier2.md) § T2.10 and
 [spec 86](docs/specs/86-2d-toolkit.md)) draws sprites from packed atlases, plays sprite-sheet
 animations, renders Tiled maps, gives you a pixel-perfect orthographic camera and two kinds of 2D
-physics: a pixel-exact platformer model and rapier2d rigid bodies. The editor's 2D mode is a
+physics: a pixel-exact platformer model and planar `regia_phys_core` rigid bodies. The editor's 2D mode is a
 separate editor-guide page. This chapter is the runtime and the data.
 
 ## Set up
@@ -4159,13 +4180,19 @@ Each fixed step moves solids, then actors (gravity, horizontal, vertical) and wr
 `PlatformerContacts { grounded, hit_wall, hit_ceiling, squished }`. Set `drop_through` to fall
 through a one-way platform.
 
-## Rigid bodies (rapier2d)
+## Rigid bodies (`regia_phys_core` planar 2D)
 
 Enable the `physics2d` feature (`regia = { features = ["physics2d"] }`) and add
 `Physics2dPlugin`: `RigidBody2d` (dynamic/kinematic/static), `Collider2d` (ball, box, capsule,
-segment, convex polygon, polyline), `Velocity2d`, `Collision2d` messages, and
-`PhysicsWorld2d::raycast` / `entities_at`. Set `set_length_unit` to your typical object size when
-you work in pixels.
+two-sided segment and polyline, convex and concave polygons, one-sided `PlanarOutline`), chunked
+`TilemapCollider2d` with seamless cross-chunk ghost boundaries, `Joint2d` (revolute, prismatic,
+distance, weld, mouse), `Velocity2d`, `Collision2d` and `Trigger2d` messages, full spatial queries
+(`raycast`, `raycast_filtered`, `raycast_all`, `shape_cast`, `shape_cast_all`, `entities_at`,
+`point_overlaps`, `aabb_overlaps`, `shape_overlaps`, `closest_point`), and the deterministic 2D
+character controller (`CharacterBody2d`, `move_character_2d`, `capsule_has_headroom_2d`).
+`PhysicsWorld2d` runs in `regia_phys_core`'s planar `Mode::Strict` by default (bit-identical across
+x86_64 and aarch64, with `state_hash`, `save_snapshot`, and `restore_snapshot`). Set
+`set_length_unit` to your typical object size when you work in pixels.
 
 ## Limits
 
@@ -4932,10 +4959,10 @@ $ cargo run -p my_game_launcher   # just build and run (cook with `regia cook` f
 ```
 
 `regia run` and `regia run --dev` need the `launcher/` crate (`<name>_launcher`) that the `blank`,
-`first_person`, `third_person` and `top_down` templates have; in a [quick app](book/user-guide/quick-start.md)
-use plain `cargo build` and `cargo run`, and in a `net_game` project plain `cargo build`, then
-`cargo run -p <name>_server` and `cargo run -p <name>_client` as its `README.md` says. Run in either kind of
-project, `regia run` says so and prints what to run instead. To cook without running (after you
+`first_person`, `third_person` and `top_down` templates have. In a `net_game` project they run the client crate
+(`<name>_client`) instead; start the server first with `cargo run -p <name>_server`, as the project's `README.md`
+says. A [quick app](book/user-guide/quick-start.md) has neither: use plain `cargo build` and `cargo run`
+(`regia run` there prints the same advice). To cook without running (after you
 change assets, before a `cargo run`), from the project folder:
 
 ```sh,walkthrough=cook
@@ -5154,7 +5181,7 @@ $ regia run
 `cargo build` compiles the engine and the game; the first build takes a few minutes, later builds
 only compile your crates. `my_game_launcher` is the template's desktop launcher crate: `blank`,
 `first_person`, `third_person` and `top_down` have one, `quick` and `net_game` do not (build those with
-plain `cargo build`). `regia run` cooks the assets and starts the launcher in a window. It
+plain `cargo build`; in a `net_game` project `regia run` starts the client crate). `regia run` cooks the assets and starts the launcher in a window. It
 keeps running until the game quits, so leave this terminal alone.
 
 ## 2. Check it from a second terminal
@@ -6751,7 +6778,7 @@ native code. Android, iOS and the web report only the standard layout.
 
 `input.joysticks` lists the connected devices and their raw values. `play.inject_input` names a
 raw element `raw:0x30006` (hex) or `raw:196614` (decimal). Saved overrides that hold a raw source
-are format version 5. See [Joysticks, throttles and wheels](book/agents/input-joysticks.md).
+are format version 4. See [Joysticks, throttles and wheels](book/agents/input-joysticks.md).
 
 <!-- source: book/user-guide/rendering.md -->
 # Rendering
@@ -7087,9 +7114,12 @@ Limits:
 - It combines with `RenderOverride` (a tint still multiplies the base color).
 - A material with `fog: false` stays unfogged.
 - On Desktop High and Ultra HDR frames the outdoor composite (the physical atmosphere's aerial
-  perspective and froxel volumetric fog) runs after the forward pass and hazes the surface by its
-  depth, as it hazes a lit one. It leaves a `ClearMode::Color` background alone, so there a far
-  card reads bluer than a clear of the fog color.
+  perspective and froxel volumetric fog) runs after the forward pass. An opaque `UnlitFog` card
+  is drawn again after that composite, with the opaque colour pipeline, so it keeps the
+  forward result. A far card then matches a `ClearMode::Color` of the fog color. The solid clear
+  itself is left alone. A sky-layer draw with `fog: false` is issued after the froxel composite
+  when that pass runs, so the froxel haze does not cover it. An airless planet does not run the
+  froxel composite.
 - The entity draws in the forward pass (not the visibility buffer) and without subsurface.
 - On an HDR frame the near end goes through exposure and the tonemapper, as every unlit
   material does there.
@@ -8311,7 +8341,7 @@ wall clock is read.
 
 ```ron
 (
-    version: 1,
+    version: 4,
     name: "intro",
     fps: 30.0,
     shots: [
@@ -8362,7 +8392,8 @@ wall clock is read.
 
 `ShotSequence::from_ron` validates the file and the message names the shot and the field. Saving
 with `to_ron` is canonical, so an unchanged file re-saves byte for byte. The format is versioned
-(v2; v1 files load and migrate); `cargo xtask check-formats` tracks its shape and `regia upgrade-project` migrates older files.
+(the engine writes v4). Files at versions 1 and 2 keep loading through the alpha, and so do v3 files; they
+migrate as they load, and `regia upgrade-project` rewrites them on disk. `cargo xtask check-formats` tracks the shape.
 
 ## Playing it in a game
 
@@ -8964,6 +8995,32 @@ not a lightmap. A lightmap is a per-texel `.flmap` from `regia bake-lightmaps`, 
 `look.lightmap`. The path tracer that produces both is an offline tool. It does not draw the
 game frame. How the two sit next to live probes is in
 [Light a level](book/how-to/picture/light-a-level.md).
+
+## Mesh maps
+
+The **Mesh maps** tab (bottom dock, next to the terrain tools) bakes a tangent-space normal
+map, ambient occlusion, curvature, thickness, position, material id, vertex color, a
+bent normal and a height map from a high mesh onto a low mesh. Type the low and high OBJ paths, pick the
+maps and the resolution, and press **Bake**. **Cancel** stops the job. The textures and a
+`.meshbake.ron` sidecar land in the output directory when one is set. The runtime does not
+read that sidecar. An agent can do the same bake:
+[Mesh map bake](book/agents/mesh-map-bake.md).
+
+Three checkboxes help with common baking faults:
+
+- **Match parts by name** stops parts that touch from baking into each other. Name the
+  parts alike in both files, with `_low` and `_high` at the end: `bolt_low` only receives
+  detail from `bolt_high`.
+- **Averaged rays** close the gaps that appear along hard edges.
+- **Straighten skewed details** corrects details that averaged rays slant. It needs
+  averaged rays.
+
+A height map stores the distance between the two surfaces. The range that black and white
+stand for is written to the sidecar.
+
+The panel bakes up to 4096 texels. To bake many meshes, or up to 8192 texels, write a batch
+manifest and run `regia bake-mesh-maps bake.json`. The agent page above describes the
+manifest.
 
 <!-- source: book/user-guide/post-volumes.md -->
 # Post volumes and the physical camera
@@ -9594,8 +9651,8 @@ roughness does not set it. `docs/formats/material-v7.example.ron` is a frosted p
 
 ## Physical tile size, baked card maps and mesh blend (format version 9)
 
-Version 8 added the optional `specular` and `sheen` blocks. Version 9 adds three optional fields
-(ADR-15797, ADR-16524):
+Version 8 added the optional `specular` and `sheen` blocks. Version 9 adds four optional fields
+(ADR-15797, ADR-16524, ADR-16683):
 
 - `real_size_mm`: optional `[width_mm, height_mm]` physical dimensions of one UV tile in millimeters
   (both values finite and strictly positive). Absent on v8 files.
@@ -9607,8 +9664,10 @@ Version 8 added the optional `specular` and `sheen` blocks. Version 9 adds three
   - **T3** (tangent-space flow XY, linear, `encoded = direction * 0.5 + 0.5`): `card_maps.flow_map`
 - `mesh_blend_px`: optional width in pixels, 0 to 16, of the [screen-space mesh blend](book/agents/mesh-blend.md).
   0 or absent does not blend.
+- `silhouette_pom`: optional block that clips the outline of a height-mapped surface, see
+  [silhouette POM](book/agents/silhouette-pom.md).
 
-A v8 file loads as v9 with all three fields `None`. `docs/formats/material-v9.example.ron` sets all
+A v8 file loads as v9 with all four fields `None`. `docs/formats/material-v9.example.ron` sets all
 four slots, a physical size and a blend width:
 
 ```ron,material
@@ -12002,11 +12061,22 @@ fn planted_walks(source: &Skeleton, target: &Skeleton, clips: &[AnimationClip]) 
 }
 ```
 
-A `.retarget.ron` setup saves the goals in its `ik_goals` list (format v2; see
+A `.retarget.ron` setup saves the goals in its `ik_goals` list (see
 `docs/formats/retarget-ron.md`). The editor's Retarget panel has a goals list with role pickers and
 a toggle that previews the bake with its goals. `Retargeter::check` and `anim.retarget_check`
 report each goal's residual and the planted slide. See
 [Retargeting in the editor](book/agents/retargeting.md).
+
+Two more options change how a clip is retargeted:
+
+- `RetargetOptions::solver`: `RetargetSolver::WholeBody` solves the hips and the joints together, so that the hands
+  and feet reach the source's places, scaled to the target. The default, `Transfer`, copies bone directions.
+- `RetargetOptions::foot_plant`: hold each foot where it lands. A clip without foot marks gets its contacts from the
+  height and speed of the feet.
+
+The result is an ordinary clip. For poses that arrive while the game runs, use `LiveRetargeter`: push a source pose
+each frame and get the target's pose back. It lags by one frame with foot planting and by none without. See
+[Retarget live poses](book/agents/retarget-crowds.md#retarget-live-poses).
 
 ## Root motion on characters
 
@@ -17950,7 +18020,9 @@ icon = "assets/branding/icon.png"
 The icon is a PNG, square and 256 pixels or larger for the sharpest result. The build script turns
 it into an `.ico` with 16, 32, 48 and 256 pixel images (a smaller or non-square PNG is scaled and
 centred). Without `[platforms.windows] icon` it uses `assets/branding/icon.png` or `assets/icon.png`.
-With none of these the exe gets a placeholder icon and release builds print a cargo warning. The
+With none of these the exe gets a placeholder icon and release builds print a cargo warning. A
+configured `icon` that is missing, is not a readable PNG or is empty fails the Windows build with an
+error that names the file; correct the path or remove the line. The
 `winresource` crate compiles the resources. That needs the Windows SDK's `rc.exe` (installed with the
 MSVC build tools) or, when cross-compiling from Linux, `llvm-rc` on `PATH` (set `RC_PATH` to use
 another one). Without a resource compiler the build prints a warning and continues, and the exe has
@@ -18503,7 +18575,16 @@ The lobby methods and events are on [net lobbies](book/agents/net-lobbies.md); t
 ## Staging and upload
 
 The owner creates the Steam app and does the partner-site steps. This CLI stages depots and
-invokes steamcmd. It does not log in to partner tools, and it has no `--retries` field.
+invokes steamcmd. It does not log in to partner tools.
+
+`regia steam upload --retries N` is how many steamcmd runs to allow, including the first.
+The default is 1, so an upload that omits the flag still runs steamcmd once. The maximum is 8.
+`0` and any larger value fail with `steam_upload_retries_invalid` before Regia reads the project
+or starts steamcmd. A transient steamcmd failure (any non-zero status other than the ones below)
+is tried again until the bound is spent, then the command fails with `steam_upload_retry_limit`.
+Exit 1 is a rejected build: `steam_upload_permanent`, and it is not retried. An interrupt
+(signal 2 or 15, exit 130 or 143, or Windows status `0xC000013A`) is `steam_upload_cancelled`,
+and it is not retried. `regia release upload --retries` is a different command.
 
 ```console
 $ regia package --platform linux --steam
@@ -19672,10 +19753,9 @@ cargo xtask demo-package --scene samples/showcase/example_scene --app-id 1234560
 
 ## What fails the build
 
-The checks run before anything compiles, and every finding is printed:
+Cleared first-party and sibling-project scene content is allowed in a demo package; paths are not refused by project name (ADR-15938). All safety checks still run before anything compiles, and every finding is printed:
 
-- `partner_content_path`: a scene path, file name, manifest row or the scene directory's own path names partner content.
-- `asset_no_licence`: a scene file has no row in `asset_manifest.json`, or the row's licence is empty, `unknown`, `TBD` or `TODO`.
+- `asset_no_licence`: a scene file has no row in `asset_manifest.json`, or the row's licence is empty, `unknown`, `none`, `TBD`, `TODO`, `?`, `N/A` or `NA`.
 - `asset_manifest_missing`, `asset_manifest_invalid`, `asset_row_duplicate`, `asset_row_orphan`, `scene_special_file`.
 - `shipping_not_abort`: `[profile.shipping]` in the workspace does not set `panic = "abort"`.
 - `demo_package_git_unknown`: `--from-windows` / `--from-linux` without `--git-windows` / `--git-linux`, or no git id at all (not a git checkout and no `REGIA_GIT_HASH`). `dist_git_invalid`: a given id is blank or has spaces.
@@ -20805,12 +20885,14 @@ Every tab of the dock has a row here, and `cargo xtask book-check` fails when a 
 | `Bake` | Bake | [Baked lighting panels](book/user-guide/editor-guide/bake.md) |
 | `BakeRunner` | Bake runner | [Baked lighting panels](book/user-guide/editor-guide/bake.md) |
 | `Lightmaps` | Lightmaps | [Baked lighting panels](book/user-guide/editor-guide/bake.md) |
+| `MeshMaps` | Mesh maps | [The Bake panel](book/user-guide/bake-panel.md) |
 | `LookDev` | Look-dev | [Look-dev](book/user-guide/editor-guide/lookdev.md) |
 | `Theme` | Theme | [Theme](book/user-guide/editor-guide/theme.md) |
 | `Shots` | Shots | [Sequencer](book/user-guide/editor-guide/sequencer.md) |
 | `SeqCurves` | Sequence Curves | [Sequencer](book/user-guide/editor-guide/sequencer.md) |
 | `Net` | Net | [Play-in-editor](book/user-guide/editor-guide/play-in-editor.md) |
 | `Tool` | Tools | [Tools](book/user-guide/editor-guide/tools.md) |
+| `ToolView` | the tool's title (or `<id> (not installed)`) | [Tools](book/user-guide/editor-guide/tools.md) |
 | `DccFeed` | DCC Feed | [DCC Feed](book/user-guide/editor-guide/dcc-feed.md) |
 | `ProcGraph` | Procedural Graph | [Procedural graph](book/user-guide/editor-guide/procgen.md) |
 | `ContentChunks` | Content Chunks | [Content chunks](book/user-guide/editor-guide/content-chunks.md) |
@@ -22127,11 +22209,12 @@ name is valid and a project is open. After a successful Create the name field cl
 
 ## Project browser: template picker
 
-Launching the editor without a project shows the project browser. Under **New project**, type a
-**Name**, pick a **Folder** (**Browse…**), choose a **Template** (**Blank**, **First Person**, **Third
-Person**, **Top Down**) and press **Create project**. **Open folder…** opens an existing project, and
-**Recent** lists projects opened before. The agent method is `editor.new_project` with `name`, `path`
-and `template` (`blank`, `first_person`, `third_person`, `top_down`).
+Launching the editor without a project shows the project browser. **New project** opens a dialog of
+three pages: choose a template card (**Blank**, **First Person**, **Third Person**; **More** adds
+**Top Down** and **Net Game**), set the options, then type a **Name**, pick a **Folder** (**Browse…**)
+and press **Create project**. **Import** adds an existing project, and the list shows projects opened
+before. The agent method is `editor.new_project` with `name`, `path` and `template` (`blank`,
+`first_person`, `third_person`, `top_down`, `net_game`).
 
 ## Walk-through: a data asset
 
@@ -22416,21 +22499,23 @@ method: `editor.vehicle_tuning_fly`.
 The **Bike (.bike.ron)** and **Hover hull (.hoverhull.ron)** sections work the same way (`asset: "bike"`,
 `asset: "hoverhull"`). The bike's fields are its wheelbase, gravity, the lean limit and lean rate, the
 upright speed and spring, the lean response and the wheel-contact reach. The hover hull's fields are its
-`params`: ride height, thrust and braking, drag, speed limits, yaw and roll rates and the cushion; the
-file's limits and flight mode are kept as written.
+`params`: ride height, thrust and braking, drag, speed limits, yaw and roll rates and the cushion. The
+form also edits the file's limits and flight mode (`air_time` or `clamped`).
 
-**Ride 1 s** rides the open bike or hull on the flat proving ground for 60 fixed steps with the held input
-beside it (the bike's steer and speed; the hull's throttle, strafe and steer). The first ride spawns it at
-rest; each later ride carries on from where the last stopped, so an edit you make between rides reaches the
-bike or hull that is already riding, without a respawn. **Respawn** starts it at rest again. The line under
-the buttons shows the step count and the lean and speed (bike) or speed, heading and altitude (hull). Agent
-method: `editor.vehicle_tuning_ride`.
+**Ride 1 s** rides the open bike or hull for 60 fixed steps with the held input beside it (the bike's
+steer and speed; the hull's throttle, strafe and steer). The hover row's **track** picker (flat, ramp,
+slope or bump strip) is the floor the next ride samples. A bike stays on the flat plane. The first ride
+spawns it at rest; each later ride carries on from where the last stopped, so an edit you make between
+rides reaches the bike or hull that is already riding, without a respawn. **Respawn** starts it at rest
+again and, for a hull, keeps the selected track. The line under the buttons shows the step count and the
+lean and speed (bike) or speed, heading and altitude (hull). The feel run measures the hull's params,
+limits and flight, so a slope limit or a clamped flight shows up in that preview. Agent method:
+`editor.vehicle_tuning_ride`.
 
 ## Limits
 
-- Trailers and aircraft have no **Apply** to a play session: try them on the proving ground or with **Fly**.
-- Bikes and hover hulls have no **Apply** either: try them with **Ride**. The hover form does not edit a
-  hull's limits or flight mode.
+- A bike ride stays on the flat plane. The track name does not give `bike_step` a floor height.
+- A bike **Apply** records the open document. It does not spawn a bike in the play world.
 
 The tab has no keyboard shortcuts of its own; every control takes focus with Tab.
 
@@ -23482,6 +23567,16 @@ The tab has no shortcuts. The tool list, buttons and hyperlinks take focus with 
   the **Open in browser** link.
 - Only the program the editor started is stopped; a tool that starts children should end them when
   its connection drops.
+
+## Permission grant
+
+The first time you press **Launch** on a tool that asks for more than reading the project, the
+tab states that ask in plain words (the permissions and the method patterns) and waits for
+**Allow** or **Refuse**. The answer is stored in this project only
+(`<project>/.regia/tool-grants.toml`), not in the tool's manifest. A tool that only asks to read
+never asks. If a later version of the manifest asks for more, the tab asks again. A headless
+editor or an agent does not wait on that dialog: without a stored yes the launch is refused, and
+`editor.tool_grant` records the yes or no.
 
 See also: [Editor guide](book/user-guide/editor-guide/index.md).
 
@@ -24761,7 +24856,7 @@ Ctrl+Y use the editor's undo stack. **New** and **Open** warn the first time whe
 | Action | Control / key | Agent method |
 |---|---|---|
 | Start a tree, open a file | **New**, path box and **Open** | `editor.bt_open` |
-| Add, connect, reorder, change or remove nodes | **Add:** and **Leaf:** rows, the inspector | `editor.bt_edit` |
+| Add, connect, reorder, change or remove nodes | **Add:** and **Leaf:** rows, the inspector, a drag on the canvas | `editor.bt_edit` |
 | Read the tree and its problems | The outline and problem list | `editor.bt_state` |
 | Save | **Save**, **Save as** | `editor.bt_save` |
 | Undo, redo | **Undo**, **Redo**, Ctrl+Z, Ctrl+Y | `editor.undo`, `editor.redo` |
@@ -24778,8 +24873,10 @@ focused button or selects the focused outline row ([Editor guide](book/user-guid
   `timeout`, `service`, `state_tree` and `leaf`; leaf tasks are the ones the game registers (with none registered,
   the editor skips the task check).
 - Nodes without a parent are listed under **Unconnected nodes** until you connect them.
-- The outline is a list, not a canvas: there is no drag to move a node; reorder and connect with the inspector
-  controls.
+- Drag a node on the canvas onto a sibling to reorder it under the same parent, or onto any other node to
+  connect it there. A drag that would cycle the tree is refused and the tree stays as it was. The outline list
+  itself stays a list; the inspector **Move up**, **Move down**, **Disconnect** and **connect under** controls
+  edit the same tree.
 
 ## See also
 
@@ -25899,6 +25996,17 @@ that points the target's arm, leg, spine or neck bones the reference way while t
 Under **Preview**, pick a clip of the source rig, press **Play** (or **Pause**), or drag the time slider. Both rigs are
 drawn side by side, the source turned to face the same way as the target.
 
+## Solver and planted feet
+
+- **Solver** picks how a pose is made. **Pose transfer** copies each bone's direction. **Whole body** also moves the hips and
+  bends the limbs so that hands and feet reach the source's places, scaled to the target, and no joint bends past its
+  range.
+- **Hold planted feet** keeps each foot where it lands until the source's foot lifts.
+- **Compare solvers** measures both solvers on the preview clip: foot slide, joints past their range and how far the
+  hands miss.
+
+Both settings are saved with the map.
+
 ## Save and bake
 
 - Type a path ending in `.retarget.ron` and press **Save map**. "unsaved" next to the button means the map changed
@@ -25916,6 +26024,8 @@ drawn side by side, the source turned to face the same way as the target.
 | Set or clear a role's joint | **Source joint**, **Target joint** | `editor.retarget_map_set {"role", "source"?, "target"?}` |
 | Set or compute a chain's rest offset | **Rest offset**, **Align to T-pose**, **Align to A-pose** | `editor.retarget_map_set {"chain", "rest_offset_deg" \| "align"}` |
 | Preview a clip | **Preview** clip, **Play**, time slider | `editor.retarget_preview {"clip", "time", "playing"?}` |
+| Choose the solver, hold planted feet | **Solver**, **Hold planted feet** | `editor.retarget_map_set {"solver"?, "foot_plant"?}` |
+| Compare the solvers | **Compare solvers** | `editor.retarget_preview {"compare": true}` |
 | Save the map | **Save map** | `editor.retarget_save {"path"?}` |
 | Bake clips | **Retarget clips…**, **Cancel** | `editor.retarget_batch {"out_dir", "clips"?, "wait"?}`, `editor.cancel_job` |
 
@@ -26007,10 +26117,10 @@ plays, shows what a running agent decided. Depth: [Utility AI editor (agents)](b
 | Action | Control / key | Agent method |
 |---|---|---|
 | Open a file, start a new one | Path box and **Open**, **New .utility.ron**, **New .detutility.ron** | `editor.utility_open` |
-| Add, move, rename or remove options and considerations, change curves and numbers | **Add option**, **Move up**, **Move down**, **Remove option**, **Add consideration**, **Up**, **Down**, **Remove**, the number fields, the curve box | `editor.utility_edit` |
+| Add, move, rename or remove options and considerations, change curves and numbers, edit piecewise points | **Add option**, **Move up**, **Move down**, **Remove option**, **Add consideration**, **Up**, **Down**, **Remove**, **Add point**, **Delete**, the number fields, the curve box | `editor.utility_edit` |
 | Read the file, its plots and its error | The option list, the plots, the red line | `editor.utility_state` (`samples`) |
 | Score typed-in inputs | **Preview** | `editor.utility_state` (`preview`) |
-| Watch a running agent | **Live decision** | `editor.utility_state` (`live`), `ai.utility_explain` |
+| Watch a running agent | **Live decision** (a `.utility.ron` reasoner while playing, or a `.detutility.ron` catalogue explain of the typed inputs) | `editor.utility_state` (`live`, `catalogue_live`) |
 | Save | **Save**, **Save as** | `editor.utility_save` |
 | Undo, redo | **Undo**, **Redo**, Ctrl+Z, Ctrl+Y | `editor.undo`, `editor.redo` |
 
@@ -26021,10 +26131,12 @@ button ([Editor guide](book/user-guide/editor-guide/index.md)).
 
 ## Known limits
 
-- The points of a `Piecewise` curve are set through `editor.utility_edit` (`set_curve` with `points`); the panel shows
-  how many there are.
-- A `.detutility.ron` catalogue has no live view in the editor (it runs inside the game's lockstep simulation); use the
-  preview.
+- The points of a `Piecewise` curve are **x** and **y** fields with **Add point**, **Up**, **Down** and **Delete**.
+  Fewer than two points, a non-finite coordinate, or an x order that is not strictly increasing is refused and the
+  file stays as it was. `editor.utility_edit` `set_curve` `points` is the same edit.
+- A `.detutility.ron` **Live decision** section shows the catalogue explain of the typed inputs (each consideration's
+  input, raw value and curve output). That is the editor's score of those numbers. The lockstep sim's explain call is
+  separate and is not wired here.
 - The game reports one error at a time, so the panel shows the first one; fix it and the next one shows.
 
 <!-- source: book/user-guide/editor-guide/cameras.md -->
@@ -26086,9 +26198,12 @@ container's descendants without removing them. Reset layout restores the
 automatic arrangement.
 
 **Preview** is a separate fixed-step camera evaluator. Reset captures the selected
-scene target and scene inputs; Step advances without changing the asset or scene.
-Run advances while the graph is visible. A missing physics snapshot or unresolved
-Hook is reported explicitly. Live driver mode reads a running camera for this
+scene target from its physics body pose when it has one, otherwise from its
+transform, and copies solid colliders for preview collision. A collider is
+captured on the entity that holds it, not by walking up to a parent body. Step advances
+without changing the asset or scene. Run advances while the graph is visible.
+A scene with neither a physics world nor a solid collider, or an unresolved
+Hook, is reported explicitly. Live driver mode reads a running camera for this
 asset. See [Camera rig canvas](book/agents/camera-rig-canvas.md) for automation.
 
 Expand **Preview overrides** to set local parameter, variable, and input values.
@@ -26453,7 +26568,7 @@ The combo box, the candidate count and **Freeze** are focusable. The tab does no
 - With no `MotionMatching` entity the character list is empty and the table has nothing to show.
 - Freeze keeps the report on screen. It does not pause the game.
 - The candidate table stops at 32 rows, which is the matcher's top-k limit.
-- The database editor window is not saved as a layout tab. Closing it leaves the **Motion Matching** tab where it was.
+- An open database editor window is saved with the layout as the tab `utility:motion_db`, beside **Motion Matching**, with its path and window rectangle (editor layout version 5, ADR-15815). Closing the window removes that tab and leaves **Motion Matching** where it was. A layout file from an older editor leaves the window closed.
 
 ## See also
 
@@ -29842,8 +29957,22 @@ assets.reload { "asset": "assets/khronos/helmet.glb" }          → { "state": "
 ```
 
 A mesh answer also carries `"mesh": { "vertices", "triangles", "skin": { "joints", "influences" } | null,
-"colors", "morph_targets": [names] }` (cooked mesh format v2), so an agent can check that a skinned
-character kept its skin, colours and morph targets through the cook.
+"colors", "morph_targets": [names], "deform_weights": [rows] }` (cooked mesh format v2 on), so an agent
+can check that a skinned character kept its skin, colours and morph targets through the cook.
+
+`deform_weights` has one row per LOD, `{ "lod", "present", "rigid", "partial", "free" }`: the
+`_DEFORM` dent weights (cooked mesh format v4, ADR-15400) counted over the vertices that LOD's
+triangles use, rigid = weight 0, free = weight 1, partial = anything between. A mesh cooked without a
+`_DEFORM` attribute reports `"present": false` and zero counts; the runtime treats it as free
+everywhere. Use it to check that a rigid zone survived the import and every generated LOD (see
+[Marking rigid zones for dents](book/user-guide/marking-rigid-zones-for-dents.md)).
+
+```json
+assets.load { "asset": "assets/props/door.glb#mesh" }
+  → { "kind": "mesh", "state": "loaded", "mesh": { "deform_weights": [
+        { "lod": 0, "present": true, "rigid": 412, "partial": 36, "free": 980 },
+        { "lod": 1, "present": true, "rigid": 210, "partial": 18, "free": 470 } ] } }
+```
 
 ## Checking a skin against its skeleton
 
@@ -30615,7 +30744,7 @@ per pass and in total:
     "translucent":       { "draws": 0, "...": "..." }
   },
   "total": { "draws": 8, "pipeline_switches": 2, "bind_group_switches": [2, 8, 4, 0], "bind_group_switches_total": 14, "material_batches": 4 },
-  "material_constants": { "path": "storage_arena", "live": 2, "capacity": 256, "stride": 352, "buffer_creates": 1, "epoch": 0 }
+  "material_constants": { "path": "storage_arena", "live": 2, "capacity": 256, "stride": 368, "buffer_creates": 1, "epoch": 0 }
 }
 ```
 
@@ -33990,19 +34119,55 @@ joint returns `F0003`.
 For out-of-process authoring tools writing `.spring.ron` files and cooking them through the asset
 pipeline, see [Authoring spring-bone setups](book/how-to/create/spring-bones-authoring.md).
 
+## Seek-deterministic scrubbing and render-out
+
+When driven by a timeline (`SpringBones::evaluate_at_time`, `SpringBones::evaluate_clip_at_time`,
+`SpringBones::bake_range`, `SequencePlayer` timeline scrubbing, or render-out jobs), spring state at time `t` is
+a pure function of time:
+
+- Simulation runs in fixed internal substeps (`step_hz`) in simulation time, with zero frame-delta dependence and
+  deterministic slice/`BTreeMap` iteration order.
+- State checkpoints are cached every `checkpoint_interval` steps (default `30`, i.e., 0.5 s at 60 Hz) per timeline
+  or clip key within a hard byte ceiling (`max_cache_bytes`, default 4 MiB; configured via
+  `SpringBones::set_seek_config`). When the budget is reached, older timelines evict first, then interior
+  checkpoints thin uniformly across the active timeline so memory never exceeds the ceiling.
+- Seeking forward or scrubbing backwards restores the nearest earlier checkpoint and resimulates only the remaining
+  substeps. Playing forward to `t`, seeking directly to `t`, reverse-scrubbing back to `t`, and stepping at 30, 60
+  or 144 fps produce bit-identical joint rotations and chain positions on the same platform.
+- Editing chain parameters (`setup_mut`, `anim.spring_set`), swapping the skeleton, or calling `reset` /
+  `anim.spring_reset` invalidates stale checkpoints automatically.
+
+`anim.spring_bake_report` inspects the checkpoint cache and last seek statistics for one rig (`entity`) or every
+rig with `SpringBones` (when `entity` is omitted):
+
+```json
+{ "entity": 4294967310 }
+→ { "entity": 4294967310, "enabled": true, "step_hz": 60.0, "checkpoint_interval": 30,
+    "max_cache_bytes": 4194304, "cached_bytes": 1680, "timeline_count": 1, "checkpoint_count": 5,
+    "evictions": 0, "active_timeline": 1039481209348, "current_step": 75, "current_sim_time": 1.25,
+    "last_restored_step": 60, "last_resim_steps": 15, "total_evaluations": 122, "cache_hits": 121,
+    "cache_misses": 1, "state_digest": "8f3a1c02b9e47150" }
+```
+
+An unknown entity or an entity without `SpringBones` returns `F0003`; a non-integer `entity` returns
+`INVALID_PARAMS`.
+
 ## Verify
 
 Step a few frames, then `anim.spring_list` and check `positions` against where the hair should hang, or take a
 screenshot (`seeing.screenshot`) and look. For collisions put a collider on the body bone, let the chain settle and
 check that every `positions` entry is at least `radius + hit_radius` from the collider's surface. To prove
-frame-rate independence, step the same time at two fixed deltas and compare `positions`.
+frame-rate independence, step the same time at two fixed deltas and compare `positions`. For timeline scrubbing and
+render-out parity, compare `anim.spring_bake_report`'s `state_digest` after forward play, direct seek and reverse
+scrub to the same timestamp, and verify `cached_bytes <= max_cache_bytes`.
 
 ## Example calls
 
 Example calls (`regia agent call <method> '<params json>'`; entity ids come from `scene.query_entities`):
 
 ```text
-anim.spring_reset {"entity": 4294967310}   # re-seed the chains from the animated pose next frame
+anim.spring_reset {"entity": 4294967310}         # re-seed the chains from the animated pose next frame
+anim.spring_bake_report {"entity": 4294967310}   # inspect seek checkpoint cache, resimulation steps and state digest
 ```
 
 <!-- example-calls (ADR-12468) -->
@@ -34014,6 +34179,7 @@ One line per method, in the `method.name { params }` form of the guide (the `par
 anim.spring_list
 anim.spring_limits_get { "entity": 4294967310, "chain": "ponytail" }
 anim.spring_limits_set { "entity": 4294967310, "chain": "ponytail", "joint": "tail_0", "cone_half_angle": 0.6, "twist_min": -0.25, "twist_max": 0.25 }
+anim.spring_bake_report {}
 ```
 
 <!-- source: book/agents/character-rig.md -->
@@ -38969,7 +39135,8 @@ File paths in requests are confined (ADR-1816). No method, under any rule, reach
   `editor.conversation_open` (`path`, `project`)/`_save`, `editor.mode2d_set` `map`/`rules`, `editor.tilemap_save`,
   `editor.bt_*`, `editor.statetree_*`, `editor.matgraph_*` (and an instance's `parent`), `editor.theme_panel_open`/`_save`,
   the animation editor's paths, the mesh-source paths, `editor.lightmap_*` `source`, and the read-only inspectors
-  `editor.usd_inspect`, `ply_inspect`, `stl_inspect`, `psd_inspect`, `fbx_inspect`, `obj_inspect`, `bvh_inspect` and
+  `editor.usd_inspect`, `ply_inspect`, `stl_inspect`, `psd_inspect`, `splat_inspect`, `fbx_inspect`, `obj_inspect`,
+  `bvh_inspect` and
   `svg_report`, and `net.sim_clients` `recording`. Saves also check the document's suffix (`.ui.ron`, `.uianim.ron`, `.conv.ron`, `.tilemap.ron`, ...). A
   refusal lists `allowed_roots: ["project", "temp_dir"]`. Paths a level or UI document holds (a `TileMap` map, a UI
   component's `use`) follow the project-relative rule.
@@ -39005,7 +39172,7 @@ most 256, sorted) or project files under `assets/` (`asset`, `path`, `source`, `
 that names none writes the row above. Nothing else of the parameters is stored.
 
 The params hash is FNV-1a over the params (compact — params can be huge). Where the log lives is in
-`project.info` → `audit_log`. `outcome` is `ok`, `error`, `deferred`, `expired` (the caller already got `F0006`,
+`project.info` → `audit_log`. `outcome` is `ok`, `staged` (a proposal awaiting approval), `error`, `deferred`, `expired` (the caller already got `F0006`,
 so the call was not run) or `board` (a `render.out_progress` the connection answered from the render-out
 progress board while the app thread was inside a render-out step, so the app did not run it; ADR-2582).
 
@@ -42964,9 +43131,13 @@ step, so `play.pause`, `play.step` and the time scale all apply.
   distance). Without keys the orientation comes from `look_at` as before.
 - A **path** or `Track` **look-at** key may sit past its shot's end (v3, ADR-8640): a shortened
   Catmull-Rom shot keeps its tail keys as control keys, so the curve before the cut is unchanged; the
-  shot's clock never reaches them. A v2 file loads as v3 (`regia upgrade-project` rewrites only the
-  number); a build that reads v2 refuses a v3 file with `shot sequence version 3 is newer than
-  supported version 2; upgrade the engine`.
+  shot's clock never reaches them. **fov**, **roll**, **dof** and **rotation** keys may do the same (v4,
+  ADR-14432).
+- A shot may hold alternate **takes** (v4): `takes: [{name, duration?, camera}]`, and `active_take` names
+  the one that plays. Without `active_take` the shot plays its own `camera`.
+- The engine writes version 4. Files at versions 1, 2 and 3 keep loading through the alpha
+  (`regia upgrade-project` rewrites only the number); an older build refuses a newer file by its version,
+  for example `shot sequence version 4 is newer than supported version 3; upgrade the engine`.
 - The **fade** is drawn: the compositor's `fade` layer blends `fade_color` over the finished frame, above
   the UI. It shows in windows, in `seeing.screenshot` with `window_layers: true`, in screenshots taken
   while a fade is visible, and in `render.out_start` frames, so a render-out fades like the preview.
@@ -43045,7 +43216,7 @@ More calls, one per method and action:
 | Call | Condition | Code |
 | --- | --- | --- |
 | `render.sequence` | `play`, `seek`, `sample`, `export` with no sequence loaded | `NOT_FOUND` |
-| `render.sequence` | unknown `action`; `time` and `frame` together; negative or non-numeric `time`/`frame`; a sequence that fails validation (duplicate or empty shot names, `fps` outside (0, 1000], fades longer than the shot, keys before time zero or not increasing, keys past the shot's end on any track but the camera path and look-at (those are control keys, ADR-8640), a zero or non-finite rotation quaternion, values outside the track limits, unknown `version`); `ron` and `sequence` together, or `load` with neither; more than 256 shots or more than 4096 keys on one track | `INVALID_PARAMS` |
+| `render.sequence` | unknown `action`; `time` and `frame` together; negative or non-numeric `time`/`frame`; a sequence that fails validation (duplicate or empty shot names, `fps` outside (0, 1000], fades longer than the shot, keys before time zero or not increasing (a key past the shot's end is a control key, not an error), a zero or non-finite rotation quaternion, values outside the track limits, an `active_take` that names no take, a `version` newer than the engine writes); `ron` and `sequence` together, or `load` with neither; more than 256 shots or more than 4096 keys on one track | `INVALID_PARAMS` |
 | `camera.set_path` | `shot` names no shot of the loaded sequence, or there is no sequence | `NOT_FOUND` |
 | `camera.set_path` | missing or invalid `path`, `duration` not greater than zero (or the last key is at time zero with no `duration`), `preview` above 64, a track out of range or with more than 4096 keys | `INVALID_PARAMS` |
 | `camera.raycast` | no `Camera` in the app, `entity` is not a camera | `NOT_FOUND` |
@@ -43083,8 +43254,13 @@ are idempotent. `sample`, `export`, `camera.raycast` and a `dry_run` never chang
 - Paths kilometres from the world origin pan smoothly (ADR-1488): the renderer keeps the view
   direction to `f32` precision, and `Heading` shots take their direction of travel in `f64`. To
   check a slow pan for ticks, compare frame-to-frame image shifts of a distant region: the shift
-  should change smoothly, not jump by a pixel at a fixed period. A camera's roll does not reach
-  the image yet (main views render with +Y up).
+  should change smoothly, not jump by a pixel at a fixed period.
+- Roll turns the picture (ADR-17485). A positive `roll` turns the camera clockwise about its view, so a level
+  horizon rises to the right. Rotation keys and a followed camera's rotation roll it the same way. A level
+  camera renders with +Y up exactly. The path tracer (`render.reference`) still renders with +Y up.
+- The roll is drawn on a camera the engine moves: a path, shot or sequence, a camera rig, a shake sensor, a local
+  player's camera, open photo mode. A camera you roll through its own `Transform` draws level unless it has the
+  `CameraFullOrientation` component ([high-speed cameras](book/agents/camera-highspeed.md)).
 - Game code uses the same player:
 
 ```rust,wrap
@@ -43791,6 +43967,14 @@ says the context was not enabled. When nothing in the window concerns `action`, 
 An unknown `action` is `unknown_action` even while the ring is off. A declared action while the ring is off is
 `input_trace_off`.
 
+Turn the ring on, press the control, then ask:
+
+```text
+input.route_trace { "enable": true, "frames": 600 }
+input.route_query { "action": "jump", "limit": 20 }
+input.route_why { "action": "jump" }
+```
+
 | Code | Meaning |
 |---|---|
 | `input_trace_bad_params` | Parameters are the wrong shape, `frames` or `limit` is out of range, `devices` is empty or names an unknown device, or `since_frame` is after `until_frame`. JSON-RPC `-32602`. |
@@ -44130,8 +44314,9 @@ This is separate from `RenderSettings.fog`, the analytic height fog. That fog ru
 forward shader only when the LUT sky is off and the world has air. On Earth the LUT sky is off
 for Desktop Low, Deck, Mobile and the lab. Desktop High and Ultra draw the LUT sky on an Earth
 frame with no studio environment, and that frame forces `FogSettings` off for meshes and
-terrain. An airless world forces it off on every preset. The haze on a LUT-sky frame is the
-atmosphere LUT and this froxel pass, not `FogSettings`.
+terrain. An airless world forces it off on every preset, and an airless planet does not run this
+froxel composite, so a positive froxel density does not haze that frame. The haze on a
+LUT-sky frame with air is the atmosphere LUT and this froxel pass, not `FogSettings`.
 
 ## Controls
 
@@ -44937,12 +45122,13 @@ dust front, a storm cell over a valley, clear air inside a crater. Put one on an
   the tier's heaviest volume at half weight. Equal priorities resolve by entity order.
 - `enabled`: a disabled volume weighs nothing.
 
-`WeatherPlugin` samples the volumes each `Update`, before the cloud driver, at the eye of the
-window camera with the lowest `order`. A game can pin another point with the
-`WeatherVolumeProbe { eye: Some(point), .. }` resource (a dedicated server, a cutscene rig).
-`WeatherPlugin` inserts a default probe (following the camera) unless one is already there, and
-the probe reports what each update sampled. Steady frames make no heap allocation. The sample reads the transforms propagated the frame before,
-so a volume or camera moved this frame takes effect a frame later.
+`WeatherPlugin` samples the volumes each `PostUpdate`, after transform propagation and before the
+cloud driver, at the eye of the window camera with the lowest `order`. A game can pin another
+point with the `WeatherVolumeProbe { eye: Some(point), .. }` resource (a dedicated server, a
+cutscene rig). `WeatherPlugin` inserts a default probe (following the camera) unless one is
+already there, and the probe reports what each update sampled. Steady frames make no heap
+allocation. The sample reads the transforms propagated this frame, so a volume or camera moved
+this frame changes the weather this frame.
 
 `Weather::current()` and `Weather::rates(&config)` then give the weather at the camera, so the
 clouds, the rain and snow, the surfaces and the wind near the ground all follow it.
@@ -44983,8 +45169,9 @@ fn spawn_dust_front(mut commands: Commands) {
 }
 ```
 
-The volume is a runtime component: scenes do not save it yet, so a game spawns it from its own
-data.
+The volume is a reflected component. Scenes save it with the entity, and a game can still spawn
+it from its own data. The editor draws a box as twelve edges and a sphere as three circles in
+the edit view. Game view and a possessed camera draw none.
 
 - `render.weather_volumes { point? }` → `{ active, eye, eye_source, volumes: [{ entity, enabled,
   shape: { kind, half_extents?, radius? }, blend_m, priority, weight_here, state }], contributing:
@@ -44993,8 +45180,9 @@ data.
   `eye` is the point the last update sampled (the probe's pinned eye, else the active window
   camera's; `eye_source` is `probe` or `camera`), `contributing` lists the volumes that reached it
   with their weights in blend order (`priority` is null for one despawned since), and `local` is
-  `Weather::current()`. `weight_here` is measured now at that eye, so a camera or volume moved
-  since the update shows there first and in `local` from the next update on. Before the first
+  `Weather::current()`. `weight_here` is measured now at that eye. The sample that writes `local`
+  and `contributing` runs after transform propagation, so a camera or volume moved this frame is
+  in `local` on that same frame. Before the first
   update, or without a `WeatherVolumeProbe`, the eye is the camera now and `contributing` is
   measured now (`eye_source` `camera`, or `none` without one). With `point` every value is
   measured now at that point (`eye_source` `point`). Sampling changes nothing. A `point` that is
@@ -45628,8 +45816,9 @@ of those lights; a shorter list is what a Deck profile will warn about. See
 The terrain is a single surface drawn with its back faces culled, so a camera below it (in a
 cave under a mouth) sees through it to the sky. `TerrainSharedDraw::set_underside(Some(&mask))`
 draws the underside of the cells the mask covers: the same CDLOD nodes again, front faces culled,
-in the terrain's material, into the depth, color and velocity passes. Call it after
-`update_heights` with a `HolesMask` of the cave's roof cells (any shape kind):
+in the terrain's material, into the depth, color, velocity, decal-receiver, and local-light shadow
+passes. Call it after `update_heights` with a `HolesMask` of the cave's roof cells (any shape
+kind):
 
 ```rust,wrap
 # use regia_terrain::{HoleShape, HolesMask, TerrainSharedDraw};
@@ -45658,12 +45847,20 @@ request.
 - **Lighting:** the normal is flipped. The sun, the sky ambient, the sky body's planet-shine and
   the sun's specular are zero (no sunlight from below); local lights, extra lights and the GI
   probes light it. A roof with no lights under it is black.
-- **Shadows:** the terrain casts its sun shadow as before. The underside adds no shadow
-  caster, so it does not shadow the local lights below the roof.
-- **Not drawn on the underside:** decals (no receiver pass) and scatter.
+- **Shadows:** the terrain casts its sun and extra-directional shadows as before. The underside
+  also casts into local-light shadow atlas tiles (ADR-16567), so local lights positioned below the
+  roof are blocked by solid ceiling rock while shining through holes. Changing the underside mask
+  invalidates overlapping cached local-light tiles.
+- **Decals and scatter on the underside (ADR-16567):** the underside writes the decal receiver
+  pass with its inverted normal so projected decals land on cave roofs without affecting top-side
+  receivers. For hanging cave-roof scatter (stalactites, moss, fixtures), use
+  `place_underside_set` / `place_underside_class_cell` (or `ScatterField::new_underside` /
+  `ScatterField::set_underside` with `ScatterSurface::Underside` and legacy `place_underside`),
+  which places downward-oriented instances strictly inside the underside mask and outside holes.
 - **Cost:** `set_underside(None)` (the default) builds no pipeline and records no draw.
-  `TerrainSharedDraw::stats().underside_draws()` counts the underside draw calls and
-  `underside_nodes()` the nodes the last frame drew; both are 0 when the switch is off.
+  `TerrainSharedDraw::stats().underside_draws()` counts the underside camera/receiver draw calls,
+  `underside_shadow_draws()` counts underside local-light shadow draws, and `underside_nodes()`
+  counts the nodes the last frame drew; all are 0 when the switch is off.
 
 ## Rays
 
@@ -45759,6 +45956,17 @@ Captured failing call (lavapipe; a zero direction is refused):
 ```console
 $ regia agent call world.pick '{"origin":[0,0,0],"direction":[0,0,0]}' --project samples/arena
 error: method call failed: `direction` must not be zero (-32602): {"code":"F0002","hint":"check the method's parameters in the agent guide"}
+```
+
+## The editor's 2D view
+
+`view` is `"3d"` (the default: the ray above) or `"2d"`. With `view: "2d"` the call picks in the editor's 2D scene
+view, as a click does, and takes no ray: pass `point` `[x, y]` in world units, or `screen` `[x, y]` in pane pixels
+from the top left. It returns `{ entity, name, point, candidates, view }`. Without an editor, or while the viewport shows the 3D
+layout, it is refused with `mode2d_not_2d_view`. See [The 2D editor](book/agents/editor-2d.md).
+
+```json
+{ "method": "world.pick", "params": { "view": "2d", "screen": [320, 180] } }
 ```
 
 ## A tunnel mouth
@@ -47987,9 +48195,12 @@ draws the effect; a mesh registered later draws from the next upload.
 
 `lit: true` on the render module shades a mesh asset with the scene sun and ambient on both faces:
 the front faces (counter-clockwise, glTF's winding) with its normals, the back faces with the
-flipped normals in a pass before the front, so an open mesh such as a leaf is lit from either
-side. A mesh wound the other way swaps which face counts as front, which matters only for the
-order: flip its winding at import. The normals depend on the registration: `add_cpu_mesh` keeps
+flipped normals. Each instance draws its back face before its front face, and instances stay in
+back-to-front order, so a nearer instance covers a farther one and an open mesh such as a leaf is
+lit from either side. Opaque fragments (alpha at least 0.999) also hide each other through a
+private depth target, including where two opaque meshes cross. That target is not the scene
+depth, and a lower alpha stays in painter's order. The built-in cube is not part of that resolve.
+A mesh wound the other way swaps which face counts as front: flip its winding at import. The normals depend on the registration: `add_cpu_mesh` keeps
 a mesh asset's own normals (`render.normals` `source`), a positions-only `add_mesh` gets smooth
 computed normals with hard edges kept at creases over 60° (`smooth`: spheres look round, cubes
 keep their edges), and `add_mesh(name, mesh.faceted())` keeps flat face normals for shards and
@@ -49378,7 +49589,10 @@ Errors name the node (`"rgb"`), a declaration
 
 ## Compile
 
-`material.compile { name, include_wgsl }` returns the layout the renderer binds:
+`material.compile { name, include_wgsl, tier }` returns the layout the renderer binds.
+`tier` is optional (`MobileLow`, `MobileHigh`, `DesktopLow`, `DesktopHigh`, `DesktopUltra`, `Deck`,
+`Cinematic`). Switches without an override take that tier's value; the answer's `tier` is `null` when the
+call omits it. An unknown tier is `invalid_params` and does not compile. Without `tier` the call is:
 `params: [{ name, slot, type }]` (uniform `vec4` slots 1–15; slot 0 is time),
 `textures: [{ name, slot, binding, color_space }]` (seven slots), `node_types`, the pipeline `key`,
 `graph_hash`, `cache_hit` and, with `include_wgsl: true`, the generated WGSL. Graphs with the same
@@ -49526,8 +49740,9 @@ v6 graph with a version message.
   (a message naming the switch and the tier) and at compile (code `switch`). A compile
   for a tier (`regia_matgraph::compile::compile_with_tier`, the editor's
   `editor.matgraph_compile { tier }`) takes an instance override first, then the tier's value, then
-  `default`. Tiers whose values agree share one permutation and one pipeline `key`. The cook still
-  compiles `default` (tiers are not cooked yet).
+  `default`. Tiers whose values agree share one permutation and one pipeline `key`. The cook
+  (`COOKED_MATGRAPH_VERSION` 2) stores one permutation per distinct tier set. A version 1 cooked payload
+  migrates by repeating its single permutation on every tier. `material.compile` takes optional `tier`.
 - **`outputs`** on a Code node gives it several typed outputs:
 
 ```ron
@@ -50071,9 +50286,12 @@ to the preview rig). `smooth` steps the preview point `steps` times by `dt` seco
 **New clip.** The recorder section of the Parameters panel has a **New clip** form: a name, the
 source (**Current pose** or **Recorded frames** with first, last and frames per second), and
 **Overwrite**. **Create clip** writes a cooked clip to `assets/clips/<name>.cooked`, adds it to the
-preview rig and opens it in the Clip panel. A pose becomes a one-frame clip; recorded frames are
-keyed at their play-frame times (frame number divided by the frames per second), joints that do
-not move get one static key, and rotations are kept on one hemisphere so the clip does not spin
+preview rig and opens it in the Clip panel. A pose becomes a one-frame clip. Recorded frames
+that store a simulation time are keyed on that clock: the first sample is at 0 and each later
+sample is the elapsed simulation seconds, so a 30 Hz recording keeps that duration even when the
+form's frames per second is 60. A pause advances the frame counter and adds no frame. Frames with
+no simulation time still use the play-frame counter divided by the frames per second. Joints that
+do not move get one static key, and rotations are kept on one hemisphere so the clip does not spin
 between keys. Writing a file is not an undo step.
 
 ```json
@@ -50393,6 +50611,41 @@ Error codes (`data.code`; `errors.explain` gives the long form). The JSON-RPC er
 
 `F0003` means no tilemap entity exists or its map is not loaded.
 
+## Project mode
+
+A project is a 2D project when its `Regia.toml` has a `[game2d]` table
+([format](docs/formats/regia-toml-game2d.md)): the pixel-perfect virtual resolution, pixels per unit,
+sort layers, grid, gravity, the 2D audio range and the rest. `Sprite2dPlugin` reads it once at start into the
+`Game2dConfig` resource and seeds the 2D camera from it; with the table present the audio listener follows the 2D
+camera (`audio.listener_info` → `mode: "camera2d"`).
+
+| Method | Params | Result |
+|---|---|---|
+| `game2d.get` | — | `{ config, source }`: every key resolved (derived defaults filled in), `source` `"regia_toml"`, `"default"` (no table) or `"code"` (replaced by game code) |
+| `editor.project2d_get` | — | `{ is_2d, config, path }`: the editor project's table, resolved; `path` is the manifest relative to the project root |
+| `editor.project2d_set` | any subset of the keys (`null` removes a key), **or** `remove: true` | `{ config, written }`: the table after the write; `written` is false when nothing changed |
+
+The keys of `editor.project2d_set`, all optional: `virtual_resolution` (`[w, h]` whole pixels), `pixels_per_unit`,
+`pixel_art`, `filter` (`"nearest"` / `"linear"`), `scale_mode` (`"integer"` / `"fractional"`), `smooth_scroll`,
+`snap_sprites`, `clear_color` (`[r, g, b, a]`), `sort_layers` (names, back to front), `grid` (`[x, y]` world units),
+`gravity` (`[x, y]`), `audio_range` (world units until a 2D sound is silent), `lighting` (the 2D light pass),
+`light_bands` (posterization steps, `0` is smooth) and `ui_resolution` (`"window"` / `"virtual"`).
+
+`editor.project2d_set` rewrites only the `[game2d]` table of `Regia.toml`: other tables, comments, key order and
+line endings keep their bytes. The table is created when missing (that makes the project 2D); `remove: true`
+deletes it. Each write is one editor undo step, and `editor.undo` restores the file. Errors:
+`game2d_bad_params` (a zero `virtual_resolution`, `pixels_per_unit` ≤ 0, an empty or duplicate sort layer, a value
+of the wrong type, an unknown key, `remove` with keys, or an inline/dotted `game2d` the editor cannot rewrite) and
+`game2d_no_project` (no project open, or no `Regia.toml`). Nothing is written on an error.
+
+```text
+game2d.get {}
+editor.project2d_get {}
+editor.project2d_set {"virtual_resolution": [320, 180], "pixels_per_unit": 16}
+editor.project2d_set {"sort_layers": ["background", "world", "ui"], "grid": null}
+editor.project2d_set {"remove": true}
+```
+
 ## Recipes
 
 - **Did the player land on the platform?** `sprite.get` the player, then `tilemap.get_tile` with
@@ -50427,6 +50680,188 @@ tilemap.stamp_copy {"layer": "ground", "rect": [0, 0, 3, 2]}
 tilemap.stamp_paste {"layer": "ground", "x": 10, "y": 4, "op": "rotate_cw",
                      "stamp": {"width": 2, "height": 1, "cells": [5, 6]}}
 ```
+
+## Sort layers
+
+A sprite or tile map may carry a sort layer and an order in that layer. `sprite.get` and
+`sprite.list` report them:
+
+- `sort_layer` is the layer name, or `null` when the sprite has no sort layer.
+- `order` is the order in that layer. It is `0` when the component is absent.
+- `filter` is `nearest` or `linear`. A sprite with no filter uses the project's `[game2d] filter`
+  when that table is present, and `nearest` when it is not.
+
+Lower world Y draws in front of a higher Y when both sprites opted into y-sort. Sprites that did
+not opt in keep the previous order: world z, then the order they were submitted.
+
+A tile layer can set the same choices in its properties: `regia.sort_layer` (a layer name),
+`regia.order` (an integer) and `regia.y_sort` (`true` emits each tile with that cell's world Y).
+An unknown layer name sorts with layer 0 and is logged once as `sort_layer_unknown`.
+
+```text
+sprite.get {"entity": 4294967310}
+```
+
+A sprite on the `front` layer at order 1 with the default sampler returns
+`"sort_layer": "front", "order": 1, "filter": "nearest"` among the other sprite fields.
+
+## Pixel-art rules
+
+`[game2d] scale_mode = "fractional"` fills the limiting axis of the window and letterboxes the
+other axis. The default `integer` scale is unchanged. `ui_resolution = "virtual"` lays UI out in
+the virtual target; the default `window` keeps UI on the window so text stays crisp.
+
+`snap_sprites` rounds each sprite and tile draw position onto the virtual pixel grid after the
+transform is applied. The simulation transform is left alone. A rotated or scaled sprite snaps
+its pivot only. `smooth_scroll` renders one extra virtual pixel on each axis and shifts the blit
+by the fractional part of the camera position.
+
+`[game2d] filter` is the sampler for sprites that do not set their own. `nearest` is the pixel-art
+sampler (no mipmaps). `linear` filters the sprite smoothly. One sprite overrides the project with
+its own filter. A tileset overrides every tile from that image with the property `regia.filter`
+(`nearest` or `linear`). A change of filter starts a new draw batch, the same way a change of
+texture does.
+
+`atlas.pack_report` reads a loaded sprite atlas:
+
+```text
+atlas.pack_report {"atlas": "hero"}
+```
+
+```json
+{ "pages": 1, "occupancy": 0.375, "largest_free_rect": [3, 0, 5, 4] }
+```
+
+`pages` is the page count, `occupancy` is the fraction of page area the sprites cover, and
+`largest_free_rect` is `[x, y, width, height]` of the largest empty rectangle (origin top-left).
+A missing or empty `atlas` name returns `atlas_bad_params`. An atlas that is not loaded returns
+`atlas_not_loaded`. A sheet that does not fit the platform page cap (4096 on Android and iOS,
+8192 on desktop) spills onto more pages and is never scaled down.
+
+## Lights
+
+`light2d.list` returns the point and spot lights, the ambient light that wins, and how many
+visible lights the last frame dropped because they did not fit the platform cap:
+
+```text
+light2d.list {"limit": 500}
+```
+
+```json
+{
+  "total": 2,
+  "lights": [
+    {
+      "entity": 4294967301,
+      "kind": "point",
+      "position": [0.0, 0.0],
+      "color": [1.0, 1.0, 1.0],
+      "intensity": 1.0,
+      "radius": 128.0,
+      "shadows": false,
+      "visible": true
+    }
+  ],
+  "ambient": { "color": [1.0, 1.0, 1.0], "intensity": 1.0 },
+  "dropped": 0
+}
+```
+
+`limit` defaults to 500. `0` returns an empty `lights` array and the full `total`. A missing
+`limit` is 500. A value that is not a non-negative integer returns `light2d_bad_params`.
+
+`kind` is `point` or `spot`. A point light and a spot light on the same entity are reported as
+the spot. `visible` is true when the light is inside the camera view and was kept under the
+platform cap (128 on desktop, 64 on Steam Deck, 32 on Android and iOS). Lights outside the view,
+or with a layer mask of 0, are listed with `visible: false` and are not counted in `dropped`.
+`dropped` is the last extracted frame's count.
+
+`ambient` is the component on the camera entity when that entity has one, and the ambient
+resource otherwise. `color` is linear RGB and `intensity` multiplies it. The ambient light is
+one value: inserting the resource and also placing the component keeps whichever was added
+first.
+
+`light2d.get` returns one light with every field:
+
+```text
+light2d.get {"entity": 4294967301}
+→ {
+  "entity": 4294967301,
+  "kind": "spot",
+  "position": [8.0, 0.0],
+  "color": [1.0, 1.0, 1.0],
+  "intensity": 1.0,
+  "radius": 128.0,
+  "falloff": 1.0,
+  "height": 32.0,
+  "shadows": false,
+  "layers": 4294967295,
+  "visible": true,
+  "direction": [1.0, 0.0],
+  "inner_angle": 0.35,
+  "outer_angle": 0.6
+}
+```
+
+On a point light, `direction`, `inner_angle` and `outer_angle` are `null`. A missing `entity`,
+or an `entity` that is not an id, returns `light2d_bad_params`. An entity that is not a point
+or spot light returns `light2d_not_light`.
+
+When `shadows` is true, the light evaluates hard shadows against its polar shadow row
+(see [Shadows](#shadows)). A sprite can name a normal-map atlas with the same sprite names as its color
+atlas. A missing normal is logged once as `sprite_normal_missing` and that sprite shades flat.
+
+## Shadows
+
+Hard 2D shadows come from `Occluder2d` components and from tiles whose per-tile data defines
+`regia.occlusion_polygons` on visible tile layers whose `regia.casts_shadows` property is not
+`false`. Tile occluders are cached per 16 × 16-cell chunk, merged across shared and collinear
+edges, and rebuilt only on map load or tile edits (`tilemap.set_tile`, `tilemap.paint`,
+`tilemap.autotile`, `tilemap.stamp_paste`, or in-memory edits).
+
+Each shadowed light (`PointLight2d` or `SpotLight2d` with `shadows: true`, up to 32 on desktop,
+16 on Steam Deck, and 8 on Android and iOS) rasterizes the occluder segments within its radius
+into one 512-column polar shadow row (`R16Float`, or `R32Float` when 16-bit float render targets
+are unavailable) and compares each pixel's distance against the row at the 2D render resolution.
+Closed `Occluder2d` polygons with `self_lit: true` (the default) keep pixels inside the polygon
+lit while shadowing pixels behind it; `layers` restricts which lights an occluder blocks.
+
+`light2d.occluders` inspects the current world-space occluder segments and per-chunk tile
+occlusion data:
+
+```text
+light2d.occluders {}
+light2d.occluders {"entity": 4294967302, "rect": [0.0, 0.0, 128.0, 128.0]}
+```
+
+<!-- not-a-request -->
+```json
+{
+  "segments": [
+    { "a": [16.0, 0.0], "b": [16.0, 16.0], "self_lit": true, "layers": 4294967295 }
+  ],
+  "chunks": [
+    {
+      "map": "level",
+      "chunk": [0, 0],
+      "segments": [
+        { "a": [16.0, 0.0], "b": [16.0, 16.0], "self_lit": true, "layers": 4294967295 }
+      ]
+    }
+  ]
+}
+```
+
+`entity` is optional and selects one `Occluder2d` or `TileMap` entity. `rect` is an optional
+world-space filter `[min_x, min_y, max_x, max_y]`.
+
+Error codes:
+
+| Code | Meaning |
+|---|---|
+| `light2d_bad_params` | `entity` is not a valid entity id, or `rect` is not four finite numbers `[min_x, min_y, max_x, max_y]` with `min_x <= max_x` and `min_y <= max_y`. |
+| `occluder_bad_polygon` | An `Occluder2d` polygon has fewer than 2 points, a non-finite coordinate, or more than 4 096 points. |
+| `F0003` | `entity` does not exist or has neither `Occluder2d` nor `TileMap`. |
 
 <!-- source: book/agents/steam.md -->
 # Steam
@@ -54570,8 +55005,9 @@ Parameters:
 The result is `{ samples, lookup, scales, sun_relight, from_frame }`:
 
 - `samples`: one per point, `{ irradiance_over_pi, components: { sun_bounce, sky, fill, emissive, extra_suns },
-  coverage, visibility }`. `extra_suns` (`.fgiv` v6, ADR-10494) is always zero here: the lookup folds a volume's
-  extra suns into `sun_bounce`, which follows the frame's sun.
+  coverage, visibility }`. `extra_suns` (`.fgiv` v6, ADR-10494, ADR-15791) is evaluated separately from
+  `sun_bounce` and scaled by `BakedGiSettings::extra_sun_scale` (default 1.0), unaffected by `follow_sun` or
+  `sun_relight`.
 - `lookup`: the switches this call used.
 - `scales` and `sun_relight`: the light factors and the ground factor applied.
 - `from_frame`: whether those came from the last frame. When it is `false`, no frame has used the volume yet,
@@ -54755,16 +55191,16 @@ Since format v3 (ADR-7818) a description lists its suns, up to four:
 - The first sun is the scene's sun: `sky_atmosphere` follows it, and the volume records it as the baked sun.
   The others are the scene's extra suns (`PtScene::extra_suns`), the same lights the frame's extra
   `DirectionalLight`s become ([Render lights](book/agents/render-lights.md)).
-- Every bake takes every sun: the GPU and CPU probe bakes put each sun's bounce in the sun component, and the
+- Every bake takes every sun: the GPU and CPU probe bakes store the primary sun's bounce in `sun_bounce` and
+  the extra suns' bounce in their own `extra_suns` component (`.fgiv` v6, ADR-10494, ADR-15791), and the
   CPU and GPU lightmap bakes also bake each one's direct light with `direct_sun`. The energies add: a bake of
-  both suns is the bake of each alone, summed (`crates/regia_pt/tests/multi_sun_bake.rs`).
+  both suns equals the bake of each alone, summed (`crates/regia_pt/tests/multi_sun_bake.rs`).
 - A fifth sun is refused (`bake_desc_invalid` at `suns`). A v3 file with the old `sun` key, or a v0-v2 file
   with `suns`, is refused with `bake_desc_invalid` naming the key.
 - Older files keep loading: their one `sun` reads as a one-element `suns`, and `regia upgrade-project --write`
   rewrites `sun: Some(s)` to `suns: [s]` on disk. A one-sun file bakes the same bytes before and after.
-- With `follow_sun`, the runtime scales the whole sun component by the frame's sun over the first baked sun,
-  so the other suns' bounce follows the first sun's level. Bake several suns for a scene that keeps them
-  at the baked levels.
+- With `follow_sun`, the runtime scales only `sun_bounce` by the frame's primary sun over the first baked sun;
+  `extra_suns` stays separate and scales by `BakedGiSettings::extra_sun_scale` (default 1.0, ADR-15791).
 - The level export (`level.export_bake`, `regia bake-gi --from-scene`) and the editor's bake panel write the
   suns the frame draws, in the frame's order (ADR-10204): the lowest-entity drawn directional light is the sun,
   the next three are extra suns (authored illuminance and color, angular radius 0, as the frame draws them).
@@ -56969,16 +57405,23 @@ regia bake-lightmaps <file.flmap> --inspect
   the scene. Emissive meshes are lights.
 - `--unwrap atlas` (the default) lays UV2 out with the UV atlas generator ([Lightmap UV atlas](book/agents/atlas.md)): low-stretch
   charts on curved meshes, packed by footprint so no space goes to a chart's empty corners. `--unwrap charts` is the
-  planar generator (`--chart-angle` applies only to it). `--unwrap uv2` uses each receiving glTF mesh's authored
-  `TEXCOORD_1` second UV set without re-unwrapping (ADR-12171): for a single receiver (or an `--instance K` that
-  selects one) it calls `regia_pt::lightmap::mesh_layout` directly (matching `bake_mesh_lightmap`, with optional
-  `--atlas-size N` in texels gutters included); for multiple receivers it gives each receiver its own tile on one atlas,
-  fitted to the bounding box of its authored coordinates (a layout that leaves part of the `[0, 1]^2` square empty spends
-  no texels there; the box keeps its aspect ratio so texels stay square; a box with no area gets the square tile), sized
-  from the receiver's area and `--density`, with tile-local UV2 and the entry's `scale_offset` (as the generated modes).
+  planar generator (`--chart-angle` applies only to it). `--unwrap uv2` uses each receiving mesh's authored
+  `TEXCOORD_1` second UV set without re-unwrapping (ADR-12171, ADR-16579), both on glTF scenes and on cooked levels
+  (`CookedMesh` v4 / `GpuMesh` v4 `stream_uv1`). Authored coordinates are validated for `[0, 1]` bounds
+  (`lightmap_uv_invalid_mesh`) and interior triangle overlaps (`lightmap_uv_overlap`, 2D SAT after U-axis
+  sweep-and-prune; shared edges and zero-area degenerate triangles are allowed). For a single receiver (or an
+  `--instance K` that selects one) it calls `regia_pt::lightmap::mesh_layout` directly (matching `bake_mesh_lightmap`,
+  with optional `--atlas-size N` in texels gutters included); for multiple receivers it gives each receiver its own
+  tile on one atlas, fitted to the bounding box of its authored coordinates (a layout that leaves part of the `[0, 1]^2`
+  square empty spends no texels there; the box keeps its aspect ratio so texels stay square; a box with no area gets
+  the square tile), sized from the receiver's area and `--density`, with tile-local UV2 and the entry's `scale_offset`
+  (as the generated modes).
   `--inspect`, `--dry-run` and bake output report each entry's `uv2_hash` (16-hex-char BLAKE3 digest of its UV2
-  coordinates). All three modes follow the density rules (a level's `density_scale` and `--auto-density`) unless
-  `--atlas-size` fixes the one receiver's atlas; the fit reports `fit_scale` and `attempts` as the generated modes do.
+  coordinates). Terrain mesh-layer chunks receive stable entries named `meshlayer:<layer>/<x>_<z>` (with
+  `layer_chunk: { layer, x, z }` in JSON output) so reordered chunks, reordered layers, renamed layers, missing
+  entries and coarser LODs (`lod > 0`) cannot alias lightmap data (ADR-16579). All three modes follow the density
+  rules (a level's `density_scale` and `--auto-density`) unless `--atlas-size` fixes the one receiver's atlas; the fit
+  reports `fit_scale` and `attempts` as the generated modes do.
 - `--seam-budget F` fails with `lightmap_seam_budget` when an entry's seam `p95` passes `F`, after writing the file so
   you can look at it. Without it the seams are only reported.
 - `--gpu` bakes on the GPU: the same light up to float rounding, the same file format. It needs a CLI built with
@@ -57126,7 +57569,8 @@ A failure prints `{"ok": false, "code", "path", "message"}` and exits with statu
 | `lightmap_compare_empty` | `--compare`: no texel is baked in both maps |
 | `lightmap_bake_settings` | `--samples` (1..=65536), `--max-samples` (0 or `--samples`..=65536), `--bounces` (<= 64), `--noise-target` (>= 0), `--gpu-tile-rays` (0 or 4096..=67108864), `--gpu-memory-mib` (>= 0) or `--gpu-yield-ms` (<= 1000) is out of range (`path` names it) |
 | `lightmap_uv_settings` | `--density`, `--padding` (1..=16), `--max-atlas` (16..=8192), `--chart-angle` (1..=80), `--min-area` (>= 0), or `--atlas-size` (requires `--unwrap uv2`, 1..=8192, > 2×padding, single receiver) is out of range |
-| `lightmap_uv_missing` | `--unwrap uv2`: a receiving mesh has no authored `TEXCOORD_1` second UV set (ADR-12171); a level's cooked meshes never have one, so there the message points at `--unwrap atlas` or `charts` |
+| `lightmap_uv_missing` | `--unwrap uv2`: a receiving mesh has no authored `TEXCOORD_1` second UV set (ADR-12171, ADR-16579); on a cooked level, recook the mesh from a source with `TEXCOORD_1` or switch to `--unwrap atlas` or `charts` |
+| `lightmap_uv_overlap` | `--unwrap uv2`: two triangles in a receiving mesh's authored `TEXCOORD_1` have overlapping interiors (ADR-16579); fix the authored unwrap so triangles do not overlap in UV2 |
 | `lightmap_uv_invalid_mesh` | A mesh has a bad index, a non-finite position, a `TEXCOORD_1` outside `0..=1`, or a duplicate name |
 | `lightmap_uv_empty` | Nothing to unwrap (no receiving mesh, or a mesh with no triangles) |
 | `lightmap_uv_atlas_full` | The charts do not fit `--max-atlas` even at a much lower density, or `--padding` leaves no room inside it; with `--unwrap uv2` and several receivers, the authored tiles no longer shrink below one interior texel inside `--max-atlas` |
@@ -57291,8 +57735,10 @@ one-entry atlas of a given size and gutter, with the whole scene lighting it.
   that the device-lost callback sets. The CLI installs that callback on its own device. A host that bakes in-process
   with `bake_lightmap_gpu_with` gets the engine's callback (`regia_render::gpu_health::install_device_hooks`).
 - In the CLI, UV2 defaults to automatic unwrapping at bake time (`--unwrap atlas|charts`); authored `TEXCOORD_1` from
-  glTF sources is exposed via `--unwrap uv2` (ADR-12171) without adding UV2 to cooked mesh assets (the `.flmap` holds
-  the unwrap and `--inspect` reports each entry's `uv2_hash`).
+  glTF sources and cooked levels (`CookedMesh` v4 / `GpuMesh` v4 `stream_uv1`) is exposed via `--unwrap uv2`
+  (ADR-12171, ADR-16579), validated for `[0, 1]` bounds and non-overlapping triangle interiors (`lightmap_uv_overlap`),
+  and `--inspect` reports each entry's `uv2_hash`. Terrain mesh-layer chunks bind via stable `meshlayer:<layer>/<x>_<z>`
+  keys (ADR-16579). See [Cooked UV2 and terrain mesh-layer chunk lightmaps](book/agents/kib-asset-cooked-lightmap.md).
 - Resolution per tier is the bake's `--density`, one bake per package tier (ADR-3001): ULTRA 16, HIGH 8 (the default),
   LOW 4, ULTRA_LOW 2 texels/m with `--no-directional` and a block encoding, or no lightmap. The runtime tier then lowers the
   lookup (`forward.tier`), not the texel count. For a device with a small 2D texture limit, also bake with a smaller
@@ -60834,7 +61280,8 @@ rules:
 The fourth rule is the iOS one: Metal refuses command buffers from an app in the background, and
 the OS may end an app that keeps trying. The windowed runner marks GPU work suspended after each
 `Suspended` it applies and allowed again before each `Resumed`; every queue submit made in between
-is counted. `audit.submits_while_suspended` in `lifecycle.get` (and `submits_while_suspended=` on
+is counted, whichever code made it: the count is taken where wgpu hands command buffers to the
+backend, so bakes, readbacks and warm-ups are in it as well as frames. `audit.submits_while_suspended` in `lifecycle.get` (and `submits_while_suspended=` on
 the `regia surface audit:` log line) must stay 0. Headless worlds never mark it, so tests that share
 a process do not see each other's suspensions.
 
@@ -60851,8 +61298,12 @@ Android and iOS, where the window is the whole screen.
     "audit": { "clean": true, "suspends": 20, "resumes": 21, "live": 1, "windows": 1,
                "created_total": 21, "dropped_total": 20, "violation_count": 0, "violations": [] },
     "surfaces": { "live": 1, "created_total": 21, "dropped_total": 20, "lost_streak": 0 },
-    "audio": { "live_output_streams": 1 } }
+    "audio": { "live_output_streams": 1 },
+    "bonjour": null }
 ```
+
+`bonjour` is the LAN agent listener's advertisement on an iOS device (`null` without one; see
+[UIKit scenes, text, live screen settings and Bonjour](book/agents/kib-ios-lifecycle-platform.md#bonjour)).
 
 `surfaces` is `null` without the renderer. `audio.live_output_streams` counts the device audio
 output streams still alive in the process: every suspend closes the output stream (with its OS
@@ -61898,7 +62349,7 @@ What a dev start costs before the first frame, and how to check it. Design: ADR-
 ## The cook before a dev run
 
 `regia run`, `regia preview`, the editor's content panel and the live cooker cook the project
-incrementally first. A glTF/GLB, image (PNG, JPEG, TGA, BMP, DDS, EXR, HDR, SVG, PSD), channel-pack recipe (`.texpack.ron`) or audio (WAV, OGG, FLAC, MP3) source is skipped **without running its importer** when
+incrementally first. A glTF/GLB, image (PNG, JPEG, TGA, BMP, DDS, EXR, HDR, SVG, PSD), channel-pack recipe (`.texpack.ron`) SPZ splat capture or audio (WAV, OGG, FLAC, MP3) source is skipped **without running its importer** when
 none of the files that importer reads changed since its last cook:
 
 - the source and its `.meta`;
@@ -65305,9 +65756,9 @@ run them with the user's consent, recording each in a state file; its plan, step
 6. **Questions 3 to 6**, then create the project with `regia new`. Only `blank`, `first_person`, `third_person`
    and `top_down` have a desktop launcher crate (`<snake_case name>_launcher`): warm it with
    `cargo build -p <snake_case name>_launcher`, `regia run` once, then `regia editor`. `quick` has no launcher:
-   warm it with plain `cargo build`, run it once with `cargo run`, and stop there. `net_game` has no launcher either: warm it with plain `cargo build` (its
-   default members are the game and the client), start the server and a client as its `README.md` says, then
-   `regia editor`.
+   warm it with plain `cargo build`, run it once with `cargo run`, and stop there. `net_game` has no `launcher/` crate either: warm it with plain `cargo build`
+   (its default members are the game and the client), start the server as its `README.md` says and the client with
+   `regia run`, then `regia editor`.
 7. **Modes 2 and 3:** for a non-`quick` template, write the project's MCP entry (below) and hand off to a new
    session in the project folder. For `quick`, explain that this path is cargo-only and recommend a full project
    template when the user wants an editor-connected session.
@@ -65350,7 +65801,7 @@ themselves.
 | `shell_path` | adds `<engine>/target/release` to `PATH` in one shell profile file | one line; name the file |
 | `android_tools` | the Rust Android targets, `cargo-ndk`, the Android SDK, an NDK, a JDK 17+ and Gradle | about 3 GB; the SDK's licenses are the user's to accept |
 | `cross_tools` | Windows from Linux (`cargo-xwin`, the MSVC target) or Steam Deck (`cargo-zigbuild`, zig) | a few hundred MB each |
-| `warm_build` | the new project's first build: `cargo build -p <snake_case name>_launcher` for `blank`, `first_person`, `third_person` and `top_down`; plain `cargo build` for `quick` and `net_game`, which have no launcher crate | a few more crates; minutes |
+| `warm_build` | the new project's first build: `cargo build -p <snake_case name>_launcher` for `blank`, `first_person`, `third_person` and `top_down`; plain `cargo build` for `quick` and `net_game`, which have no `launcher/` crate | a few more crates; minutes |
 | `connect` | writes the `regia` MCP entry into the game project | one file in the project; name it |
 | `log_sharing` | asks "Send crash and error logs to the Regia team? (default: no)"; `regia logs on` after a yes, else `regia logs off` ([Log sharing](book/agents/log-sharing.md)) | nothing downloaded; a yes sends scrubbed Regia logs and crash reports only |
 

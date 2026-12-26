@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "shared/assets/meshes/coin.glb",
+    origin: Generated(
+        generator: "regia_templates:meshgen",
+        seed: 0,
+        params_hash: "b3:29996ba55b41c9679bf6827d2efdcbb8973247f65e5fdc89d4e35bf9a50b7855",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:7e322206553951cd44f97343f5241c8539b0c327014981217b36c5e82d2854b5",
+)

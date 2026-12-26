@@ -346,6 +346,9 @@ fn gpu_bloom(device: &crate::RenderDevice, w: u32, h: u32, mips: u32, lum: &[f32
         bloom: true,
         bloom_mips: mips,
         bloom_intensity: 1.0,
+        // Without a pass after the tone curve the composite is fused into the output and the
+        // `taa_composite` target read below is never written.
+        fxaa: true,
         ..PostSettings::golden_deterministic()
     };
     let mut chain = PostChain::default();
@@ -528,10 +531,12 @@ fn gpu_motion_blur(
         &mut belt,
         &mut encoder,
         &view_of(&src),
+        (w, h),
         &view_of(&velocity),
         &view_of(&depth),
         &view_of(&dest),
         &blur,
+        (0.1, 100.0),
         frame,
     )
     .expect("motion blur");
@@ -570,6 +575,7 @@ fn motion_blur_caps_the_blur_of_a_very_fast_object() {
     let blur = MotionBlur {
         shutter_angle: 0.5,
         samples: 1,
+        ..MotionBlur::default()
     };
     // The bar's centre is x = 128; the blur spans the cap (16 px) plus the bar and a filter texel.
     let half = 0.5 * MotionBlur::MAX_BLUR_FRACTION * h as f32 + 4.0;
@@ -610,6 +616,7 @@ fn a_long_blur_is_sampled_densely() {
     let blur = MotionBlur {
         shutter_angle: 0.5,
         samples: 1,
+        ..MotionBlur::default()
     };
     for frame in [0, 1, 7, 63] {
         let out = gpu_motion_blur(&device, (w, h), &colour, &motion, blur, frame);
@@ -645,6 +652,7 @@ fn non_finite_motion_and_colour_stay_local() {
     let blur = MotionBlur {
         shutter_angle: 0.5,
         samples: 2,
+        ..MotionBlur::default()
     };
     let out = gpu_motion_blur(&device, (w, h), &colour, &motion, blur, 0);
     for (i, p) in out.iter().enumerate() {
@@ -659,6 +667,205 @@ fn non_finite_motion_and_colour_stay_local() {
             p[0]
         );
     }
+}
+
+/// Motion blur of `colour` (`w × h`) with custom per-pixel raw standard-Z depth and `(near, far)`.
+fn gpu_motion_blur_depth(
+    device: &crate::RenderDevice,
+    (w, h): (u32, u32),
+    (colour, motion, raw): (&[[f32; 4]], &[[f32; 2]], &[f32]),
+    blur: MotionBlur,
+    depth_planes: (f32, f32),
+    frame: u64,
+) -> Vec<[f32; 4]> {
+    let src = rgba16f_texture(device, w, h, colour);
+    let uv: Vec<[f32; 4]> = motion
+        .iter()
+        .map(|m| [m[0] / w as f32, m[1] / h as f32, 0.0, 0.0])
+        .collect();
+    let velocity = rgba16f_texture(device, w, h, &uv);
+    let depth = depth_texture(device, w, h, raw);
+    let dest = lens_target(device, w, h);
+    let tracked = device.tracked();
+    let mut pass = MotionBlurPass::default();
+    let mut belt = crate::staging::StagingBelt::default();
+    belt.begin_frame();
+    let mut encoder = device
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    pass.record(
+        &tracked,
+        &mut belt,
+        &mut encoder,
+        &view_of(&src),
+        (w, h),
+        &view_of(&velocity),
+        &view_of(&depth),
+        &view_of(&dest),
+        &blur,
+        depth_planes,
+        frame,
+    )
+    .expect("motion blur");
+    belt.upload(&device.tracked_queue());
+    device.queue.submit([encoder.finish()]);
+    read_rgba(device, &dest, w, h)
+}
+
+/// A near foreground bar moving at 150 m/s equivalent speed (clamped to `max_blur_fraction`) in
+/// front of a static distant background dilates smoothly across multiple 16-px tile edges with
+/// continuous silhouette transition, bounded trail length and no tile seams.
+#[test]
+fn foreground_150ms_bar_dilates_over_static_background_without_tile_seams() {
+    let device = gpu();
+    let (w, h) = (384u32, 256u32);
+    let (near, far) = (0.1f32, 200.0f32);
+    let z_fg = raw_depth(4.0, near, far);
+    let z_bg = raw_depth(60.0, near, far);
+    let bg = 0.2f32;
+    let fg = 10.0f32;
+    let bar = 180u32..204u32;
+
+    let mut colour = vec![[bg, bg, bg, 1.0]; (w * h) as usize];
+    let mut motion = vec![[0.0f32, 0.0]; (w * h) as usize];
+    let mut raw = vec![z_bg; (w * h) as usize];
+    for y in 0..h {
+        for x in bar.clone() {
+            let idx = (y * w + x) as usize;
+            colour[idx] = [fg, fg, fg, 1.0];
+            // 400 px/frame -> 200 px exposure at 180° shutter -> clamped to 0.25 * 256 = 64 px
+            // (half-blur radius = 32 px, spanning two 16-px tile boundaries on each side).
+            motion[idx] = [400.0, 0.0];
+            raw[idx] = z_fg;
+        }
+    }
+
+    let blur = MotionBlur::from_shutter_degrees(180.0, 4).with_max_blur_fraction(0.25);
+    let out = gpu_motion_blur_depth(&device, (w, h), (&colour, &motion, &raw), blur, (near, far), 0);
+
+    // Average over several rows to smooth per-pixel IGN noise and isolate any deterministic tile seam.
+    let mut profile = vec![0.0f32; w as usize];
+    for y in 64..192u32 {
+        for x in 0..w {
+            profile[x as usize] += out[(y * w + x) as usize][0];
+        }
+    }
+    for v in &mut profile {
+        *v /= 128.0;
+    }
+
+    // Far static background outside the 32-px half-blur reach stays exact.
+    for x in (0..130usize).chain(254..w as usize) {
+        assert!(
+            (profile[x] - bg).abs() < 1e-3,
+            "far static background pixel x={x} drifted: {} vs {bg}",
+            profile[x]
+        );
+    }
+
+    // Background pixels immediately outside the bar (`204..234`) receive smooth foreground scatter.
+    assert!(
+        profile[206] > bg + 2.5,
+        "near foreground edge should scatter into adjacent background: profile[206]={}",
+        profile[206]
+    );
+    assert!(
+        profile[224] > bg + 0.5,
+        "half-blur of 32 px must cross the x=208 and x=224 tile edges: profile[224]={}",
+        profile[224]
+    );
+
+    // Continuity across the silhouette edge (x=203 inside bar vs x=204 outside bar).
+    let edge_step = (profile[203] - profile[204]).abs();
+    assert!(
+        edge_step < 1.5,
+        "silhouette edge x=203->204 should be continuous: {} vs {}",
+        profile[203],
+        profile[204]
+    );
+
+    // Monotonic falloff across the right trail (x=205..236), crossing tile edges at 208 and 224
+    // with no tile-boundary spikes.
+    let mut tile_step_max = 0.0f32;
+    let mut interior_step_sum = 0.0f32;
+    let mut interior_step_n = 0u32;
+    for x in 205..236usize {
+        let step = (profile[x - 1] - profile[x]).abs();
+        assert!(
+            profile[x] <= profile[x - 1] + 0.25,
+            "trail should fall off monotonically at x={x}: {} -> {}",
+            profile[x - 1],
+            profile[x]
+        );
+        if x.is_multiple_of(16) {
+            tile_step_max = tile_step_max.max(step);
+        } else {
+            interior_step_sum += step;
+            interior_step_n += 1;
+        }
+    }
+    let interior_mean = (interior_step_sum / interior_step_n.max(1) as f32).max(0.05);
+    assert!(
+        tile_step_max <= interior_mean * 2.2 + 0.2,
+        "tile boundary spike in foreground trail: tile_step_max={tile_step_max:.3}, interior_mean={interior_mean:.3}"
+    );
+}
+
+/// High-speed forward flight (150 m/s) over textured ground creates a steep radial velocity and
+/// depth gradient crossing every 16-px tile boundary; the output must show no tile seams.
+#[test]
+fn steep_radial_150ms_velocity_gradient_has_no_tile_seams() {
+    let device = gpu();
+    let (w, h) = (384u32, 256u32);
+    let (near, far) = (0.1f32, 200.0f32);
+    let mut colour = vec![[0.0f32; 4]; (w * h) as usize];
+    let mut motion = vec![[0.0f32; 2]; (w * h) as usize];
+    let mut raw = vec![0.0f32; (w * h) as usize];
+
+    for y in 0..h {
+        let ny = (y as f32 + 0.5) / h as f32 - 0.5;
+        for x in 0..w {
+            let nx = (x as f32 + 0.5) / w as f32 - 0.5;
+            let r = nx.hypot(ny).max(0.02);
+            let idx = (y * w + x) as usize;
+            // Smooth textured pattern so blur magnitude changes visibly if a tile seam occurs.
+            let tex = 0.5 + 0.45 * ((x as f32 * 0.23).sin() * (y as f32 * 0.19).cos());
+            colour[idx] = [tex, tex, tex, 1.0];
+            // Perspective forward flight at 150 m/s: velocity increases radially outward past clamp.
+            motion[idx] = [nx * 520.0, ny * 340.0];
+            let z = (2.5 / r).clamp(3.0, 120.0);
+            raw[idx] = raw_depth(z, near, far);
+        }
+    }
+
+    let blur = MotionBlur::from_shutter_degrees(180.0, 4);
+    let out = gpu_motion_blur_depth(&device, (w, h), (&colour, &motion, &raw), blur, (near, far), 3);
+
+    let mut seam_x_sum = 0.0f32;
+    let mut seam_x_n = 0u32;
+    let mut inner_x_sum = 0.0f32;
+    let mut inner_x_n = 0u32;
+    for y in 16..(h - 16) {
+        for x in 16..(w - 16) {
+            let a = out[(y * w + x) as usize][0];
+            let b = out[(y * w + x - 1) as usize][0];
+            assert!(a.is_finite(), "non-finite output at ({x}, {y})");
+            let d = (a - b).abs();
+            if x.is_multiple_of(16) {
+                seam_x_sum += d;
+                seam_x_n += 1;
+            } else {
+                inner_x_sum += d;
+                inner_x_n += 1;
+            }
+        }
+    }
+    let seam_mean = seam_x_sum / seam_x_n.max(1) as f32;
+    let inner_mean = (inner_x_sum / inner_x_n.max(1) as f32).max(1e-4);
+    assert!(
+        seam_mean <= inner_mean * 1.3 + 0.01,
+        "radial 150 m/s motion blur showed vertical tile seams: seam={seam_mean:.4}, inner={inner_mean:.4}"
+    );
 }
 
 /// Standard-Z depth of a surface `z` metres away (D3D-style perspective; `far` may be infinite).
@@ -869,6 +1076,12 @@ fn gpu_tonemap_linear(device: &crate::RenderDevice, settings: &PostSettings, col
         view_formats: &[],
     });
     let out_view = out.create_view(&wgpu::TextureViewDescriptor::default());
+    // Without a pass after the tone curve it is fused into the output and the deep display image
+    // read below is never created.
+    let settings = PostSettings {
+        fxaa: true,
+        ..settings.clone()
+    };
     let mut chain = PostChain::default();
     let mut belt = crate::staging::StagingBelt::default();
     belt.begin_frame();
@@ -881,7 +1094,7 @@ fn gpu_tonemap_linear(device: &crate::RenderDevice, settings: &PostSettings, col
             &hdr_view,
             w,
             h,
-            settings,
+            &settings,
             &out_view,
             wgpu::TextureFormat::Rgba16Float,
             [0.0; 4],

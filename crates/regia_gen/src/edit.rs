@@ -1899,3 +1899,6 @@ pub fn uv_project(
     }
     finish(out)
 }
+
+/// Deterministic remeshing, fairing, hole filling, curvature, geodesics and decimation.
+pub mod processing;

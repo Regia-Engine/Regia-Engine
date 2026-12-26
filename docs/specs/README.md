@@ -56,3 +56,5 @@ Specs written from the public-sources spec set (ADR-1526, behavior only; ADR-157
 | [137 — Georeferenced terrain generation](137-georeferenced-terrain.md) | P-250, v1 O-PARITY | `regia_asset`, `regia_asset_pipeline`, `regia_editor` |
 | [138 — Model-driven asset creation](138-generative-asset-workflow.md) | P-372, v1 O-PARITY; PNG first slice | `regia_editor` |
 | [146 — Agent workflow addenda](146-agent-workflow-addenda.md) | ADR-16384 (proposed): agent turns, project brief, proposal preview, playtest, tuning panels, presence, mobile RAM ceiling, AI usage | `regia_editor`, `regia_agent`, `regia_render`, `regia_platform` |
+| [146 — Crowd agents at runtime](146-crowd-agents.md) | v0.9.6 crowd agents (ADR-15606, ADR-15611; extends Spec 85) | `regia_ai`, `regia_animation`, `regia_framework`, `regia_procgen`, `regia_asset_pipeline`, `regia_render`, `regia_editor`, `regia_agent` |
+| [Compact agent surface](agent-compact-surface.md) | v0.9.1 agent tools (ADR-15789) | `regia_agent` |

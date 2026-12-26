@@ -8,7 +8,7 @@
 //! publishes the shells in a snapshot, then calls `LuaMods::call_tick`.
 //!
 //! ```text
-//! cargo run -p regia_script_lua --no-default-features --example game_owned_world
+//! cargo run -p regia_script_lua --no-default-features --features lua51 --example game_owned_world
 //! ```
 //!
 //! The match runs twice, at 1 and at 4 workers: the world hashes agree, because the outcome of a

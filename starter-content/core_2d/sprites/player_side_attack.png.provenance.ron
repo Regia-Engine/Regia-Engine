@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/player_side_attack.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 105,
+        params_hash: "b3:8c45721e408eba1abbeee57edd7ce4263e26c5b9e8c1b89a96cea44e9c1a09c0",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:2c359d14510b05eacfaf2b85be8841dd1fb058fe3e468286df3a54020ec59bda",
+)

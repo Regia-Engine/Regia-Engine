@@ -49,7 +49,7 @@
 //! iterates a hash container and every list is in id or insertion order, so a [`Mode::Strict`] step is
 //! bit-identical on every supported target.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::iter::FusedIterator;
@@ -77,6 +77,10 @@ use crate::event::{
 };
 use crate::field::{DirtyCell, HeightDeltaEdit, HeightDeltaHook};
 use crate::float::{det_max, det_min};
+use crate::geom::planar::{
+    PlanarDef, planar_shape_mass, project_planar_angular, project_planar_linear, project_planar_quat,
+    project_planar_transform, shape_is_planar,
+};
 use crate::geom::shape::{MassData, Shape};
 use crate::geom::tri_source::HeightField;
 use crate::graph::{BitSet, ConstraintGraph};
@@ -157,6 +161,14 @@ pub struct WorldDef {
     /// The solve order changes, so the switch can change the state hash; in [`Mode::Fast`] overflow
     /// contacts also leave the wide kernel for the per-contact scalar solver.
     pub force_overflow: bool,
+    /// Optional planar (2D XY) simulation settings (ADR-15433).
+    ///
+    /// When `Some`, the world confines motion to the XY plane (`z = 0`, pure-Z rotation),
+    /// dispatches narrowphase pairs to 2D planar contact functions (`normal.z == 0`,
+    /// `anchor.z == 0`, at most two points per manifold), computes areal mass properties
+    /// independent of Z slab thickness, and rejects non-planar shapes and poses. When `None` (the
+    /// default), 3D simulation, snapshots, and state hashes are bit-identical to pre-planar worlds.
+    pub planar: Option<PlanarDef>,
 }
 
 /// Local execution settings for [`Mode::Fast`] steps.
@@ -246,6 +258,7 @@ impl Default for WorldDef {
             substeps: 4,
             mode: Mode::Strict,
             force_overflow: false,
+            planar: None,
         }
     }
 }
@@ -502,6 +515,13 @@ pub enum BodyError {
     QueryGeometryOutOfBounds,
     /// [`BodyDef::start_asleep`] is set on a body that is not dynamic or has `enable_sleep` off.
     StartAsleepNotAllowed,
+    /// A planar world (`WorldDef::planar.is_some()`) received a non-planar shape (for example, a
+    /// general 3D hull not constructed as a planar prism, a height field, or an off-plane circle
+    /// or capsule).
+    NonPlanarShape,
+    /// A planar world (`WorldDef::planar.is_some()`) received a body pose outside the XY plane
+    /// (`position.z != 0.0` or non-zero quaternion X/Y components).
+    NonPlanarPose,
 }
 
 impl fmt::Display for BodyError {
@@ -518,6 +538,12 @@ impl fmt::Display for BodyError {
             }
             Self::StartAsleepNotAllowed => {
                 f.write_str("only a dynamic body with sleep enabled can start asleep")
+            }
+            Self::NonPlanarShape => {
+                f.write_str("planar worlds accept only planar prisms, circles, capsules, half-spaces, outlines, and planar compounds")
+            }
+            Self::NonPlanarPose => {
+                f.write_str("planar worlds require position.z == 0 and a pure-Z rotation")
             }
         }
     }
@@ -991,8 +1017,20 @@ fn resolved_shape_kind(body: &Body, child_index: i32) -> crate::geom::ShapeKind 
     body.shape.shape_kind
 }
 
+/// Allocates a non-zero process-local id distinguishing distinct `World` instances for derived
+/// query-index caching (never saved in snapshots or folded into `StateHash`).
+fn next_world_instance_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
 /// Reusable derived per-step scratch buffers and shape-kind counters (never saved or hashed).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct StepScratch {
     pub proxies: Vec<Proxy>,
     pub dirty_proxies: Vec<i32>,
@@ -1014,12 +1052,53 @@ pub(crate) struct StepScratch {
     pub pair_cache_synced: bool,
     pub height_field_count: usize,
     pub compound_body_count: usize,
+    /// Per-instance cache tag distinguishing newly created or restored worlds (derived; never saved or hashed).
+    pub query_world_id: u64,
+    /// Monotonic counter incremented on every step or body/shape mutation (derived; never saved or hashed).
+    pub query_epoch: u64,
+    /// Monotonic counter incremented on topology, shape, or out-of-step pose mutations (derived; never saved or hashed).
+    pub query_full_epoch: u64,
     #[cfg(debug_assertions)]
     pub debug_sweep: crate::broad::SweepX,
     #[cfg(debug_assertions)]
     pub debug_swept_pairs: Vec<(i32, i32)>,
     #[cfg(debug_assertions)]
     pub debug_tree_pairs: Vec<(i32, i32)>,
+}
+
+impl Default for StepScratch {
+    fn default() -> Self {
+        Self {
+            proxies: Vec::new(),
+            dirty_proxies: Vec::new(),
+            proxies_synced: false,
+            pairs: Vec::new(),
+            child_pairs: Vec::new(),
+            children_a: Vec::new(),
+            children_b: Vec::new(),
+            awake_bits: BitSet::default(),
+            fast_non_bullets: Vec::new(),
+            bullet_bodies: Vec::new(),
+            disjoint_pairs: Vec::new(),
+            split_parents: Vec::new(),
+            split_ranks: Vec::new(),
+            split_counts: Vec::new(),
+            split_root_map: Vec::new(),
+            ccd_targets: ContinuousTargets::default(),
+            pair_cache_synced: false,
+            height_field_count: 0,
+            compound_body_count: 0,
+            query_world_id: next_world_instance_id(),
+            query_epoch: 0,
+            query_full_epoch: 0,
+            #[cfg(debug_assertions)]
+            debug_sweep: crate::broad::SweepX::default(),
+            #[cfg(debug_assertions)]
+            debug_swept_pairs: Vec::new(),
+            #[cfg(debug_assertions)]
+            debug_tree_pairs: Vec::new(),
+        }
+    }
 }
 
 impl StepScratch {
@@ -1051,6 +1130,8 @@ pub(crate) struct FinalizeShared<'a> {
     pub enable_sleep: bool,
     pub enable_continuous: bool,
     pub proxies_synced: bool,
+    /// Planar (2D XY) world: project every finalized pose and velocity back onto the plane.
+    pub planar: bool,
 }
 
 /// Per-block side outputs collected during parallel body finalization and merged in block order.
@@ -1188,6 +1269,12 @@ pub struct World {
     /// Strictly ascending `(BodyId, DirtyCell)` list produced by the most recent displacement stage or hook.
     pub(crate) last_dirty_cells: Vec<(BodyId, DirtyCell)>,
     pub(crate) last_stats: SolveStats,
+    /// Whether the most recent solve dispatched to the wide SIMD solver (derived diagnostic; never
+    /// saved or hashed).
+    pub(crate) last_used_wide_solver: bool,
+    /// Number of colored contacts solved by the wide SIMD kernel on the most recent solve (derived
+    /// diagnostic; never saved or hashed).
+    pub(crate) last_wide_constraints: usize,
     pub(crate) last_ccd_stats: ContinuousStats,
     pub(crate) fast_bodies: usize,
     pub(crate) ccd_sensor_hits: Vec<ContinuousSensorHit>,
@@ -1256,7 +1343,10 @@ fn accepted_rotation(transform: Transform, always_normalize: bool) -> Option<Qua
 
 impl World {
     /// An empty world.
-    pub fn new(def: WorldDef) -> Self {
+    pub fn new(mut def: WorldDef) -> Self {
+        if def.planar.is_some() {
+            def.gravity.z = 0.0;
+        }
         let mut world = Self {
             def,
             bodies: Vec::new(),
@@ -1282,6 +1372,8 @@ impl World {
             events: EventBuffers::default(),
             hit_candidates: Vec::new(),
             last_stats: SolveStats::default(),
+            last_used_wide_solver: false,
+            last_wide_constraints: 0,
             last_ccd_stats: ContinuousStats::default(),
             fast_bodies: 0,
             ccd_sensor_hits: Vec::new(),
@@ -1319,6 +1411,38 @@ impl World {
     /// The settings the world was made with.
     pub fn def(&self) -> &WorldDef {
         &self.def
+    }
+
+    /// Keep the solve statistics and the wide-solver diagnostics derived from them.
+    fn record_solve_stats(&mut self, stats: solver::SolveStats) {
+        self.last_used_wide_solver = stats.wide_rows > 0;
+        self.last_wide_constraints = stats.wide_rows;
+        self.last_stats = stats;
+    }
+
+    /// True when this world runs in planar (2D XY) mode (`WorldDef::planar.is_some()`).
+    #[must_use]
+    pub fn is_planar(&self) -> bool {
+        self.def.planar.is_some()
+    }
+
+    /// Planar (2D XY) configuration of this world, if enabled.
+    #[must_use]
+    pub fn planar_def(&self) -> Option<PlanarDef> {
+        self.def.planar
+    }
+
+    /// True when the most recent step's contact solve dispatched to the wide SIMD solver path.
+    #[must_use]
+    pub fn last_step_used_wide_solver(&self) -> bool {
+        self.last_used_wide_solver
+    }
+
+    /// Number of colored contact constraints solved by the wide SIMD solver on the most recent
+    /// step (`0` when the scalar reference solver ran).
+    #[must_use]
+    pub fn last_wide_constraints(&self) -> usize {
+        self.last_wide_constraints
     }
 
     /// The local execution settings for [`Mode::Fast`] steps (see [`ExecConfig`]).
@@ -1384,6 +1508,7 @@ impl World {
     /// body joins the awake set in an island of its own. Reuses freed body ids when available.
     pub fn create_body(&mut self, def: &BodyDef) -> Result<BodyId, BodyError> {
         Self::validate_body_def(def)?;
+        self.validate_planar_body_def(def)?;
         Ok(BodyId::from_index(self.create_validated_shape(def).index))
     }
 
@@ -1405,6 +1530,7 @@ impl World {
             return Err(BodyError::IdInUse);
         }
         Self::validate_body_def(def)?;
+        self.validate_planar_body_def(def)?;
         let idx = id.0 as usize;
         if idx < self.bodies.len() && self.bodies[idx].alive {
             return Err(BodyError::IdInUse);
@@ -1435,6 +1561,47 @@ impl World {
             AWAKE_SET
         };
         let mut body = Body::new(def, generation);
+        if self.def.planar.is_some() {
+            // In a planar world the narrowphase and finalize pass enforce XY confinement without
+            // needing per-axis motion locks on Z / X-rot / Y-rot (preserving friction rank and
+            // wide-solver eligibility). Keep any caller-requested in-plane locks (`linear_x`,
+            // `linear_y`, `angular_z`).
+            body.motion_locks.linear_z = false;
+            body.motion_locks.angular_x = false;
+            body.motion_locks.angular_y = false;
+            body.transform = project_planar_transform(body.transform);
+            body.rotation0 = body.transform.q;
+            body.linear_velocity = project_planar_linear(body.linear_velocity);
+            body.angular_velocity = project_planar_angular(body.angular_velocity);
+            if body.body_type == BodyType::Dynamic && !body.shape.query_only && body.shape.density > 0.0 {
+                let md = planar_shape_mass(&body.shape.geometry, body.shape.density);
+                if body.set_mass_data(md) {
+                    body.set_mass_source(MassSource::Override {
+                        data: md,
+                        rescale: false,
+                    });
+                }
+            } else {
+                body.local_center.z = 0.0;
+                body.center = project_planar_linear(body.transform.apply(body.local_center));
+                body.center0 = body.center;
+                if body.body_type == BodyType::Dynamic {
+                    body.inv_inertia_world = body.world_inv_inertia_at(body.transform.q);
+                }
+            }
+            let aabb = body
+                .shape
+                .geometry
+                .compute_aabb(body.transform)
+                .inflate(SPECULATIVE_DISTANCE);
+            let margin = if body.body_type == BodyType::Static {
+                SPECULATIVE_DISTANCE
+            } else {
+                body.shape.aabb_margin
+            };
+            body.shape.aabb = aabb;
+            body.shape.fat_aabb = aabb.inflate(margin);
+        }
         if def.start_asleep {
             body.linear_velocity = Vec3::ZERO;
             body.angular_velocity = Vec3::ZERO;
@@ -1468,6 +1635,7 @@ impl World {
         self.step_scratch.proxies_synced = false;
         self.step_scratch.dirty_proxies.clear();
         self.capture_mark_shape(id as usize);
+        self.bump_query_full_epoch();
     }
 
     /// Validate authoring before creating any bodies in a multi-part object.
@@ -1496,6 +1664,27 @@ impl World {
         }
         if def.start_asleep && (def.body_type != BodyType::Dynamic || !def.enable_sleep) {
             return Err(BodyError::StartAsleepNotAllowed);
+        }
+        Ok(())
+    }
+
+    fn validate_planar_body_def(&self, def: &BodyDef) -> Result<(), BodyError> {
+        let Some(planar) = self.def.planar else {
+            return Ok(());
+        };
+        if !planar.is_valid() {
+            return Err(BodyError::InvalidDefinition);
+        }
+        if !shape_is_planar(&def.shape.geometry) {
+            return Err(BodyError::NonPlanarShape);
+        }
+        if let Some(complex) = &def.shape.query_geometry
+            && !shape_is_planar(complex)
+        {
+            return Err(BodyError::NonPlanarShape);
+        }
+        if def.position.z != 0.0 || def.rotation.v.x != 0.0 || def.rotation.v.y != 0.0 {
+            return Err(BodyError::NonPlanarPose);
         }
         Ok(())
     }
@@ -1539,6 +1728,7 @@ impl World {
         body.body_move_index = NULL;
         self.step_scratch.proxies_synced = false;
         self.step_scratch.dirty_proxies.clear();
+        self.bump_query_full_epoch();
         true
     }
 
@@ -1586,6 +1776,7 @@ impl World {
         self.step_scratch.pair_cache_synced = false;
         self.step_scratch.proxies_synced = false;
         self.step_scratch.dirty_proxies.clear();
+        self.bump_query_full_epoch();
         true
     }
 
@@ -1758,6 +1949,7 @@ impl World {
             self.frame = frame;
         }
         self.capture_after_step(dt);
+        self.bump_query_epoch();
     }
 
     // ----- Stage 0: height-field displacement hook -----
@@ -1923,6 +2115,7 @@ impl World {
             self.mark_proxy_dirty(hf_id);
         }
 
+        self.bump_query_full_epoch();
         if wake_boxes.is_empty() {
             return;
         }
@@ -2516,6 +2709,7 @@ impl World {
             recycle_distance: CONTACT_RECYCLE_DISTANCE,
             defer_recycled_update: false,
         };
+        let planar = self.def.planar.is_some();
         for contact_id in candidates {
             let touching = {
                 let bodies = &self.bodies;
@@ -2525,16 +2719,29 @@ impl World {
                 let (side_a, local_xf_a, aabb_a) = resolve_contact_side(a, c.child_a);
                 let (side_b, local_xf_b, aabb_b) = resolve_contact_side(b, c.child_b);
                 let overlap = aabb_a.overlaps(aabb_b);
-                c.sim.collide_with_local_transforms(
-                    side_a,
-                    &contact_body(a),
-                    local_xf_a,
-                    side_b,
-                    &contact_body(b),
-                    local_xf_b,
-                    overlap,
-                    &settings,
-                );
+                if planar {
+                    c.sim.collide_with_local_transforms_planar(
+                        side_a,
+                        &contact_body(a),
+                        local_xf_a,
+                        side_b,
+                        &contact_body(b),
+                        local_xf_b,
+                        overlap,
+                        &settings,
+                    );
+                } else {
+                    c.sim.collide_with_local_transforms(
+                        side_a,
+                        &contact_body(a),
+                        local_xf_a,
+                        side_b,
+                        &contact_body(b),
+                        local_xf_b,
+                        overlap,
+                        &settings,
+                    );
+                }
                 c.sim.flags &= !(SIM_DISJOINT | SIM_STARTED_TOUCHING | SIM_STOPPED_TOUCHING);
                 c.sim.touching()
             };
@@ -2600,9 +2807,11 @@ impl World {
         };
         // Solver width and scalar SAT can be selected independently in Fast mode to isolate
         // platform parity failures; Strict always runs the bit-identical wide SAT.
-        let use_wide_sat = self.def.mode == Mode::Strict
-            || (!self.exec.force_scalar_sat
-                && !matches!(self.exec.simd_width, SimdWidth::Scalar4 | SimdWidth::Scalar8));
+        let planar = self.def.planar.is_some();
+        let use_wide_sat = !planar
+            && (self.def.mode == Mode::Strict
+                || (!self.exec.force_scalar_sat
+                    && !matches!(self.exec.simd_width, SimdWidth::Scalar4 | SimdWidth::Scalar8)));
         // The host callback runs on the caller. Check it before a capacity query can start the pool.
         let workers = if self.pre_solve.is_some() || active_filter.is_some() {
             1
@@ -2681,6 +2890,7 @@ impl World {
                                 true,
                                 &settings,
                                 use_wide_sat,
+                                planar,
                                 || (contact_shape(a), None, contact_shape(b), None),
                             )
                         }
@@ -2696,7 +2906,18 @@ impl World {
                             resolve_contact_side(b, c.child_b)
                         };
                         let overlap = aabb_a.overlaps(aabb_b);
-                        if use_wide_sat {
+                        if planar {
+                            c.sim.collide_with_local_transforms_planar(
+                                side_a,
+                                &contact_body(a),
+                                local_xf_a,
+                                side_b,
+                                &contact_body(b),
+                                local_xf_b,
+                                overlap,
+                                &settings,
+                            )
+                        } else if use_wide_sat {
                             c.sim.collide_with_local_transforms_wide_sat(
                                 side_a,
                                 &contact_body(a),
@@ -2765,6 +2986,7 @@ impl World {
                 &mut self.contacts,
                 &self.collide_ids,
                 &settings,
+                planar,
                 use_wide_sat,
                 executor,
                 workers,
@@ -2880,11 +3102,11 @@ impl World {
 
         // The parallel session fuses solve and finalize, so its whole time counts as solver time.
         let (split, solved) = if let Some((stats, split)) = parallel_split {
-            self.last_stats = stats;
+            self.record_solve_stats(stats);
             (split, self.stage_now())
         } else {
             let stats = solver::solve_contacts(self, &ctx, math, hook, executor, active_filter);
-            self.last_stats = stats;
+            self.record_solve_stats(stats);
             let solved = self.stage_now();
 
             // Collect hit events while `body.center` still holds the start-of-step poses.
@@ -2904,6 +3126,7 @@ impl World {
                 enable_sleep: self.def.enable_sleep,
                 enable_continuous: self.def.enable_continuous,
                 proxies_synced: self.step_scratch.proxies_synced,
+                planar: self.def.planar.is_some(),
             };
             let mut scratch = FinalizeScratch {
                 awake_bits,
@@ -2954,6 +3177,8 @@ impl World {
             self.step_scratch.dirty_proxies = scratch.dirty_proxies;
             (scratch.split, solved)
         };
+        // Both paths cleared `force` and `torque` of every awake body in `finalize_body`.
+        self.solver_scratch.no_applied_force = true;
 
         let mut fast_non_bullets = core::mem::take(&mut self.step_scratch.fast_non_bullets);
         let mut bullet_bodies = core::mem::take(&mut self.step_scratch.bullet_bodies);
@@ -2974,6 +3199,7 @@ impl World {
                 ..ContinuousStats::default()
             };
             // Non-bullet fast bodies sweep static shapes only and finalize their AABBs before bullets run.
+            let planar = self.def.planar.is_some();
             for &body_id in &fast_non_bullets {
                 crate::ccd::solve_continuous(
                     self,
@@ -2984,6 +3210,13 @@ impl World {
                     &mut hit_events,
                     &mut ccd_stats,
                 );
+                if planar {
+                    let b = &mut self.bodies[body_id as usize];
+                    b.transform = project_planar_transform(b.transform);
+                    b.center = project_planar_linear(b.center);
+                    b.center0 = project_planar_linear(b.center0);
+                    b.rotation0 = project_planar_quat(b.rotation0);
+                }
             }
             // Bullet bodies sweep static, kinematic and non-bullet dynamic shapes.
             for &body_id in &bullet_bodies {
@@ -2996,6 +3229,13 @@ impl World {
                     &mut hit_events,
                     &mut ccd_stats,
                 );
+                if planar {
+                    let b = &mut self.bodies[body_id as usize];
+                    b.transform = project_planar_transform(b.transform);
+                    b.center = project_planar_linear(b.center);
+                    b.center0 = project_planar_linear(b.center0);
+                    b.rotation0 = project_planar_quat(b.rotation0);
+                }
             }
             sensor_hits.sort_unstable_by_key(ContinuousSensorHit::sort_key);
             hit_events.sort_unstable_by_key(ContinuousHitEvent::sort_key);
@@ -3337,6 +3577,7 @@ impl World {
         if reusable {
             self.body_ids.free(id.0);
         }
+        self.bump_query_full_epoch();
         true
     }
 
@@ -3452,6 +3693,18 @@ impl World {
                 id.0 as u32,
                 self.bodies[id.0 as usize].shape.generation,
             ))
+        } else {
+            None
+        }
+    }
+
+    /// The live body slot's generation counter, or `None` if `id` is not alive.
+    ///
+    /// Increments each time the slot is destroyed and recycled so stale external handles can be
+    /// rejected.
+    pub fn body_generation(&self, id: BodyId) -> Option<u32> {
+        if self.is_body_alive(id) {
+            Some(u32::from(self.bodies[id.0 as usize].generation))
         } else {
             None
         }
@@ -3593,8 +3846,12 @@ impl World {
         {
             return;
         }
-        let q = transform.q.normalize();
-        let xf = Transform::new(transform.p, q);
+        let xf = if self.def.planar.is_some() {
+            project_planar_transform(transform)
+        } else {
+            Transform::new(transform.p, transform.q.normalize())
+        };
+        let q = xf.q;
         if self.bodies[id.index()].set_index >= FIRST_SLEEPING_SET {
             self.wake_body(id);
         }
@@ -3632,6 +3889,7 @@ impl World {
             body.shape.fat_aabb = aabb.inflate(margin);
             self.mark_proxy_dirty(id.0);
         }
+        self.bump_query_full_epoch();
     }
 
     /// Close translation-locked anchors by a mass-weighted position correction.
@@ -3738,6 +3996,9 @@ impl World {
                 };
                 self.close_locked_anchor(raw_a, raw_b, frame_a, frame_b, slop, &mut moved);
             }
+        }
+        if !moved.is_empty() {
+            self.bump_query_full_epoch();
         }
         self.clamp_projected_motion(&mut moved);
     }
@@ -4298,6 +4559,9 @@ impl World {
                 self.close_rotation_limit_at(index, &mut moved);
             }
         }
+        if !moved.is_empty() {
+            self.bump_query_full_epoch();
+        }
         self.clamp_projected_motion(&mut moved);
     }
 
@@ -4564,6 +4828,11 @@ impl World {
         self.body(id).mass
     }
 
+    /// The body's inverse mass (zero for static and kinematic bodies).
+    pub fn inv_mass(&self, id: BodyId) -> f32 {
+        self.body(id).inv_mass
+    }
+
     /// The body's local-space center of mass.
     pub fn local_center(&self, id: BodyId) -> Vec3 {
         self.body(id).local_center
@@ -4572,6 +4841,56 @@ impl World {
     /// The body's local-space rotational inertia about its center of mass.
     pub fn local_inertia(&self, id: BodyId) -> Mat3 {
         self.body(id).inertia
+    }
+
+    /// The body's local-space inverse rotational inertia about its center of mass.
+    pub fn inv_inertia_local(&self, id: BodyId) -> Mat3 {
+        self.body(id).inv_inertia_local
+    }
+
+    /// The body's linear damping rate (1/s).
+    pub fn linear_damping(&self, id: BodyId) -> f32 {
+        self.body(id).linear_damping
+    }
+
+    /// The body's angular damping rate (1/s).
+    pub fn angular_damping(&self, id: BodyId) -> f32 {
+        self.body(id).angular_damping
+    }
+
+    /// The body's multiplier on world gravity.
+    pub fn gravity_scale(&self, id: BodyId) -> f32 {
+        self.body(id).gravity_scale
+    }
+
+    /// The body's sleep speed threshold (m/s).
+    pub fn sleep_threshold(&self, id: BodyId) -> f32 {
+        self.body(id).sleep_threshold
+    }
+
+    /// Whether this body is allowed to sleep.
+    pub fn is_sleep_enabled(&self, id: BodyId) -> bool {
+        self.body(id).enable_sleep
+    }
+
+    /// Whether this body skips the per-substep angular speed clamp.
+    pub fn allow_fast_rotation(&self, id: BodyId) -> bool {
+        self.body(id).allow_fast_rotation
+    }
+
+    /// The accumulated external force queued for the next step (N).
+    pub fn accumulated_force(&self, id: BodyId) -> Vec3 {
+        self.body(id).force
+    }
+
+    /// The accumulated external torque queued for the next step (N·m).
+    pub fn accumulated_torque(&self, id: BodyId) -> Vec3 {
+        self.body(id).torque
+    }
+
+    /// Per-axis reach of the body's shape from its local center of mass.
+    pub fn max_extent(&self, id: BodyId) -> Vec3 {
+        self.body(id).max_extent
     }
 
     /// The body's tight world-space bounding box.
@@ -4637,6 +4956,9 @@ impl World {
     /// Returns `false` if the body is not dynamic or `mass_data` is invalid. On success the body's
     /// [`MassSource`] becomes `Override { data: mass_data, rescale: false }`.
     pub fn set_body_mass_data(&mut self, id: BodyId, mass_data: MassData) -> bool {
+        if self.def.planar.is_some() && mass_data.center.z != 0.0 {
+            return false;
+        }
         let body = &mut self.bodies[id.index()];
         let ok = body.set_mass_data(mass_data);
         if ok {
@@ -4699,6 +5021,11 @@ impl World {
         if wake {
             self.wake_body(id);
         }
+        let xf = if self.def.planar.is_some() {
+            project_planar_transform(xf)
+        } else {
+            xf
+        };
         let q = xf.q;
         let body = &mut self.bodies[id.index()];
         body.transform = xf;
@@ -4718,6 +5045,7 @@ impl World {
             body.shape.fat_aabb = aabb.inflate(body.shape.aabb_margin);
             self.mark_proxy_dirty(id.0);
         }
+        self.bump_query_full_epoch();
     }
 
     /// Change a ragdoll part between dynamic and kinematic motion while preserving its mass data.
@@ -4771,6 +5099,7 @@ impl World {
             body.inv_inertia_local = body.inertia.inverse_t();
             body.inv_inertia_world = body.world_inv_inertia_at(body.transform.q);
         }
+        self.bump_query_full_epoch();
         for jid in attached {
             let joint = self.joints.joints[jid.0 as usize]
                 .as_mut()
@@ -4795,7 +5124,10 @@ impl World {
         if self.body(id).body_type == BodyType::Static || !delta_v.is_finite() {
             return;
         }
-        let delta_v = self.body(id).motion_locks.mask_linear(delta_v);
+        let mut delta_v = self.body(id).motion_locks.mask_linear(delta_v);
+        if self.def.planar.is_some() {
+            delta_v = project_planar_linear(delta_v);
+        }
         if delta_v.length_squared() > 0.0 {
             self.wake_body(id);
         }
@@ -4813,7 +5145,10 @@ impl World {
         if inv_mass <= 0.0 {
             return;
         }
-        let impulse = self.body(id).motion_locks.mask_linear(impulse);
+        let mut impulse = self.body(id).motion_locks.mask_linear(impulse);
+        if self.def.planar.is_some() {
+            impulse = project_planar_linear(impulse);
+        }
         if impulse.length_squared() > 0.0 {
             self.wake_body(id);
         }
@@ -5034,8 +5369,11 @@ impl World {
 
     /// Replaces the world gravity (m/s²). A non-finite vector is ignored. Sleeping bodies stay
     /// asleep: a caller that changes gravity wakes the bodies that must feel it.
-    pub fn set_gravity(&mut self, gravity: Vec3) {
+    pub fn set_gravity(&mut self, mut gravity: Vec3) {
         if gravity.is_finite() {
+            if self.def.planar.is_some() {
+                gravity.z = 0.0;
+            }
             self.def.gravity = gravity;
         }
     }
@@ -5261,6 +5599,42 @@ impl World {
         self.step_count
     }
 
+    /// Per-instance runtime cache tag (derived; never saved or hashed).
+    #[inline]
+    pub(crate) fn query_world_id(&self) -> u64 {
+        self.step_scratch.query_world_id
+    }
+
+    /// Monotonic epoch bumped on every simulation step and every body or shape mutation.
+    ///
+    /// Derived runtime metadata for synchronizing [`crate::bvh::WorldQueryBvh`] without copying
+    /// poses; never saved in snapshots or folded into [`StateHash`]. Always non-zero.
+    #[inline]
+    pub fn query_epoch(&self) -> u64 {
+        let v = self.step_scratch.query_epoch.wrapping_add(1);
+        if v == 0 { 1 } else { v }
+    }
+
+    /// Monotonic epoch bumped on body creation, destruction, enable/disable, geometry/scale
+    /// changes, height-field displacement, or out-of-step pose writes (everything except ordinary
+    /// step integration). Always non-zero.
+    #[inline]
+    pub fn query_full_epoch(&self) -> u64 {
+        let v = self.step_scratch.query_full_epoch.wrapping_add(1);
+        if v == 0 { 1 } else { v }
+    }
+
+    #[inline]
+    fn bump_query_epoch(&mut self) {
+        self.step_scratch.query_epoch = self.step_scratch.query_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    fn bump_query_full_epoch(&mut self) {
+        self.step_scratch.query_epoch = self.step_scratch.query_epoch.wrapping_add(1);
+        self.step_scratch.query_full_epoch = self.step_scratch.query_full_epoch.wrapping_add(1);
+    }
+
     /// Update the substep count per step (at least 1).
     pub fn set_substeps(&mut self, substeps: usize) {
         self.def.substeps = substeps.max(1);
@@ -5364,13 +5738,24 @@ impl World {
         if self.body(id).body_type != BodyType::Dynamic {
             return;
         }
+        let (force, world_point) = if self.def.planar.is_some() {
+            (project_planar_linear(force), project_planar_linear(world_point))
+        } else {
+            (force, world_point)
+        };
         if wake && self.body(id).set_index != AWAKE_SET {
             self.wake_body(id);
         }
         if self.body(id).set_index == AWAKE_SET {
+            self.solver_scratch.no_applied_force = false;
+            let planar = self.def.planar.is_some();
             let b = &mut self.bodies[id.index()];
-            let next_force = b.force + force;
-            let next_torque = b.torque + (world_point - b.center).cross(force);
+            let mut next_force = b.force + force;
+            let mut next_torque = b.torque + (world_point - b.center).cross(force);
+            if planar {
+                next_force.z = 0.0;
+                next_torque = project_planar_angular(next_torque);
+            }
             if next_force.is_finite() && next_torque.is_finite() {
                 b.force = next_force;
                 b.torque = next_torque;
@@ -5526,7 +5911,10 @@ impl World {
             geometry,
             Shape::HalfSpace(_) | Shape::Mesh(_) | Shape::HeightField(_)
         ) || matches!(&geometry, Shape::Compound(c) if c.has_static_only_child());
-        if !geometry.is_valid() || (dynamic && static_only) {
+        if !geometry.is_valid()
+            || (dynamic && static_only)
+            || (self.def.planar.is_some() && !shape_is_planar(&geometry))
+        {
             return Err(ScaleError::InvalidGeometry);
         }
         // A rescaling override must stay usable at the new scale (`k * mass` and the `s^5`
@@ -5572,6 +5960,7 @@ impl World {
         self.step_scratch.pair_cache_synced = false;
         self.step_scratch.proxies_synced = false;
         self.step_scratch.dirty_proxies.clear();
+        self.bump_query_full_epoch();
         self.apply_mass_source(id);
         Ok(())
     }
@@ -5581,6 +5970,16 @@ impl World {
     fn apply_mass_source(&mut self, id: BodyId) -> bool {
         match self.body(id).override_mass() {
             None => {
+                if self.def.planar.is_some() {
+                    let body = &self.bodies[id.index()];
+                    if body.body_type == BodyType::Dynamic
+                        && !body.shape.query_only
+                        && body.shape.density > 0.0
+                    {
+                        let md = planar_shape_mass(&body.shape.geometry, body.shape.density);
+                        return self.write_mass_data(id, md);
+                    }
+                }
                 self.bodies[id.index()].refresh_derived_mass();
                 self.invalidate_body_contacts(id);
                 true
@@ -5603,7 +6002,10 @@ impl World {
     /// without the mass-source change). Returns `false` and changes nothing for a non-dynamic body
     /// or invalid data.
     fn write_mass_data(&mut self, id: BodyId, mass_data: MassData) -> bool {
-        if self.body(id).body_type != BodyType::Dynamic || !mass_data_is_usable(&mass_data) {
+        if self.body(id).body_type != BodyType::Dynamic
+            || !mass_data_is_usable(&mass_data)
+            || (self.def.planar.is_some() && mass_data.center.z != 0.0)
+        {
             return false;
         }
         let inv_inertia_local = mass_data.inertia.inverse();
@@ -5665,6 +6067,23 @@ impl World {
         self.bodies[id.index()].sleep_time = 0.0;
     }
 
+    /// Enable or disable sleeping on a live body. Disabling wakes a sleeping body and clears its
+    /// sleep timer. Returns `false` for a dead id.
+    pub fn set_body_enable_sleep(&mut self, id: BodyId, enabled: bool) -> bool {
+        if !self.is_alive(id) {
+            return false;
+        }
+        if !enabled && self.body(id).set_index >= FIRST_SLEEPING_SET {
+            self.wake_body(id);
+        }
+        let body = &mut self.bodies[id.index()];
+        body.enable_sleep = enabled;
+        if !enabled {
+            body.sleep_time = 0.0;
+        }
+        true
+    }
+
     /// The per-axis linear and angular [`MotionLocks`] on `id` ([`MotionLocks::NONE`] for a dead id).
     pub fn motion_locks(&self, id: BodyId) -> MotionLocks {
         if !self.is_alive(id) {
@@ -5679,7 +6098,12 @@ impl World {
     /// writes (`set_linear_velocity`, `set_angular_velocity`, `add_linear_velocity`,
     /// `apply_linear_impulse`, `set_target_transform`) drop their locked components. A dead id is
     /// ignored; a change wakes the body.
-    pub fn set_motion_locks(&mut self, id: BodyId, locks: MotionLocks) {
+    pub fn set_motion_locks(&mut self, id: BodyId, mut locks: MotionLocks) {
+        if self.def.planar.is_some() {
+            locks.linear_z = false;
+            locks.angular_x = false;
+            locks.angular_y = false;
+        }
         if !self.is_alive(id) || self.body(id).motion_locks == locks {
             return;
         }
@@ -5727,7 +6151,10 @@ impl World {
         if !self.is_alive(id) || self.body(id).body_type == BodyType::Static || !v.is_finite() {
             return;
         }
-        let v = self.body(id).motion_locks.mask_linear(v);
+        let mut v = self.body(id).motion_locks.mask_linear(v);
+        if self.def.planar.is_some() {
+            v = project_planar_linear(v);
+        }
         if v.length_squared() > 0.0 {
             self.wake_body(id);
         }
@@ -5742,7 +6169,10 @@ impl World {
         if !self.is_alive(id) || self.body(id).body_type == BodyType::Static || !w.is_finite() {
             return;
         }
-        let w = self.body(id).motion_locks.mask_angular(w);
+        let mut w = self.body(id).motion_locks.mask_angular(w);
+        if self.def.planar.is_some() {
+            w = project_planar_angular(w);
+        }
         if w.length_squared() != 0.0 {
             self.wake_body(id);
         }
@@ -5779,10 +6209,15 @@ impl World {
             return;
         }
 
+        let target = if self.def.planar.is_some() {
+            project_planar_transform(target)
+        } else {
+            target
+        };
         let center1 = body.center;
         let center2 = target.apply(body.local_center);
         let inv_dt = 1.0 / dt;
-        let linear_velocity = body.motion_locks.mask_linear((center2 - center1).scale(inv_dt));
+        let mut linear_velocity = body.motion_locks.mask_linear((center2 - center1).scale(inv_dt));
 
         // q' = 0.5 w q, so (q2 - q1) / dt ~ 0.5 w q1 and w = 2 (q2 - q1) conj(q1) / dt.
         let q1 = body.transform.q;
@@ -5792,7 +6227,11 @@ impl World {
         }
         let dq = Quaternion::new(q2.v - q1.v, q2.s - q1.s);
         let omega = dq.mul_quat(q1.conjugate());
-        let angular_velocity = body.motion_locks.mask_angular(omega.v.scale(2.0 * inv_dt));
+        let mut angular_velocity = body.motion_locks.mask_angular(omega.v.scale(2.0 * inv_dt));
+        if self.def.planar.is_some() {
+            linear_velocity = project_planar_linear(linear_velocity);
+            angular_velocity = project_planar_angular(angular_velocity);
+        }
 
         if body.set_index != AWAKE_SET {
             let reach = component_mul(angular_velocity, body.max_extent);
@@ -6297,6 +6736,57 @@ impl World {
     /// contact lists, and the coloring rules (no dynamic body twice in a color, non-dynamic bodies never
     /// in a color's body set, an empty overflow body set). Returns the first violation.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(planar) = self.def.planar {
+            if !planar.is_valid() || self.def.gravity.z != 0.0 {
+                return Err("invalid planar world settings".into());
+            }
+            for (id, body) in self.bodies.iter().enumerate().filter(|(_, body)| body.alive) {
+                if !shape_is_planar(&body.shape.geometry)
+                    || body
+                        .shape
+                        .query_geometry
+                        .as_ref()
+                        .is_some_and(|shape| !shape_is_planar(shape))
+                    || body
+                        .base_geometry
+                        .as_ref()
+                        .is_some_and(|shape| !shape_is_planar(shape))
+                {
+                    return Err(format!("planar body {id} has nonplanar geometry"));
+                }
+                if [
+                    body.transform.p,
+                    body.center,
+                    body.center0,
+                    body.local_center,
+                    body.linear_velocity,
+                    body.delta_position,
+                    body.force,
+                ]
+                .iter()
+                .any(|v| v.z != 0.0)
+                    || [body.transform.q, body.rotation0, body.delta_rotation]
+                        .iter()
+                        .any(|q| q.v.x != 0.0 || q.v.y != 0.0)
+                    || [body.angular_velocity, body.torque]
+                        .iter()
+                        .any(|v| v.x != 0.0 || v.y != 0.0)
+                {
+                    return Err(format!("planar body {id} has out-of-plane state"));
+                }
+            }
+            for (id, contact) in self.contacts.iter().enumerate().filter(|(_, c)| c.alive) {
+                if contact.sim.manifolds().iter().any(|m| {
+                    m.normal.z != 0.0
+                        || m.point_count > 2
+                        || m.points()
+                            .iter()
+                            .any(|p| p.anchor_a.z != 0.0 || p.anchor_b.z != 0.0)
+                }) {
+                    return Err(format!("planar contact {id} has out-of-plane manifold"));
+                }
+            }
+        }
         for (set_id, set) in self.sets.iter().enumerate() {
             if !set.alive {
                 continue;
@@ -6673,7 +7163,7 @@ fn finalize_body_with(
     // Locked axes drop any velocity or translation a constraint pushed into them; unlocked bodies
     // read the solver state unchanged.
     let locks = body.motion_locks;
-    let (v, w, dp) = if locks.is_empty() {
+    let (mut v, mut w, mut dp) = if locks.is_empty() {
         (state.v, state.w, state.dp)
     } else {
         (
@@ -6682,6 +7172,11 @@ fn finalize_body_with(
             locks.mask_linear(state.dp),
         )
     };
+    if shared.planar {
+        v = project_planar_linear(v);
+        w = project_planar_angular(w);
+        dp = project_planar_linear(dp);
+    }
     body.linear_velocity = v;
     body.angular_velocity = w;
     body.delta_position = Vec3::ZERO;
@@ -6698,9 +7193,13 @@ fn finalize_body_with(
         body.rotation0 = q_old;
     }
     body.center += dp;
-    let q = state.dq.mul_quat(q_old).normalize();
+    let mut q = state.dq.mul_quat(q_old).normalize();
+    if shared.planar {
+        body.center.z = 0.0;
+        q = project_planar_quat(q);
+    }
     body.transform.q = q;
-    body.transform.p = if body.local_center == Vec3::ZERO
+    let mut p = if body.local_center == Vec3::ZERO
         && body.center.x != 0.0
         && body.center.y != 0.0
         && body.center.z != 0.0
@@ -6709,6 +7208,10 @@ fn finalize_body_with(
     } else {
         body.center - q.rotate(body.local_center)
     };
+    if shared.planar {
+        p.z = 0.0;
+    }
+    body.transform.p = p;
     body.force = Vec3::ZERO;
     body.torque = Vec3::ZERO;
     body.is_fast = false;
@@ -6837,12 +7340,13 @@ fn finalize_body_with(
 /// Each contact id in `ids` appears once across the graph colors and the awake set, so concurrent
 /// writes to `contacts[id]` are disjoint. Every contact's update reads only its own cache and the
 /// two bodies, so the result matches the serial loop; the flagged ids are sorted by the caller.
-#[allow(unsafe_code)]
+#[allow(unsafe_code, clippy::too_many_arguments)]
 fn parallel_collide(
     bodies: &[Body],
     contacts: &mut [Contact],
     ids: &[i32],
     settings: &CollideSettings,
+    planar: bool,
     use_wide_sat: bool,
     executor: &dyn TaskExecutor,
     workers: usize,
@@ -6891,6 +7395,7 @@ fn parallel_collide(
                             true,
                             settings,
                             use_wide_sat,
+                            planar,
                             || (contact_shape(a), None, contact_shape(b), None),
                         )
                     }
@@ -6906,7 +7411,18 @@ fn parallel_collide(
                         resolve_contact_side(b, c.child_b)
                     };
                     let overlap = aabb_a.overlaps(aabb_b);
-                    if use_wide_sat {
+                    if planar {
+                        c.sim.collide_with_local_transforms_planar(
+                            side_a,
+                            &contact_body(a),
+                            local_xf_a,
+                            side_b,
+                            &contact_body(b),
+                            local_xf_b,
+                            overlap,
+                            settings,
+                        )
+                    } else if use_wide_sat {
                         c.sim.collide_with_local_transforms_wide_sat(
                             side_a,
                             &contact_body(a),

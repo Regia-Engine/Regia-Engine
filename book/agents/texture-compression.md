@@ -95,6 +95,7 @@ The cook writes the families above. A host can also hand the engine its own KTX2
   uploaded as that mip, on every device, so a texture whose mips differ on purpose keeps them
   instead of getting generated ones. In code, build the same thing from `LabTexture` levels:
 
+<!-- ignore-reason: my_levels() stands for the host's own texture data -->
 ```rust,ignore
 use regia_render::{CompressedTexture, LabTexture};
 

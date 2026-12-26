@@ -318,6 +318,11 @@ a small rational.
 NaN, up to one ulp off). Use it only where bytes must match a tool built on that libm, as the world
 geometry Stage A compat path and the tunnel bake's portal yaw do. Never use it in new tick code.
 
+`math::atan2_libm_canonical` is the same libm `atan2f` with `atan2`'s zero and NaN rule: signed-zero
+inputs read as `+0`, a zero result is `+0` and any NaN is `0x7fc0_0000` (ADR-16109). Use it where a
+partner's checksum is defined on libm bits. It equals `LibmBare`'s `atan2`. `math::sqrt_canonical`
+is `sqrt` with `-0` folded to `+0` as well.
+
 Check a host with the vector files (compiled into the test binary, so a device or the Deck runs it on
 its own):
 
@@ -419,6 +424,7 @@ same pinned `libm` 0.2.16. Each is one libm call:
 | `ln`, `ln_1p`, `log`, `log2`, `log10` | `logf`, `log1pf`, `ln(x)/ln(base)`, `log2f`, `log10f` | `ln_f64`, `log2_f64`, `log10_f64` | `log`, `log2`, `log10` |
 | `exp2`, `exp_m1` | `exp2f`, `expm1f` | `exp_f64`, `exp2_f64`, `powf_f64` | `exp`, `exp2`, `pow` |
 | `sqrt_libm` | `sqrtf` (bare, version 0) | `sqrt_f64_libm` | `sqrt` (bare, version 0) |
+| `sqrt_canonical`, `atan2_libm_canonical` | `sqrtf`, `atan2f` with zeros and NaNs canonical (ADR-16109) | | |
 | `hypot`, `cbrt` | `hypotf`, `cbrtf` | `hypot_f64`, `cbrt_f64` | `hypot`, `cbrt` |
 | `sinh`, `cosh`, `tanh` | `sinhf`, `coshf`, `tanhf` | `sinh_f64`, `cosh_f64`, `tanh_f64` | `sinh`, `cosh`, `tanh` |
 | `sin_cos` | `sinf` then `cosf` | `sin_f64`, `cos_f64`, `sin_cos_f64` | `sin`, `cos` |

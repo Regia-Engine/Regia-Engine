@@ -432,8 +432,8 @@ pub(crate) fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if path.is_dir() {
-            // Dot directories hold no workspace code, and the main checkout's `.claude/worktrees/`
-            // holds other worktrees' whole trees: their tests must not count for this one.
+            // Dot directories hold no workspace code, and they may
+            // hold other worktrees' whole trees: their tests must not count for this one.
             if name == "target" || name.starts_with('.') {
                 continue;
             }
@@ -1179,7 +1179,7 @@ mod tests {
         std::fs::write(src.join("other.rs"), "const ONLY: &str = \"assets.list\";\n").expect("write");
 
         // Another worktree inside this checkout: its tests are not this tree's tests.
-        let sibling = dir.join(".claude/worktrees/other-lane/tests");
+        let sibling = dir.join(".trees/other-lane/tests");
         std::fs::create_dir_all(&sibling).expect("mkdir");
         std::fs::write(
             sibling.join("call.rs"),

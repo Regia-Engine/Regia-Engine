@@ -15,6 +15,7 @@ use objc2_ui_kit::{
 use tracing::{debug, warn};
 
 use super::app_state::EventWrapper;
+use super::scene;
 use super::view::WinitView;
 use super::view_controller::WinitViewController;
 use crate::cursor::Cursor;
@@ -84,14 +85,18 @@ impl WinitUIWindow {
 
         this.setRootViewController(Some(view_controller));
 
+        // A window in a scene is on the scene's screen.
+        let in_scene = scene::in_use();
         match window_attributes.fullscreen.clone().map(Into::into) {
             Some(Fullscreen::Exclusive(ref video_mode)) => {
                 let monitor = video_mode.monitor();
                 let screen = monitor.ui_screen(mtm);
                 screen.setCurrentMode(Some(video_mode.screen_mode(mtm)));
-                this.setScreen(screen);
+                if !in_scene {
+                    this.setScreen(screen);
+                }
             },
-            Some(Fullscreen::Borderless(Some(ref monitor))) => {
+            Some(Fullscreen::Borderless(Some(ref monitor))) if !in_scene => {
                 let screen = monitor.ui_screen(mtm);
                 this.setScreen(screen);
             },
@@ -99,6 +104,17 @@ impl WinitUIWindow {
         }
 
         this
+    }
+
+    /// The screen the window is on. `UIWindow::screen` has none to give for a window that is not in
+    /// a scene, which a window is before its scene connects and after it disconnects.
+    pub(crate) fn screen(&self) -> Retained<UIScreen> {
+        if let Some(scene) = unsafe { self.windowScene() } {
+            return unsafe { scene.screen() };
+        }
+        let screen: Option<Retained<UIScreen>> = unsafe { msg_send_id![self, screen] };
+        #[allow(deprecated)]
+        screen.unwrap_or_else(|| UIScreen::mainScreen(MainThreadMarker::from(self)))
     }
 
     pub(crate) fn id(&self) -> WindowId {
@@ -315,6 +331,12 @@ impl Inner {
             },
         };
 
+        if scene::in_use() {
+            scene::fill(&self.window);
+            uiscreen.setOverscanCompensation(UIScreenOverscanCompensation::None);
+            return;
+        }
+
         // this is pretty slow on iOS, so avoid doing it if we can
         let current = self.window.screen();
         if uiscreen != current {
@@ -363,31 +385,29 @@ impl Inner {
         warn!("`Window::set_window_icon` is ignored on iOS")
     }
 
-    pub fn set_ime_cursor_area(&self, _position: Position, _size: Size) {
-        warn!("`Window::set_ime_cursor_area` is ignored on iOS")
+    pub fn set_ime_cursor_area(&self, position: Position, size: Size) {
+        let scale_factor = self.scale_factor();
+        let position = position.to_logical::<f64>(scale_factor);
+        let size = size.to_logical::<f64>(scale_factor);
+        self.view.text_input().set_cursor_area(
+            CGPoint { x: position.x as _, y: position.y as _ },
+            CGSize { width: size.width as _, height: size.height as _ },
+        );
     }
 
-    /// Show / hide the keyboard. To show the keyboard, we call `becomeFirstResponder`,
-    /// requesting focus for the [WinitView]. Since [WinitView] implements
-    /// [objc2_ui_kit::UIKeyInput], the keyboard will be shown.
+    /// Show / hide the keyboard: it is up while the text input view is the first responder.
     /// <https://developer.apple.com/documentation/uikit/uiresponder/1621113-becomefirstresponder>
     pub fn set_ime_allowed(&self, allowed: bool) {
-        if allowed {
-            unsafe {
-                self.view.becomeFirstResponder();
-            }
-        } else {
-            unsafe {
-                self.view.resignFirstResponder();
-            }
-        }
+        self.view.text_input().set_active(allowed);
     }
 
     pub fn set_ime_purpose(&self, _purpose: ImePurpose) {
         warn!("`Window::set_ime_purpose` is ignored on iOS")
     }
 
-    pub fn reset_ime(&self) {}
+    pub fn reset_ime(&self) {
+        self.view.text_input().reset();
+    }
 
     pub fn focus_window(&self) {
         warn!("`Window::set_focus` is ignored on iOS")
@@ -508,7 +528,8 @@ impl Window {
             Some(Fullscreen::Borderless(None)) | None => &main_screen,
         };
 
-        let screen_bounds = screen.bounds();
+        // iPadOS may give the app less than the screen.
+        let screen_bounds = scene::bounds().unwrap_or_else(|| screen.bounds());
 
         let frame = match window_attributes.inner_size {
             Some(dim) => {
@@ -530,6 +551,7 @@ impl Window {
         let view_controller = WinitViewController::new(mtm, &window_attributes, &view);
         let window = WinitUIWindow::new(mtm, &window_attributes, frame, &view_controller);
 
+        scene::track(&window, window_attributes.inner_size.is_none());
         app_state::set_key_window(mtm, &window);
 
         // Like the Windows and macOS backends, we send a `ScaleFactorChanged` and `Resized`

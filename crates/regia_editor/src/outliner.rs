@@ -855,13 +855,13 @@ fn perform(
             let _ = create_child(world, entity);
         }
         OutlinerAction::Undo => {
-            crate::command::undo_world(world);
+            crate::command::undo_world_feedback(world);
             let mut selection = selection_of(world);
             selection.retain_alive(world);
             world.insert_resource(selection);
         }
         OutlinerAction::Redo => {
-            crate::command::redo_world(world);
+            crate::command::redo_world_feedback(world);
             let mut selection = selection_of(world);
             selection.retain_alive(world);
             world.insert_resource(selection);
@@ -2029,7 +2029,7 @@ fn inline_rename_field(
 ) -> Option<egui::Response> {
     let mut state = inline_rename(ui.ctx()).filter(|state| state.target == *target)?;
     let field = ui.add(
-        egui::TextEdit::singleline(&mut state.draft)
+        crate::controls::floor_singleline(ui, &mut state.draft)
             .desired_width(ui.available_width().max(ui.spacing().interact_size.x * 2.0)),
     );
     let field = crate::a11y_audit::name(
@@ -2258,7 +2258,10 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
     ui.horizontal_wrapped(|ui| {
         ui.strong(tr!("ed-outliner-outliner", "Outliner"));
         if ui
-            .small_button(tr!("ed-outliner-select-all", "Select all"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-outliner-select-all", "Select all"),
+            ))
             .on_hover_text(crate::os_input::host_text(
                 "Select every row the search matches (Ctrl+A)",
             ))
@@ -2280,7 +2283,10 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
             ui.ctx().data_mut(|d| d.insert_temp(group_id, grouped));
         }
         if ui
-            .small_button(tr!("ed-outliner-expand-all", "Expand all"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-outliner-expand-all", "Expand all"),
+            ))
             .on_hover_text(crate::os_input::host_text(
                 "Open every row and folder (Ctrl+Shift+Plus)",
             ))
@@ -2289,7 +2295,10 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
             toggles.push(RowToggle::All(true));
         }
         if ui
-            .small_button(tr!("ed-outliner-collapse-all", "Collapse all"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-outliner-collapse-all", "Collapse all"),
+            ))
             .on_hover_text(crate::os_input::host_text(
                 "Close every row and folder (Ctrl+Shift+Minus)",
             ))
@@ -2298,7 +2307,10 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
             toggles.push(RowToggle::All(false));
         }
         if ui
-            .small_button(tr!("ed-outliner-new-folder", "New folder"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-outliner-new-folder", "New folder"),
+            ))
             .on_hover_text(crate::os_input::host_text(
                 "A folder holding the selected top-level entities (Ctrl+Shift+N)",
             ))
@@ -2322,7 +2334,7 @@ pub fn outliner_panel(ui: &mut egui::Ui, world: &mut World) {
     let search_icon = crate::tree_rows::icon_side(ui);
     let field_margin = ui.spacing().button_padding;
     let search = ui.add(
-        egui::TextEdit::singleline(&mut filter)
+        crate::controls::floor_singleline(ui, &mut filter)
             .id(search_box)
             .margin(egui::Margin {
                 left: (search_icon + 2.0 * field_margin.x).round() as i8,
@@ -2897,7 +2909,8 @@ pub(crate) fn create_prefab_dialog(ctx: &egui::Context, world: &mut World) {
         ));
         ui.horizontal(|ui| {
             let label = ui.label(tr!("ed-outliner-file", "File"));
-            ui.text_edit_singleline(&mut dialog.path).labelled_by(label.id);
+            ui.add(crate::controls::floor_text_line(ui, &mut dialog.path))
+                .labelled_by(label.id);
         });
         if let Some(error) = &dialog.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -5456,6 +5469,73 @@ mod tests {
         assert!(
             filter_tree(&view.tree, "tag:loot").is_empty(),
             "a removed tag leaves no ghost match"
+        );
+    }
+
+    fn moved_transform() -> (World, Entity) {
+        use crate::command::EditorCommand as _;
+        let mut world = World::new();
+        world.insert_resource(UndoStack::new());
+        let entity = world.spawn(Transform::IDENTITY).id();
+        let mut command = crate::command::SetTransform::capture(
+            &world,
+            entity,
+            Transform::from_translation(Vec3::new(4.0, 0.0, 0.0)),
+        );
+        command.apply(&mut world);
+        {
+            let mut stack = world.resource_mut::<UndoStack>();
+            stack.push(Box::new(command));
+            stack.seal();
+        }
+        (world, entity)
+    }
+
+    fn run_undo(world: &mut World) {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = super::perform(ui, super::OutlinerAction::Undo, world, &[], None);
+        });
+        output.textures_delta.clear();
+    }
+
+    /// The Outliner's Undo key posts the same success toast as the shell shortcut.
+    #[test]
+    fn kib_editor_accessible_controls_outliner_undo_posts_a_success_toast() {
+        let (mut world, entity) = moved_transform();
+        run_undo(&mut world);
+        let toast = world
+            .get_resource::<crate::notifications::Notifications>()
+            .and_then(|center| center.latest(crate::command::HISTORY_NOTICE_SOURCE))
+            .map(|notice| notice.text.clone())
+            .unwrap_or_default();
+        assert!(
+            toast.starts_with("Undid"),
+            "the panel undo posts a success toast, got `{toast}`"
+        );
+        let x = world
+            .get::<Transform>(entity)
+            .map(|transform| transform.translation.x)
+            .unwrap_or(f32::NAN);
+        assert!(x.abs() < 1e-4, "the undo moved the entity back, x={x}");
+
+        let (mut held, held_entity) = moved_transform();
+        crate::command::set_pointer_held(&mut held, true);
+        let before = held.resource::<UndoStack>().undo_depth();
+        run_undo(&mut held);
+        assert_eq!(held.resource::<UndoStack>().undo_depth(), before);
+        let x = held
+            .get::<Transform>(held_entity)
+            .map(|transform| transform.translation.x)
+            .unwrap_or(f32::NAN);
+        assert!((x - 4.0).abs() < 1e-4, "a held pointer refuses the undo");
+        let notices: Vec<String> = held
+            .get_resource::<crate::notifications::Notifications>()
+            .map(|center| center.history().map(|notice| notice.text.clone()).collect())
+            .unwrap_or_default();
+        assert!(
+            notices.iter().all(|text| !text.starts_with("Undid")),
+            "a refusal is not a success toast: {notices:?}"
         );
     }
 }

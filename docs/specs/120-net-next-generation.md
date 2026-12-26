@@ -1448,6 +1448,11 @@ slow sync intervals, `NetServer` sends one early recovery `LANE_TICK_SYNC` once 
 format change). Exposed on `NetClient::{clock_rate, clock_rate_state}`, `NetSession::{clock_rate, clock_rate_state}`,
 and `net.stats` (`clock_rate`, `clock_rate_state`).
 
+**Built (ADR-20133):** repeated due ticks are marked. After a step back or a re-anchor the due input ticks restart at the
+new target (ADR-16146), so ticks the game had come due again. `NetClient::due_ticks(now)` returns each due tick with a
+`redelivered` flag, true when this connection handed the tick out before; `input_timing.ticks_redelivered` counts them.
+`ClientConfig::restamp_after_clock_step` (default on) turns the restart off. Client only, no wire change.
+
 ### 9.2 Input lead [PUB]+[NEW]
 
 Both paths steer the lead from the server-reported margin (§ 6.4): target margin p5 >= 1 tick; raise the lead at once by the

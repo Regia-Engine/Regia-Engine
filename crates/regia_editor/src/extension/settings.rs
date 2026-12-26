@@ -497,7 +497,7 @@ fn value_widget(ui: &mut egui::Ui, desc: &SettingDesc, current: &PrefValue) -> O
             (text != before).then_some(PrefValue::Text(text))
         }
         PrefValue::Text(mut text) => ui
-            .add(egui::TextEdit::singleline(&mut text).desired_width(160.0))
+            .add(crate::controls::floor_singleline(ui, &mut text).desired_width(160.0))
             .on_hover_text(&label)
             .lost_focus()
             .then_some(PrefValue::Text(text)),

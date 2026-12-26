@@ -33,6 +33,11 @@ grid marches at the sample spacing for at most 64 steps.
 
 ## Agent methods
 
+```text
+world.horizon_status
+world.horizon_rebake { "camera": [0.0, 2.0, 0.0] }
+```
+
 ### `world.horizon_status`
 
 Read. Not mutating. No parameters.

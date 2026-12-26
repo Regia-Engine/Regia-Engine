@@ -603,6 +603,74 @@ pub struct LightmapEntryKey {
     pub part: u32,
 }
 
+/// Canonical entry-name prefix for terrain mesh-layer chunks (`meshlayer:<layer>/<x>_<z>`,
+/// spec 26 § 2a.13, ADR-16579).
+pub const MESHLAYER_ENTRY_PREFIX: &str = "meshlayer:";
+
+/// Stable lightmap entry key of a terrain mesh-layer chunk (`meshlayer:<layer>/<x>_<z>`,
+/// spec 26 § 2a.13, ADR-16579). Survives chunk and layer reordering and refuses aliasing when a
+/// layer is renamed or a chunk entry is missing.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct LightmapLayerChunkKey {
+    /// Stable layer id (`CookedLayer::id`).
+    pub layer: String,
+    /// Chunk column.
+    pub x: u32,
+    /// Chunk row.
+    pub z: u32,
+}
+
+impl LightmapLayerChunkKey {
+    /// Builds a layer-chunk key for `(layer, x, z)`.
+    #[must_use]
+    pub fn new(layer: impl Into<String>, x: u32, z: u32) -> Self {
+        Self {
+            layer: layer.into(),
+            x,
+            z,
+        }
+    }
+
+    /// Canonical `.flmap` entry name: `meshlayer:<layer>/<x>_<z>`.
+    #[must_use]
+    pub fn entry_name(&self) -> String {
+        format!("{MESHLAYER_ENTRY_PREFIX}{}/{}_{}", self.layer, self.x, self.z)
+    }
+
+    /// Parses a canonical `meshlayer:<layer>/<x>_<z>` entry name.
+    ///
+    /// Requires a non-empty layer id and canonical decimal `u32` coordinates (no leading zeros on
+    /// multi-digit numbers, no trailing suffixes such as `@1`).
+    #[must_use]
+    pub fn parse_entry_name(name: &str) -> Option<Self> {
+        let rest = name.strip_prefix(MESHLAYER_ENTRY_PREFIX)?;
+        let (layer, coords) = rest.rsplit_once('/')?;
+        if layer.is_empty() {
+            return None;
+        }
+        let (xs, zs) = coords.split_once('_')?;
+        let x: u32 = xs.parse().ok()?;
+        let z: u32 = zs.parse().ok()?;
+        if x.to_string() != xs || z.to_string() != zs {
+            return None;
+        }
+        Some(Self {
+            layer: layer.to_string(),
+            x,
+            z,
+        })
+    }
+}
+
+impl LightmapEntry {
+    /// Parsed stable layer-chunk key if [`Self::name`] is a canonical
+    /// `meshlayer:<layer>/<x>_<z>` entry (spec 26 § 2a.13, ADR-16579).
+    #[must_use]
+    pub fn layer_chunk_key(&self) -> Option<LightmapLayerChunkKey> {
+        LightmapLayerChunkKey::parse_entry_name(&self.name)
+    }
+}
+
 /// One entry's chart-seam figures ([`seam_report`], stored by `regia bake-lightmaps`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LightmapSeams {
@@ -1286,6 +1354,14 @@ impl Lightmap {
     #[must_use]
     pub fn entry_for_key(&self, key: LightmapEntryKey) -> Option<usize> {
         self.lookup_key(key)
+    }
+
+    /// The entry baked for terrain mesh-layer chunk `(layer, x, z)` (`meshlayer:<layer>/<x>_<z>`,
+    /// spec 26 § 2a.13, ADR-16579). Uses the cached name index in O(1).
+    #[must_use]
+    pub fn entry_for_layer_chunk(&self, layer: &str, x: u32, z: u32) -> Option<usize> {
+        let name = LightmapLayerChunkKey::new(layer, x, z).entry_name();
+        self.lookup_name(&name)
     }
 
     fn lookup_name(&self, name: &str) -> Option<usize> {
@@ -3433,5 +3509,43 @@ mod tests {
             .set_direction_blocks(LightmapDirectionEncoding::Bc7, Vec::new())
             .expect_err("overflowing direction blocks are a layout error");
         assert!(matches!(err, LightmapError::Layout(_)), "{err}");
+    }
+
+    #[test]
+    fn kib_asset_cooked_lightmap_layer_chunk_key_round_trip() {
+        let key = LightmapLayerChunkKey::new("tunnels", 3, 7);
+        assert_eq!(key.entry_name(), "meshlayer:tunnels/3_7");
+        assert_eq!(
+            LightmapLayerChunkKey::parse_entry_name("meshlayer:tunnels/3_7"),
+            Some(key)
+        );
+        // Nested slash in layer id parses from the last slash.
+        assert_eq!(
+            LightmapLayerChunkKey::parse_entry_name("meshlayer:sub/cavern/0_12"),
+            Some(LightmapLayerChunkKey::new("sub/cavern", 0, 12))
+        );
+        // Non-canonical or suffixed names are rejected to prevent aliasing.
+        for bad in [
+            "",
+            "entity_00000000-0000-0000-0000-000000000001_0",
+            "meshlayer:/0_0",
+            "meshlayer:tunnels/01_0",
+            "meshlayer:tunnels/0_0@1",
+            "meshlayer:tunnels/0",
+            "meshlayer:tunnels/-1_0",
+        ] {
+            assert_eq!(LightmapLayerChunkKey::parse_entry_name(bad), None, "{bad}");
+        }
+        let mut map = fixture();
+        map.entries[0].name = "meshlayer:tunnels/2_4".into();
+        map.entries[1].name = "meshlayer:tunnels/0_0".into();
+        assert_eq!(
+            map.entries[0].layer_chunk_key(),
+            Some(LightmapLayerChunkKey::new("tunnels", 2, 4))
+        );
+        assert_eq!(map.entry_for_layer_chunk("tunnels", 2, 4), Some(0));
+        assert_eq!(map.entry_for_layer_chunk("tunnels", 0, 0), Some(1));
+        assert_eq!(map.entry_for_layer_chunk("caverns", 2, 4), None);
+        assert_eq!(map.entry_for_layer_chunk("tunnels", 9, 9), None);
     }
 }

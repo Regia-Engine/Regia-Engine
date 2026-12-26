@@ -181,6 +181,7 @@ fn menu_list_lists_every_item_with_a_registered_agent_path() {
             "editor.scene_stats",
             "editor.platform_check",
             "editor.launch_profiles",
+            "editor.tune_list",
             "editor.utility_panels",
         ]
     );

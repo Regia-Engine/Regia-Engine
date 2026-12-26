@@ -434,6 +434,7 @@ fn planar_mid_grey_factor() -> f32 {
 /// The table slots (bit per slot) of the plane `bodies` whose surface lies on `plane` (the frame's
 /// world; `origin` the bodies' origin offset): a horizontal plane within
 /// [`PLANAR_LEVEL_TOLERANCE_M`] of the surface. Ribbons follow their bed and never sample it.
+#[cfg(test)]
 fn planar_slots<'a>(
     bodies: impl Iterator<Item = (&'a WaterBody, Option<u32>)>,
     plane: [f32; 4],
@@ -455,6 +456,59 @@ fn planar_slots<'a>(
         // The plane's height in the frame's world; the body's level is in body space.
         let height = plane[3] / plane[1];
         if (level - origin[1] - height).abs() <= PLANAR_LEVEL_TOLERANCE_M {
+            slots |= 1 << slot;
+        }
+    }
+    slots
+}
+
+/// How far (m) a ribbon centerline or mesh vertex may lie from a reflection plane and still match
+/// the plane (fragments further along a sloped stream smoothly fade out in `water_body.wgsl`).
+const RIBBON_PLANAR_TOLERANCE_M: f32 = 0.5;
+
+/// The table slots (bit per slot) of all non-lava water bodies (planes, outlines, ribbons and
+/// meshes) whose surface meets `plane` in the frame's world (ADR-15932).
+fn offscreen_planar_slots<'a>(
+    bodies: impl Iterator<Item = (&'a WaterBody, Option<u32>)>,
+    plane: [f32; 4],
+    origin: [f32; 3],
+) -> u32 {
+    if plane[1] < super::reflection::MIN_REFLECTION_PLANE_NORMAL_Y {
+        return 0;
+    }
+    let plane_dist = |p: [f32; 3]| {
+        plane[0] * (p[0] - origin[0]) + plane[1] * (p[1] - origin[1]) + plane[2] * (p[2] - origin[2])
+            - plane[3]
+    };
+    let mut slots = 0_u32;
+    for (body, slot) in bodies {
+        let Some(slot) = slot.filter(|slot| (*slot as usize) < MAX_BODIES) else {
+            continue;
+        };
+        if body.look.is_lava() {
+            continue;
+        }
+        let matches = match &body.shape {
+            WaterShape::Plane { center, .. } => {
+                if plane[1] >= 0.999 {
+                    let height = plane[3] / plane[1];
+                    (center[1] - origin[1] - height).abs() <= PLANAR_LEVEL_TOLERANCE_M
+                } else {
+                    plane_dist(*center).abs() <= RIBBON_PLANAR_TOLERANCE_M
+                }
+            }
+            WaterShape::Outline { level, .. } => {
+                plane[1] >= 0.999
+                    && (*level - origin[1] - plane[3] / plane[1]).abs() <= PLANAR_LEVEL_TOLERANCE_M
+            }
+            WaterShape::Ribbon { points } => points
+                .iter()
+                .any(|pt| plane_dist(pt.position).abs() <= RIBBON_PLANAR_TOLERANCE_M),
+            WaterShape::Mesh { vertices, .. } => vertices
+                .iter()
+                .any(|v| plane_dist(v.position).abs() <= RIBBON_PLANAR_TOLERANCE_M),
+        };
+        if matches {
             slots |= 1 << slot;
         }
     }
@@ -594,6 +648,9 @@ struct FrameInputs {
     swash: Option<SwashHandover>,
     /// Half extent (m) of the contact-ripple map. `0` leaves `fog_outdoor.zw` at 0 (ADR-16548).
     contact_half: f32,
+    /// Blend valid SSR hits over the planar reflection (`true`, ADR-15932) or let planar replace
+    /// SSR directly (`false`).
+    planar_ssr_blend: bool,
 }
 
 /// `misc.w` of the frame uniform (ADR-2342): 0 with the underwater view off (the surface is not
@@ -614,7 +671,7 @@ fn camera_view_proj(camera: &LayerCamera) -> regia_core::glam::Mat4 {
     let view = regia_render::view_math::look_at_view(
         Vec3::from_array(camera.eye),
         Vec3::from_array(camera.target),
-        Vec3::Y,
+        Vec3::from_array(camera.up),
     );
     let (fov_y, near, far) =
         regia_render::view_math::usable_projection(camera.fov_y, camera.near, camera.far);
@@ -639,6 +696,7 @@ fn frame_uniform(camera: &LayerCamera, clock: &WaterClock, inputs: &FrameInputs)
         world,
         swash,
         contact_half,
+        planar_ssr_blend,
     } = *inputs;
     use regia_core::glam::Vec3;
     let width = camera.width.max(1);
@@ -748,7 +806,7 @@ fn frame_uniform(camera: &LayerCamera, clock: &WaterClock, inputs: &FrameInputs)
                     1.0
                 };
                 [
-                    1.0,
+                    if planar_ssr_blend { 1.0 } else { 2.0 },
                     planar_mid_grey_factor() * out_scale / display,
                     PLANAR_DISTORTION_M,
                     p.slots as f32,
@@ -1378,6 +1436,8 @@ struct Pipelines {
     /// The water-surface depth and optics publisher pipeline (ADR-15783), built lazily when a
     /// consumer asks for [`LayerWaterSurface`].
     surface: Option<wgpu::RenderPipeline>,
+    /// Depth-only lava pass (`fs_lava_depth`, ADR-16606). Built on the first lava frame.
+    lava_depth: Option<wgpu::RenderPipeline>,
 }
 
 /// Viewport-sized water-surface depth and optics textures published for submerged effects
@@ -1667,6 +1727,93 @@ impl Pipelines {
             return None;
         }
         self.surface = Some(pipeline.clone());
+        Some(pipeline)
+    }
+
+    /// Depth-only lava pipeline (`fs_lava_depth`, ADR-16606). No colour target. The scene depth
+    /// attachment is `Depth32Float` with a less-equal test, so nearer geometry keeps its depth.
+    fn get_lava_depth(&mut self, device: &wgpu::Device) -> Option<wgpu::RenderPipeline> {
+        if let Some(p) = &self.lava_depth {
+            return Some(p.clone());
+        }
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let attributes = [
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Uint32,
+                offset: 12,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 16,
+                shader_location: 2,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 24,
+                shader_location: 3,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: 32,
+                shader_location: 4,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: 36,
+                shader_location: 5,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 40,
+                shader_location: 6,
+            },
+        ];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("lava scene depth"),
+            layout: Some(&self.layout),
+            vertex: wgpu::VertexState {
+                module: &self.module,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<WaterVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &attributes,
+                })],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.module,
+                entry_point: Some("fs_lava_depth"),
+                targets: &[],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: regia_render::pipeline_cache::cache_for(device).as_deref(),
+        });
+        if let Some(err) = regia_core::tasks::block_on(scope.pop()) {
+            tracing::error!(target: "regia_terrain", "lava depth pipeline: {err}");
+            return None;
+        }
+        self.lava_depth = Some(pipeline.clone());
         Some(pipeline)
     }
 }
@@ -1983,6 +2130,15 @@ struct WaterGpu {
     swash_draw: Option<super::swash_gpu::SwashDrawUniform>,
     /// Cached `@group(1)` scene/depth/ripple bind group for `water_swash_draw.wgsl`.
     swash_scene_group: Option<(wgpu::BindGroup, wgpu::TextureView, Option<wgpu::TextureView>)>,
+    /// 1×1 depth bound in place of the scene depth while `fs_lava_depth` writes that attachment.
+    lava_depth_view: wgpu::TextureView,
+    /// Bind group for the lava depth pass, keyed by shore and ocean generation.
+    lava_bind: Option<(wgpu::BindGroup, u64, u64)>,
+    /// `simulate` armed a frame that draws at least one lava body. `record` does not clear it.
+    lava_drawn: bool,
+    /// Blend valid SSR hits over planar reflections (`true`, default, ADR-15932) or let planar
+    /// replace SSR directly (`false`).
+    planar_ssr_blend: bool,
 }
 
 impl WaterGpu {
@@ -2154,6 +2310,44 @@ impl WaterGpu {
                 depth_or_array_layers: 1,
             },
         );
+        let lava_depth_tex = d.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lava depth stand-in"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let lava_depth_view = lava_depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        {
+            let mut encoder = d.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("lava depth stand-in"),
+            });
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("lava depth stand-in"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &lava_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            device.queue.submit([encoder.finish()]);
+        }
         let shore = ShoreGpu::new(d, &device.queue);
         let ocean = OceanGpu::new(d, &device.queue);
         Self {
@@ -2166,6 +2360,7 @@ impl WaterGpu {
                 built: Vec::new(),
                 fog: Vec::new(),
                 surface: None,
+                lava_depth: None,
             },
             frame_buffer,
             bodies_buffer,
@@ -2254,6 +2449,10 @@ impl WaterGpu {
             swash_paused: false,
             swash_draw: None,
             swash_scene_group: None,
+            lava_depth_view,
+            lava_bind: None,
+            lava_drawn: false,
+            planar_ssr_blend: true,
         }
     }
 
@@ -2715,6 +2914,82 @@ impl WaterGpu {
         CONTACT_HALF_M
     }
 
+    /// Group 0 for `fs_lava_depth`. Binding 3 is the 1×1 stand-in, not the scene depth the pass
+    /// writes (ADR-16606). The entry point does not sample it.
+    fn lava_bind_group(&mut self) -> Option<wgpu::BindGroup> {
+        if let Some((group, shore, ocean)) = &self.lava_bind
+            && *shore == self.shore.generation
+            && *ocean == self.ocean.generation
+        {
+            return Some(group.clone());
+        }
+        let depth = self.lava_depth_view.clone();
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lava depth bind"),
+            layout: &self.bind_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.frame_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.bodies_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.obstacles_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&self.stand_in_scene),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&self.ripple),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(&self.ripple_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(&self.clamp_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: self.swell_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&self.shore.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: self.shore.buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::TextureView(self.ocean.view()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: self.ocean.uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: wgpu::BindingResource::TextureView(&self.contact_view),
+                },
+            ],
+        });
+        self.lava_bind = Some((group.clone(), self.shore.generation, self.ocean.generation));
+        Some(group)
+    }
+
     /// Sizes the ring grid for `camera`, rebuilds its buffers when the grid or the swell bodies
     /// changed, and writes the swell uniform. Returns the frame's grid and center.
     fn prepare_swell(&mut self, camera: &LayerCamera) -> Option<SwellFrame> {
@@ -2990,6 +3265,7 @@ impl WaterGpu {
         };
         let camera = if offset == [0.0; 3] { camera } else { &world_camera };
         self.armed = false;
+        self.lava_drawn = false;
         self.published_surface = None;
         let has_swash = self.swash_enabled && self.swash.is_some();
         if !self.enabled || (self.index_count == 0 && self.swell_slots.is_empty() && !has_swash) {
@@ -3030,7 +3306,7 @@ impl WaterGpu {
         self.stats.underwater = underwater.is_some();
         self.stats.underwater_depth_m = underwater.map_or(0.0, |(_, y)| y - camera.eye[1]);
         let planar = self.planar.as_ref().map(|(_, bound)| PlanarInputs {
-            slots: planar_slots(
+            slots: offscreen_planar_slots(
                 self.source.iter().zip(self.slots.iter().copied()),
                 bound.plane,
                 offset,
@@ -3092,6 +3368,7 @@ impl WaterGpu {
                 world: self.world_rows,
                 swash: swash_handover.map(|(h, ..)| h),
                 contact_half,
+                planar_ssr_blend: self.planar_ssr_blend,
             },
         );
         (self.stats.extra_lights, self.stats.extra_light_shadows) = self.receive.counts();
@@ -3165,6 +3442,11 @@ impl WaterGpu {
         self.stats.tier = self.tier;
         self.stats.tick = self.clock.tick;
         self.armed = true;
+        self.lava_drawn = self
+            .bodies
+            .iter()
+            .zip(&self.slots)
+            .any(|(body, slot)| slot.is_some() && body.look.is_lava());
         if self.publish_water_surface {
             self.record_water_surface(camera, underwater, encoder);
         }
@@ -3724,26 +4006,8 @@ impl WaterGpu {
         pass.set_bind_group(0, &group, &[]);
         pass.set_bind_group(1, &group1, &[]);
         pass.set_bind_group(2, &group2, &[]);
-        if let (Some(vb), Some(ib)) = (&self.vertex_buffer, &self.index_buffer)
-            && self.index_count > 0
-            && !self.mesh_draws.is_empty()
-        {
-            pass.set_vertex_buffer(0, vb.slice(..));
-            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-            for range in &self.mesh_draws {
-                pass.draw_indexed(range.clone(), 0, 0..1);
-            }
+        if self.draw_geometry(pass) {
             drew = true;
-        }
-        if let (Some(vb), Some(ib)) = (&self.ring_vertex_buffer, &self.ring_index_buffer)
-            && self.ring_index_count > 0
-        {
-            pass.set_vertex_buffer(0, vb.slice(..));
-            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-            for range in &self.ring_draws {
-                pass.draw_indexed(range.clone(), 0, 0..1);
-                drew = true;
-            }
         }
         if self.swash_enabled
             && let Some(mut draw_params) = self.swash_draw
@@ -3790,6 +4054,74 @@ impl WaterGpu {
             self.stats.frames_drawn += 1;
         }
         self.armed = false;
+    }
+
+    /// The body's mesh and swell ring. Returns whether any range was drawn.
+    fn draw_geometry(&self, pass: &mut wgpu::RenderPass<'_>) -> bool {
+        let mut drew = false;
+        if let (Some(vb), Some(ib)) = (&self.vertex_buffer, &self.index_buffer)
+            && self.index_count > 0
+            && !self.mesh_draws.is_empty()
+        {
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+            for range in &self.mesh_draws {
+                pass.draw_indexed(range.clone(), 0, 0..1);
+            }
+            drew = true;
+        }
+        if let (Some(vb), Some(ib)) = (&self.ring_vertex_buffer, &self.ring_index_buffer)
+            && self.ring_index_count > 0
+        {
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+            for range in &self.ring_draws {
+                pass.draw_indexed(range.clone(), 0, 0..1);
+                drew = true;
+            }
+        }
+        drew
+    }
+
+    /// Writes lava into `depth` after the colour pass (ADR-16606). Water-only frames return
+    /// before any pass. The scene depth must be single-sample `Depth32Float`.
+    fn draw_scene_depth(&mut self, encoder: &mut wgpu::CommandEncoder, depth: &wgpu::TextureView) {
+        if !self.lava_drawn {
+            return;
+        }
+        let tex = depth.texture();
+        if tex.format() != wgpu::TextureFormat::Depth32Float || tex.sample_count() != 1 {
+            return;
+        }
+        let Some(pipeline) = self.pipelines.get_lava_depth(&self.device) else {
+            return;
+        };
+        let Some(group) = self.lava_bind_group() else {
+            return;
+        };
+        let group1 = self.caustics.draw_group();
+        let group2 = self.receive_group();
+        let _span = tracing::info_span!("lava_depth").entered();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("lava depth"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.set_bind_group(1, &group1, &[]);
+        pass.set_bind_group(2, &group2, &[]);
+        let _ = self.draw_geometry(&mut pass);
     }
 }
 
@@ -3854,6 +4186,18 @@ impl WaterRenderer {
     /// skipped). The mesh is rebuilt only when the bodies changed.
     pub fn set_bodies(&self, bodies: &[&WaterBody]) {
         self.with(|gpu| gpu.set_bodies(bodies));
+    }
+
+    /// Publishes this renderer's lava columns and `strength` for the heat-haze pass (ADR-16606).
+    ///
+    /// `strength` is clamped to 0..=4 by the pass. No lava body publishes no column, and the pass
+    /// then records nothing. Call it after [`Self::set_bodies`] and [`Self::set_clock`].
+    pub fn publish_lava_haze(&self, strength: f32) {
+        self.with(|gpu| {
+            let columns = super::lava::haze_sources(&gpu.source, gpu.clock.seconds());
+            let seconds = gpu.clock.seconds() as f32;
+            regia_render::lava_haze::publish(&columns, strength, seconds);
+        });
     }
 
     /// Sets each body's shore field, in the order of [`Self::set_bodies`] (spec 87; `None` for a
@@ -3962,6 +4306,21 @@ impl WaterRenderer {
     /// Sets the debug view.
     pub fn set_debug(&self, debug: WaterDebug) {
         self.with(|gpu| gpu.debug = debug);
+    }
+
+    /// Controls whether valid screen-space reflection hits blend over planar reflections
+    /// (`true`, the default, ADR-15932) or planar reflections replace SSR directly (`false`).
+    pub fn set_planar_ssr_blend(&self, blend: bool) {
+        self.with(|gpu| gpu.planar_ssr_blend = blend);
+    }
+
+    /// Whether valid SSR hits currently blend over planar reflections.
+    #[must_use]
+    pub fn planar_ssr_blend(&self) -> bool {
+        match self.gpu.lock() {
+            Ok(gpu) => gpu.planar_ssr_blend,
+            Err(_) => true,
+        }
     }
 
     /// Times the water draw every `every` frames (0 stops; ADR-2342). Each timing draws the water
@@ -4085,6 +4444,29 @@ impl WaterRenderer {
                 swash.sync_bed(bed);
             }
         });
+    }
+
+    /// Replaces the strip's bed with `bed` and restarts its water from still sea level, for a
+    /// change of bed source. Use [`Self::sync_swash_bed`] for a local edit of the same bed.
+    pub fn rebuild_swash_bed(&self, bed: &dyn super::swash::SwashBedSource) {
+        self.with(|gpu| {
+            if let Some(swash) = gpu.swash.as_mut() {
+                swash.rebuild_bed(bed);
+            }
+        });
+    }
+
+    /// Reads the strip's cells back from the GPU.
+    #[cfg(test)]
+    pub(super) fn swash_readback(&self) -> super::swash_gpu::SwashReadback {
+        self.with(|gpu| {
+            gpu.swash
+                .as_ref()
+                .expect("swash strip")
+                .readback()
+                .expect("readback")
+        })
+        .expect("water renderer")
     }
 
     /// Shifts the active swash strip to `new_origin` on the GPU without resetting overlapping
@@ -4421,6 +4803,12 @@ impl TranslucentLayer for WaterLayer {
         self.draw(pass, format);
     }
 
+    fn draw_scene_depth(&self, encoder: &mut wgpu::CommandEncoder, depth: &wgpu::TextureView) {
+        if let Ok(mut gpu) = self.gpu.lock() {
+            gpu.draw_scene_depth(encoder, depth);
+        }
+    }
+
     fn bind_decal_targets(&self, _receiver: Option<&wgpu::TextureView>, scene: Option<&wgpu::TextureView>) {
         if let Ok(mut gpu) = self.gpu.lock() {
             gpu.scene = scene.cloned();
@@ -4638,6 +5026,7 @@ mod tests {
         LayerCamera {
             eye: [0.0, 2.0, 0.0],
             target: [10.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
             fov_y: 0.9,
             near: 0.1,
             far: 2000.0,
@@ -4670,6 +5059,7 @@ mod tests {
             world: crate::WorldRows::default(),
             swash: None,
             contact_half: 0.0,
+            planar_ssr_blend: true,
         }
     }
 
@@ -5132,6 +5522,90 @@ mod tests {
         // Bodies 0.5 m up in their own space sit on the frame's y = 1.5.
         assert_eq!(slots([0.0, 1.0, 0.0, 1.5], [0.0, 0.5, 0.0]), 0b0101);
         assert_eq!(slots([0.6, 0.8, 0.0, 1.6], [0.0; 3]), 0);
+    }
+
+    /// ADR-15932: off-screen planar slot matching covers planes, outlines, level and gently sloped
+    /// ribbons (streams), and mesh water while excluding lava and steep planes.
+    #[test]
+    fn offscreen_planar_slots_match_ribbons_meshes_and_tilted_planes() {
+        use super::super::{LavaLook, RibbonPoint, WaterLook, WaterMeshVertex};
+        let pond = WaterBody::plane([0.0, 2.0, 0.0], [10.0, 10.0], WaterLook::lake());
+        let lava = WaterBody::plane(
+            [0.0, 2.0, 0.0],
+            [10.0, 10.0],
+            WaterLook::lava(LavaLook::default()),
+        );
+        let pt = |z: f32, y: f32| RibbonPoint {
+            position: [0.0, y, z],
+            width: 3.0,
+            depth: 1.0,
+            speed: Some(1.0),
+        };
+        let stream = WaterBody::ribbon(vec![pt(0.0, 2.0), pt(-10.0, 1.0)], WaterLook::clear_stream());
+        let mesh = WaterBody::mesh(
+            vec![
+                WaterMeshVertex::at([-2.0, 2.0, -2.0]),
+                WaterMeshVertex::at([2.0, 2.0, -2.0]),
+                WaterMeshVertex::at([0.0, 2.0, 2.0]),
+            ],
+            vec![0, 1, 2],
+            regia_core::glam::Mat4::IDENTITY,
+            WaterLook::lake(),
+        )
+        .expect("mesh");
+        let bodies = [&pond, &lava, &stream, &mesh];
+        let table = [Some(0), Some(1), Some(2), Some(3)];
+        let matched =
+            offscreen_planar_slots(bodies.iter().copied().zip(table), [0.0, 1.0, 0.0, 2.0], [0.0; 3]);
+        // Pond (0), stream (2) and mesh (3) match; lava (1) is excluded.
+        assert_eq!(matched, 0b1101);
+        // Sloped stream plane derived from the stream matches the stream cleanly.
+        let sloped = stream
+            .reflection_plane_for([0.0, 5.0, -5.0])
+            .expect("sloped plane");
+        let sloped_match = offscreen_planar_slots(
+            bodies.iter().copied().zip(table),
+            [sloped.normal.x, sloped.normal.y, sloped.normal.z, sloped.offset],
+            [0.0; 3],
+        );
+        assert_eq!(sloped_match & (1 << 2), 1 << 2);
+        // Plane steeper than 60 degrees matches nothing.
+        assert_eq!(
+            offscreen_planar_slots(bodies.iter().copied().zip(table), [0.9, 0.4, 0.0, 0.0], [0.0; 3],),
+            0
+        );
+    }
+
+    /// ADR-15932: `planar_ssr_blend` switches `planar_misc.x` between 1.0 (blended with SSR) and
+    /// 2.0 (planar replaces SSR directly).
+    #[test]
+    fn planar_ssr_blend_encodes_mode_in_planar_misc() {
+        let clock = WaterClock::default();
+        let reflection = PlanarInputs {
+            clip_from_world: regia_core::glam::Mat4::IDENTITY.to_cols_array_2d(),
+            plane: [0.0, 1.0, 0.0, 0.0],
+            slots: 0b1,
+        };
+        let blended = frame_uniform(
+            &camera(true),
+            &clock,
+            &FrameInputs {
+                planar: Some(reflection),
+                planar_ssr_blend: true,
+                ..inputs(WaterTier::High, true, 0)
+            },
+        );
+        let override_only = frame_uniform(
+            &camera(true),
+            &clock,
+            &FrameInputs {
+                planar: Some(reflection),
+                planar_ssr_blend: false,
+                ..inputs(WaterTier::High, true, 0)
+            },
+        );
+        assert_eq!(blended.planar_misc[0], 1.0);
+        assert_eq!(override_only.planar_misc[0], 2.0);
     }
 
     /// Without a planar reflection, or with one no body lies on, the uniform's planar rows are zero

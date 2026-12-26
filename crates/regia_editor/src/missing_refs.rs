@@ -663,7 +663,7 @@ pub fn dialog_window(ctx: &egui::Context, world: &mut World) -> Option<String> {
                 reference = reference
             ));
             let label = ui.label(tr!("ed-missing-refs-filter", "Filter"));
-            let field = ui.text_edit_singleline(&mut dialog.filter).labelled_by(label.id);
+            let field = ui.add(crate::controls::floor_text_line(ui, &mut dialog.filter)).labelled_by(label.id);
             if !dialog.focus_asked {
                 field.request_focus();
                 dialog.focus_asked = true;

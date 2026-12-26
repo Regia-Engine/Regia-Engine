@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
-//! System sleep detection for desktop Linux handhelds (Steam Deck, batch v020 work item `steam-deck`).
+//! System sleep detection for desktop Linux (handhelds such as the Steam Deck first) and FreeBSD.
 //!
-//! winit raises `suspended` only on Android and iOS: when SteamOS (or any Linux desktop) puts the
-//! machine to sleep, the process is frozen and nothing tells it. After the wake the Vulkan surface
-//! may be outdated or lost, the audio device may have gone, and the frame clock has a gap of
-//! however long the machine slept. Linux has a cheap tell: `CLOCK_MONOTONIC` stops during system
+//! winit raises `suspended` only on Android and iOS: when SteamOS (or any Linux or FreeBSD desktop)
+//! puts the machine to sleep, the process is frozen and nothing tells it. After the wake the Vulkan
+//! surface may be outdated or lost, the audio device may have gone, and the frame clock has a gap
+//! of however long the machine slept. Linux has a cheap tell: `CLOCK_MONOTONIC` stops during system
 //! sleep, `CLOCK_BOOTTIME` keeps counting. If the two drift apart between two polls, the machine
-//! slept for the difference. [`SleepDetector`] watches for that and the runner turns it into a
-//! synthetic `Suspended` → `Resumed` pair, the same path Android's lifecycle takes (surface
-//! dropped and recreated, audio output suspended and restarted, gameplay time not advanced).
+//! slept for the difference. FreeBSD has no clock that counts through a sleep (its `CLOCK_BOOTTIME`
+//! is `CLOCK_UPTIME`), so there the pair is `CLOCK_UPTIME` and the wall clock, which the kernel
+//! steps forward from the hardware clock on resume; a forward step of the wall clock by hand or by
+//! a time daemon reads as a sleep too and costs one surface and audio restart (ADR-15360).
+//! [`SleepDetector`] watches for the drift and the runner turns it into a synthetic `Suspended` →
+//! `Resumed` pair, the same path Android's lifecycle takes (surface dropped and recreated, audio
+//! output suspended and restarted, gameplay time not advanced).
 
 use std::time::Duration;
 
@@ -18,9 +22,9 @@ pub const MIN_REPORTED_SLEEP: Duration = Duration::from_secs(2);
 /// A pair of clock readings: time awake (monotonic) and time since boot including sleep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockReading {
-    /// `CLOCK_MONOTONIC`: does not advance while the system sleeps.
+    /// `CLOCK_MONOTONIC` (FreeBSD: `CLOCK_UPTIME`): does not advance while the system sleeps.
     pub awake: Duration,
-    /// `CLOCK_BOOTTIME`: advances while the system sleeps.
+    /// `CLOCK_BOOTTIME` (FreeBSD: the wall clock): advances while the system sleeps.
     pub boot: Duration,
 }
 
@@ -95,7 +99,13 @@ fn read_clocks() -> Option<ClockReading> {
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+/// FreeBSD: `CLOCK_UPTIME` against the wall clock (`platform/freebsd.rs` says why).
+#[cfg(target_os = "freebsd")]
+fn read_clocks() -> Option<ClockReading> {
+    crate::platform::freebsd::read_sleep_clocks()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 fn read_clocks() -> Option<ClockReading> {
     None
 }
@@ -182,7 +192,7 @@ mod tests {
         assert_eq!(d.observe(r(5, 6)), None);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[test]
     fn live_clocks_do_not_report_a_sleep_between_back_to_back_polls() {
         let mut d = SleepDetector::default();

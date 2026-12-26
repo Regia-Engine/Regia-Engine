@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sfx/door.wav",
+    origin: Generated(
+        generator: "regia_templates:audiogen",
+        seed: 906,
+        params_hash: "b3:18b4f35619696afaec366802cb930a8748e166804993c25a72c31bc7a04b31be",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:c7e41a217567a4481421d5f3dcbbe0c514f86acfbc43602c012748103913e505",
+)

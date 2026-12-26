@@ -494,6 +494,7 @@ pub fn panel_help(panel: crate::shell::Panel) -> Result<PanelHelp, &'static str>
         P::MatchRules => ("user-guide/game-modes.md", "agents/editor-match-rules.md"),
         P::GameView(..) => ("user-guide/editor-guide/play-in-editor.md", "agents/pie-net.md"),
         P::UtilityPanel(..) => ("user-guide/editor.md", "agents/utility-panels.md"),
+        P::ToolView(..) => ("user-guide/editor-guide/tools.md", "agents/editor-tools.md"),
         P::UtilityAi => ("user-guide/navigation-ai.md", "agents/utility-editor.md"),
         P::Goap => ("user-guide/goap.md", "agents/goap-editor.md"),
         P::RigGraph => ("user-guide/animation.md", "agents/rig-graph.md"),
@@ -520,6 +521,7 @@ pub fn panel_help(panel: crate::shell::Panel) -> Result<PanelHelp, &'static str>
             "agents/physics-recorder.md",
         ),
         P::LiveTuning => ("user-guide/editor.md", "agents/live-tuning.md"),
+        P::MeshMaps => ("user-guide/bake-panel.md", "agents/mesh-map-bake.md"),
         P::Agent => ("user-guide/editor.md", "agents/agent-panel.md"),
         P::ExtensionPanel(..) => {
             return Err("an extension's panel is documented by the extension, not the engine book");

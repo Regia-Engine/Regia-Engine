@@ -34,8 +34,14 @@ internal height, `RenderProfile::lod_height(output_height)` = output height time
   was in the CPU model of the drawn surface (`regia_terrain::rendered_height`, which the scatter
   seats rocks on), not in the drawn terrain: ADR-10707 fixed it, and no play-area margin is needed.
 - **When it applies.** Mesh and scatter LOD follow the profile from the next frame. The terrain
-  grid is fixed when its draw is built (`TerrainSharedDraw::new_for_lod_height`): a host that
-  changes its render scale, its output size or this column builds the draw again to follow it.
+  grid follows a running game: `TerrainSharedDraw::rebuild_for_lod_height` rebuilds the cooked or
+  live mesh, the min/max pyramid and the GPU index buffers for the new lod height, and the same
+  height again restores the cell count and the vertex positions.
+  `TerrainSharedDraw::from_cooked` still builds the 32-cell design grid.
+  `TerrainSharedDraw::from_cooked_for_lod_height` builds the grid of that height.
+  `TerrainSharedDraw::new_for_lod_height` is the live constructor for one height. A CPU query
+  published from that mesh (`TerrainCpuQuery`) hits the displayed surface; a query from an older
+  grid, root, revision or height generation refuses.
 
 ## Methods
 

@@ -261,7 +261,10 @@ pub struct GrassLayer {
     patch_select: GrassSelectCache,
     patch_count: u32,
     budget: GrassBudget,
+    /// Sun cascades receiving grass shadows this frame.
     shadow_cascades: u32,
+    /// Per-extra-light cascade cap for extra directional shadow cascades (ADR-16567).
+    extra_shadow_cascades: u32,
     request_generation: u64,
     time: f32,
     prev_time: f32,
@@ -472,6 +475,7 @@ impl GrassLayer {
             patch_count: 0,
             budget: GrassQuality::Off.budget(),
             shadow_cascades: 0,
+            extra_shadow_cascades: 0,
             request_generation: u64::MAX,
             time: 0.0,
             prev_time: 0.0,
@@ -1007,12 +1011,13 @@ impl GrassLayer {
     }
 
     /// The tier this frame runs, its budget and its shadow cascades (the request's tier, else
-    /// the profile's).
+    /// the profile's): `(quality, budget, sun_cascades, extra_cascades_per_light)`.
     fn resolve(
         request: &GrassRequest,
         info: &SharedFrameInfo,
         device: &wgpu::Device,
-    ) -> (GrassQuality, GrassBudget, u32) {
+        has_extra_shadows: bool,
+    ) -> (GrassQuality, GrassBudget, u32, u32) {
         let quality = request
             .quality
             .unwrap_or_else(|| GrassQuality::from_terrain_budget(&info.terrain_budget));
@@ -1021,14 +1026,20 @@ impl GrassLayer {
         budget.full_density_m = budget.full_density_m.min(budget.range_m);
         let shadows_supported = device.limits().max_bind_groups >= regia_render::TERRAIN_SHARED_BIND_GROUPS;
         let mut cascades = budget.shadow_cascades.min(info.cascade_count);
-        if !request.shadows || !shadows_supported || info.cascade_count == 0 {
+        let mut extra_cascades = if has_extra_shadows {
+            budget.shadow_cascades
+        } else {
+            0
+        };
+        if !request.shadows || !shadows_supported || (info.cascade_count == 0 && !has_extra_shadows) {
             budget.shadow_m = 0.0;
             cascades = 0;
+            extra_cascades = 0;
         }
-        if cascades == 0 {
+        if cascades == 0 && extra_cascades == 0 {
             budget.shadow_m = 0.0;
         }
-        (quality, budget, cascades)
+        (quality, budget, cascades, extra_cascades)
     }
 
     /// Applies the handle's request and edits, selects the patches and uploads the frame.
@@ -1040,6 +1051,7 @@ impl GrassLayer {
     /// restricts this frame's eye (ADR-8843): a selected patch whose blade box lies in none of
     /// its frusta leaves the camera passes ([`Self::portal_counts`]); a shadow patch stays for the
     /// cascades with [`PATCH_NO_CAMERA`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         &mut self,
         gpu: &TerrainGpu,
@@ -1048,6 +1060,7 @@ impl GrassLayer {
         upload: &mut SharedUpload<'_>,
         heights_generation: u64,
         portals: Option<&regia_render::viscells::OutdoorPortals>,
+        has_extra_shadows: bool,
     ) {
         let _span = tracing::info_span!("grass_prepare").entered();
         self.frames += 1;
@@ -1092,9 +1105,11 @@ impl GrassLayer {
         if let Some(u) = &self.trample_upload {
             self.trample_on |= !u.frame.stamps.is_empty() || !u.frame.restamps.is_empty();
         }
-        let (quality, budget, cascades) = Self::resolve(&request, info, &gpu.device);
+        let (quality, budget, cascades, extra_cascades) =
+            Self::resolve(&request, info, &gpu.device, has_extra_shadows);
         self.budget = budget;
         self.shadow_cascades = cascades;
+        self.extra_shadow_cascades = extra_cascades;
         let (gpu_wind, wind_factor) = effective_wind(&self.handle.wind(), info.foliage_wind);
         self.gpu_wind = gpu_wind;
         self.subsurface = info.terrain_budget.foliage_subsurface;
@@ -1210,7 +1225,7 @@ impl GrassLayer {
         let swaying = self.sway_scale > 0.0 && self.set.classes.iter().any(|c| c.sway > 0.0);
         // Dynamic-caster class (ADR-2028): in the cascades the renderer refreshes every frame,
         // the shadow is the swayed blade, and the shadow patches are reported as dynamic boxes.
-        let cascade_bits = ((1u16 << cascades.min(4)) - 1) as u8;
+        let cascade_bits = ((1u16 << cascades.max(extra_cascades).min(4)) - 1) as u8;
         self.shadow_sway_mask = if swaying && self.clock_moved && drawing_now {
             info.dynamic_shadow_cascades & cascade_bits
         } else {
@@ -1261,7 +1276,11 @@ impl GrassLayer {
         if self.shadow_sway_mask != 0 {
             key = fnv(key, &[self.shadow_sway_mask]);
         }
-        self.shadow_key = if cascades > 0 && drawing_now { key | 1 } else { 0 };
+        self.shadow_key = if (cascades > 0 || extra_cascades > 0) && drawing_now {
+            key | 1
+        } else {
+            0
+        };
         let mut content = fnv(key, &[u8::from(drawing_now)]);
         if self.subsurface {
             // The foliage transmission changes the colour, not the shadow (ADR-3170).
@@ -1572,7 +1591,7 @@ impl GrassLayer {
                     .map_or([[0.0; 4]; crate::grass::GRASS_WAKE_ROWS], |w| w.gpu_rows()),
                 counts: [
                     self.patch_count,
-                    u32::from(self.shadow_cascades > 0),
+                    u32::from(self.shadow_cascades > 0 || self.extra_shadow_cascades > 0),
                     segments[0],
                     segments[1],
                 ],
@@ -1676,6 +1695,56 @@ impl GrassLayer {
         for r in regions {
             pass.set_bind_group(2, bind, &[r as u32 * g.lod_stride]);
             pass.draw_indexed_indirect(&g.state, (r as u64) * 20);
+        }
+    }
+
+    /// Draws the shadow blades into extra directional shadow cascade `extra_index`
+    /// (`cascade_in_light` = cascade slot within its extra light, ADR-16567).
+    pub(crate) fn draw_extra<'a>(
+        &'a self,
+        gpu: &'a TerrainGpu,
+        pass: &mut wgpu::RenderPass<'a>,
+        extra_index: u32,
+        cascade_in_light: u32,
+    ) {
+        if self.patch_count == 0 || cascade_in_light >= self.extra_shadow_cascades {
+            return;
+        }
+        let Some(g) = self.gpu.as_ref() else {
+            return;
+        };
+        let (Some(pipelines), Some(bind)) = (g.pipelines.as_ref(), g.draw_bind.as_ref()) else {
+            return;
+        };
+        let sway = cascade_in_light < 8 && (self.shadow_sway_mask >> cascade_in_light) & 1 == 1;
+        let Some(pipeline) = (if sway {
+            pipelines.shadow_sway.as_ref()
+        } else {
+            pipelines.shadow.as_ref()
+        }) else {
+            return;
+        };
+        let slot = super::EXTRA_SHADOW_SLOT_BASE as usize + extra_index as usize;
+        let Some(cascade_bind) = gpu.cascade_binds.get(slot) else {
+            return;
+        };
+        let _span = tracing::trace_span!("grass_draw_extra_shadow", extra_index).entered();
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &gpu.frame_bind, &[]);
+        pass.set_bind_group(1, &gpu.terrain_bind, &[]);
+        pass.set_bind_group(4, cascade_bind, &[]);
+        pass.set_index_buffer(g.index.slice(..), wgpu::IndexFormat::Uint16);
+        pass.set_bind_group(2, bind, &[SHADOW as u32 * g.lod_stride]);
+        pass.draw_indexed_indirect(&g.state, (SHADOW as u64) * 20);
+    }
+
+    /// Identity of what the grass draws into extra directional cascade `extra_index`
+    /// (`0` when it draws none there).
+    pub(crate) fn extra_cascade_shadow_key(&self, extra_index: u32, cascade_in_light: u32) -> u64 {
+        if cascade_in_light < self.extra_shadow_cascades && self.patch_count > 0 {
+            self.shadow_key.rotate_left(extra_index + 19)
+        } else {
+            0
         }
     }
 

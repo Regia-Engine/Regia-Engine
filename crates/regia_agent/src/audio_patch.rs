@@ -5,6 +5,7 @@
 //! A world without [`regia_audio::Audio`] returns `UNSUPPORTED` (`F0013`).
 
 use regia_app::prelude::*;
+use regia_audio::hover_drive::HoverDrive;
 use regia_audio::{Audio, AudioError};
 use serde_json::{Value, json};
 
@@ -15,10 +16,25 @@ use crate::protocol::{self, RpcError};
 /// layers (kind, volume, pitch, one-shot and grain counts).
 pub fn patch_state(world: &mut World) -> Result<Value, RpcError> {
     require_audio(world)?;
-    let patches = world.resource::<Audio>().patch_state();
-    serde_json::to_value(&patches)
-        .map(|patches| json!({ "patches": patches }))
-        .map_err(|e| RpcError::internal(e.to_string()))
+    #[derive(serde::Serialize)]
+    struct State {
+        #[serde(flatten)]
+        patch: regia_audio::PatchInfo,
+        drive: Option<HoverDrive>,
+    }
+    let patches: Vec<_> = world
+        .resource::<Audio>()
+        .patch_state()
+        .into_iter()
+        .map(|patch| {
+            let drive = patch
+                .entity
+                .and_then(|bits| world.get::<HoverDrive>(Entity::from_bits(bits)))
+                .copied();
+            State { patch, drive }
+        })
+        .collect();
+    Ok(json!({ "patches": patches }))
 }
 
 /// `audio.patch_trigger`: fires a one-shot layer of a spawned patch now (its cooldown applies).
@@ -194,11 +210,23 @@ mod tests {
             .resource_mut::<Audio>()
             .spawn_patch(patch())
             .expect("spawns");
+        let body = app.world_mut().spawn(HoverDrive::default()).id();
+        let attached = app
+            .world_mut()
+            .resource_mut::<Audio>()
+            .spawn_attached_patch(patch(), body, Default::default(), Default::default())
+            .expect("spatial patch");
         let world = app.world_mut();
 
         let state = call(world, "audio.patch_state", json!({}));
         assert!(state.error.is_none(), "{:?}", state.error);
         let state = state.result.expect("state");
+        let spatial = &state["patches"][1];
+        assert_eq!(spatial["id"], attached);
+        assert_eq!(spatial["entity"], body.to_bits());
+        assert_eq!(spatial["drive"]["pitch"], 0.5);
+        assert_eq!(spatial["hearing"]["doppler"], 1.0);
+        assert_eq!(spatial["layers"][1]["fired_this_tick"], 0);
         let patch = &state["patches"][0];
         assert_eq!(patch["id"], id);
         assert_eq!(patch["parameters"][0]["binding"], "Rover.speed");

@@ -556,16 +556,15 @@ where
 const ADRENO_TRANSMIT_SHORT_SETS: usize = 3;
 
 /// The single blocks a family cannot compose alone on Adreno (ADR-10861): the lightmap shade of
-/// the visibility resolve has the largest base (10 572), 129 under the ceiling.
+/// the visibility resolve has the largest base (10 528), 173 under the ceiling.
 const FAMILY_SINGLE_DROPS: [(ForwardFamily, ForwardExtras); 2] = [
     (ForwardFamily::VisbufferLightmap, ForwardExtras::DEBUG_VIEWS),
     (ForwardFamily::VisbufferLightmap, ForwardExtras::EXTRA_LIGHTS),
 ];
 
 /// Upper bound on the `(family, set)` pairs (11 families x 64 sets) that drop a block
-/// (ADR-10861). The other ten families drop 295 pairs, under the previous bound of 301.
-/// `detail_uv1` adds 21 pairs (ADR-16444). Lower it when an Adreno size cut lands.
-const FAMILY_DROP_PAIRS: usize = 322;
+/// (ADR-10861), `detail_uv1`'s included (ADR-16444). Lower it when an Adreno size cut lands.
+const FAMILY_DROP_PAIRS: usize = 312;
 
 /// ADR-10861: every forward family's Adreno composition, for every block set a frame can give it
 /// (the pane trace changes no family entry), measured; what [`family_extras`] keeps of each is

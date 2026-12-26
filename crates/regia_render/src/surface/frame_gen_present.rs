@@ -631,6 +631,7 @@ fn render_tick(
     }
     window.runtime.0.retain_occlusion_views(frame.views.len());
     window.runtime.0.set_occlusion_view(*view_index);
+    window.runtime.0.set_next_view_up(frame.view_up(*view_index));
     window
         .runtime
         .0

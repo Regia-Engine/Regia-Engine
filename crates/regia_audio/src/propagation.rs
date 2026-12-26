@@ -240,7 +240,11 @@ pub(crate) fn propagate_into(
             coda_secs: 0.0,
             coda_mix: 0.0,
             pan: spatial.pan,
-            pitch_ratio: spatial.pitch_ratio,
+            pitch_ratio: if own_vehicle || propagation.class == PathClass::Body {
+                1.0
+            } else {
+                spatial.pitch_ratio
+            },
             felt: 0.0,
             contact_weight: 1.0,
         });

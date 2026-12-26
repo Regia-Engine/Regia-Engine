@@ -160,14 +160,25 @@ Four surfaces implement the trait:
 - **`geom::height::HeightGrid`**, a lattice of square cells with `cols x rows` f32 samples, row-major
   (`samples[iz * cols + ix]`). `HeightGrid::new(frame, interp, cols, rows, samples)` refuses a grid
   under 2 x 2, a wrong sample count and a spacing that is not a finite number above 0
-  (`HeightGridError`). A `GridFrame` places it: `origin` (the low corner), `spacing`, `mirror_x`
-  (column 0 at the `+x` edge), `height_scale` (meters per sample unit) and the `GridConvention`
-  (`SpanNMinus1`: `n` samples span `extent`, both edges sampled; `SpanN`: they span `n` cells and the
-  far edge is unsampled).
-  - Heights come from `HeightInterp`: `Bilinear`; `TwoTriangle { diagonal, tie, form }`, which says
-    which diagonal splits each cell, which triangle owns the diagonal's points and whether the plane
-    is evaluated with barycentric weights or from a corner (the rustdoc gives each form's exact
+  (`HeightGridError`). A `GridFrame` places it: `origin` (the low corner directly — pass `[0.0, 0.0]`
+  or `[corner_x, corner_z]` for a corner-origin grid, or `[-extent_x / 2, -extent_z / 2]` for a
+  centred grid), `spacing`, `mirror_x` (column 0 at the `+x` edge), `height_scale: Scale`
+  (`Scale::Mul(f)` for `sample * f`, default `Scale::IDENTITY = Scale::Mul(1.0)`, or `Scale::Div(d)`
+  for exact IEEE `f32` `sample / d`, which is not bit-identical to `sample * (1.0 / d)`), and the
+  `GridConvention` (`SpanNMinus1`: `n` samples span `extent`, both edges sampled; `SpanN`: they span
+  `n` cells and the far edge is unsampled).
+  - Heights come from `HeightInterp`: `Bilinear`, `BilinearDiff`; `TwoTriangle { diagonal, tie, form }`,
+    which says which diagonal splits each cell (`Diagonal::Rising`, `Falling`, `CheckerRising`,
+    `CheckerFalling`), which triangle owns the diagonal's points, and how the plane is evaluated
+    (`TriangleForm::Barycentric`, `TriangleForm::Corner`, or `TriangleForm::Origin`, which evaluates
+    `(h00 + u * du) + v * dv` from the cell's `(0, 0)` sample; the rustdoc gives each form's exact
     operation order); or `Custom(CustomInterp)`, your own height and slope functions.
+  - Boundary and cell-index rules: `with_edge_rule(EdgeRule)` supports `Clamp` (default, flat past
+    the border), `NoneOutside`, `Wrap`, `Extrapolate` (extends the nearest edge cell's triangle plane
+    linearly past the border; out-of-range sample reads clamp to the edge sample), and
+    `Custom(EdgeRuleFn)`. `with_cell_rule(CellRule)` picks `Floor` (default, floors
+    `(coord - origin) / spacing`) or `TruncateWorld` (truncates `coord / spacing` toward zero
+    relative to `trunc(origin / spacing)` with signed local offset `k - index`).
   - `gradient` uses the owning triangle's slope for two-triangle grids and the supplied slope
     function for custom grids; bilinear grids use central differences at `x ± spacing` and
     `z ± spacing`. `footprint_gradient` is the slope of the uniform cubic
@@ -175,9 +186,19 @@ Four surfaces implement the trait:
     `normal(gradient)` is the unit up-facing normal.
   - `peaks()` keeps the highest sample of each tile. `peak_between(a, b)` is a height at or above the
     undisplaced surface under a level segment, and `above_run` uses it to let a ray march skip. A
-    custom interpolation is bounded only while its `within_cell` is `true`. `with_peak_bound(PeakBound
-    { tile_cells, pad_cells, relative, absolute })` sets the tile size, the padding and the rounding
-    margin. The bound assumes a finite frame and decoded samples. Margins are unchecked caller
+    custom interpolation is bounded only while its `within_cell` is `true`; under
+    `EdgeRule::Extrapolate` a segment must stay inside the grid to skip, and under
+    `CellRule::TruncateWorld` the origin must be cell-aligned (negative world coordinates use the
+    derived conservative `[-1, 1] x [-1, 1]` tile upper bound and multiply the margin by
+    `PeakBound::negative_side_scale`, default `1.0`).
+    `with_peak_bound(PeakBound { tile_cells, pad_cells, relative, absolute, margin,
+    negative_side_scale })` sets the tile split size (`tile_cells`), padding, margin coefficients,
+    `PeakMargin` (`TopAndLowest`, the default `(top + (|top| + |lowest|) * relative) + absolute`, or
+    `TopOnly`, `(top + |top| * relative) + absolute`; see `PeakBound::top_margin`), and
+    `negative_side_scale`. `HeightGrid` and `HeightField` snapshots are version 3; a grid that
+    uses one of these options adds an extension block, and version 2 frames go through
+    `upgrade_height_grid_snapshot` / `upgrade_height_field_snapshot` (ADR-15911, ADR-16752).
+    The bound assumes a finite frame and decoded samples. Margins are unchecked caller
     parameters: use finite, nonnegative values large enough to cover rounding. `within_cell` is the
     promise that a custom callback never exceeds its cell's highest decoded sample.
 - **`field::DisplacementField`**, traveling fronts and expanding rings (`DisplacementWave`) summed in

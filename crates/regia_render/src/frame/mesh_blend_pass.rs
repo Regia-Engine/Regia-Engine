@@ -127,9 +127,85 @@ struct Armed<'a> {
     views: Views,
 }
 
+/// What the `after_opaque` site hands the blend.
+pub(super) struct MeshBlendSite<'a> {
+    /// The frame's scene (the quality switch).
+    pub scene: &'a super::FrameScene<'a>,
+    /// The frame's modes and matrices.
+    pub modes: &'a super::steps::modes::FrameModes,
+    /// The frame's output.
+    pub target: &'a super::FrameTarget<'a>,
+    /// The frame's draws.
+    pub draws: &'a [super::Draw],
+    /// The single-sample frame depth.
+    pub depth: &'a wgpu::TextureView,
+    /// The forward pass's linear HDR color, `None` on a display-referred frame.
+    pub hdr_view: Option<&'a wgpu::TextureView>,
+    /// Format of the color the forward pass wrote.
+    pub color_format: wgpu::TextureFormat,
+    /// Color and depth size.
+    pub size: (u32, u32),
+    /// The color attachments' sample count.
+    pub samples: u32,
+}
+
+impl super::FrameRenderer {
+    /// Blends the opaque image at mesh seams (ADR-16524). Off, or an MSAA frame, records
+    /// nothing, so the default forward frame does not allocate or change a pixel.
+    pub(super) fn record_mesh_blend(
+        &mut self,
+        d: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        site: &MeshBlendSite<'_>,
+    ) -> Result<(), crate::RenderError> {
+        // The linear HDR target when the frame has one. Otherwise the output, and only when
+        // that texture can be sampled: a swapchain cannot.
+        let output_sampleable = site
+            .target
+            .color
+            .is_some_and(|tex| tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
+        let blend_color = match site.hdr_view {
+            Some(view) => Some(view),
+            None if output_sampleable => Some(site.target.view),
+            None => None,
+        };
+        let Some(color) = blend_color else {
+            return Ok(());
+        };
+        if !site.scene.quality.mesh_blend || site.samples != 1 {
+            return Ok(());
+        }
+        let modes = site.modes;
+        let viewport = if modes.linear_hdr {
+            [0.0, 0.0, modes.internal_w as f32, modes.internal_h as f32]
+        } else {
+            modes.viewport
+        };
+        record(
+            &mut self.mesh_blend,
+            d,
+            &mut self.belt,
+            encoder,
+            &MeshBlendInputs {
+                materials: &self.materials,
+                meshes: &self.meshes,
+                draws: site.draws,
+                depth: site.depth,
+                color,
+                color_format: site.color_format,
+                view_proj: modes.view_proj.to_cols_array_2d(),
+                width: site.size.0,
+                height: site.size.1,
+                viewport,
+                vis: self.visbuffer.mesh_blend_sources(),
+            },
+        )
+    }
+}
+
 /// Records the blend. The caller runs this only when the profile flag is on and the frame
 /// is single-sample, so a default frame neither allocates nor changes a pixel.
-pub(super) fn record(
+fn record(
     gpu: &mut MeshBlendGpu,
     device: &wgpu::Device,
     belt: &mut crate::staging::StagingBelt,

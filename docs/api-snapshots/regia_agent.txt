@@ -124,11 +124,22 @@ LocalReply impl Debug	derive(Debug)
 MAX_AUDIT_ENTITIES	pub const MAX_AUDIT_ENTITIES: usize
 MAX_AUDIT_PATH_BYTES	pub const MAX_AUDIT_PATH_BYTES: usize
 MAX_OVERVIEW_MARKERS	pub const MAX_OVERVIEW_MARKERS: usize
+MeshBakeFn	pub type MeshBakeFn = fn(&Value, Arc<AtomicU32>, Arc<AtomicU32>, Arc<AtomicBool>) -> Result<Value, (&'static str, String)>
+MeshBakeHook	pub struct MeshBakeHook { pub bake: MeshBakeFn, pub batch: MeshBakeFn, pub stale: MeshBakeStaleFn }
+MeshBakeHook impl Clone	derive(Clone)
+MeshBakeHook impl Copy	derive(Copy)
+MeshBakeHook impl Resource	derive(Resource)
+MeshBakeStaleFn	pub type MeshBakeStaleFn = fn(&Value) -> Result<bool, (&'static str, String)>
 MontageEditHistory	pub struct MontageEditHistory { .. }
 MontageEditHistory impl Default	derive(Default)
 MontageEditHistory impl Resource	derive(Resource)
 MontageEditHistory::depth	pub fn depth(&self, _: &str) -> usize
 PROFILER_COUNTER_NAMES	pub const MAX_COUNTER_NAMES: usize
+Pick2dHandler	pub type Pick2dHandler = fn(&mut World, &Value) -> Result<Value, RpcError>
+Pick2dHook	pub struct Pick2dHook(pub Pick2dHandler);
+Pick2dHook impl Clone	derive(Clone)
+Pick2dHook impl Copy	derive(Copy)
+Pick2dHook impl Resource	derive(Resource)
 PlantExportHook	pub struct PlantExportHook { pub write: fn(&regia_procgen::plant::ExportJob, &std::path::Path) -> Result<regia_procgen::plant::WrittenPlant, regia_procgen::plant::PlantBuildError>, pub load_mesh: fn(&std::path::Path, &str) -> Result<regia_procgen::data::MeshData, String> }
 PlantExportHook impl Clone	derive(Clone)
 PlantExportHook impl Copy	derive(Copy)
@@ -241,6 +252,13 @@ anim_trail::MAX_TRAIL_BONES	pub const MAX_TRAIL_BONES: usize
 anim_trail::TRAIL_ERROR_CODES	pub const TRAIL_ERROR_CODES: [&str; 6]
 anim_trail::trail	pub fn trail(_: &mut World, _: &Value) -> Result<Value, RpcError>
 audit_targets	pub fn audit_targets(_: &Value) -> (Vec<u64>, Vec<String>)
+automation	pub mod automation
+automation::AutomationTokens	pub struct AutomationTokens { .. }
+automation::AutomationTokens impl Clone	derive(Clone)
+automation::AutomationTokens impl Resource	derive(Resource)
+automation::AutomationTokens::issue	pub fn issue(&self, _: ToolScope) -> (String, u64)
+automation::AutomationTokens::new	pub fn new(_: PathBuf) -> Self
+automation::AutomationTokens::revoke	pub fn revoke(&self, _: u64)
 bake_export	pub mod bake_export
 bake_export::AUTO_BRICK_MARGIN_M	pub const AUTO_BRICK_MARGIN_M: f32
 bake_export::AUTO_BRICK_MAX_PROBES	pub const AUTO_BRICK_MAX_PROBES: u32
@@ -429,6 +447,7 @@ client	pub mod client
 client::Client	pub struct Client { .. }
 client::Client::call	pub fn call(&mut self, _: &str, _: Value) -> Result<Value, ClientError>
 client::Client::connect	pub fn connect(_: &str, _: &str) -> Result<Self, ClientError>
+client::Client::connect_assistant	pub fn connect_assistant(_: &Path) -> Result<Self, ClientError>
 client::Client::connect_local	pub fn connect_local(_: &str, _: &str) -> Result<Self, ClientError>
 client::Client::connect_project	pub fn connect_project(_: &Path) -> Result<Self, ClientError>
 client::Client::connect_remote	pub fn connect_remote(_: std::net::SocketAddr, _: &str) -> Result<Self, ClientError>
@@ -448,6 +467,116 @@ cloth::share_cloth_asset	pub fn share_cloth_asset(_: &mut World, _: &[Entity], _
 collision_report	pub mod collision_report
 collision_report::collision_report	pub fn collision_report(_: &mut World, _: &Value) -> Result<Value, RpcError>
 collision_report::report_json	pub fn report_json(_: &str, _: AssetId, _: Option<&CookedCollisionSet>) -> Value
+compact_surface	#[cfg(feature = "compact-surface")] pub mod compact_surface
+compact_surface::Act	#[cfg(feature = "compact-surface")] pub enum Act { Spawn { id: String, x: i32, y: i32, z: i32, hx: i32, hy: i32, hz: i32 }, Move { id: String, x: i32, y: i32, z: i32 }, Remove { id: String } }
+compact_surface::Act impl Clone	#[cfg(feature = "compact-surface")] derive(Clone)
+compact_surface::Act impl Debug	#[cfg(feature = "compact-surface")] derive(Debug)
+compact_surface::Act impl Eq	#[cfg(feature = "compact-surface")] derive(Eq)
+compact_surface::Act impl PartialEq	#[cfg(feature = "compact-surface")] derive(PartialEq)
+compact_surface::Axis	#[cfg(feature = "compact-surface")] pub enum Axis { X, Y, Z }
+compact_surface::Axis impl Clone	#[cfg(feature = "compact-surface")] derive(Clone)
+compact_surface::Axis impl Copy	#[cfg(feature = "compact-surface")] derive(Copy)
+compact_surface::Axis impl Debug	#[cfg(feature = "compact-surface")] derive(Debug)
+compact_surface::Axis impl Eq	#[cfg(feature = "compact-surface")] derive(Eq)
+compact_surface::Axis impl PartialEq	#[cfg(feature = "compact-surface")] derive(PartialEq)
+compact_surface::Axis::name	#[cfg(feature = "compact-surface")] pub fn name(self) -> &'static str
+compact_surface::Axis::parse	#[cfg(feature = "compact-surface")] pub fn parse(_: &str) -> Result<Self, CompactError>
+compact_surface::COORD_LIMIT	#[cfg(feature = "compact-surface")] pub const COORD_LIMIT: i32
+compact_surface::Clearance	#[cfg(feature = "compact-surface")] pub struct Clearance { pub id_a: String, pub id_b: String, pub distance_sq: i64, pub distance_floor: i64 }
+compact_surface::Clearance impl Clone	#[cfg(feature = "compact-surface")] derive(Clone)
+compact_surface::Clearance impl Debug	#[cfg(feature = "compact-surface")] derive(Debug)
+compact_surface::Clearance impl Eq	#[cfg(feature = "compact-surface")] derive(Eq)
+compact_surface::Clearance impl PartialEq	#[cfg(feature = "compact-surface")] derive(PartialEq)
+compact_surface::CompactError	#[cfg(feature = "compact-surface")] pub enum CompactError { UnknownVerb, UnknownObject { id: String }, DuplicateId { id: String }, BadId, BadNumber, BadExtent, CoordRange, EmptyBatch, BatchTooLong, TooManyObjects, RolledBack { index: usize, cause: Box<CompactError> }, NoCheckpoint, UnknownKind, UnknownMethod, BadAxis, NeedTwoObjects, BadImage, ImageSize, UnknownField, BadArgs, RestoreMismatch, BadCheckpoint }
+compact_surface::CompactError impl Clone	#[cfg(feature = "compact-surface")] derive(Clone)
+compact_surface::CompactError impl Debug	#[cfg(feature = "compact-surface")] derive(Debug)
+compact_surface::CompactError impl Display	#[cfg(feature = "compact-surface")] impl Display for CompactError
+compact_surface::CompactError impl Eq	#[cfg(feature = "compact-surface")] derive(Eq)
+compact_surface::CompactError impl Error	#[cfg(feature = "compact-surface")] impl Error for CompactError
+compact_surface::CompactError impl PartialEq	#[cfg(feature = "compact-surface")] derive(PartialEq)
+compact_surface::CompactError::code	#[cfg(feature = "compact-surface")] pub fn code(&self) -> &'static str
+compact_surface::CompactSession	#[cfg(feature = "compact-surface")] pub struct CompactSession { .. }
+compact_surface::CompactSession impl Clone	#[cfg(feature = "compact-surface")] derive(Clone)
+compact_surface::CompactSession impl Debug	#[cfg(feature = "compact-surface")] derive(Debug)
+compact_surface::CompactSession impl Default	#[cfg(feature = "compact-surface")] derive(Default)
+compact_surface::CompactSession impl Resource	#[cfg(feature = "compact-surface")] derive(Resource)
+compact_surface::CompactSession::set_views	#[cfg(feature = "compact-surface")] pub fn set_views(&mut self, _: QuadViews<'_>) -> Result<(), CompactError>
+compact_surface::CompactSession::world	#[cfg(feature = "compact-surface")] pub fn world(&self) -> &CompactWorld
+compact_surface::CompactTool	#[cfg(feature = "compact-surface")] pub enum CompactTool { Look, Query, Act, Undo }
+compact_surface::CompactTool impl Clone	#[cfg(feature = "compact-surface")] derive(Clone)
+compact_surface::CompactTool impl Copy	#[cfg(feature = "compact-surface")] derive(Copy)
+compact_surface::CompactTool impl Debug	#[cfg(feature = "compact-surface")] derive(Debug)
+compact_surface::CompactTool impl Eq	#[cfg(feature = "compact-surface")] derive(Eq)
+compact_surface::CompactTool impl PartialEq	#[cfg(feature = "compact-surface")] derive(PartialEq)
+compact_surface::CompactTool::name	#[cfg(feature = "compact-surface")] pub fn name(self) -> &'static str
+compact_surface::CompactWorld	#[cfg(feature = "compact-surface")] pub struct CompactWorld { .. }
+compact_surface::CompactWorld impl Clone	#[cfg(feature = "compact-surface")] derive(Clone)
+compact_surface::CompactWorld impl Debug	#[cfg(feature = "compact-surface")] derive(Debug)
+compact_surface::CompactWorld impl Default	#[cfg(feature = "compact-surface")] derive(Default)
+compact_surface::CompactWorld impl Eq	#[cfg(feature = "compact-surface")] derive(Eq)
+compact_surface::CompactWorld impl PartialEq	#[cfg(feature = "compact-surface")] derive(PartialEq)
+compact_surface::CompactWorld::apply_batch	#[cfg(feature = "compact-surface")] pub fn apply_batch(&mut self, _: &[Act]) -> Result<usize, CompactError>
+compact_surface::CompactWorld::from_bytes	#[cfg(feature = "compact-surface")] pub fn from_bytes(_: &[u8]) -> Result<Self, CompactError>
+compact_surface::CompactWorld::get	#[cfg(feature = "compact-surface")] pub fn get(&self, _: &str) -> Option<&Solid>
+compact_surface::CompactWorld::is_empty	#[cfg(feature = "compact-surface")] pub fn is_empty(&self) -> bool
+compact_surface::CompactWorld::iter	#[cfg(feature = "compact-surface")] pub fn iter(&self) -> impl Iterator<Item = (&str, Solid)> + '_
+compact_surface::CompactWorld::len	#[cfg(feature = "compact-surface")] pub fn len(&self) -> usize
+compact_surface::CompactWorld::new	#[cfg(feature = "compact-surface")] pub fn new() -> Self
+compact_surface::CompactWorld::to_bytes	#[cfg(feature = "compact-surface")] pub fn to_bytes(&self) -> Vec<u8>
+compact_surface::CompactWorld::undo	#[cfg(feature = "compact-surface")] pub fn undo(&mut self) -> Result<(), CompactError>
+compact_surface::CompactWorld::undo_depth	#[cfg(feature = "compact-surface")] pub fn undo_depth(&self) -> usize
+compact_surface::GbnfError	#[cfg(feature = "compact-surface")] pub enum GbnfError { DuplicateRule, NoRoot, BadGrammar, Limit }
+compact_surface::GbnfError impl Clone	#[cfg(feature = "compact-surface")] derive(Clone)
+compact_surface::GbnfError impl Debug	#[cfg(feature = "compact-surface")] derive(Debug)
+compact_surface::GbnfError impl Eq	#[cfg(feature = "compact-surface")] derive(Eq)
+compact_surface::GbnfError impl PartialEq	#[cfg(feature = "compact-surface")] derive(PartialEq)
+compact_surface::MAX_ACTS	#[cfg(feature = "compact-surface")] pub const MAX_ACTS: usize
+compact_surface::MAX_EXTENT	#[cfg(feature = "compact-surface")] pub const MAX_EXTENT: i32
+compact_surface::MAX_GRAMMAR_INPUT	#[cfg(feature = "compact-surface")] pub const MAX_GRAMMAR_INPUT: usize
+compact_surface::MAX_OBJECTS	#[cfg(feature = "compact-surface")] pub const MAX_OBJECTS: usize
+compact_surface::MAX_UNDO	#[cfg(feature = "compact-surface")] pub const MAX_UNDO: usize
+compact_surface::MIN_EXTENT	#[cfg(feature = "compact-surface")] pub const MIN_EXTENT: i32
+compact_surface::OutlineSeg	#[cfg(feature = "compact-surface")] pub struct OutlineSeg { pub u0: i32, pub v0: i32, pub u1: i32, pub v1: i32 }
+compact_surface::OutlineSeg impl Clone	#[cfg(feature = "compact-surface")] derive(Clone)
+compact_surface::OutlineSeg impl Copy	#[cfg(feature = "compact-surface")] derive(Copy)
+compact_surface::OutlineSeg impl Debug	#[cfg(feature = "compact-surface")] derive(Debug)
+compact_surface::OutlineSeg impl Eq	#[cfg(feature = "compact-surface")] derive(Eq)
+compact_surface::OutlineSeg impl Ord	#[cfg(feature = "compact-surface")] derive(Ord)
+compact_surface::OutlineSeg impl PartialEq	#[cfg(feature = "compact-surface")] derive(PartialEq)
+compact_surface::OutlineSeg impl PartialOrd	#[cfg(feature = "compact-surface")] derive(PartialOrd)
+compact_surface::QuadViews	#[cfg(feature = "compact-surface")] pub struct QuadViews<'a> { pub width: u32, pub height: u32, pub front: &'a[u8], pub side: &'a[u8], pub top: &'a[u8], pub persp: &'a[u8] }
+compact_surface::Section	#[cfg(feature = "compact-surface")] pub struct Section { pub axis: Axis, pub at: i32, pub rects: Vec<SliceRect>, pub outline: Vec<OutlineSeg> }
+compact_surface::Section impl Clone	#[cfg(feature = "compact-surface")] derive(Clone)
+compact_surface::Section impl Debug	#[cfg(feature = "compact-surface")] derive(Debug)
+compact_surface::Section impl Eq	#[cfg(feature = "compact-surface")] derive(Eq)
+compact_surface::Section impl PartialEq	#[cfg(feature = "compact-surface")] derive(PartialEq)
+compact_surface::SliceRect	#[cfg(feature = "compact-surface")] pub struct SliceRect { pub id: String, pub u0: i32, pub v0: i32, pub u1: i32, pub v1: i32 }
+compact_surface::SliceRect impl Clone	#[cfg(feature = "compact-surface")] derive(Clone)
+compact_surface::SliceRect impl Debug	#[cfg(feature = "compact-surface")] derive(Debug)
+compact_surface::SliceRect impl Eq	#[cfg(feature = "compact-surface")] derive(Eq)
+compact_surface::SliceRect impl PartialEq	#[cfg(feature = "compact-surface")] derive(PartialEq)
+compact_surface::Solid	#[cfg(feature = "compact-surface")] pub struct Solid { pub x: i32, pub y: i32, pub z: i32, pub hx: i32, pub hy: i32, pub hz: i32 }
+compact_surface::Solid impl Clone	#[cfg(feature = "compact-surface")] derive(Clone)
+compact_surface::Solid impl Copy	#[cfg(feature = "compact-surface")] derive(Copy)
+compact_surface::Solid impl Debug	#[cfg(feature = "compact-surface")] derive(Debug)
+compact_surface::Solid impl Eq	#[cfg(feature = "compact-surface")] derive(Eq)
+compact_surface::Solid impl PartialEq	#[cfg(feature = "compact-surface")] derive(PartialEq)
+compact_surface::ToolCensus	#[cfg(feature = "compact-surface")] pub struct ToolCensus { pub look: usize, pub query: usize, pub act: usize, pub undo: usize }
+compact_surface::ToolCensus impl Clone	#[cfg(feature = "compact-surface")] derive(Clone)
+compact_surface::ToolCensus impl Copy	#[cfg(feature = "compact-surface")] derive(Copy)
+compact_surface::ToolCensus impl Debug	#[cfg(feature = "compact-surface")] derive(Debug)
+compact_surface::ToolCensus impl Eq	#[cfg(feature = "compact-surface")] derive(Eq)
+compact_surface::ToolCensus impl PartialEq	#[cfg(feature = "compact-surface")] derive(PartialEq)
+compact_surface::ToolCensus::methods	#[cfg(feature = "compact-surface")] pub fn methods(self) -> usize
+compact_surface::clearance	#[cfg(feature = "compact-surface")] pub fn clearance(_: &CompactWorld) -> Result<Clearance, CompactError>
+compact_surface::export_act_gbnf	#[cfg(feature = "compact-surface")] pub fn export_act_gbnf() -> String
+compact_surface::gbnf_accepts	#[cfg(feature = "compact-surface")] pub fn gbnf_accepts(_: &str, _: &str) -> Result<bool, GbnfError>
+compact_surface::install_compact_surface	#[cfg(feature = "compact-surface")] pub fn install_compact_surface(_: &mut World)
+compact_surface::pack_quad	#[cfg(feature = "compact-surface")] pub fn pack_quad(_: QuadViews<'_>) -> Result<Vec<u8>, CompactError>
+compact_surface::sample_act_calls	#[cfg(feature = "compact-surface")] pub fn sample_act_calls() -> Vec<String>
+compact_surface::section_outline	#[cfg(feature = "compact-surface")] pub fn section_outline(_: &CompactWorld, _: Axis, _: i32) -> Section
+compact_surface::tool_for_method	#[cfg(feature = "compact-surface")] pub fn tool_for_method(_: &MethodSchema) -> CompactTool
+compact_surface::tool_for_name	#[cfg(feature = "compact-surface")] pub fn tool_for_name(_: &str, _: bool) -> CompactTool
 contract	pub mod contract
 contract::CLIP_REPORT_TOLERANCE_MAX	pub const CLIP_REPORT_TOLERANCE_MAX: f64
 contract::CLIP_REPORT_TOLERANCE_MIN	pub const CLIP_REPORT_TOLERANCE_MIN: f64
@@ -520,6 +649,36 @@ cook_package::RegiaCliProgram impl Debug	derive(Debug)
 cook_package::RegiaCliProgram impl Resource	derive(Resource)
 cook_package::command_args	pub fn command_args(_: PipelineMethod, _: &Value) -> Result<(Vec<String>, String), RpcError>
 cook_package::fuzz_load	pub fn fuzz_load(_: &[u8]) -> Result<Vec<u8>, String>
+crowd_files	pub mod crowd_files
+crowd_files::CROWD_FILE_FORMAT	pub const CROWD_FILE_FORMAT: &str
+crowd_files::CROWD_FILE_IO	pub const CROWD_FILE_IO: &str
+crowd_files::CrowdFileError	pub struct CrowdFileError { pub code: String, pub path: Option<String>, pub message: String }
+crowd_files::CrowdFileError impl Clone	derive(Clone)
+crowd_files::CrowdFileError impl Debug	derive(Debug)
+crowd_files::CrowdFileError impl Eq	derive(Eq)
+crowd_files::CrowdFileError impl From	impl From<AuthoredError> for CrowdFileError
+crowd_files::CrowdFileError impl From	impl From<CrowdBakeError> for CrowdFileError
+crowd_files::CrowdFileError impl PartialEq	derive(PartialEq)
+crowd_files::CrowdFileError impl Serialize	derive(Serialize)
+crowd_files::CrowdFileFormat	pub enum CrowdFileFormat { Brain, MotionTree, Placement, Archetype, Bake }
+crowd_files::CrowdFileFormat impl Clone	derive(Clone)
+crowd_files::CrowdFileFormat impl Copy	derive(Copy)
+crowd_files::CrowdFileFormat impl Debug	derive(Debug)
+crowd_files::CrowdFileFormat impl Eq	derive(Eq)
+crowd_files::CrowdFileFormat impl PartialEq	derive(PartialEq)
+crowd_files::CrowdFileFormat::ALL	pub const ALL: [Self; 5]
+crowd_files::CrowdFileFormat::from_name	pub fn from_name(_: &str) -> Option<Self>
+crowd_files::CrowdFileFormat::from_path	pub fn from_path(_: &str) -> Option<Self>
+crowd_files::CrowdFileFormat::name	pub const fn name(self) -> &'static str
+crowd_files::CrowdFileFormat::suffix	pub const fn suffix(self) -> &'static str
+crowd_files::CrowdFileReport	pub struct CrowdFileReport { pub path: Option<String>, pub ok: bool, pub format: Option<&'static str>, pub format_version: Option<u32>, pub name: Option<String>, pub canonical: Option<bool>, pub errors: Vec<CrowdFileError> }
+crowd_files::CrowdFileReport impl Clone	derive(Clone)
+crowd_files::CrowdFileReport impl Debug	derive(Debug)
+crowd_files::CrowdFileReport impl Eq	derive(Eq)
+crowd_files::CrowdFileReport impl PartialEq	derive(PartialEq)
+crowd_files::CrowdFileReport impl Serialize	derive(Serialize)
+crowd_files::check_crowd_bytes	pub fn check_crowd_bytes(_: Option<&str>, _: CrowdFileFormat, _: &[u8]) -> CrowdFileReport
+crowd_files::check_crowd_file	pub fn check_crowd_file(_: &Path, _: &str, _: Option<CrowdFileFormat>) -> CrowdFileReport
 curve_tables	pub mod curve_tables
 curve_tables::MAX_SAMPLE_POINTS	pub const MAX_SAMPLE_POINTS: u64
 curve_tables::install_curve_table_methods	pub fn install_curve_table_methods(_: &mut World)
@@ -1305,6 +1464,7 @@ endpoint::agent_dir	pub fn agent_dir(_: &Path) -> PathBuf
 endpoint::new_token	pub fn new_token() -> String
 endpoint::prepare_dir	pub fn prepare_dir(_: &Path) -> std::io::Result<()>
 endpoint::read	pub fn read(_: &Path) -> std::io::Result<(Endpoint, String)>
+endpoint::read_assistant_token	pub fn read_assistant_token(_: &Path) -> std::io::Result<String>
 endpoint::read_socket	pub fn read_socket(_: &Path) -> std::io::Result<Option<String>>
 endpoint::remove	pub fn remove(_: &Path)
 endpoint::remove_if_advertising	pub fn remove_if_advertising(_: &Path, _: &str)
@@ -1448,6 +1608,13 @@ fuzz_targets::handler_runs	pub fn handler_runs(_: &MethodSchema) -> bool
 fuzz_targets::run	pub fn run(_: &FuzzTarget, _: Option<&[u8]>, _: u64, _: u32) -> Result<FuzzReport, String>
 fuzz_targets::target	pub fn target(_: &str) -> Option<&'static FuzzTarget>
 fuzz_targets::targets	pub fn targets() -> &'static[FuzzTarget]
+gaussian_splats	pub mod gaussian_splats
+gaussian_splats::advance	pub fn advance(_: &mut World)
+gaussian_splats::inspect	pub fn inspect(_: &mut World, _: &Value) -> Result<Value, RpcError>
+gaussian_splats::load	pub fn load(_: &mut World, _: &Value) -> Result<Value, RpcError>
+gaussian_splats::set	pub fn set(_: &mut World, _: &Value) -> Result<Value, RpcError>
+geometry_processing	pub mod geometry_processing
+geometry_processing::run	pub fn run(_: &str, _: &EditMesh, _: &Value) -> Result<Value, RpcError>
 golden_tools	pub mod golden_tools
 golden_tools::GOLDENS_DIR	pub const GOLDENS_DIR: &str
 golden_tools::GoldenEntry	pub struct GoldenEntry { pub stem: String, pub owner: String, pub rel: String, pub path: PathBuf }
@@ -1502,6 +1669,27 @@ golden_tools::scrub_golden_env	pub fn scrub_golden_env(_: &mut Command)
 golden_tools::scrubbed_env_names	pub fn scrubbed_env_names() -> Vec<String>
 golden_tools::staging_root	pub fn staging_root(_: &Path) -> PathBuf
 golden_tools::under_goldens	pub fn under_goldens(_: &Path, _: &Path) -> bool
+gpu_physics	pub mod gpu_physics
+gpu_physics::GpuPhysicsResource	pub struct GpuPhysicsResource { .. }
+gpu_physics::GpuPhysicsResource impl Resource	derive(Resource)
+gpu_physics::GpuPhysicsResource::fast_no_compute	pub fn fast_no_compute() -> Self
+gpu_physics::GpuPhysicsResource::lockstep_detsim	pub fn lockstep_detsim() -> Self
+gpu_physics::GpuPhysicsResource::lockstep_partner_game_sim	pub fn lockstep_partner_game_sim() -> Self
+gpu_physics::GpuPhysicsResource::lockstep_strict	pub fn lockstep_strict() -> Self
+gpu_physics::GpuPhysicsResource::new_no_compute	pub fn new_no_compute(_: PhysWorld, _: bool, _: bool) -> Self
+gpu_physics::GpuPhysicsResource::status_value	pub fn status_value(&self) -> Value
+gpu_physics::GpuPhysicsResource::step_and_bind	#[cfg(feature = "experimental_gpu_physics")] pub fn step_and_bind(&mut self, _: f32) -> Result<regia_phys_gpu::FrameStepOutcome, regia_phys_gpu::GpuPhysicsError>
+gpu_physics::GpuPhysicsResource::with_live_gpu	#[cfg(feature = "experimental_gpu_physics")] pub fn with_live_gpu(_: PhysWorld, _: regia_phys_gpu::GpuPhysicsTier, _: Option<regia_render::PoseInstancedHandle>, _: regia_render::PoseDrawConfig) -> Self
+groom	pub mod groom
+groom::GroomImportFn	pub type GroomImportFn = fn(&Path, &Value) -> Result<Value, (&'static str, String)>
+groom::GroomImportHook	pub struct GroomImportHook(pub GroomImportFn);
+groom::GroomImportHook impl Clone	derive(Clone)
+groom::GroomImportHook impl Copy	derive(Copy)
+groom::GroomImportHook impl Resource	derive(Resource)
+groom::IMPORTER_UNAVAILABLE	pub const IMPORTER_UNAVAILABLE: &str
+groom::WRONG_EXTENSION	pub const WRONG_EXTENSION: &str
+groom::groom_get	pub fn groom_get(_: &mut World, _: &Value) -> Result<Value, RpcError>
+groom::groom_import	pub fn groom_import(_: &mut World, _: &Value) -> Result<Value, RpcError>
 guide_mentions	pub fn guide_mentions(_: &str) -> bool
 hot_reload	pub mod hot_reload
 hot_reload::HotReloadHandler	pub type HotReloadHandler = fn(&mut World, bool) -> Result<Value, RpcError>
@@ -1580,6 +1768,10 @@ log_triage::Settings impl Debug	derive(Debug)
 log_triage::Settings impl Default	impl Default for Settings
 log_triage::Settings impl Deserialize	derive(Deserialize)
 log_triage::triage	pub fn triage(_: &Value) -> Result<Value, RpcError>
+manifest_edit	pub mod manifest_edit
+manifest_edit::header_keys	pub fn header_keys(_: &str) -> Vec<String>
+manifest_edit::set_or_add_table_key	pub fn set_or_add_table_key(_: &str, _: &str, _: &str, _: &str) -> Result<String, String>
+manifest_edit::set_table_key	pub fn set_table_key(_: &str, _: &str, _: &str, _: &str) -> Option<String>
 mapping_document	pub fn mapping_document(_: &regia_terrain::source::CountMapping) -> Value
 materialx_report	pub mod materialx_report
 materialx_report::MaterialXReportFn	pub type MaterialXReportFn = fn(&Path, &str) -> Result<Value, (&'static str, String)>
@@ -1590,6 +1782,15 @@ materialx_report::MaterialXReporter impl Resource	derive(Resource)
 materialx_report::NOT_MTLX	pub const NOT_MTLX: &str
 materialx_report::UNAVAILABLE	pub const UNAVAILABLE: &str
 materialx_report::materialx_report	pub fn materialx_report(_: &mut World, _: &Value) -> Result<Value, RpcError>
+mcp_content	pub mod mcp_content
+mcp_content::ImageContent	pub enum ImageContent { Blocks(Vec<Value>), NotImage, Refused { code: &'static str, message: String } }
+mcp_content::ImageContent impl Clone	derive(Clone)
+mcp_content::ImageContent impl Debug	derive(Debug)
+mcp_content::ImageContent impl PartialEq	derive(PartialEq)
+mcp_content::image_content_blocks	pub fn image_content_blocks(_: &str, _: Option<&Value>, _: &Value) -> ImageContent
+mcp_content::image_of_result	pub fn image_of_result<'a>(_: &str, _: &'a Value) -> Option<(&'a str, &'static str)>
+mcp_content::png_key_of_tool	pub fn png_key_of_tool(_: &str) -> Option<&'static str>
+mcp_content::screenshot_caption	pub fn screenshot_caption(_: &Value, _: u64, _: u64) -> String
 mcp_http	pub mod mcp_http
 mcp_http::Admitted	pub enum Admitted { Post { body_len: usize }, Delete }
 mcp_http::Admitted impl Clone	derive(Clone)
@@ -1636,6 +1837,17 @@ mcp_http::parse_head	pub fn parse_head(_: &[u8]) -> Result<RequestHead, HttpRefu
 mcp_http::status_text	pub fn status_text(_: u16) -> &'static str
 memory_report	pub fn memory_report(_: &mut regia_app::prelude::World, _: &serde_json::Value) -> Result<serde_json::Value, protocol::RpcError>
 mentions_token	pub fn mentions_token(_: &str, _: &str) -> bool
+mesh_map_bake	pub mod mesh_map_bake
+mesh_map_bake::MeshBakeFn	pub use MeshBakeFn
+mesh_map_bake::MeshBakeHold	pub struct MeshBakeHold { pub hold: Arc<AtomicBool>, pub entered: Arc<AtomicBool> }
+mesh_map_bake::MeshBakeHold impl Clone	derive(Clone)
+mesh_map_bake::MeshBakeHold impl Resource	derive(Resource)
+mesh_map_bake::MeshBakeHook	pub use MeshBakeHook
+mesh_map_bake::MeshBakeStaleFn	pub use MeshBakeStaleFn
+mesh_map_bake::bake	pub fn bake(_: &mut World, _: &Value) -> Result<Value, RpcError>
+mesh_map_bake::bake_batch	pub fn bake_batch(_: &mut World, _: &Value) -> Result<Value, RpcError>
+mesh_map_bake::cancel	pub fn cancel(_: &mut World, _: &Value) -> Result<Value, RpcError>
+mesh_map_bake::status	pub fn status(_: &mut World, _: &Value) -> Result<Value, RpcError>
 montage_describe	pub fn montage_describe(_: &mut World, _: &Value) -> Result<Value, RpcError>
 montage_edit	pub fn montage_edit(_: &mut World, _: &Value) -> Result<Value, RpcError>
 montage_slot_edit	pub fn montage_slot_edit(_: &mut World, _: &Value) -> Result<Value, RpcError>
@@ -1729,6 +1941,7 @@ plugins::dry_run	pub fn dry_run(_: &ExtensionRegistry, _: &ExtensionsConfig, _: 
 plugins::enable	pub fn enable(_: &mut World, _: &Value) -> Result<Value, RpcError>
 plugins::extension_schema	pub fn extension_schema(_: &mut World, _: &str) -> Option<MethodSchema>
 plugins::info	pub fn info(_: &mut World, _: &Value) -> Result<Value, RpcError>
+plugins::install	pub fn install(_: &mut World, _: &Value) -> Result<Value, RpcError>
 plugins::list	pub fn list(_: &mut World, _: &Value) -> Result<Value, RpcError>
 plugins::method_names	pub fn method_names(_: &World) -> Vec<String>
 plugins::prepare_tool	pub fn prepare_tool(_: &ExtensionRegistry, _: &str, _: &str, _: Vec<String>, _: Vec<u8>) -> Result<ToolRun, RpcError>
@@ -1740,6 +1953,8 @@ plugins::schema_rows	pub fn schema_rows(_: &World) -> Value
 plugins::tool_json	pub fn tool_json(_: &ToolOutput) -> Value
 plugins::tool_run	pub fn tool_run(_: &mut World, _: &Value, _: DeferredReply) -> Result<(), RpcError>
 plugins::unavailable	pub fn unavailable(_: &World, _: &str) -> Option<RpcError>
+plugins::uninstall	pub fn uninstall(_: &mut World, _: &Value) -> Result<Value, RpcError>
+plugins::update	pub fn update(_: &mut World, _: &Value) -> Result<Value, RpcError>
 process_hosted_request	pub fn process_hosted_request(_: &mut World, _: crate::scope::ScopedInbound, _: Option<&[Permission]>, _: impl Fn(&schema::MethodSchema) -> Result<(), RpcError>)
 process_requests	pub fn process_requests(_: &mut World)
 profiler_advise	pub mod profiler_advise
@@ -1892,6 +2107,7 @@ render_job::CutAt impl Deserialize	derive(Deserialize)
 render_job::CutAt impl PartialEq	derive(PartialEq)
 render_job::CutAt impl Serialize	derive(Serialize)
 render_job::DEFAULT_PATH	pub const DEFAULT_PATH: &str
+render_job::EXPOSURE_EV_RANGE	pub const EXPOSURE_EV_RANGE: std::ops::RangeInclusive<f32>
 render_job::JobBinding	pub enum JobBinding { Name(String), Guid(String) }
 render_job::JobBinding impl Clone	derive(Clone)
 render_job::JobBinding impl Debug	derive(Debug)
@@ -1901,9 +2117,11 @@ render_job::JobBinding impl Ord	derive(Ord)
 render_job::JobBinding impl PartialEq	derive(PartialEq)
 render_job::JobBinding impl PartialOrd	derive(PartialOrd)
 render_job::JobBinding impl Serialize	derive(Serialize)
+render_job::JobBinding::validate	pub fn validate(&self) -> Result<(), String>
 render_job::MAX_JOB_BINDINGS	pub const MAX_JOB_BINDINGS: usize
 render_job::MAX_JOB_CUTS	pub const MAX_JOB_CUTS: usize
 render_job::MAX_PRODUCT_EVENTS	pub const MAX_PRODUCT_EVENTS: usize
+render_job::MAX_SETUP_CALLS	pub const MAX_SETUP_CALLS: usize
 render_job::MAX_TAKES	pub const MAX_TAKES: usize
 render_job::OptionChange	pub struct OptionChange { pub at: CutAt, pub group: String, pub value: PickValue, pub adjust: bool }
 render_job::OptionChange impl Clone	derive(Clone)
@@ -1938,7 +2156,7 @@ render_job::ProductViewKey impl Deserialize	derive(Deserialize)
 render_job::ProductViewKey impl PartialEq	derive(PartialEq)
 render_job::ProductViewKey impl Serialize	derive(Serialize)
 render_job::RENDER_JOB_FORMAT_VERSION	pub const RENDER_JOB_FORMAT_VERSION: u32
-render_job::RenderJob	pub struct RenderJob { pub version: u32, pub name: String, pub shots: Option<String>, pub sequence: Option<String>, pub bindings: std::collections::BTreeMap<String, JobBinding>, pub out: String, pub path: String, pub output: OutputSettings, pub takes: Vec<Take>, pub cuts: Vec<CutAt>, pub max_preroll_frames: Option<u64>, pub product: Option<ProductCapture> }
+render_job::RenderJob	pub struct RenderJob { pub version: u32, pub name: String, pub shots: Option<String>, pub sequence: Option<String>, pub bindings: std::collections::BTreeMap<String, JobBinding>, pub camera: Option<JobBinding>, pub exposure_ev: Option<f32>, pub setup: Vec<SetupCall>, pub out: String, pub path: String, pub output: OutputSettings, pub takes: Vec<Take>, pub cuts: Vec<CutAt>, pub max_preroll_frames: Option<u64>, pub product: Option<ProductCapture> }
 render_job::RenderJob impl Clone	derive(Clone)
 render_job::RenderJob impl Debug	derive(Debug)
 render_job::RenderJob impl Deserialize	derive(Deserialize)
@@ -1953,6 +2171,12 @@ render_job::RenderJobError	pub enum RenderJobError { Version { found: u32, expec
 render_job::RenderJobError impl Debug	derive(Debug)
 render_job::RenderJobError impl Error	derive(Error)
 render_job::RenderJobError::code	pub fn code(&self) -> &'static str
+render_job::SetupCall	pub struct SetupCall { pub method: String, pub params: serde_json::Value }
+render_job::SetupCall impl Clone	derive(Clone)
+render_job::SetupCall impl Debug	derive(Debug)
+render_job::SetupCall impl Deserialize	derive(Deserialize)
+render_job::SetupCall impl PartialEq	derive(PartialEq)
+render_job::SetupCall impl Serialize	derive(Serialize)
 render_job::Take	pub struct Take { pub name: String, pub range: TakeRange, pub path: Option<String> }
 render_job::Take impl Clone	derive(Clone)
 render_job::Take impl Debug	derive(Debug)
@@ -2185,6 +2409,13 @@ schema::BRUSH_STROKE	pub const BRUSH_STROKE: MethodSchema
 schema::BRUSH_STROKE_SET	pub const BRUSH_STROKE_SET: MethodSchema
 schema::BRUSH_STROKE_STATE	pub const BRUSH_STROKE_STATE: MethodSchema
 schema::METHODS	pub const METHODS: &[MethodSchema]
+schema::METHOD_LIFECYCLE	pub const METHOD_LIFECYCLE: &[(&str, MethodLifecycle)]
+schema::MethodLifecycle	pub enum MethodLifecycle { Experimental, Deprecated }
+schema::MethodLifecycle impl Clone	derive(Clone)
+schema::MethodLifecycle impl Copy	derive(Copy)
+schema::MethodLifecycle impl Debug	derive(Debug)
+schema::MethodLifecycle impl Eq	derive(Eq)
+schema::MethodLifecycle impl PartialEq	derive(PartialEq)
 schema::MethodSchema	pub struct MethodSchema { pub name: &'static str, pub tool: &'static str, pub description: &'static str, pub params: &'static[ParamSchema], pub result: &'static str, pub mutating: bool, pub permission: Permission }
 schema::MethodSchema impl Clone	derive(Clone)
 schema::MethodSchema::params_json_schema	pub fn params_json_schema(&self) -> Value
@@ -2201,9 +2432,11 @@ schema::Permission impl Eq	derive(Eq)
 schema::Permission impl PartialEq	derive(PartialEq)
 schema::Permission::from_name	pub fn from_name(_: &str) -> Option<Self>
 schema::Permission::name	pub fn name(self) -> &'static str
+schema::RELEASE_HOST_METHODS	pub const RELEASE_HOST_METHODS: &[MethodSchema]
 schema::VIEWPORT_OVERLAYS	pub const VIEWPORT_OVERLAYS: MethodSchema
 schema::method	pub fn method(_: &str) -> Option<&'static MethodSchema>
 schema::method_by_tool	pub fn method_by_tool(_: &str) -> Option<&'static MethodSchema>
+schema::method_lifecycle	pub fn method_lifecycle(_: &str) -> Option<MethodLifecycle>
 schema::method_names	pub fn method_names() -> Vec<&'static str>
 schema::schema_json	pub fn schema_json() -> Value
 scope	pub mod scope
@@ -2243,6 +2476,48 @@ scope::ToolTokens::revoke_all	pub fn revoke_all(&self)
 scope::current_caller	pub fn current_caller(_: &World) -> Option<Arc<ToolScope>>
 scope::method_matches	pub fn method_matches(_: &str, _: &str) -> bool
 scope::revoked_error	pub fn revoked_error(_: &str) -> RpcError
+seat	pub mod seat
+seat::AssistantContext	pub struct AssistantContext { pub id: u64 }
+seat::AssistantContext impl Clone	derive(Clone)
+seat::AssistantContext impl Copy	derive(Copy)
+seat::AssistantContext impl Resource	derive(Resource)
+seat::ProjectSeat	pub struct ProjectSeat { .. }
+seat::ProjectSeat impl Clone	derive(Clone)
+seat::ProjectSeat impl Resource	derive(Resource)
+seat::ProjectSeat.root	pub root: PathBuf
+seat::ProjectSeat.seat	pub seat: Seat
+seat::Seat	pub enum Seat { Off, Assist, Drive }
+seat::Seat impl Clone	derive(Clone)
+seat::Seat impl Copy	derive(Copy)
+seat::Seat impl Debug	derive(Debug)
+seat::Seat impl Default	derive(Default)
+seat::Seat impl Deserialize	derive(Deserialize)
+seat::Seat impl Eq	derive(Eq)
+seat::Seat impl PartialEq	derive(PartialEq)
+seat::Seat impl Serialize	derive(Serialize)
+seat::Seat::as_str	pub fn as_str(self) -> &'static str
+seat::Seat::parse	pub fn parse(_: &str) -> Result<Self, RpcError>
+seat::SeatHook	pub struct SeatHook(pub fn(&mut World, &Request, &MethodSchema) -> Option<Result<Value, RpcError>>);
+seat::SeatHook impl Clone	derive(Clone)
+seat::SeatHook impl Copy	derive(Copy)
+seat::SeatHook impl Resource	derive(Resource)
+seat::SeatLowered	pub struct SeatLowered(pub fn(&mut World));
+seat::SeatLowered impl Clone	derive(Clone)
+seat::SeatLowered impl Copy	derive(Copy)
+seat::SeatLowered impl Resource	derive(Resource)
+seat::SeatRoot	pub struct SeatRoot(pub fn(&World) -> PathBuf);
+seat::SeatRoot impl Clone	derive(Clone)
+seat::SeatRoot impl Copy	derive(Copy)
+seat::SeatRoot impl Resource	derive(Resource)
+seat::cancel_queued	pub fn cancel_queued(_: crate::server::Inbound)
+seat::check	pub fn check(_: &mut World, _: &MethodSchema) -> Result<(), RpcError>
+seat::current	pub fn current(_: &mut World) -> Seat
+seat::error	pub fn error(_: &str, _: &str) -> RpcError
+seat::get	pub fn get(_: &mut World) -> Result<Value, RpcError>
+seat::read	pub fn read(_: &Path) -> Result<Seat, RpcError>
+seat::set	pub fn set(_: &mut World, _: &Value) -> Result<Value, RpcError>
+seat::set_owner	pub fn set_owner(_: &mut World, _: Seat) -> Result<Value, RpcError>
+seat::write	pub fn write(_: &Path, _: Seat) -> Result<(), RpcError>
 seeing_marks	pub mod seeing_marks
 seeing_marks::LABEL_BACKING	pub const LABEL_BACKING: [u8; 4]
 seeing_marks::LABEL_COLOR	pub const LABEL_COLOR: [u8; 4]
@@ -2265,7 +2540,7 @@ seeing_marks::MarkPlan	pub struct MarkPlan { pub view: MarkView, pub marks: Vec<
 seeing_marks::MarkPlan impl Clone	derive(Clone)
 seeing_marks::MarkPlan impl Debug	derive(Debug)
 seeing_marks::MarkPlan impl PartialEq	derive(PartialEq)
-seeing_marks::MarkView	pub struct MarkView { pub eye: [f32; 3], pub target: [f32; 3], pub fov_y: f32, pub near: f32, pub far: f32 }
+seeing_marks::MarkView	pub struct MarkView { pub eye: [f32; 3], pub target: [f32; 3], pub up: [f32; 3], pub fov_y: f32, pub near: f32, pub far: f32 }
 seeing_marks::MarkView impl Clone	derive(Clone)
 seeing_marks::MarkView impl Copy	derive(Copy)
 seeing_marks::MarkView impl Debug	derive(Debug)
@@ -2312,7 +2587,7 @@ seeing_overlays::OverlaySegment impl Clone	derive(Clone)
 seeing_overlays::OverlaySegment impl Copy	derive(Copy)
 seeing_overlays::OverlaySegment impl Debug	derive(Debug)
 seeing_overlays::OverlaySegment impl PartialEq	derive(PartialEq)
-seeing_overlays::OverlayView	pub struct OverlayView { pub eye: [f32; 3], pub target: [f32; 3], pub fov_y: f32, pub near: f32, pub far: f32 }
+seeing_overlays::OverlayView	pub struct OverlayView { pub eye: [f32; 3], pub target: [f32; 3], pub up: [f32; 3], pub fov_y: f32, pub near: f32, pub far: f32 }
 seeing_overlays::OverlayView impl Clone	derive(Clone)
 seeing_overlays::OverlayView impl Copy	derive(Copy)
 seeing_overlays::OverlayView impl Debug	derive(Debug)
@@ -2340,10 +2615,13 @@ server::ACCEPT_FAILURES_BEFORE_REBIND	pub const ACCEPT_FAILURES_BEFORE_REBIND: u
 server::AGENT_LISTENER_REBOUND	pub const AGENT_LISTENER_REBOUND: &str
 server::AGENT_LOCAL_NETWORK_DENIED	pub const AGENT_LOCAL_NETWORK_DENIED: &str
 server::AGENT_PEER_REFUSED	pub const AGENT_PEER_REFUSED: &str
-server::ConnectionLease	pub struct ConnectionLease(_);
+server::ConnectionLease	pub struct ConnectionLease { .. }
 server::ConnectionLease impl Clone	derive(Clone)
 server::ConnectionLease impl Resource	derive(Resource)
+server::ConnectionLease::disconnect	pub fn disconnect(&self)
 server::ConnectionLease::has_pending_requests	pub fn has_pending_requests(&self) -> bool
+server::ConnectionLease::id	pub fn id(&self) -> u64
+server::ConnectionLease::is_assistant	pub fn is_assistant(&self) -> bool
 server::ConnectionLease::is_open	pub fn is_open(&self) -> bool
 server::ConnectionLease::same_connection	pub fn same_connection(&self, _: &Self) -> bool
 server::DEFAULT_TIMEOUT	pub const DEFAULT_TIMEOUT: Duration
@@ -2352,6 +2630,10 @@ server::HANDSHAKE_TIMEOUT	pub const HANDSHAKE_TIMEOUT: Duration
 server::INBOX_CAPACITY	pub const INBOX_CAPACITY: usize
 server::Inbound	pub struct Inbound { pub request: Request, pub reply: Sender<Response> }
 server::LAN_FIRST_CONNECTION_WINDOW	pub const LAN_FIRST_CONNECTION_WINDOW: Duration
+server::ListenerBinding	pub struct ListenerBinding(_);
+server::ListenerBinding impl Clone	derive(Clone)
+server::ListenerBinding impl Resource	derive(Resource)
+server::ListenerBinding::address	pub fn address(&self) -> SocketAddr
 server::MAX_ACCEPT_PAUSE	pub const MAX_ACCEPT_PAUSE: Duration
 server::MAX_CONNECTIONS	pub const MAX_CONNECTIONS: usize
 server::MAX_PARSED_REQUEST_BYTES	pub const MAX_PARSED_REQUEST_BYTES: usize
@@ -2363,13 +2645,15 @@ server::RequestLifecycle impl Clone	derive(Clone)
 server::RequestLifecycle impl Copy	derive(Copy)
 server::RequestLifecycle impl Resource	derive(Resource)
 server::ScopedServer	pub struct ScopedServer { pub addr: SocketAddr, pub inbox: Receiver<ScopedInbound> }
-server::Server	pub struct Server { pub addr: SocketAddr, pub inbox: Receiver<Inbound>, pub progress: RenderOutBoard }
+server::Server	pub struct Server { pub binding: ListenerBinding, pub addr: SocketAddr, pub inbox: Receiver<Inbound>, pub progress: RenderOutBoard }
 server::WakeHook	pub type WakeHook = Arc<dyn Fn() + Send + Sync>
 server::local_address_toward	pub fn local_address_toward(_: IpAddr) -> std::io::Result<IpAddr>
 server::set_app_wake	pub fn set_app_wake(_: Option<WakeHook>)
 server::start	pub fn start(_: String) -> std::io::Result<Server>
 server::start_at	pub fn start_at(_: String, _: u16) -> std::io::Result<Server>
+server::start_hosted	pub fn start_hosted(_: ToolTokens, _: Option<WakeHook>) -> std::io::Result<ScopedServer>
 server::start_lan	pub fn start_lan(_: String, _: u16, _: IpAddr) -> std::io::Result<Server>
+server::start_project	pub fn start_project(_: String, _: u16, _: bool, _: std::path::PathBuf) -> std::io::Result<Server>
 server::start_scoped	pub fn start_scoped(_: ToolTokens, _: Option<WakeHook>) -> std::io::Result<ScopedServer>
 shot_list	pub mod shot_list
 shot_list::MAX_PLATE_SIDE	pub const MAX_PLATE_SIDE: u32
@@ -2413,6 +2697,13 @@ shot_list::ShotTime impl Serialize	derive(Serialize)
 shot_list::shot_list_migration_sources	pub fn shot_list_migration_sources() -> Vec<u32>
 shot_list::shot_list_schema_fingerprint	pub fn shot_list_schema_fingerprint() -> String
 shot_list::valid_shot_name	pub fn valid_shot_name(_: &str) -> bool
+skin_decompose	pub mod skin_decompose
+skin_decompose::DecompositionBackend	pub struct DecompositionBackend { pub validate: fn(&Value) -> Result<(), RpcError>, pub run: fn(Value, &JobHandle) -> Result<Value, RpcError> }
+skin_decompose::DecompositionBackend impl Clone	derive(Clone)
+skin_decompose::DecompositionBackend impl Copy	derive(Copy)
+skin_decompose::DecompositionBackend impl Resource	derive(Resource)
+skin_decompose::error	pub fn error(_: &str, _: impl Into<String>) -> RpcError
+skin_decompose::start	pub fn start(_: &mut World, _: &Value) -> Result<Value, RpcError>
 source_inputs_digest	pub fn source_inputs_digest(_: &Path, _: ImportLimits, _: &Value) -> Result<String, RpcError>
 source_summary	pub fn source_summary(_: &TerrainSource, _: ImportLimits) -> Value
 sparse_volumes	pub mod sparse_volumes

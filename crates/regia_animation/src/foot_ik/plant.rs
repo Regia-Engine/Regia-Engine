@@ -393,6 +393,8 @@ pub struct FootPlanter {
     primed: bool,
     pelvis: f32,
     legs: Vec<LegState>,
+    /// Hold a foot through the frame its stance ends ([`PlantRelease::FollowAfterLift`]).
+    hold_on_lift: bool,
     /// The rig translation last frame (moving-ground carry).
     last_origin: Option<Vec3>,
     /// Where a frame with no time keeps the held leg state while it plans (grown once).
@@ -476,6 +478,13 @@ impl FootPlanter {
             settings,
             ..Self::default()
         }
+    }
+
+    /// The planter with the release that starts to fade one frame after the stance ends
+    /// ([`PlantRelease::FollowAfterLift`]), for stance labels that end once the foot already swings.
+    pub(crate) fn holding_on_lift(mut self) -> Self {
+        self.hold_on_lift = true;
+        self
     }
 
     /// Forget every smoothed value and pin (after a teleport or a respawn).
@@ -716,6 +725,11 @@ impl FootPlanter {
         let mut need = 0.0_f32;
         // The pelvis a planted heel-and-toe leg needs; `None` while no such leg is planted.
         let mut sole_need: Option<f32> = None;
+        let release = if self.hold_on_lift {
+            PlantRelease::FollowAfterLift
+        } else {
+            PlantRelease::Follow
+        };
         for (i, leg) in input.legs.iter().enumerate() {
             let tip = tip_of(leg);
             let ankle = finite_or(leg.ankle_height, 0.0).max(0.0);
@@ -911,7 +925,7 @@ impl FootPlanter {
                 // swinging away, would catch up at twice the swing speed).
                 let step = state
                     .lock
-                    .update(down, teleport, full_world, dt, t.release, PlantRelease::Follow);
+                    .update(down, teleport, full_world, dt, t.release, release);
                 if step.repinned {
                     state.slide_from = None;
                 }

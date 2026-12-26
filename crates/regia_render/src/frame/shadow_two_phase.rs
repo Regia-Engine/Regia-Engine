@@ -182,7 +182,7 @@ pub(super) fn record_shadow_phase1(
                     .plan
                     .tiles
                     .get(job.slot.wrapping_sub(inputs.cascade_count))
-                    .map(|tile| (tile.gpu.view_proj, job.rect, job.rect))
+                    .map(|tile| (tile.gpu.view_proj, job.tile_rect, job.rect))
             };
             let (view_proj, viewport, clip) = resolved.unwrap_or(([[0.0; 4]; 4], full, full));
             let prev = resolved.and_then(|_| occlusion.history_for(kind, map_view, map_size, job.rect));

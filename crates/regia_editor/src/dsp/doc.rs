@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use regia_audio::dsp::compile::{DspCompileReport, compile_document};
 use regia_audio::dsp_graph::{
     AudioGraphDef, DSP_GRAPH_PATH, DspGraphIssue, DspGraphTargets, DspGraphView, DspTarget, LayoutPos,
-    MAX_MODULATIONS, MAX_MODULATORS, ModulationDef, ModulatorDef, ModulatorSource, codes,
+    MAX_MODULATIONS, MAX_MODULATORS, ModulationDef, ModulatorDef, ModulatorSource, PatchParamSourceDef,
+    codes,
 };
 use regia_audio::{AudioPatchDef, BusLayout};
 use regia_ecs::prelude::*;
@@ -527,6 +528,23 @@ pub fn current_def(world: &World) -> Result<AudioGraphDef, PanelError> {
 /// A compile failure is returned after applying the edit and recording its undo entry,
 /// so it can still be undone; see [`compile_graph`] for those codes.
 pub fn edit_graph(world: &mut World, ops: &[DspOp]) -> Result<bool, PanelError> {
+    let label = if ops.len() > 1 {
+        "edit"
+    } else {
+        ops.first().map_or("edit", DspOp::label)
+    };
+    edit_graph_labeled(world, label, ops)
+}
+
+/// Applies `ops` as one undo entry labeled `label`.
+///
+/// One op through [`edit_graph`] uses that op's own label. Several ops use `"edit"`. A pointer
+/// cut passes `"cut wires"` so the stroke is one step even when it removes a single modulation.
+///
+/// # Errors
+///
+/// As [`edit_graph`].
+pub fn edit_graph_labeled(world: &mut World, label: &'static str, ops: &[DspOp]) -> Result<bool, PanelError> {
     let before = current_def(world)?;
     let mut after = before.clone();
     for op in ops {
@@ -540,12 +558,11 @@ pub fn edit_graph(world: &mut World, ops: &[DspOp]) -> Result<bool, PanelError> 
         [one] => one.key(),
         _ => None,
     };
-    let label = ops.first().map_or("edit", DspOp::label);
     let mut command = DspEdit {
         before,
         after,
         key,
-        label: if ops.len() > 1 { "edit" } else { label },
+        label,
     };
     command.apply(world);
     world
@@ -558,6 +575,79 @@ pub fn edit_graph(world: &mut World, ops: &[DspOp]) -> Result<bool, PanelError> 
         return Err(error);
     }
     Ok(true)
+}
+
+/// Drops one `.audiopatch.ron` onto the open graph as a patch-parameter modulator.
+///
+/// The modulator reads the patch's first parameter. The asset name is the path under `assets/`
+/// with the `.audiopatch.ron` suffix removed. One call is one undo step.
+///
+/// # Errors
+///
+/// `patch_unreadable` when the path is not a project file or the text does not parse.
+/// `no_parameter` when the patch declares no parameter. Otherwise the errors of [`edit_graph`].
+pub(crate) fn drop_patch(world: &mut World, path: &str) -> Result<bool, PanelError> {
+    let root = root_of(world)?;
+    let full = confined(&root, path, &[".audiopatch.ron"], PREFIX)
+        .map_err(|error| err("patch_unreadable", error.message))?;
+    let text = std::fs::read_to_string(&full)
+        .map_err(|error| err("patch_unreadable", format!("{}: {error}", full.display())))?;
+    let patch = AudioPatchDef::from_ron(&text).map_err(|error| err("patch_unreadable", error.to_string()))?;
+    let parameter = patch
+        .parameters
+        .first()
+        .map(|param| param.name.clone())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| err("no_parameter", "the audio patch declares no parameter"))?;
+    let asset = patch_asset_name(path);
+    let name = patch_modulator_name(&current_def(world)?, &asset)?;
+    edit_graph(
+        world,
+        &[DspOp::AddModulator(ModulatorDef::new(
+            name,
+            ModulatorSource::PatchParam(PatchParamSourceDef {
+                patch: asset,
+                parameter,
+            }),
+        ))],
+    )
+}
+
+/// `assets/audio/rover.audiopatch.ron` becomes `audio/rover`.
+fn patch_asset_name(path: &str) -> String {
+    let mut rel = path.replace('\\', "/");
+    if let Some(rest) = rel.strip_prefix("assets/") {
+        rel = rest.to_string();
+    }
+    let lower = rel.to_ascii_lowercase();
+    if let Some(stripped) = lower.strip_suffix(".audiopatch.ron") {
+        rel.chars().take(stripped.len()).collect()
+    } else {
+        rel
+    }
+}
+
+/// `patch_<asset>` with a numeric suffix when that name is already a modulator.
+fn patch_modulator_name(def: &AudioGraphDef, asset: &str) -> Result<String, PanelError> {
+    let token: String = asset
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let base = format!("patch_{token}");
+    let taken = |name: &str| def.modulators.iter().any(|modulator| modulator.name == name);
+    if !taken(&base) {
+        return Ok(base);
+    }
+    for n in 2..=MAX_MODULATORS {
+        let candidate = format!("{base}_{n}");
+        if !taken(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(err(
+        codes::TOO_MANY_MODULATORS,
+        format!("a document holds at most {MAX_MODULATORS} modulators"),
+    ))
 }
 
 /// Replaces the open document with `after` as one undo entry. The file is not written.

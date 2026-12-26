@@ -150,44 +150,100 @@ fn hklm_dword(subkey: &str, value: &str) -> Option<u32> {
 }
 
 /// The local UTC offset in seconds (east positive) at `unix_secs`, from the time zone rules in the
-/// registry (`Bias`, `StandardBias`, `DaylightBias` and the `StandardStart`/`DaylightStart`
-/// transition rules, ADR-8586, KI-ED-070): an instant on either side of a daylight-saving change
-/// gets that period's offset. The rules are the ones in force for the current year, so a zone
-/// whose rules changed between years is off for instants in the years before the change. Falls
-/// back to the current bias (`ActiveTimeBias`) when the rule values cannot be read.
+/// registry (ADR-8586, KI-ED-070).
+///
+/// `Bias`, `StandardBias`, `DaylightBias` and the `StandardStart`/`DaylightStart` `TIME_FIELDS`
+/// are the current year's rule. When `DynamicDaylightTimeDisabled` is 1, every instant uses that
+/// rule's standard offset. Otherwise the `Dynamic DST` subkey of `TimeZoneKeyName` supplies one
+/// `REG_TZI_FORMAT` per year (`FirstEntry` through `LastEntry`); the instant's local year selects
+/// the rule. A missing year inside that span, a refused key name, or a span wider than
+/// `regia_core::windows_tz::MAX_YEAR_SPAN` rolls back to the current year's rule. Falls back to
+/// `ActiveTimeBias` when the current bias values cannot be read.
 pub(crate) fn local_utc_offset_seconds(unix_secs: i64) -> Option<i32> {
     const KEY: &str = r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation";
     // A REG_DWORD holds the signed bias as its two's-complement bits.
     let signed = |value: &str| hklm_dword(KEY, value).map(|v| i32::from_ne_bytes(v.to_ne_bytes()));
     let in_range = |minutes: i32| minutes.unsigned_abs() <= 24 * 60;
-    let rules = (|| {
-        let bias = signed("Bias")?;
-        let standard_bias = signed("StandardBias")?;
-        let daylight_bias = signed("DaylightBias")?;
-        if ![bias, standard_bias, daylight_bias].into_iter().all(in_range) {
+    let active = || -> Option<i32> {
+        let minutes = signed("ActiveTimeBias")?;
+        in_range(minutes).then_some(-minutes * 60)
+    };
+    let Some(bias) = signed("Bias") else {
+        return active();
+    };
+    let Some(standard_bias) = signed("StandardBias") else {
+        return active();
+    };
+    let Some(daylight_bias) = signed("DaylightBias") else {
+        return active();
+    };
+    if ![bias, standard_bias, daylight_bias].into_iter().all(in_range) {
+        return active();
+    }
+    let disabled = hklm_dword(KEY, "DynamicDaylightTimeDisabled") == Some(1);
+    let transition = |value: &str| -> Option<regia_core::windows_tz::WindowsDstTransition> {
+        if disabled {
             return None;
         }
-        // "Dynamic daylight time disabled" (a Settings toggle) keeps the standard offset.
-        let disabled = hklm_dword(KEY, "DynamicDaylightTimeDisabled") == Some(1);
-        let rule = |value: &str| {
-            if disabled {
-                return None;
-            }
-            super::tz_rules::Transition::from_time_fields(&hklm_binary(KEY, value)?)
-        };
-        Some(super::tz_rules::ZoneRules {
-            bias,
-            standard_bias,
-            daylight_bias,
-            standard: rule("StandardStart"),
-            daylight: rule("DaylightStart"),
-        })
-    })();
-    if let Some(rules) = rules {
-        return Some(rules.offset_seconds(unix_secs));
+        let bytes = hklm_binary(KEY, value)?;
+        let fields = super::tz_rules::Transition::from_time_fields(&bytes)?;
+        regia_core::windows_tz::WindowsDstTransition::nth_weekday(
+            fields.month,
+            fields.week,
+            fields.day_of_week,
+            fields.hour,
+            fields.minute,
+        )
+    };
+    let Some(current) = regia_core::windows_tz::WindowsZoneRules::try_new(
+        bias,
+        standard_bias,
+        daylight_bias,
+        transition("StandardStart"),
+        transition("DaylightStart"),
+    ) else {
+        return active();
+    };
+    if disabled {
+        return Some(current.standard_offset_seconds());
     }
-    let minutes = signed("ActiveTimeBias")?;
-    in_range(minutes).then_some(-minutes * 60)
+    Some(dynamic_history(KEY, current).offset_seconds(unix_secs))
+}
+
+/// The per-year `Dynamic DST` table, or a history that answers with `fallback` for every instant
+/// when the key name or the year span cannot be used.
+fn dynamic_history(
+    key: &str,
+    fallback: regia_core::windows_tz::WindowsZoneRules,
+) -> regia_core::windows_tz::WindowsZoneHistory {
+    use regia_core::windows_tz::{MAX_YEAR_SPAN, WindowsZoneHistory, WindowsZoneRules, zone_key_usable};
+    let Some(name) = hklm_string(key, "TimeZoneKeyName").filter(|name| zone_key_usable(name)) else {
+        return WindowsZoneHistory::from_years([], fallback);
+    };
+    let subkey = format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\{name}\Dynamic DST");
+    let Some(first) = hklm_dword(&subkey, "FirstEntry").and_then(|year| i32::try_from(year).ok()) else {
+        return WindowsZoneHistory::from_years([], fallback);
+    };
+    let Some(last) = hklm_dword(&subkey, "LastEntry").and_then(|year| i32::try_from(year).ok()) else {
+        return WindowsZoneHistory::from_years([], fallback);
+    };
+    if !(1..=9999).contains(&first)
+        || !(1..=9999).contains(&last)
+        || last < first
+        || last.saturating_sub(first) > MAX_YEAR_SPAN
+    {
+        return WindowsZoneHistory::from_years([], fallback);
+    }
+    let mut pairs = Vec::new();
+    for year in first..=last {
+        let Some(bytes) = hklm_binary(&subkey, &year.to_string()) else {
+            continue;
+        };
+        if let Some(rule) = WindowsZoneRules::from_reg_tzi(&bytes) {
+            pairs.push((year, rule));
+        }
+    }
+    WindowsZoneHistory::from_year_span(first, last, pairs, fallback)
 }
 
 /// Reads a `REG_BINARY` value (at most 64 bytes) under `HKEY_LOCAL_MACHINE`.

@@ -518,7 +518,11 @@ pub fn outliner_dot(ui: &mut egui::Ui, world: &World, entity: Entity) {
     }
     let color = crate::theme::tokens(world).overlay.agent_presence;
     let response = ui.label(egui::RichText::new("●").color(color));
-    let _ = crate::a11y_audit::name(response, egui::WidgetType::Label, "Changed by the agent");
+    let _ = crate::a11y_audit::name(
+        response,
+        egui::WidgetType::Label,
+        &tr!("ed-agent-presence-changed-by-agent", "Changed by the agent"),
+    );
 }
 
 /// An activity-row dot for an entity in the outline.
@@ -528,7 +532,11 @@ pub fn activity_dot(ui: &mut egui::Ui, world: &World, bits: u64) {
     }
     let color = crate::theme::tokens(world).overlay.agent_presence;
     let response = ui.label(egui::RichText::new("●").color(color));
-    let _ = crate::a11y_audit::name(response, egui::WidgetType::Label, "Changed by the agent");
+    let _ = crate::a11y_audit::name(
+        response,
+        egui::WidgetType::Label,
+        &tr!("ed-agent-presence-changed-by-agent", "Changed by the agent"),
+    );
 }
 
 fn marker_world(world: &World, marker: &FocusMarker) -> Option<Vec3> {
@@ -1238,5 +1246,40 @@ mod tests {
         let outlined = world.resource::<regia_agent::AgentChangeOutline>();
         assert_eq!(outlined.turn, vec![second_id]);
         assert!(outlined.enabled);
+    }
+
+    #[test]
+    fn a_dispatched_focus_marks_an_entity_or_a_position_and_refuses_no_target() {
+        let mut harness = Harness::new();
+        let crate_id = harness.call_ok("scene.spawn", json!({"name": "Crate"}))["entity"]
+            .as_u64()
+            .expect("entity");
+        let on_entity = harness.call_ok(
+            "editor.agent_focus",
+            json!({"entity": crate_id, "note": "this one"}),
+        );
+        assert_eq!(on_entity["entity"], json!(crate_id));
+        assert_eq!(on_entity["position"], Value::Null);
+        assert_eq!(on_entity["note"], "this one");
+        let at_point = harness.call_ok(
+            "editor.agent_focus",
+            json!({"position": [4.0, 2.0, 1.0], "radius": 1.0}),
+        );
+        assert_eq!(at_point["entity"], Value::Null);
+        assert_eq!(at_point["position"], json!([4.0, 2.0, 1.0]));
+        assert_eq!(focus_value(harness.app.world())["visible"], true);
+        let refused = harness
+            .call("editor.agent_focus", json!({}))
+            .error
+            .expect("no target is refused");
+        assert_eq!(
+            refused.data.as_ref().and_then(|data| data["code"].as_str()),
+            Some("focus_bad_target")
+        );
+        // A refused call leaves the last focus in place.
+        assert_eq!(
+            focus_value(harness.app.world())["position"],
+            json!([4.0, 2.0, 1.0])
+        );
     }
 }

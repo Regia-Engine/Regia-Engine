@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 //! CPU side of the sprite pass: sprites, 9-slices and tilemap layers become instanced quads,
-//! sorted back to front and split into batches on texture changes.
+//! sorted back to front and split into batches on texture or sampler changes.
 //!
 //! One instance is one textured parallelogram: an origin plus two edge vectors in world space,
 //! a source rectangle in UV space and the three Tiled flip bits. Ordering is the painter's
-//! algorithm on world z (stable, so equal z keeps submission order); there is no depth buffer.
+//! algorithm: sort layer, order in that layer, optional y (lower world Y in front), then world z,
+//! then submission order. A quad with no sort layer and no y-sort shares that prefix with every
+//! other such quad, so those quads stay in z-then-submission order. There is no depth buffer.
 
 use std::cell::Cell;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use regia_core::glam::{DAffine3, DVec2};
@@ -16,8 +21,9 @@ use regia_core::math::{Affine3A, Vec2, Vec3};
 
 use crate::atlas::NineSlice;
 use crate::camera::Rect2;
+use crate::game2d_config::Filter2d;
 use crate::sprite::{GpuImage, LoadedAtlas, LoadedTileMap, Sprite, SpriteSource, TileMap};
-use crate::tilemap::{MapLayer, TileFlags, split_gid};
+use crate::tilemap::{MapLayer, PropertyValue, TileFlags, split_gid};
 
 /// Instance flag: mirror the source horizontally.
 pub const FLAG_FLIP_X: u32 = 1;
@@ -51,11 +57,50 @@ pub struct SpriteInstance {
 /// A quad waiting to be sorted.
 #[derive(Clone, Debug)]
 struct Item {
+    /// Sort-layer index (0 when the sprite has no [`crate::sprite::SortLayer2d`]).
+    layer: u32,
+    /// Order inside the layer. Smaller is further back.
+    order: i32,
+    /// World Y used when both this item and the one it is compared with opted into y-sort.
+    y_key: f32,
+    /// `false` makes the y comparison equal, so the tail stays `(z, submission)`.
+    y_active: bool,
     z: f32,
     seq: u32,
     /// Index into [`Frame2d::images`]. One tileset image is stored once, not once per tile.
     image: u32,
+    filter: Filter2d,
+    /// Index into [`Frame2d::normals`] when this quad has a normal map.
+    normal: Option<u32>,
     instance: SpriteInstance,
+}
+
+/// Sort-layer, order, optional y key and sampler copied onto the quads of the next
+/// [`Frame2d::push_sprite`] or [`Frame2d::push_tilemap`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawHint {
+    /// Index into the frame's sort-layer list.
+    pub layer: u32,
+    /// Order inside the layer.
+    pub order: i32,
+    /// Pivot world Y plus offset when this submission y-sorts. `None` leaves y out of the key.
+    pub y_key: Option<f32>,
+    /// Added to a y-sorted tile row's world Y.
+    pub y_offset: f32,
+    /// Sampler for the quads.
+    pub filter: Filter2d,
+}
+
+impl Default for DrawHint {
+    fn default() -> Self {
+        Self {
+            layer: 0,
+            order: 0,
+            y_key: None,
+            y_offset: 0.0,
+            filter: Filter2d::Nearest,
+        }
+    }
 }
 
 /// The quads of one frame, in submission order.
@@ -68,6 +113,44 @@ pub struct Frame2d {
     pub time_ms: u64,
     /// World rectangle the camera sees (tiles outside are skipped); `None` draws everything.
     pub visible: Option<Rect2>,
+    /// Hint for the next sprite or tile map. Cleared when that push returns.
+    hint: DrawHint,
+    /// Hint copied for the quads of the push that is in progress.
+    applied: DrawHint,
+    /// Virtual pixels per world unit for sprite snapping. `None` leaves draw positions alone.
+    snap_ppu: Option<f32>,
+    /// Named sort layers, back to front. Empty means a single `default` layer at index 0.
+    sort_layers: Vec<String>,
+    snap_mode: SnapMode,
+    quad_layer: Option<u32>,
+    quad_order: Option<i32>,
+    quad_y: Option<f32>,
+    quad_filter: Option<Filter2d>,
+    /// The tile layer in progress emits one y key per cell row.
+    layer_y_sort: bool,
+    /// Normal map for the next [`Self::push_sprite`]. Consumed by [`Self::begin_push`].
+    pending_normal: Option<Arc<GpuImage>>,
+    /// Normal map copied onto the quads of the push in progress.
+    applied_normal: Option<Arc<GpuImage>>,
+    /// Normal map for the next [`Self::push_quad`]. `None` uses `applied_normal` only when this
+    /// is also `None` and no tile has cleared it: tiles set this per quad.
+    quad_normal: Option<Arc<GpuImage>>,
+    /// True after a tile sets [`Self::quad_normal`], including to `None`, so a missing tile
+    /// normal does not inherit the sprite's map.
+    quad_normal_set: bool,
+    /// Distinct normal images, in first-use order.
+    normals: Vec<Arc<GpuImage>>,
+}
+
+/// How [`Frame2d`] rounds a draw position onto the virtual pixel grid.
+#[derive(Clone, Copy, Debug, Default)]
+enum SnapMode {
+    #[default]
+    Off,
+    /// Snap each quad origin. Axis-aligned unit-scale sprites (flips included).
+    Origins,
+    /// Snap the pivot once and add that delta to every quad. Rotated, scaled, 9-slice and tiles.
+    Delta([f32; 2]),
 }
 
 thread_local! {
@@ -100,19 +183,25 @@ fn note_anim_duration_add() {
     ANIM_DURATION_ADDS.with(|cell| cell.set(cell.get().saturating_add(1)));
 }
 
-/// A sorted frame: instances plus `(image, instance range)` batches.
+/// A sorted frame: instances plus `(image, instance range, sampler)` batches.
 #[derive(Default, Debug, Clone)]
 pub struct PreparedFrame {
     /// The instances, back to front.
     pub instances: Vec<SpriteInstance>,
-    /// Consecutive instances sharing a texture.
-    pub batches: Vec<(Arc<GpuImage>, Range<u32>)>,
+    /// Consecutive instances sharing a texture and a sampler.
+    pub batches: Vec<(Arc<GpuImage>, Range<u32>, Filter2d)>,
     /// Identity of this extracted frame.
     ///
     /// `0` means the frame was built by [`Frame2d::prepare`] and not published by extraction.
     /// Extraction publishes `1`, `2`, `3`, … even when it reuses the instance buffer, so the
     /// overlay can tell a new frame from a recycled allocation.
     pub generation: u64,
+    /// Sort-layer index of each instance. Parallel to [`Self::instances`].
+    pub layers: Vec<u32>,
+    /// Normal-map images referenced by [`Self::normal_batches`].
+    pub normal_images: Vec<Arc<GpuImage>>,
+    /// Consecutive instances sharing a normal map. `None` is a flat (up) normal.
+    pub normal_batches: Vec<(Option<u32>, Range<u32>)>,
 }
 
 /// Decomposed 2D placement: where local `(x, y)` lands in the world.
@@ -163,11 +252,114 @@ impl Frame2d {
     }
 
     /// Drops the quads and keeps the item and image capacity for the next extract.
+    ///
+    /// The snap grid and the sort-layer list stay: extraction sets them once per frame, after
+    /// this call. The per-submission hint is cleared.
     pub fn clear(&mut self) {
         self.items.clear();
         self.images.clear();
         self.time_ms = 0;
         self.visible = None;
+        self.hint = DrawHint::default();
+        self.applied = DrawHint::default();
+        self.snap_mode = SnapMode::Off;
+        self.quad_layer = None;
+        self.quad_order = None;
+        self.quad_y = None;
+        self.quad_filter = None;
+        self.layer_y_sort = false;
+        self.pending_normal = None;
+        self.applied_normal = None;
+        self.quad_normal = None;
+        self.quad_normal_set = false;
+        self.normals.clear();
+    }
+
+    /// Normal map for the next [`Self::push_sprite`]. The push consumes it.
+    pub fn set_normal_image(&mut self, image: Option<Arc<GpuImage>>) {
+        self.pending_normal = image;
+    }
+
+    /// Sort layer, order, y key and sampler for the next [`Self::push_sprite`] or
+    /// [`Self::push_tilemap`]. That push consumes the hint.
+    pub fn set_draw_hint(&mut self, hint: DrawHint) {
+        self.hint = hint;
+    }
+
+    /// Virtual pixels per world unit used to snap draw positions. `None`, a non-finite value or
+    /// a value that is not positive turns snapping off.
+    pub fn set_snap_ppu(&mut self, pixels_per_unit: Option<f32>) {
+        self.snap_ppu = pixels_per_unit.filter(|ppu| ppu.is_finite() && *ppu > 0.0);
+    }
+
+    /// Named sort layers, back to front. An empty list is one layer named `default` at index 0.
+    pub fn set_sort_layers(&mut self, layers: &[String]) {
+        self.sort_layers.clear();
+        self.sort_layers.extend(layers.iter().cloned());
+    }
+
+    /// Copies the pending hint onto the quads of this push and clears it so a later push does
+    /// not reuse it.
+    fn begin_push(&mut self) {
+        self.applied = self.hint;
+        self.hint = DrawHint::default();
+        self.snap_mode = SnapMode::Off;
+        self.quad_layer = None;
+        self.quad_order = None;
+        self.quad_y = None;
+        self.quad_filter = None;
+        self.layer_y_sort = false;
+        self.applied_normal = self.pending_normal.take();
+        self.quad_normal = None;
+        self.quad_normal_set = false;
+    }
+
+    /// Drops the per-push snap and layer overrides. The frame's snap grid and sort-layer list stay.
+    fn finish_push(&mut self) {
+        self.applied = DrawHint::default();
+        self.snap_mode = SnapMode::Off;
+        self.quad_layer = None;
+        self.quad_order = None;
+        self.quad_y = None;
+        self.quad_filter = None;
+        self.layer_y_sort = false;
+        self.applied_normal = None;
+        self.quad_normal = None;
+        self.quad_normal_set = false;
+    }
+
+    /// `pivot_only` snaps the translation once (rotated, scaled, 9-slice, tiles). Otherwise an
+    /// axis-aligned unit-scale transform snaps each quad origin, and any other transform snaps
+    /// the pivot.
+    fn arm_snap(&mut self, transform: &Affine3A, pivot_only: bool) {
+        let Some(ppu) = self.snap_ppu else {
+            self.snap_mode = SnapMode::Off;
+            return;
+        };
+        if pivot_only || !axis_aligned_unit(transform) {
+            let pivot = transform.translation;
+            let dx = snap_coord(pivot.x, ppu) - pivot.x;
+            let dy = snap_coord(pivot.y, ppu) - pivot.y;
+            self.snap_mode = SnapMode::Delta([dx, dy]);
+        } else {
+            self.snap_mode = SnapMode::Origins;
+        }
+    }
+
+    /// Layer properties `regia.sort_layer`, `regia.order` and `regia.y_sort` override the hint
+    /// for the tiles of this layer.
+    fn begin_tile_layer(&mut self, properties: &BTreeMap<String, PropertyValue>) {
+        self.quad_layer = None;
+        self.quad_order = None;
+        self.quad_filter = None;
+        self.layer_y_sort = false;
+        if let Some(name) = prop_string(properties, "regia.sort_layer") {
+            self.quad_layer = Some(sort_layer_index(&self.sort_layers, &name));
+        }
+        if let Some(order) = prop_order(properties) {
+            self.quad_order = Some(order);
+        }
+        self.layer_y_sort = prop_y_sort(properties);
     }
 
     /// Index of `image` in `images`, appending it the first time this frame sees that key.
@@ -182,6 +374,24 @@ impl Frame2d {
         }
         self.images.push(Arc::clone(image));
         (self.images.len() - 1) as u32
+    }
+
+    /// Index of a normal image, appending it the first time this frame sees that key.
+    fn normal_index(&mut self, image: &Arc<GpuImage>) -> u32 {
+        if let Some(index) = self.normals.iter().position(|stored| stored.key == image.key) {
+            return index as u32;
+        }
+        self.normals.push(Arc::clone(image));
+        (self.normals.len() - 1) as u32
+    }
+
+    /// The normal map for the quad about to be pushed.
+    fn current_normal(&self) -> Option<&Arc<GpuImage>> {
+        if self.quad_normal_set {
+            self.quad_normal.as_ref()
+        } else {
+            self.applied_normal.as_ref()
+        }
     }
 
     #[allow(clippy::too_many_arguments)] // one quad: placement, local rect, source rect, image, tint, flags
@@ -199,14 +409,47 @@ impl Frame2d {
         let (iw, ih) = (image.image.width.max(1) as f32, image.image.height.max(1) as f32);
         let [sx, sy, sw, sh] = src.map(|v| v as f32);
         let seq = self.items.len() as u32;
+        let raw_origin = place.point(local_min);
+        let mut origin = raw_origin;
+        match self.snap_mode {
+            SnapMode::Off => {}
+            SnapMode::Origins => {
+                if let Some(ppu) = self.snap_ppu {
+                    origin[0] = snap_coord(origin[0], ppu);
+                    origin[1] = snap_coord(origin[1], ppu);
+                }
+            }
+            SnapMode::Delta(delta) => {
+                origin[0] += delta[0];
+                origin[1] += delta[1];
+            }
+        }
+        let y_active = if self.layer_y_sort {
+            true
+        } else {
+            self.applied.y_key.is_some()
+        };
+        let y_key = if self.layer_y_sort {
+            canon_zero(raw_origin[1] + self.applied.y_offset)
+        } else {
+            canon_zero(self.applied.y_key.unwrap_or(0.0))
+        };
+        let normal_image = self.current_normal().cloned();
+        let normal = normal_image.as_ref().map(|image| self.normal_index(image));
         let image = self.image_index(image);
         self.items.push(Item {
+            layer: self.quad_layer.unwrap_or(self.applied.layer),
+            order: self.quad_order.unwrap_or(self.applied.order),
+            y_key,
+            y_active,
             // `total_cmp` orders -0.0 before 0.0, but they are the same depth: keep submission order.
-            z: if z == 0.0 { 0.0 } else { z },
+            z: canon_zero(z),
             seq,
             image,
+            filter: self.quad_filter.unwrap_or(self.applied.filter),
+            normal,
             instance: SpriteInstance {
-                origin: place.point(local_min),
+                origin,
                 axis_x: place.vector(Vec2::new(local_size.x, 0.0)),
                 axis_y: place.vector(Vec2::new(0.0, local_size.y)),
                 uv_min: [sx / iw, sy / ih],
@@ -221,6 +464,19 @@ impl Frame2d {
     /// the atlas.
     /// Finite positive tint alpha is capped at 1; other alpha values emit no quads.
     pub fn push_sprite(
+        &mut self,
+        atlas: &LoadedAtlas,
+        sprite: &Sprite,
+        transform: &Affine3A,
+        tint: [f32; 4],
+    ) -> bool {
+        self.begin_push();
+        let ok = self.push_sprite_inner(atlas, sprite, transform, tint);
+        self.finish_push();
+        ok
+    }
+
+    fn push_sprite_inner(
         &mut self,
         atlas: &LoadedAtlas,
         sprite: &Sprite,
@@ -262,6 +518,9 @@ impl Frame2d {
         if sprite.flip_y {
             flags |= FLAG_FLIP_Y;
         }
+        // A 9-slice with an authored size keeps its border widths: snap the pivot, not each piece.
+        let pivot_only = nine.is_some() && sprite.size.is_some();
+        self.arm_snap(transform, pivot_only);
 
         if let (Some(nine), Some(_)) = (nine, sprite.size) {
             self.push_nine_slice(&place, z, base, size, image, rect, nine, tint, flags);
@@ -363,6 +622,20 @@ impl Frame2d {
         transform: &Affine3A,
         tint: [f32; 4],
     ) -> usize {
+        self.begin_push();
+        self.arm_snap(transform, true);
+        let added = self.push_tilemap_inner(loaded, component, transform, tint);
+        self.finish_push();
+        added
+    }
+
+    fn push_tilemap_inner(
+        &mut self,
+        loaded: &LoadedTileMap,
+        component: &TileMap,
+        transform: &Affine3A,
+        tint: [f32; 4],
+    ) -> usize {
         let map = &loaded.map;
         let place = Place::new(transform);
         let (tw, th) = (f64::from(map.tile_width), f64::from(map.tile_height));
@@ -418,6 +691,7 @@ impl Frame2d {
                 continue;
             }
             let opacity = layer.opacity.min(1.0);
+            self.begin_tile_layer(&layer.properties);
             let z = place.z() + index as f32 * component.layer_z_step;
             let Some(color) = drawable_tint([tint[0], tint[1], tint[2], tint[3] * opacity]) else {
                 continue;
@@ -463,6 +737,8 @@ impl Frame2d {
                     let ([left, bottom], _) = map.tile_world_rect(x, y);
                     let min = DVec2::new(left, bottom) + offset;
                     let size = Vec2::new(set.tile_width as f32, set.tile_height as f32);
+                    self.quad_filter = prop_filter(&set.properties);
+                    self.set_tile_normal(loaded, set_index, &set.properties);
                     self.push_quad(&place, z, min, size, image, src, color, flag_bits(flags));
                     added += 1;
                 }
@@ -522,6 +798,8 @@ impl Frame2d {
             let ([left, bottom], _) = map.tile_world_rect(x, y);
             let min = DVec2::new(left, bottom) + offset;
             let size = Vec2::new(set.tile_width as f32, set.tile_height as f32);
+            self.quad_filter = prop_filter(&set.properties);
+            self.set_tile_normal(loaded, set_index, &set.properties);
             self.push_quad(&place, z, min, size, image, src, color, flag_bits(flags));
             added += 1;
             true
@@ -529,15 +807,33 @@ impl Frame2d {
         added
     }
 
-    /// Sorts back to front (stable) and splits into texture batches, writing into `out`.
+    /// Uses a tileset normal image when one was stored. A declared path with no image logs once.
+    fn set_tile_normal(
+        &mut self,
+        loaded: &LoadedTileMap,
+        set_index: usize,
+        properties: &BTreeMap<String, PropertyValue>,
+    ) {
+        self.quad_normal_set = true;
+        self.quad_normal = loaded.tileset_normal(set_index).cloned();
+        if self.quad_normal.is_none()
+            && let Some(path) = crate::tilemap::normal_image_property(properties)
+        {
+            crate::light::note_sprite_normal_missing(path);
+        }
+    }
+
+    /// Sorts back to front and splits into texture-and-sampler batches, writing into `out`.
     ///
     /// `out`'s instance buffer is cleared and reused. It grows only when `items` does not fit,
     /// which extraction uses to keep one buffer per in-flight frame.
     pub fn prepare_into(&mut self, out: &mut PreparedFrame) {
-        self.items
-            .sort_by(|a, b| a.z.total_cmp(&b.z).then(a.seq.cmp(&b.seq)));
+        self.items.sort_by(cmp_draw);
         out.instances.clear();
         out.batches.clear();
+        out.layers.clear();
+        out.normal_images.clear();
+        out.normal_batches.clear();
         if out.instances.capacity() < self.items.len() {
             // `reserve` is relative to len. `clear` left len at 0, so ask for the whole frame.
             out.instances.reserve(self.items.len());
@@ -548,16 +844,38 @@ impl Frame2d {
             };
             let index = out.instances.len() as u32;
             match out.batches.last_mut() {
-                Some((previous, range)) if previous.key == image.key => range.end = index + 1,
-                _ => out.batches.push((Arc::clone(image), index..index + 1)),
+                Some((previous, range, filter)) if previous.key == image.key && *filter == item.filter => {
+                    range.end = index + 1;
+                }
+                _ => out
+                    .batches
+                    .push((Arc::clone(image), index..index + 1, item.filter)),
             }
+            let normal = item.normal.and_then(|slot| {
+                let source = self.normals.get(slot as usize)?;
+                let found = out
+                    .normal_images
+                    .iter()
+                    .position(|stored| stored.key == source.key)
+                    .map(|at| at as u32);
+                found.or_else(|| {
+                    out.normal_images.push(Arc::clone(source));
+                    u32::try_from(out.normal_images.len().saturating_sub(1)).ok()
+                })
+            });
+            match out.normal_batches.last_mut() {
+                Some((previous, range)) if *previous == normal => range.end = index + 1,
+                _ => out.normal_batches.push((normal, index..index + 1)),
+            }
+            out.layers.push(item.layer);
             out.instances.push(item.instance);
         }
         self.items.clear();
         self.images.clear();
+        self.normals.clear();
     }
 
-    /// Sorts back to front (stable) and splits into texture batches.
+    /// Sorts back to front and splits into texture-and-sampler batches.
     ///
     /// The returned frame's [`PreparedFrame::generation`] stays `0`. Extraction assigns the
     /// generation after it reuses a buffer through [`Self::prepare_into`].
@@ -623,6 +941,162 @@ fn flag_bits(flags: TileFlags) -> u32 {
 /// Clamps a double-precision cell coordinate to `0..=n`, keeping legal wide-map indices exact.
 fn clamp_cells(v: f64, n: u32) -> u32 {
     (v.clamp(0.0, f64::from(n)) as u32).min(n)
+}
+
+/// `-0.0` and `0.0` compare unequal under `total_cmp`; both are the same value here.
+fn canon_zero(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// `round(x * ppu) / ppu`, ties away from zero (`f32::round`).
+fn snap_coord(x: f32, ppu: f32) -> f32 {
+    if !x.is_finite() {
+        return x;
+    }
+    canon_zero((x * ppu).round() / ppu)
+}
+
+fn near_zero(v: f32) -> bool {
+    v.abs() <= 1.0e-4
+}
+
+fn near_one(v: f32) -> bool {
+    (v.abs() - 1.0).abs() <= 1.0e-4
+}
+
+/// The 2D linear part is ±1 on the matching world axis (flips included). A swapped axis is a
+/// rotation, and any other magnitude is a scale: those snap the pivot instead of each origin.
+fn axis_aligned_unit(transform: &Affine3A) -> bool {
+    let x = transform.matrix3.x_axis;
+    let y = transform.matrix3.y_axis;
+    let z = transform.matrix3.z_axis;
+    near_one(x.x)
+        && near_zero(x.y)
+        && near_zero(x.z)
+        && near_zero(y.x)
+        && near_one(y.y)
+        && near_zero(y.z)
+        && near_zero(z.x)
+        && near_zero(z.y)
+        && near_one(z.z)
+}
+
+/// Back to front. Y participates only when both quads opted in, and then a lower world Y is in
+/// front (drawn later).
+fn cmp_draw(a: &Item, b: &Item) -> Ordering {
+    a.layer
+        .cmp(&b.layer)
+        .then(a.order.cmp(&b.order))
+        .then(cmp_y(a, b))
+        .then(a.z.total_cmp(&b.z))
+        .then(a.seq.cmp(&b.seq))
+}
+
+fn cmp_y(a: &Item, b: &Item) -> Ordering {
+    if !a.y_active || !b.y_active {
+        Ordering::Equal
+    } else {
+        b.y_key.total_cmp(&a.y_key)
+    }
+}
+
+fn prop_string(properties: &BTreeMap<String, PropertyValue>, key: &str) -> Option<String> {
+    match properties.get(key) {
+        Some(PropertyValue::String(value)) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn prop_order(properties: &BTreeMap<String, PropertyValue>) -> Option<i32> {
+    match properties.get("regia.order") {
+        Some(PropertyValue::Int(value)) => i32::try_from(*value).ok(),
+        Some(PropertyValue::Float(value)) if value.is_finite() => {
+            let rounded = value.round();
+            if rounded >= f64::from(i32::MIN) && rounded <= f64::from(i32::MAX) {
+                Some(rounded as i32)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn prop_y_sort(properties: &BTreeMap<String, PropertyValue>) -> bool {
+    match properties.get("regia.y_sort") {
+        Some(PropertyValue::Bool(value)) => *value,
+        Some(PropertyValue::Int(1)) => true,
+        Some(PropertyValue::String(value)) if value.eq_ignore_ascii_case("true") => true,
+        _ => false,
+    }
+}
+
+fn prop_filter(properties: &BTreeMap<String, PropertyValue>) -> Option<Filter2d> {
+    let Some(PropertyValue::String(value)) = properties.get("regia.filter") else {
+        return None;
+    };
+    if value.eq_ignore_ascii_case("nearest") {
+        Some(Filter2d::Nearest)
+    } else if value.eq_ignore_ascii_case("linear") {
+        Some(Filter2d::Linear)
+    } else {
+        None
+    }
+}
+
+static UNKNOWN_SORT_LAYERS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static UNKNOWN_SORT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Index of `name` in `layers` (back to front). An empty list treats `default` as index 0 and
+/// logs nothing. Any other unknown name logs `sort_layer_unknown` once and sorts in layer 0.
+#[must_use]
+pub fn sort_layer_index(layers: &[String], name: &str) -> u32 {
+    if layers.is_empty() {
+        if name == "default" {
+            return 0;
+        }
+        note_unknown_sort_layer(name);
+        return 0;
+    }
+    if let Some(index) = layers.iter().position(|layer| layer == name) {
+        return index as u32;
+    }
+    note_unknown_sort_layer(name);
+    0
+}
+
+fn note_unknown_sort_layer(name: &str) {
+    let mut seen = UNKNOWN_SORT_LAYERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.insert(name.to_owned()) {
+        UNKNOWN_SORT_COUNT.fetch_add(1, AtomicOrdering::Relaxed);
+        tracing::warn!(target: "regia_2d", layer = %name, "sort_layer_unknown");
+    }
+}
+
+/// Whether `name` has already logged `sort_layer_unknown` in this process.
+#[must_use]
+pub fn sort_layer_unknown_logged(name: &str) -> bool {
+    let seen = UNKNOWN_SORT_LAYERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    seen.contains(name)
+}
+
+/// How many distinct unknown sort-layer names have been logged in this process.
+#[must_use]
+pub fn sort_layer_unknown_count() -> u64 {
+    UNKNOWN_SORT_COUNT.load(AtomicOrdering::Relaxed)
+}
+
+/// Forgets the unknown-layer log so a test can watch one name.
+pub fn reset_sort_layer_unknown() {
+    let mut seen = UNKNOWN_SORT_LAYERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    seen.clear();
+    UNKNOWN_SORT_COUNT.store(0, AtomicOrdering::Relaxed);
 }
 
 /// A tint that can contribute to a straight-alpha blend without a non-finite factor.
@@ -778,7 +1252,7 @@ mod tests {
         let prepared = frame.prepare();
         let tints: Vec<f32> = prepared.instances.iter().map(|q| q.color[0]).collect();
         assert_eq!(tints, vec![0.5, 0.25, 1.0, 0.75]);
-        let ranges: Vec<Range<u32>> = prepared.batches.iter().map(|(_, r)| r.clone()).collect();
+        let ranges: Vec<Range<u32>> = prepared.batches.iter().map(|(_, r, _)| r.clone()).collect();
         assert_eq!(ranges, vec![0..1, 1..4]);
     }
 
@@ -809,6 +1283,7 @@ mod tests {
                 ],
                 ..TileDef::default()
             }],
+            properties: std::collections::BTreeMap::new(),
         };
         let map = TileMapAsset {
             version: 1,
@@ -1284,12 +1759,12 @@ mod tests {
                     prepared_a
                         .batches
                         .iter()
-                        .map(|(_, range)| range.clone())
+                        .map(|(_, range, _)| range.clone())
                         .collect::<Vec<_>>(),
                     prepared_b
                         .batches
                         .iter()
-                        .map(|(_, range)| range.clone())
+                        .map(|(_, range, _)| range.clone())
                         .collect::<Vec<_>>()
                 );
             }
@@ -1339,6 +1814,7 @@ mod tests {
                 animation: frames,
                 ..TileDef::default()
             }],
+            properties: std::collections::BTreeMap::new(),
         }
     }
 

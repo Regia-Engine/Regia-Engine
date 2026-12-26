@@ -11,9 +11,3 @@
 ## Upgrade
 
 - Start with [the guide](../../guide/upgrade-weekly.md).
-
-## Known issues
-
-- `regia upgrade-project --engine git:<url>#<tag>` refuses a date tag with `engine_source_version_mismatch`, because it
-  reads the date as an engine version. Change the tag by hand or use `--engine path:<dir>`; section 1 of the guide has
-  the steps.

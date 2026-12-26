@@ -96,6 +96,12 @@ fields are radians in `0..=π`. `height_width` is meters `>= 0`.
 `triplanar_slope`. `terrain.set_detail` takes `fade_start`, `fade_end` and `triplanar_slope`.
 At least one of those three is required.
 
+```text
+material.detail { "entity": 4294967301 }
+terrain.detail
+terrain.set_detail { "fade_start": 40.0, "fade_end": 80.0 }
+```
+
 ```json
 { "entity": 4294967301, "mode": "world_xz", "origin": [-2.0, -2.0], "fade_start": 10.0, "fade_end": 30.0 }
 ```

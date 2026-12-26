@@ -1089,7 +1089,7 @@ pub fn project_health_panel(ui: &mut egui::Ui, world: &mut World) {
                                 select = Some(index);
                             }
                             if let Some(label) = link_label(&row.link)
-                                && ui.small_button(label).clicked()
+                                && ui.add(crate::controls::floor_button(ui, label)).clicked()
                             {
                                 activate = Some(index);
                             }

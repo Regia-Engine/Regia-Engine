@@ -132,6 +132,60 @@ pub struct LabTexture {
     pub rgba: Vec<u8>,
 }
 
+/// Single-channel 16-bit unsigned normalized height map owned by a [`LabMaterial`] (ADR-15974).
+///
+/// `0` is maximum depth and `65535` is the geometric surface (no parallax offset), matching the
+/// 8-bit [`LabMaterial::height_map`] convention with 16-bit precision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabHeight16 {
+    /// Width in texels.
+    pub width: u32,
+    /// Height in texels.
+    pub height: u32,
+    /// Row-major 16-bit samples (`width * height`).
+    pub samples: Vec<u16>,
+}
+
+impl LabHeight16 {
+    /// Whether the dimensions are non-zero and `samples` holds at least `width * height` entries.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let Some(need) = (self.width as usize).checked_mul(self.height as usize) else {
+            return false;
+        };
+        self.width > 0 && self.height > 0 && self.samples.len() >= need
+    }
+
+    /// Normalized height (`0.0..=1.0`) at integer texel `(x, y)`, clamped to the image bounds.
+    #[must_use]
+    pub fn sample_unorm(&self, x: u32, y: u32) -> f32 {
+        if self.width == 0 || self.height == 0 || self.samples.is_empty() {
+            return 1.0;
+        }
+        let cx = x.min(self.width - 1) as usize;
+        let cy = y.min(self.height - 1) as usize;
+        let idx = cy * (self.width as usize) + cx;
+        let sample = self.samples.get(idx).copied().unwrap_or(u16::MAX);
+        f32::from(sample) / f32::from(u16::MAX)
+    }
+
+    /// Lossy 8-bit RGBA view of this height map (rounded to 0..=255 in R, G, B; alpha 255), for
+    /// fallback paths that require an 8-bit [`LabTexture`].
+    #[must_use]
+    pub fn to_rgba8(&self) -> LabTexture {
+        let mut rgba = Vec::with_capacity(self.samples.len().saturating_mul(4));
+        for &s in &self.samples {
+            let v = ((u32::from(s) * 255 + 32_768) >> 16) as u8;
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+        LabTexture {
+            width: self.width,
+            height: self.height,
+            rgba,
+        }
+    }
+}
+
 /// Hard-surface factors packed into the material uniform.
 ///
 /// Every strength defaults to off in [`HardSurfaceFactors::OFF`], so a lab material
@@ -172,6 +226,15 @@ pub struct HardSurfaceFactors {
     pub pom_min_steps: f32,
     /// Parallax steps at grazing angles, before the shader cap of 16.
     pub pom_max_steps: f32,
+    /// Distance in metres where silhouette POM is still fully on. `0` with
+    /// [`pom_fade_end`](Self::pom_fade_end) of `0` selects 12 m and 24 m while the feature runs.
+    pub pom_fade_start: f32,
+    /// Distance in metres where silhouette POM is off. Negative skips the distance fade.
+    pub pom_fade_end: f32,
+    /// Per-material opt-in for tiers whose profile leaves silhouette POM off (mobile and web).
+    pub pom_opt_in: bool,
+    /// Reject a marched sample whose height-map green channel is below one half.
+    pub pom_clip_mask: bool,
     /// Edge-wear strength. `0` skips the mask.
     pub edge_intensity: f32,
     /// Added to roughness where the wear mask is 1.
@@ -279,6 +342,10 @@ impl HardSurfaceFactors {
         pom_scale: 0.0,
         pom_min_steps: 4.0,
         pom_max_steps: 12.0,
+        pom_fade_start: 0.0,
+        pom_fade_end: 0.0,
+        pom_opt_in: false,
+        pom_clip_mask: false,
         edge_intensity: 0.0,
         edge_roughness_bias: 0.0,
         edge_metallic_bias: 0.0,
@@ -348,6 +415,10 @@ pub struct LabMaterial {
     pub detail_mask: Option<LabTexture>,
     /// Parallax height in R. 255 is the geometric surface (no offset).
     pub height_map: Option<LabTexture>,
+    /// High-precision 16-bit single-channel parallax height map (ADR-15974). When present, the
+    /// renderer uploads the aux slot as `Rg16Unorm` (or `Rg16Float` when 16-bit normalized
+    /// textures are unavailable) instead of quantizing through 8-bit [`Self::height_map`].
+    pub height_map_16: Option<LabHeight16>,
     /// Curvature in R. 128 is flat; brighter is convex.
     pub curvature_map: Option<LabTexture>,
     /// Material-graph surface function ([`crate::surface_graph`]). When set it replaces the
@@ -445,7 +516,10 @@ pub struct LabMaterial {
     /// every surface before this field existed. `false` keeps its colour whatever the fog, still
     /// exposed and tonemapped like any surface (unlike [`Self::unlit`], which also skips the
     /// exposure): the sky sprites of an airless world, a sun disc, a HUD-like marker in the world.
-    /// The froxel volumetric fog, composited over the frame by depth, is not part of this switch.
+    /// A sky-layer draw with fog off is issued after the froxel composite when that pass runs,
+    /// and an airless planet does not run it. A sky mesh ([`Self::sky_mesh`]) does not wait: it
+    /// stays under every other sky-layer and blended draw. An opaque [`crate::UnlitFog`] card is redrawn after the composite
+    /// so it keeps the forward result. Other lit surfaces still take the outdoor haze.
     pub fog: bool,
     /// Draw in the sky layer (ADR-10908): right after the frame's sky background and before
     /// every other blended draw, with its depth pinned to the far plane, so it shows only where
@@ -472,6 +546,14 @@ pub struct LabMaterial {
     /// `0` (the default) does not blend. `1..=16` is the width; a larger value is clamped.
     /// The frame blends only when [`crate::RenderProfile::mesh_blend`] is on.
     pub mesh_blend_px: u32,
+    /// Multi-tile (1001-based UDIM) texture grid descriptor ([`crate::uv_tiles`], ADR-16593).
+    /// [`crate::UvTileGrid::OFF`] by default: standard single-tile sampling unchanged.
+    /// The full forward pass trimmed for Adreno ignores it and samples the packed atlas as one
+    /// texture; the mobile forward pass reads it on every device.
+    pub uv_tile_grid: crate::uv_tiles::UvTileGrid,
+    /// Physical real-world dimensions of one UV tile in millimetres `[width_mm, height_mm]`
+    /// (ADR-15797, ADR-15974). `None` leaves every runtime path unchanged.
+    pub real_size_mm: Option<[f32; 2]>,
 }
 
 /// What the last main-view frame did with sky-layer materials ([`LabMaterial::sky_layer`],
@@ -564,6 +646,7 @@ impl LabMaterial {
         detail_roughness: None,
         detail_mask: None,
         height_map: None,
+        height_map_16: None,
         curvature_map: None,
         surface_graph: None,
         graph_fallback: crate::GraphFallback::Auto,
@@ -590,6 +673,8 @@ impl LabMaterial {
         season_remap: None,
         sky_mesh: false,
         mesh_blend_px: 0,
+        uv_tile_grid: crate::uv_tiles::UvTileGrid::OFF,
+        real_size_mm: None,
     };
 
     /// This material as a sky mesh (ADR-16538): drawn first in the sky layer, after the sky
@@ -613,6 +698,15 @@ impl LabMaterial {
         sky.sky_mesh = true;
         sky.fog = false;
         sky
+    }
+
+    /// World-space UV scale in tiles per metre derived from [`Self::real_size_mm`]
+    /// (`[1000 / width_mm, 1000 / height_mm]`), for world-aligned (`DetailUv::WorldXz`) or
+    /// triplanar mapping (ADR-15974). Returns `None` when [`Self::real_size_mm`] is absent or
+    /// invalid.
+    #[must_use]
+    pub fn world_uv_scale(&self) -> Option<[f32; 2]> {
+        self.real_size_mm.and_then(regia_asset::real_size_mm_to_uv_scale)
     }
 }
 
@@ -1075,6 +1169,11 @@ fn material_texture_key(slot: usize, material: &LabMaterial) -> u64 {
     mix_texture(&mut hash, &material.detail_roughness);
     mix_texture(&mut hash, &material.detail_mask);
     mix_texture(&mut hash, &material.height_map);
+    if let Some(h16) = &material.height_map_16 {
+        mix_bytes(&mut hash, &h16.width.to_le_bytes());
+        mix_bytes(&mut hash, &h16.height.to_le_bytes());
+        mix_bytes(&mut hash, bytemuck::cast_slice(&h16.samples));
+    }
     mix_texture(&mut hash, &material.curvature_map);
     // Only a set map changes the key, so every material without one keeps its bind group.
     if material.thin_film_map.is_some() {

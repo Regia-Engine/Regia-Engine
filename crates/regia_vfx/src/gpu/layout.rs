@@ -178,7 +178,7 @@ pub struct EmitterGpu {
 
 const _: () = assert!(size_of::<EmitterGpu>() == 288);
 
-/// One spawn job (4 × vec4).
+/// One spawn job (5 × vec4).
 ///
 /// WGSL `SpawnJob`:
 /// ```text
@@ -186,6 +186,7 @@ const _: () = assert!(size_of::<EmitterGpu>() == 288);
 /// vel_size: vec4<f32>    // xyz, base size
 /// rot_spin: vec4<f32>    // rotation, spin, emitter slot, flipbook phase (0..1)
 /// color: vec4<f32>
+/// age_pad: vec4<f32>     // initial_age (seconds), unused xyz
 /// ```
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -198,9 +199,11 @@ pub struct SpawnJobGpu {
     pub rot_spin: [f32; 4],
     /// Initial linear RGBA.
     pub color: [f32; 4],
+    /// Sub-frame initial age in `x` (seconds, >= 0); `yzw` reserved.
+    pub age_pad: [f32; 4],
 }
 
-const _: () = assert!(size_of::<SpawnJobGpu>() == 64);
+const _: () = assert!(size_of::<SpawnJobGpu>() == 80);
 
 /// One fired event (WGSL `VfxEvent`, 32 bytes): where the parent was and what fired.
 #[repr(C)]
@@ -479,7 +482,7 @@ mod tests {
         assert_eq!(size_of::<EventGpu>(), 32);
         assert_eq!(size_of::<EventLinkGpu>(), 16);
         assert_eq!(size_of::<ChildInitGpu>(), 176);
-        assert_eq!(size_of::<SpawnJobGpu>(), 64);
+        assert_eq!(size_of::<SpawnJobGpu>(), 80);
         assert_eq!(size_of::<DecalGpu>(), 160);
         assert_eq!(size_of::<TrailVertex>(), 48);
         assert_eq!(size_of::<WaterSurfaceGpu>(), 48);

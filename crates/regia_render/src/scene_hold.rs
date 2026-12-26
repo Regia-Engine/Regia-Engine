@@ -852,6 +852,7 @@ pub(crate) fn render_views_held(
             let scene = extracted.frame_scene(*view_index, rect[2], rect[3]);
             let frame_target = crate::FrameTarget::rect(scene_view, format, width, height, rect, index > 0)
                 .with_color(Some(scene_texture));
+            renderer.set_next_view_up(extracted.view_up(*view_index));
             renderer.render_into(device, &scene, frame_target)?;
             retained.note_scene_views(1);
         }

@@ -2,8 +2,8 @@
 //! Agent-protocol surface (`book/agents/lua-mods.md`, `book/agents/lua-component-props.md`):
 //! `lua.list`, `lua.run`, `lua.globals`, `lua.errors`, `lua.restart`, `lua.reload`, `lua.state`,
 //! `lua.watch`, `lua.entity_cap`, `lua.components`, `lua.props.get`, `lua.props.set`,
-//! `lua.props.list`, `lua.authority` and `lua.query_stats` (`book/agents/lua-query-batch.md`),
-//! registered on the world's
+//! `lua.props.list`, `lua.authority`, `lua.query_stats` (`book/agents/lua-query-batch.md`),
+//! `lua.dialect` and `lua.typecheck`, registered on the world's
 //! [`AgentExtension`](regia_agent::extension::AgentExtension) by
 //! [`LuaModsPlugin`](crate::LuaModsPlugin). Script failures come back inside the result with a
 //! lowercase code; bad params use `F0002` and an unknown mod `F0003`.
@@ -15,6 +15,7 @@ use regia_agent::protocol::RpcError;
 use regia_agent::schema::{MethodSchema, ParamSchema, Permission};
 use regia_app::prelude::*;
 
+use crate::dialect::{self, DIALECT};
 use crate::ecs::EcsModWorld;
 use crate::error::{LuaErrorCode, ModError};
 use crate::files::ModFiles;
@@ -197,8 +198,14 @@ fn run_schema() -> MethodSchema {
                 required: false,
                 description: "run inside this mod's state (an error disables it; a refused call against a disabled mod reports 0); default a fresh sandbox dropped after the call, spawns and all",
             },
+            ParamSchema {
+                name: "dialect",
+                kind: "string",
+                required: false,
+                description: "lua51 or luau; omit to run on the dialect this build speaks. A different dialect is refused with lua_dialect and the chunk is not run",
+            },
         ],
-        result: "{ plugin, ok, results, error?: { code, message }, instructions, memory_bytes, log }",
+        result: "{ plugin, ok, dialect, results, error?: { code, message }, instructions, memory_bytes, log } when the chunk is considered; { plugin: false } when the plugin is absent and dialect is omitted or matches this build",
         mutating: true,
         permission: Permission::EditScene,
     }
@@ -594,6 +601,47 @@ fn lua_list(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     Ok(out)
 }
 
+fn dialect_schema() -> MethodSchema {
+    MethodSchema {
+        name: "lua.dialect",
+        tool: "lua_dialect",
+        description: "The script dialect this build speaks (lua51 or luau), whether Luau native code generation is on, and how the sandbox freezes libraries.",
+        params: &[],
+        result: "{ plugin, dialect, native_codegen, sandbox }",
+        mutating: false,
+        permission: Permission::Read,
+    }
+}
+
+fn typecheck_schema() -> MethodSchema {
+    MethodSchema {
+        name: "lua.typecheck",
+        tool: "lua_typecheck",
+        description: "Compiles a chunk without running it and checks regia.NAME(...) calls against the generated binding stub. The analyzer is bindings on both dialects.",
+        params: &[ParamSchema {
+            name: "chunk",
+            kind: "string",
+            required: true,
+            description: "script source (text only, at most 64 KiB)",
+        }],
+        result: "{ plugin, ok, dialect, checked, analyzer, definitions, errors: [{ code, message, line }] }",
+        mutating: false,
+        permission: Permission::Read,
+    }
+}
+
+fn requested_dialect(params: &Value) -> Result<Option<&str>, RpcError> {
+    let Some(value) = params.get("dialect") else {
+        return Ok(None);
+    };
+    match value.as_str() {
+        Some("lua51" | "luau") => Ok(value.as_str()),
+        _ => Err(RpcError::invalid_params(
+            "`dialect` must be \"lua51\" or \"luau\"",
+        )),
+    }
+}
+
 fn lua_run(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let chunk = params
         .get("chunk")
@@ -603,6 +651,20 @@ fn lua_run(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         return Err(RpcError::invalid_params(format!(
             "`chunk` is at most {MAX_CHUNK_BYTES} bytes"
         )));
+    }
+    if let Some(name) = requested_dialect(params)?
+        && name != DIALECT
+    {
+        return Ok(json!({
+            "plugin": world.contains_resource::<LuaMods>(),
+            "ok": false,
+            "dialect": DIALECT,
+            "results": [],
+            "error": {
+                "code": LuaErrorCode::Dialect.code(),
+                "message": format!("this build speaks {DIALECT}; a {name} chunk was not run"),
+            }
+        }));
     }
     let id = mod_param(params, false)?.map(str::to_owned);
     if !world.contains_resource::<LuaMods>() {
@@ -616,6 +678,7 @@ fn lua_run(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             let mut out = json!({
                 "plugin": true,
                 "ok": o.ok,
+                "dialect": DIALECT,
                 "results": o.results.iter().map(crate::ScriptValue::to_json).collect::<Vec<_>>(),
                 "instructions": o.instructions,
                 "memory_bytes": o.memory_bytes,
@@ -627,8 +690,45 @@ fn lua_run(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             Ok(out)
         }
         Err(error) if error.code == LuaErrorCode::UnknownMod => Err(no_mod(id.as_deref().unwrap_or(""))),
-        Err(error) => Ok(json!({ "plugin": true, "ok": false, "results": [], "error": error_json(&error) })),
+        Err(error) => Ok(json!({
+            "plugin": true,
+            "ok": false,
+            "dialect": DIALECT,
+            "results": [],
+            "error": error_json(&error),
+        })),
     }
+}
+
+fn lua_dialect(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+    Ok(json!({
+        "plugin": world.contains_resource::<LuaMods>(),
+        "dialect": DIALECT,
+        "native_codegen": dialect::LUAU_NATIVE_CODEGEN,
+        "sandbox": dialect::SANDBOX_MODE,
+    }))
+}
+
+fn lua_typecheck(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let chunk = params
+        .get("chunk")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params("`chunk` (script source text) is required"))?;
+    let report = dialect::type_check(chunk);
+    let errors: Vec<Value> = report
+        .errors
+        .iter()
+        .map(|error| json!({ "code": error.code, "message": error.message, "line": error.line }))
+        .collect();
+    Ok(json!({
+        "plugin": world.contains_resource::<LuaMods>(),
+        "ok": report.checked && report.errors.is_empty(),
+        "dialect": report.dialect,
+        "checked": report.checked,
+        "analyzer": report.analyzer,
+        "definitions": report.definitions,
+        "errors": errors,
+    }))
 }
 
 fn lua_globals(world: &mut World, params: &Value) -> Result<Value, RpcError> {
@@ -1096,9 +1196,11 @@ pub(crate) fn install(world: &mut World) {
     extension.register(authority_schema(), lua_authority);
     // Batched spatial queries (ADR-16097).
     extension.register(query_stats_schema(), lua_query_stats);
+    extension.register(dialect_schema(), lua_dialect);
+    extension.register(typecheck_schema(), lua_typecheck);
     extension.add_capability(
         CAPABILITY,
-        "Lua 5.1 mods (regia_script_lua): lua.list, lua.run, lua.globals, lua.errors, lua.restart, lua.reload, lua.state, lua.watch, lua.entity_cap, lua.components, lua.props.get, lua.props.set, lua.props.list, lua.authority, lua.query_stats",
+        "Script mods (regia_script_lua), Lua 5.1 or Luau as selected at build time: lua.list, lua.run, lua.globals, lua.errors, lua.restart, lua.reload, lua.state, lua.watch, lua.entity_cap, lua.components, lua.props.get, lua.props.set, lua.props.list, lua.authority, lua.query_stats, lua.dialect, lua.typecheck",
     );
     world.insert_resource(extension);
 }
@@ -1108,7 +1210,7 @@ mod tests {
     use super::*;
 
     /// The method names the book page documents.
-    const METHODS: [&str; 15] = [
+    const METHODS: [&str; 17] = [
         "lua.list",
         "lua.run",
         "lua.globals",
@@ -1124,6 +1226,8 @@ mod tests {
         "lua.props.list",
         "lua.authority",
         "lua.query_stats",
+        "lua.dialect",
+        "lua.typecheck",
     ];
 
     #[test]
@@ -1345,5 +1449,39 @@ mod tests {
         assert!(mod_param(&json!({ "mod": 3 }), false).is_err());
         assert_eq!(mod_param(&json!({}), false).ok(), Some(None));
         assert_eq!(mod_param(&json!({ "mod": "a" }), true).ok(), Some(Some("a")));
+    }
+
+    #[test]
+    fn dialect_and_typecheck_report_the_build_and_refuse_the_other_dialect() {
+        let mut world = World::new();
+        world.insert_resource(LuaMods::new(1, crate::sandbox::LuaLimits::default()));
+        install(&mut world);
+        let extension = world.resource::<AgentExtension>().clone();
+        let (_, dialect_fn) = extension.method("lua.dialect").expect("lua.dialect");
+        let out = dialect_fn(&mut world, &json!({})).expect("dialect");
+        assert_eq!(out["plugin"], true);
+        assert_eq!(out["dialect"], DIALECT);
+        assert_eq!(out["native_codegen"], false);
+        let other = if DIALECT == "lua51" { "luau" } else { "lua51" };
+        let (_, run_fn) = extension.method("lua.run").expect("lua.run");
+        let refused = run_fn(&mut world, &json!({ "chunk": "return 1", "dialect": other })).expect("refused");
+        assert_eq!(refused["ok"], false);
+        assert_eq!(refused["error"]["code"], "lua_dialect");
+        assert_eq!(refused["dialect"], DIALECT);
+        let ran = run_fn(&mut world, &json!({ "chunk": "return 6", "dialect": DIALECT })).expect("ran");
+        assert_eq!(ran["ok"], true);
+        assert_eq!(ran["dialect"], DIALECT);
+        assert_eq!(ran["results"], json!([6.0]));
+        let (_, type_fn) = extension.method("lua.typecheck").expect("lua.typecheck");
+        let report = type_fn(&mut world, &json!({ "chunk": "return regia.nope(1)" })).expect("typecheck");
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["analyzer"], "bindings");
+        assert!(report["definitions"].as_str().unwrap_or("").contains("find:"));
+        assert!(
+            report["errors"]
+                .as_array()
+                .is_some_and(|errors| errors.iter().any(|e| e["code"] == "lua_unknown_binding")),
+            "{report}"
+        );
     }
 }

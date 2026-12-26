@@ -89,7 +89,8 @@ File paths in requests are confined (ADR-1816). No method, under any rule, reach
   `editor.conversation_open` (`path`, `project`)/`_save`, `editor.mode2d_set` `map`/`rules`, `editor.tilemap_save`,
   `editor.bt_*`, `editor.statetree_*`, `editor.matgraph_*` (and an instance's `parent`), `editor.theme_panel_open`/`_save`,
   the animation editor's paths, the mesh-source paths, `editor.lightmap_*` `source`, and the read-only inspectors
-  `editor.usd_inspect`, `ply_inspect`, `stl_inspect`, `psd_inspect`, `fbx_inspect`, `obj_inspect`, `bvh_inspect` and
+  `editor.usd_inspect`, `ply_inspect`, `stl_inspect`, `psd_inspect`, `splat_inspect`, `fbx_inspect`, `obj_inspect`,
+  `bvh_inspect` and
   `svg_report`, and `net.sim_clients` `recording`. Saves also check the document's suffix (`.ui.ron`, `.uianim.ron`, `.conv.ron`, `.tilemap.ron`, ...). A
   refusal lists `allowed_roots: ["project", "temp_dir"]`. Paths a level or UI document holds (a `TileMap` map, a UI
   component's `use`) follow the project-relative rule.
@@ -125,7 +126,7 @@ most 256, sorted) or project files under `assets/` (`asset`, `path`, `source`, `
 that names none writes the row above. Nothing else of the parameters is stored.
 
 The params hash is FNV-1a over the params (compact — params can be huge). Where the log lives is in
-`project.info` → `audit_log`. `outcome` is `ok`, `error`, `deferred`, `expired` (the caller already got `F0006`,
+`project.info` → `audit_log`. `outcome` is `ok`, `staged` (a proposal awaiting approval), `error`, `deferred`, `expired` (the caller already got `F0006`,
 so the call was not run) or `board` (a `render.out_progress` the connection answered from the render-out
 progress board while the app thread was inside a render-out step, so the app did not run it; ADR-2582).
 

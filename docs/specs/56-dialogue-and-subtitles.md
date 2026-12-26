@@ -739,8 +739,10 @@ or estimated length of the server's text, § 2.4), rounded up to whole ticks; th
 line's end, so consecutive lines start back to back. A peer shows a line when its estimate of the server tick (the newest
 `sent_tick` it received, then one per fixed tick) reaches the start; it builds the caption in its own locale and uses the server's
 length, so all peers move on together. Starting later than the start tick (a slow link, a late joiner, entering the audience
-mid-line) starts the caption that many microseconds in the past on the caption clock and plays the voice from that offset (engine
-audio seeks; a `ConversationVoice` override starts the clip from its beginning with the remaining length). A line whose start is
+mid-line) starts the caption that many microseconds in the past on the caption clock. Engine audio and seek-capable
+`ConversationVoice` overrides play from that offset when it lies within the clip. A non-seeking override leaves the
+late line caption-only. The presenting peer records the most recent voice seek outcome and counts unsupported,
+past-end, and failed attempts (`net.conversation_state`, ADR-16590 and ADR-17200). A line whose start is
 more than its length ago is not shown (`lines_missed`). The estimate is the newest `sent_tick` heard plus the fixed ticks since, read
 after that step's messages are applied (a line is never presented on a clock that a message in hand corrects, and a line
 already shown is not rewound), so

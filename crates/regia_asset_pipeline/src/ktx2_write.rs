@@ -247,6 +247,29 @@ pub(crate) fn dfd_section_len(vk_format: Format) -> Result<usize, Ktx2WriteError
     Ok(4 + Block::Basic(basic).to_vec().len())
 }
 
+/// Pack single-channel 16-bit unsigned normalized (`VK_FORMAT_R16_UNORM`) mip levels into an
+/// uncompressed KTX2 file (Khronos KTX 2.0, ADR-15974).
+///
+/// Each level holds `mip_width * mip_height * 2` little-endian bytes (`u16` per texel).
+///
+/// # Errors
+///
+/// Returns `Ktx2WriteError` when dimensions are zero or any mip level has an unexpected byte
+/// length.
+pub fn write_ktx2_r16_unorm(width: u32, height: u32, mips: &[Vec<u8>]) -> Result<Vec<u8>, Ktx2WriteError> {
+    write_ktx2_layered(
+        width,
+        height,
+        Ktx2Layout {
+            format: Format::R16_UNORM,
+            block: (1, 1, 2),
+            layers: 0,
+            faces: 1,
+        },
+        mips,
+    )
+}
+
 fn write_ktx2_compressed(
     width: u32,
     height: u32,

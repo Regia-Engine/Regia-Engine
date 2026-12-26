@@ -40,6 +40,17 @@ that points the target's arm, leg, spine or neck bones the reference way while t
 Under **Preview**, pick a clip of the source rig, press **Play** (or **Pause**), or drag the time slider. Both rigs are
 drawn side by side, the source turned to face the same way as the target.
 
+## Solver and planted feet
+
+- **Solver** picks how a pose is made. **Pose transfer** copies each bone's direction. **Whole body** also moves the hips and
+  bends the limbs so that hands and feet reach the source's places, scaled to the target, and no joint bends past its
+  range.
+- **Hold planted feet** keeps each foot where it lands until the source's foot lifts.
+- **Compare solvers** measures both solvers on the preview clip: foot slide, joints past their range and how far the
+  hands miss.
+
+Both settings are saved with the map.
+
 ## Save and bake
 
 - Type a path ending in `.retarget.ron` and press **Save map**. "unsaved" next to the button means the map changed
@@ -57,6 +68,8 @@ drawn side by side, the source turned to face the same way as the target.
 | Set or clear a role's joint | **Source joint**, **Target joint** | `editor.retarget_map_set {"role", "source"?, "target"?}` |
 | Set or compute a chain's rest offset | **Rest offset**, **Align to T-pose**, **Align to A-pose** | `editor.retarget_map_set {"chain", "rest_offset_deg" \| "align"}` |
 | Preview a clip | **Preview** clip, **Play**, time slider | `editor.retarget_preview {"clip", "time", "playing"?}` |
+| Choose the solver, hold planted feet | **Solver**, **Hold planted feet** | `editor.retarget_map_set {"solver"?, "foot_plant"?}` |
+| Compare the solvers | **Compare solvers** | `editor.retarget_preview {"compare": true}` |
 | Save the map | **Save map** | `editor.retarget_save {"path"?}` |
 | Bake clips | **Retarget clips…**, **Cancel** | `editor.retarget_batch {"out_dir", "clips"?, "wait"?}`, `editor.cancel_job` |
 

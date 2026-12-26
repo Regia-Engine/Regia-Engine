@@ -34,3 +34,5 @@ pub mod web_package;
 pub use regia_project_upgrade::upgrade_project;
 // `regia test fleet --copies N` (spec 41 § 14.5, ADR-16414).
 pub mod test_fleet;
+// Steam depot upload attempt bound. `regia steam upload` passes `--retries` here.
+pub mod steam_upload;

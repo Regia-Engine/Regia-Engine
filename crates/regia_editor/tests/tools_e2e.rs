@@ -54,6 +54,13 @@ fn tool_child() {
                 { "kind": "heading", "text": "E2E" },
                 { "kind": "button", "id": "ping", "label": "Ping" },
                 { "kind": "label", "text": format!("scope check: {scope_check}") },
+                {"kind":"image", "path":"thumb.png", "width":128},
+                {"kind":"text_input", "id":"search", "label":"Search", "value":""},
+                {"kind":"number_input", "id":"size", "label":"Size", "value":2.0, "min":0.0, "max":10.0, "step":0.5},
+                {"kind":"toggle", "id":"enabled", "label":"Enabled", "value":false},
+                {"kind":"choice", "id":"preset", "label":"Preset", "options":["A","B"], "value":"A"},
+                {"kind":"row", "cells":["Job", "Ready"], "buttons":[{"id":"remove", "label":"Remove", "confirm":true}]},
+                {"kind":"future_widget"},
             ] }),
         )
         .expect("view");
@@ -90,6 +97,9 @@ fn tool_child() {
                         )
                         .expect("progress");
                 }
+                Some("change") => {
+                    client.call("editor.tool_progress",json!({"task":format!("change:{}",event["item"].as_str().expect("item")),"state":"done","message":event.to_string()})).expect("change progress");
+                }
                 Some("shutdown") => return,
                 _ => {}
             }
@@ -116,8 +126,16 @@ impl Agent {
         app.insert_resource(regia_editor::agent_ext::EditorProject {
             root: Some(project.to_path_buf()),
         });
+        app.insert_resource(regia_editor::headless::HeadlessEditor::default());
         regia_editor::agent_ext::install(app.world_mut());
-        app.add_systems(Last, regia_editor::tools::tick_tools);
+        app.add_systems(
+            Last,
+            (
+                regia_editor::tools::tick_tools,
+                regia_editor::extension::ui_kit::sync,
+            )
+                .chain(),
+        );
         app.finish_plugins();
         app.update();
         let (inbox, requests) = crossbeam_channel::unbounded::<Inbound>();
@@ -223,6 +241,9 @@ description = "Always answers with an error."
     std::fs::write(&tmp, manifest).expect("manifest");
     std::fs::rename(&tmp, tools.join("e2e.tool.toml")).expect("manifest in place");
 
+    let png = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+    png.save(project.join("thumb.tmp.png")).expect("png");
+    std::fs::rename(project.join("thumb.tmp.png"), project.join("thumb.png")).expect("publish image");
     let mut agent = Agent::new(&project);
     let listed = agent.call("editor.tool_list", json!({ "refresh": true }));
     let entry = listed["tools"]
@@ -256,7 +277,7 @@ description = "Always answers with an error."
 
     // The tool connects, finds scene.spawn outside its scope, sets its view and reports progress.
     let status = agent.wait_status("the tool's boot progress", |s| {
-        has_task(s, "boot") && s["view"].as_array().is_some_and(|v| v.len() == 3)
+        has_task(s, "boot") && s["view"].as_array().is_some_and(|v| v.len() == 9)
     });
     assert_eq!(status["connected"], true);
     assert_eq!(status["view"][2]["text"], "scope check: tool_scope_denied");
@@ -297,6 +318,115 @@ description = "Always answers with an error."
         .cloned()
         .expect("click task");
     assert_eq!(click["message"], "ping");
+
+    for (item, value) in [
+        ("search", json!("needle")),
+        ("size", json!(3.5)),
+        ("enabled", json!(true)),
+        ("preset", json!("B")),
+    ] {
+        assert_eq!(
+            agent.call(
+                "editor.tool_change",
+                json!({"tool":"e2e","item":item,"value":value})
+            )["queued"],
+            true
+        );
+        assert_eq!(
+            agent.call(
+                "editor.tool_change",
+                json!({"tool":"e2e","item":item,"value":value})
+            )["queued"],
+            false
+        );
+        let task = format!("change:{item}");
+        let status = agent.wait_status("typed control change", |s| has_task(s, &task));
+        let message = status["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .find(|t| t["task"] == task)
+            .expect("change task")["message"]
+            .as_str()
+            .expect("message");
+        assert_eq!(
+            serde_json::from_str::<Value>(message).expect("event"),
+            json!({"kind":"change","item":item,"value":value})
+        );
+    }
+    assert!(
+        agent
+            .try_call(
+                "editor.tool_change",
+                json!({"tool":"e2e","item":"size","value":11})
+            )
+            .is_err()
+    );
+    assert!(
+        status["log"]
+            .as_array()
+            .expect("log")
+            .iter()
+            .any(|line| line.as_str().is_some_and(|s| s.contains("future_widget")))
+    );
+    let pending = agent.call("editor.tool_click", json!({"tool":"e2e","item":"remove"}));
+    assert_eq!(pending["queued"], false);
+    assert_eq!(pending["confirmation_required"], true);
+    let dialogs = agent.call("editor.dialogs", json!({}));
+    assert!(
+        dialogs["dialogs"]
+            .as_array()
+            .expect("dialogs")
+            .iter()
+            .any(|d| d["id"] == pending["dialog"] && d["default"] == "no")
+    );
+    agent
+        .app
+        .world_mut()
+        .resource_mut::<regia_agent::AgentPermissions>()
+        .config
+        .permissions
+        .remove("tools");
+    let denied = agent
+        .try_call(
+            "editor.dialog_answer",
+            json!({"id":pending["dialog"],"answer":"yes"}),
+        )
+        .expect_err("tool confirmations require tools through the generic API");
+    assert_eq!(code(&denied), "F0012");
+    {
+        let mut permissions = agent
+            .app
+            .world_mut()
+            .resource_mut::<regia_agent::AgentPermissions>();
+        permissions.config.permissions.insert("tools".into());
+        permissions.config.permissions.remove("edit_scene");
+    }
+    agent.call(
+        "editor.tool_confirm",
+        json!({"tool":"e2e","item":"remove","accept":false}),
+    );
+    let tasks = agent.status();
+    assert!(
+        tasks["tasks"]
+            .as_array()
+            .expect("tasks")
+            .iter()
+            .any(|t| t["task"] == "click" && t["message"] == "ping")
+    );
+    let pending = agent.call("editor.tool_click", json!({"tool":"e2e","item":"remove"}));
+    assert_eq!(pending["confirmation_required"], true);
+    agent.call(
+        "editor.tool_confirm",
+        json!({"tool":"e2e","item":"remove","accept":true}),
+    );
+    agent.wait_status("confirmed row click", |s| {
+        s["tasks"].as_array().is_some_and(|tasks| {
+            tasks
+                .iter()
+                .any(|t| t["task"] == "click" && t["message"] == "remove")
+        })
+    });
 
     // Progress is in events.read as tool_progress records.
     let events = agent.call("events.read", json!({}));

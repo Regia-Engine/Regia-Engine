@@ -672,6 +672,7 @@ pub fn track_window_size(
     mut resized: MessageReader<regia_platform::WindowResized>,
     mut sf: MessageReader<regia_platform::WindowScaleFactorChanged>,
     surfaces: Option<Res<regia_render::WindowSurfaces>>,
+    virtual_ui: Option<Res<regia_render::VirtualUiPixels>>,
 ) {
     let _span = tracing::debug_span!("track_window_size").entered();
     for e in resized.read() {
@@ -690,6 +691,15 @@ pub fn track_window_size(
         if scales.window_size != size {
             scales.window_size = size;
         }
+    }
+    // A pixel-perfect project that draws UI into the virtual target lays out at that size.
+    // The resource is absent (or `None`) for window UI, which keeps the surface size above.
+    if let Some(virtual_ui) = virtual_ui.as_ref()
+        && let Some([width, height]) = virtual_ui.size
+        && width > 0
+        && height > 0
+    {
+        scales.window_size = [width as f32, height as f32];
     }
 }
 

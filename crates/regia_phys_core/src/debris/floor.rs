@@ -64,11 +64,12 @@ impl DebrisFloor for HeightGrid {
         let max_z = f.origin[1] + (self.rows() - 1) as f32 * f.spacing;
         if matches!(
             self.edge_rule(),
-            height::EdgeRule::Wrap | height::EdgeRule::Custom(_)
-        ) || (matches!(self.edge_rule(), height::EdgeRule::Clamp)
-            && [from, to]
-                .iter()
-                .any(|p| p.x < f.origin[0] || p.x > max_x || p.z < f.origin[1] || p.z > max_z))
+            height::EdgeRule::Wrap | height::EdgeRule::Extrapolate | height::EdgeRule::Custom(_)
+        ) || self.cell_rule() != height::CellRule::Floor
+            || (matches!(self.edge_rule(), height::EdgeRule::Clamp)
+                && [from, to]
+                    .iter()
+                    .any(|p| p.x < f.origin[0] || p.x > max_x || p.z < f.origin[1] || p.z > max_z))
         {
             return Err(DebrisError::UnsupportedSweep);
         }

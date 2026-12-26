@@ -248,7 +248,8 @@ pub struct Dropped {
 ///
 /// `no_graph_open`, `no_entity` (the bits name no live entity), `no_guid` (the entity has no
 /// `EntityGuid`, so a graph cannot name it across loads), `not_an_asset_target` (an entity dropped on
-/// a node), the refusals of [`entity_drop_ops`] and [`asset_drop_ops`], and any edit refusal.
+/// a node), `drop_entity_not_found` (the entity is hidden), `drop_asset_filter` (the asset is not a
+/// sequence or a cue), the refusals of [`entity_drop_ops`] and [`asset_drop_ops`], and any edit refusal.
 pub fn drop_onto(
     world: &mut regia_ecs::prelude::World,
     source: &DropSource,
@@ -269,6 +270,7 @@ pub fn drop_onto(
                 .entity()
                 .filter(|e| world.get_entity(*e).is_ok())
                 .ok_or_else(|| ("no_entity", format!("entity {bits} is not a live entity")))?;
+            accept_logic_drop(world, crate::dnd::DropPayload::Entity(entity), None)?;
             let guid = world
                 .get::<regia_scene::components::EntityGuid>(entity)
                 .map(|g| g.0.to_string())
@@ -294,6 +296,15 @@ pub fn drop_onto(
             ("drop entity", ops, Some(key), None)
         }
         DropSource::Asset(path) => {
+            let drag = crate::dnd::ContentDrag {
+                path: path.clone(),
+                kind: crate::dnd::kind_of_path(path),
+            };
+            accept_logic_drop(
+                world,
+                crate::dnd::DropPayload::Asset(&drag),
+                Some("*.seq.ron, *.cue.ron"),
+            )?;
             let (ops, param) = asset_drop_ops(&doc, path, node, at)?;
             ("drop asset", ops, None, Some(param))
         }
@@ -309,6 +320,31 @@ pub fn drop_onto(
         key,
         param,
     })
+}
+
+fn accept_logic_drop(
+    world: &regia_ecs::prelude::World,
+    payload: crate::dnd::DropPayload<'_>,
+    asset_filter: Option<&str>,
+) -> Result<(), DropRefusal> {
+    crate::dnd::drop_verdict(
+        world,
+        crate::dnd::DropTarget::LogicGraph { asset_filter },
+        payload,
+    )
+    .map(|_| ())
+    .map_err(|error| (stable_drop_code(error.code.as_str()), error.message))
+}
+
+fn stable_drop_code(code: &str) -> &'static str {
+    match code {
+        "drop_entity_not_found" => "drop_entity_not_found",
+        "drop_asset_filter" => "drop_asset_filter",
+        "drop_incompatible_payload" => "drop_incompatible_payload",
+        "drop_requires_entity_row" => "drop_requires_entity_row",
+        "drop_reparent_cycle" => "drop_reparent_cycle",
+        _ => "drop_incompatible_payload",
+    }
 }
 
 fn not_an_asset_target() -> DropRefusal {
@@ -553,5 +589,31 @@ mod tests {
         )
         .expect_err("refused");
         assert_eq!(err.0, "no_graph_open");
+    }
+
+    #[test]
+    fn kib_editor_graph_interaction_logic_drop_refuses_incompatible_asset() {
+        let mut world = open_world();
+        let err = drop_onto(
+            &mut world,
+            &DropSource::Asset("rock.glb".into()),
+            None,
+            [0.0, 0.0],
+        )
+        .expect_err("mesh");
+        assert_eq!(err.0, "drop_asset_filter");
+        assert!(
+            world.resource::<super::super::LogicEditor>().doc.nodes.is_empty(),
+            "a refused drop does not edit"
+        );
+        let dropped = drop_onto(
+            &mut world,
+            &DropSource::Asset("a.seq.ron".into()),
+            None,
+            [1.0, 2.0],
+        )
+        .expect("sequence");
+        assert_eq!(dropped.param, Some("sequence"));
+        assert_eq!(world.resource::<super::super::LogicEditor>().doc.nodes.len(), 1);
     }
 }

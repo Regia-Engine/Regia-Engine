@@ -217,12 +217,13 @@ dust front, a storm cell over a valley, clear air inside a crater. Put one on an
   the tier's heaviest volume at half weight. Equal priorities resolve by entity order.
 - `enabled`: a disabled volume weighs nothing.
 
-`WeatherPlugin` samples the volumes each `Update`, before the cloud driver, at the eye of the
-window camera with the lowest `order`. A game can pin another point with the
-`WeatherVolumeProbe { eye: Some(point), .. }` resource (a dedicated server, a cutscene rig).
-`WeatherPlugin` inserts a default probe (following the camera) unless one is already there, and
-the probe reports what each update sampled. Steady frames make no heap allocation. The sample reads the transforms propagated the frame before,
-so a volume or camera moved this frame takes effect a frame later.
+`WeatherPlugin` samples the volumes each `PostUpdate`, after transform propagation and before the
+cloud driver, at the eye of the window camera with the lowest `order`. A game can pin another
+point with the `WeatherVolumeProbe { eye: Some(point), .. }` resource (a dedicated server, a
+cutscene rig). `WeatherPlugin` inserts a default probe (following the camera) unless one is
+already there, and the probe reports what each update sampled. Steady frames make no heap
+allocation. The sample reads the transforms propagated this frame, so a volume or camera moved
+this frame changes the weather this frame.
 
 `Weather::current()` and `Weather::rates(&config)` then give the weather at the camera, so the
 clouds, the rain and snow, the surfaces and the wind near the ground all follow it.
@@ -263,8 +264,9 @@ fn spawn_dust_front(mut commands: Commands) {
 }
 ```
 
-The volume is a runtime component: scenes do not save it yet, so a game spawns it from its own
-data.
+The volume is a reflected component. Scenes save it with the entity, and a game can still spawn
+it from its own data. The editor draws a box as twelve edges and a sphere as three circles in
+the edit view. Game view and a possessed camera draw none.
 
 - `render.weather_volumes { point? }` → `{ active, eye, eye_source, volumes: [{ entity, enabled,
   shape: { kind, half_extents?, radius? }, blend_m, priority, weight_here, state }], contributing:
@@ -273,8 +275,9 @@ data.
   `eye` is the point the last update sampled (the probe's pinned eye, else the active window
   camera's; `eye_source` is `probe` or `camera`), `contributing` lists the volumes that reached it
   with their weights in blend order (`priority` is null for one despawned since), and `local` is
-  `Weather::current()`. `weight_here` is measured now at that eye, so a camera or volume moved
-  since the update shows there first and in `local` from the next update on. Before the first
+  `Weather::current()`. `weight_here` is measured now at that eye. The sample that writes `local`
+  and `contributing` runs after transform propagation, so a camera or volume moved this frame is
+  in `local` on that same frame. Before the first
   update, or without a `WeatherVolumeProbe`, the eye is the camera now and `contributing` is
   measured now (`eye_source` `camera`, or `none` without one). With `point` every value is
   measured now at that point (`eye_source` `point`). Sampling changes nothing. A `point` that is

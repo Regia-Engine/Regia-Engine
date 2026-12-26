@@ -424,6 +424,55 @@ start, no ready renderer is published, and `play_renderer.last_error` contains t
 session uses the fresh-renderer fallback. A failed receiver pipeline remains in the device cache, so
 starting a fresh play session does not clear that failure (ADR-13279).
 
+## Window placement and always on top
+
+ADR-13414. Three editor preferences (Edit ▸ Preferences…, Play) decide where the separate play window opens and
+whether it stays above other windows. They are settings, never on the undo stack.
+
+| Preference | Values | What it does |
+|---|---|---|
+| `play.window_placement` | `remembered` (default), `centered`, `system` | **remembered**: where the last play window was closed (`play.window_x`, `play.window_y`); a spot that is on no monitor now (a monitor was unplugged) is replaced by the centered one. **centered**: centered on `play.window_monitor`. **system**: the window manager places it. |
+| `play.window_monitor` | `-1` (default) to `31` | The monitor a centered window opens on, numbered from 0 in the order the window system lists them. `-1`, or a number past the last monitor, uses the editor window's monitor. |
+| `play.window_on_top` | `false` (default), `true` | Keep the play window above other windows, the editor's included. A change applies to an open window on the next frame. |
+
+Wayland does not let a window read or set its position, so there the window system always places the window and
+the monitor list is empty; `play.window_on_top` is a request the compositor may ignore.
+
+`editor.play_window_placement { placement?, monitor?, on_top? }` sets the given preferences (all or nothing) and
+answers the settings, `choices`, whether the window is `open`, the `monitors` the window system reported when the
+window last opened (`{ index, position, size, editor }`, in physical pixels), `last` (the last window's
+`placement`, the `monitor` it was centered on or `null`, its `position`, `on_top` and `on_top_requests`, how often
+the on-top state was sent to the window system) and `changed` (the keys that changed). Error codes (in
+`data.reason`): `play_window_placement_invalid` (a placement outside `choices`) and `bad_pref_value` (a monitor
+outside -1..31).
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"editor.play_window_placement","params":{"placement":"centered","monitor":1,"on_top":true}}
+```
+
+## The dock on play and stop
+
+ADR-13414. The dock can bring a tab forward when a play session starts and another when it ends, and the Output Log
+can start each session empty. The preferences (Edit ▸ Preferences…, Play) are settings, never on the undo stack.
+
+| Preference | Values | What it does |
+|---|---|---|
+| `play.tab_on_play` | `none` (default), `viewport`, `output_log`, `outliner`, `inspector`, `content`, `net`, `problems` | The tab brought forward on the frame play starts (Play or Simulate, in the viewport or the play window). `none` leaves the dock as it is. |
+| `play.tab_on_stop` | the same | The tab brought forward on the frame play ends. |
+| `play.clear_log_on_play` | `false` (default), `true` | Empty the Output Log when play starts, so it shows only the session's lines. The engine's log ring and log file keep every line (`logs.read` still answers them). |
+
+A closed tab is added to the focused dock pane; a maximized tab is restored first, as opening a panel from the Window menu
+does.
+
+`editor.play_dock { tab_on_play?, tab_on_stop?, clear_log_on_play? }` sets the given preferences (all or nothing)
+and answers the settings, `choices`, `playing`, the `starts`, `stops` and `log_clears` the dock has seen, and
+`last_focus` (the tab it last brought forward, or `null`). Error codes (in `data.reason`): `play_dock_bad_tab` (a
+tab outside `choices`).
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"editor.play_dock","params":{"tab_on_play":"output_log","tab_on_stop":"content","clear_log_on_play":true}}
+```
+
 ## Play button mode
 
 ADR-13366. The toolbar's **▶ Play**, Alt+P and Play ▸ Play repeat how the last session started: in the viewport,

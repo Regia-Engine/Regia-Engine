@@ -184,8 +184,19 @@ enum PanelEdit {
     Connect((u32, String), (u32, String)),
     Disconnect((u32, String), (u32, String)),
     /// Removes the first edge list and then connects the second, as one undo entry labeled
-    /// with the first field (pin break, wire pick-up and wire move).
+    /// with the first field (pin break, wire pick-up, wire move and relink).
     Rewire(&'static str, Vec<EdgeRef>, Vec<EdgeRef>),
+    /// Inserts `ty` into `remove`: the new node takes the old output on `input` and drives
+    /// the old input from `output`. One undo entry.
+    Splice {
+        ty: String,
+        at: (f64, f64),
+        remove: EdgeRef,
+        input: String,
+        output: String,
+    },
+    /// Adds one `spawn.mesh` whose first entry is `path`, as one undo step.
+    DropMesh(String),
     Move(u32, (f64, f64)),
     /// A keyboard move: its own undo entry (no merge key).
     Nudge(u32, (f64, f64)),
@@ -395,6 +406,22 @@ impl Viewer<'_> {
             (a, self.output_name(a, out.output).to_string()),
             (b, self.input_name(b, inp.input).to_string()),
         ))
+    }
+
+    /// Adds `ty` at `pos`, or splices it into `under` when the type has an input and an output.
+    fn place_on_wire(&mut self, ty: &str, pos: egui::Pos2, under: Option<&EdgeRef>) {
+        let at = (f64::from(pos.x), f64::from(pos.y));
+        if let (Some(edge), Some((input, output))) = (under.cloned(), splice_ends(self.registry, ty)) {
+            self.edits.push(PanelEdit::Splice {
+                ty: ty.to_string(),
+                at,
+                remove: edge,
+                input,
+                output,
+            });
+        } else {
+            self.edits.push(PanelEdit::Add(ty.to_string(), at));
+        }
     }
 
     /// Queues one undoable "break wires" edit for `edges` (a right-click on a pin).
@@ -619,7 +646,10 @@ impl SnarlViewer<u32> for Viewer<'_> {
         true
     }
 
-    fn show_graph_menu(&mut self, pos: egui::Pos2, ui: &mut egui::Ui, _snarl: &mut Snarl<u32>) {
+    fn show_graph_menu(&mut self, pos: egui::Pos2, ui: &mut egui::Ui, snarl: &mut Snarl<u32>) {
+        // `pos` is graph space. A type with an input and an output, placed on a drawn wire,
+        // is spliced into that wire. A note has neither pin, so it is added beside the wire.
+        let under = proc_wire_under(self.graph, self.pins, self.recorded, snarl, pos);
         ui.label(tr!("ed-procgen-add-node", "Add node"));
         // Fuzzy search first (KI-ED-079); the categories below stay for browsing.
         let registry = self.registry;
@@ -634,8 +664,7 @@ impl SnarlViewer<u32> for Viewer<'_> {
             PALETTE_SEARCH.show(ui, query, hits, |e| format!("{} ({})", e.ty, e.category))
         });
         if let Some(e) = picked {
-            self.edits
-                .push(PanelEdit::Add(e.ty, (f64::from(pos.x), f64::from(pos.y))));
+            self.place_on_wire(&e.ty, pos, under.as_ref());
             ui.close();
         }
         let mut by_cat: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -646,10 +675,7 @@ impl SnarlViewer<u32> for Viewer<'_> {
             ui.menu_button(cat, |ui| {
                 for id in ids {
                     if ui.button(id).clicked() {
-                        self.edits.push(PanelEdit::Add(
-                            id.to_string(),
-                            (f64::from(pos.x), f64::from(pos.y)),
-                        ));
+                        self.place_on_wire(id, pos, under.as_ref());
                         ui.close();
                     }
                 }
@@ -657,10 +683,7 @@ impl SnarlViewer<u32> for Viewer<'_> {
         }
         for aid in ["note", "reroute"] {
             if ui.button(aid).clicked() {
-                self.edits.push(PanelEdit::Add(
-                    aid.to_string(),
-                    (f64::from(pos.x), f64::from(pos.y)),
-                ));
+                self.place_on_wire(aid, pos, under.as_ref());
                 ui.close();
             }
         }
@@ -764,7 +787,7 @@ impl SnarlViewer<u32> for Viewer<'_> {
         }
         ui.separator();
         ui.label(tr!("ed-procgen-collapse-to-subgraph", "Collapse to subgraph"));
-        ui.text_edit_singleline(self.collapse_path);
+        ui.add(crate::controls::floor_text_line(ui, self.collapse_path));
         let ids = if self.selection.contains(&id) {
             self.selection.clone()
         } else {
@@ -786,13 +809,14 @@ impl SnarlViewer<u32> for Viewer<'_> {
             ui.close();
         }
         if let Err(e) = &check {
+            let kib_status_color_1 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Error,
+                egui::Color32::from_rgb(230, 120, 70),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
-                    crate::theme::Tone::Error,
-                    egui::Color32::from_rgb(230, 120, 70),
-                ),
-                &e.message,
+                kib_status_color_1,
+                crate::controls::status_line(crate::theme::Tone::Error, &e.message),
             );
         }
         if self.graph.nodes.get(&id).is_some_and(|n| n.ty == "graph.call") {
@@ -981,6 +1005,65 @@ fn badge_row(ui: &mut egui::Ui, b: &super::badges::NodeBadges) {
     }
 }
 
+/// The first input and first output of `ty`, when both exist. A note has neither. A reroute
+/// uses the fixed names `in` and `out`.
+fn splice_ends(registry: &ProcNodeRegistry, ty: &str) -> Option<(String, String)> {
+    if ty == "note" {
+        return None;
+    }
+    if ty == "reroute" {
+        return Some(("in".into(), "out".into()));
+    }
+    let spec = registry.get(ty)?.pins(&regia_procgen::nodes::Settings::default());
+    let input = spec.inputs.first()?.name.clone();
+    let output = spec.outputs.first()?.name.clone();
+    if input.is_empty() || output.is_empty() {
+        None
+    } else {
+        Some((input, output))
+    }
+}
+
+/// The saved edge under `at` (graph space), using the pins recorded this frame.
+fn proc_wire_under(
+    graph: &ProcGraph,
+    pins: &BTreeMap<u32, PinSpec>,
+    recorded: &SharedPins,
+    snarl: &Snarl<u32>,
+    at: egui::Pos2,
+) -> Option<EdgeRef> {
+    let drawn = overlay::lock(recorded).pins();
+    let wires = canvas_edges(graph, pins, snarl)
+        .into_iter()
+        .filter_map(|(edge, out, inp)| {
+            let a = crate::graph_kit::interaction::recorded_pos(&drawn, PinKey::Out(out))?;
+            let b = crate::graph_kit::interaction::recorded_pos(&drawn, PinKey::In(inp))?;
+            Some((edge, a, b))
+        });
+    crate::graph_kit::interaction::wire_under(at, wires)
+}
+
+/// The saved edge behind one canvas wire.
+fn edge_of(
+    graph: &ProcGraph,
+    pins: &BTreeMap<u32, PinSpec>,
+    snarl: &Snarl<u32>,
+    wire: (egui_snarl::OutPinId, egui_snarl::InPinId),
+) -> Option<EdgeRef> {
+    let (out, inp) = wire;
+    let from = *snarl.get_node(out.node)?;
+    let to = *snarl.get_node(inp.node)?;
+    let output = match graph.nodes.get(&from).map(|n| n.ty.as_str()) {
+        Some("reroute") => "out".to_string(),
+        _ => pins.get(&from)?.outputs.get(out.output)?.name.clone(),
+    };
+    let input = match graph.nodes.get(&to).map(|n| n.ty.as_str()) {
+        Some("reroute") => "in".to_string(),
+        _ => pins.get(&to)?.inputs.get(inp.input)?.name.clone(),
+    };
+    Some(((from, output), (to, input)))
+}
+
 /// A saved edge the canvas draws: the edge and its two canvas pins.
 type CanvasEdge = (EdgeRef, egui_snarl::OutPinId, egui_snarl::InPinId);
 
@@ -1139,19 +1222,39 @@ fn wire_feedback(
     let edges = || cell.get_or_init(|| canvas_edges(&d.graph, pins, snarl));
     let mut check = WireCheck::new(&d.graph, pins, d.read_only());
     let feedback = &mut panel.feedback;
+    let remotes = |pin: PinKey| -> Vec<PinKey> {
+        edges_on(edges(), pin)
+            .map(|(_, out, inp)| match pin {
+                PinKey::In(_) => PinKey::Out(*out),
+                PinKey::Out(_) => PinKey::In(*inp),
+            })
+            .collect()
+    };
+    if let Some(stroke) = crate::graph_kit::interaction::take_released_stroke(
+        ctx,
+        egui::Id::new("procgen-wire-cut"),
+        &read,
+        to_global,
+        &recorded,
+        remotes,
+    ) && !d.read_only()
+    {
+        let ends = edges().iter().filter_map(|(edge, out, inp)| {
+            let a = crate::graph_kit::interaction::recorded_pos(&recorded, PinKey::Out(*out))?;
+            let b = crate::graph_kit::interaction::recorded_pos(&recorded, PinKey::In(*inp))?;
+            Some((edge.clone(), a, b))
+        });
+        let cut = crate::graph_kit::interaction::plan_cut(&stroke, ends);
+        if !cut.is_empty() {
+            edits.push(PanelEdit::Rewire("cut wires", cut, Vec::new()));
+        }
+    }
     feedback.update(
         &read,
         to_global,
         d.revision,
         &recorded,
-        |pin| {
-            edges_on(edges(), pin)
-                .map(|(_, out, inp)| match pin {
-                    PinKey::In(_) => PinKey::Out(*out),
-                    PinKey::Out(_) => PinKey::In(*inp),
-                })
-                .collect()
-        },
+        remotes,
         |out, inp| match (snarl.get_node(out.node), snarl.get_node(inp.node)) {
             (Some(a), Some(b)) => check.verdict((*a, out.output), (*b, inp.input)),
             _ => Ok(()),
@@ -1163,6 +1266,24 @@ fn wire_feedback(
         if !on_pin.is_empty() {
             edits.push(PanelEdit::Rewire("break wires", on_pin, Vec::new()));
         }
+    }
+    if !d.read_only()
+        && let Some(relink) =
+            crate::graph_kit::interaction::take_released_relink(ctx, egui::Id::new("procgen-wire-cut"), &read)
+        && let Some((old_pins, new_pins)) = crate::graph_kit::interaction::relink_pair(&relink)
+        && let Some(old) = edge_of(&d.graph, pins, snarl, old_pins)
+        && let Some(new_edge) = edge_of(&d.graph, pins, snarl, new_pins)
+    {
+        // Snarl's connect is its own undo. A relink replaces it with one disconnect-and-connect.
+        // A release off a pin leaves the existing yank.
+        let tail = edits.split_off(canvas_edits.min(edits.len()));
+        for edit in tail {
+            if !matches!(edit, PanelEdit::Connect(_, _)) {
+                edits.push(edit);
+            }
+        }
+        edits.push(PanelEdit::Rewire("relink wire", vec![old], vec![new_edge]));
+        return true;
     }
     let Some((yank, _)) = feedback.take_yank_release(&read, to_global, &recorded) else {
         return false;
@@ -1343,6 +1464,9 @@ pub fn pending_frame(world: &World) -> Option<u32> {
 /// Draws the panel against `world` and applies its edits.
 #[tracing::instrument(target = "regia_editor", skip_all, name = "editor.procgen_panel")]
 pub fn procgen_graph_panel(ui: &mut egui::Ui, world: &mut World) {
+    if crate::geometry_nodes::tab(ui, world) {
+        return;
+    }
     crate::spacemouse_panes::PaneNav::publish(ui.ctx(), world);
     super::install_if_missing(world);
     egui::CollapsingHeader::new(tr!("ed-procgen-find-usages", "Find usages"))
@@ -1416,7 +1540,8 @@ fn draw(ui: &mut egui::Ui, world: &mut World, view: CaptureView) -> Vec<PanelEdi
 fn new_graph_ui(ui: &mut egui::Ui, world: &World, panel: &mut ProcPanelUi, edits: &mut Vec<PanelEdit>) {
     ui.menu_button(tr!("ed-procgen-new", "New…"), |ui| {
         let label = ui.label(tr!("ed-procgen-path-pgraph-ron", "Path (.pgraph.ron)"));
-        ui.text_edit_singleline(&mut panel.new_path).labelled_by(label.id);
+        ui.add(crate::controls::floor_text_line(ui, &mut panel.new_path))
+            .labelled_by(label.id);
         let picker = world
             .get_resource::<super::ProcEditorPrefs>()
             .is_none_or(|p| p.starter_picker);
@@ -1492,16 +1617,20 @@ fn toolbar(ui: &mut egui::Ui, world: &World, d: &ProcGraphDoc, edits: &mut Vec<P
             edits.push(PanelEdit::Save);
         }
         if !d.errors.is_empty() {
+            let kib_status_color_2 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Error,
+                egui::Color32::from_rgb(230, 80, 70),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
+                kib_status_color_2,
+                crate::controls::status_line(
                     crate::theme::Tone::Error,
-                    egui::Color32::from_rgb(230, 80, 70),
-                ),
-                tr!(
-                    "ed-procgen-compile-error-s",
-                    "{ $len ->\n    [one] { $len } compile error\n   *[other] { $len } compile errors\n}",
-                    len = d.errors.len()
+                    tr!(
+                        "ed-procgen-compile-error-s",
+                        "{ $len ->\n    [one] { $len } compile error\n   *[other] { $len } compile errors\n}",
+                        len = d.errors.len()
+                    ),
                 ),
             );
         }
@@ -1512,13 +1641,17 @@ fn toolbar(ui: &mut egui::Ui, world: &World, d: &ProcGraphDoc, edits: &mut Vec<P
     });
     if d.conflict.is_some() {
         ui.horizontal(|ui| {
+            let kib_status_color_3 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Warn,
+                egui::Color32::from_rgb(240, 180, 60),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
+                kib_status_color_3,
+                crate::controls::status_line(
                     crate::theme::Tone::Warn,
-                    egui::Color32::from_rgb(240, 180, 60),
+                    tr!("ed-procgen-the-file-changed-on-disk", "The file changed on disk."),
                 ),
-                tr!("ed-procgen-the-file-changed-on-disk", "The file changed on disk."),
             );
             if ui.button(tr!("ed-procgen-keep-mine", "Keep mine")).clicked() {
                 edits.push(PanelEdit::Resolve(false));
@@ -1672,13 +1805,14 @@ fn tool_row(ui: &mut egui::Ui, world: &World, panel: &mut ProcPanelUi, edits: &m
             edits.push(PanelEdit::HitFilter(kind, f));
         }
         if let Some(m) = armed.filter(|m| !m.last_error.is_empty()) {
+            let kib_status_color_4 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Error,
+                egui::Color32::from_rgb(230, 120, 70),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
-                    crate::theme::Tone::Error,
-                    egui::Color32::from_rgb(230, 120, 70),
-                ),
-                &m.last_error,
+                kib_status_color_4,
+                crate::controls::status_line(crate::theme::Tone::Error, &m.last_error),
             );
         }
         let pending = super::tools::pending_strokes(world);
@@ -2226,6 +2360,23 @@ fn body(
         edits.push(PanelEdit::Move(id, at));
     }
     let hidden = legacy.frames.len() + legacy.aids.folded.len();
+    let layout_frames: Vec<(u32, [f32; 2], [f32; 2])> = legacy
+        .frames
+        .iter()
+        .filter_map(|(frame_id, note)| {
+            let frame = legacy.layout.frame(*frame_id)?;
+            Some((*note, frame.min, frame.max))
+        })
+        .collect();
+    let folded_points: Vec<(u32, [f32; 2])> = legacy
+        .aids
+        .folded
+        .iter()
+        .filter_map(|id| {
+            let node = d.graph.nodes.get(id)?;
+            Some((*id, [node.at.0 as f32, node.at.1 as f32]))
+        })
+        .collect();
     panel.legacy = Some(legacy);
     panel.header_rects = header_rects;
     panel.nodes_drawn = drawn.0;
@@ -2246,17 +2397,43 @@ fn body(
         // The canvas dropped the picked-up wires itself: rebuild it from the document.
         panel.shown_rev = None;
     }
+    if let Some(payload) = response.dnd_release_payload::<crate::dnd::ContentDrag>()
+        && crate::dnd::drop_verdict(
+            world,
+            crate::dnd::DropTarget::ProceduralGraph,
+            crate::dnd::DropPayload::Asset(&payload),
+        )
+        .is_ok()
+    {
+        edits.push(PanelEdit::DropMesh(payload.path.clone()));
+    }
     panel.canvas_framed = true;
-    if !framed
-        && let Some(nodes) = clip::snarl_box(
+    if !framed {
+        let layout_hits = panel.view_tf.and_then(|tf| {
+            crate::graph_kit::interaction::shift_layout_hits(
+                ui,
+                &response,
+                tf,
+                &layout_frames,
+                &folded_points,
+            )
+        });
+        let snarl_hits = clip::snarl_box(
             ui,
             &SnarlWidget::new().id_salt(salt),
             &snarl,
             |id| Some(*id),
             &mut panel.clipboard_box,
-        )
-    {
-        edits.push(PanelEdit::Select(nodes));
+        );
+        if layout_hits.is_some() || snarl_hits.is_some() {
+            let mut nodes = snarl_hits.unwrap_or_else(|| panel.clipboard_box.clone());
+            if let Some(extra) = layout_hits {
+                nodes.extend(extra);
+            }
+            if !nodes.is_empty() {
+                edits.push(PanelEdit::Select(nodes));
+            }
+        }
     }
     if let Some(action) = clip::shortcut(&response, panel.clipboard_at) {
         edits.push(PanelEdit::Clipboard(action));
@@ -2447,7 +2624,7 @@ fn palette_ui(
     edits: &mut Vec<PanelEdit>,
 ) {
     ui.strong(tr!("ed-procgen-palette", "Palette"));
-    let search = ui.text_edit_singleline(&mut panel.search);
+    let search = ui.add(crate::controls::floor_text_line(ui, &mut panel.search));
     let search = crate::a11y_audit::name(
         search,
         egui::WidgetType::TextEdit,
@@ -2533,7 +2710,13 @@ fn settings_ui(
                 ui.label(desc.name).on_hover_text(desc.doc);
                 if let Some(param) = current.as_bind() {
                     ui.weak(format!("= {param}"));
-                    if ui.small_button(tr!("ed-procgen-unbind", "unbind")).clicked() {
+                    if ui
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-procgen-unbind", "unbind"),
+                        ))
+                        .clicked()
+                    {
                         edits.push(PanelEdit::Unbind(id, desc.name.to_string()));
                     }
                     return;
@@ -2562,13 +2745,14 @@ fn settings_ui(
                 }
             });
             if let Some(err) = panel.setting_errors.get(&key) {
+                let kib_status_color_5 = crate::theme::tone(
+                    ui.ctx(),
+                    crate::theme::Tone::Error,
+                    egui::Color32::from_rgb(230, 80, 70),
+                );
                 ui.colored_label(
-                    crate::theme::tone(
-                        ui.ctx(),
-                        crate::theme::Tone::Error,
-                        egui::Color32::from_rgb(230, 80, 70),
-                    ),
-                    err,
+                    kib_status_color_5,
+                    crate::controls::status_line(crate::theme::Tone::Error, err),
                 );
             }
         }
@@ -2602,7 +2786,7 @@ fn promote_menu(
         } else {
             egui::Color32::from_rgb(230, 80, 70)
         };
-        let r = ui.add(egui::TextEdit::singleline(name).text_color(color));
+        let r = ui.add(crate::controls::floor_singleline(ui, name).text_color(color));
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if !valid {
             ui.colored_label(
@@ -2682,20 +2866,18 @@ fn report_ui(ui: &mut egui::Ui, world: &World, d: &ProcGraphDoc) {
             ));
         }
         if let Some((node, code, msg)) = &st.last_error {
-            ui.colored_label(
-                crate::theme::tone(
+            let kib_status_color_6 = crate::theme::tone(
                     ui.ctx(),
                     crate::theme::Tone::Error,
                     egui::Color32::from_rgb(230, 80, 70),
-                ),
-                tr!(
+                );
+            ui.colored_label(kib_status_color_6, crate::controls::status_line(crate::theme::Tone::Error, tr!(
                     "ed-procgen-node",
                     "node { $node }: { $code }: { $msg }",
                     node = format!("{:?}", node),
                     code = code,
                     msg = msg
-                ),
-            );
+                ),));
         }
     });
     let Some(r) = &st.report else {
@@ -2781,7 +2963,7 @@ fn table_controls(
             egui::Color32::from_rgb(230, 80, 70)
         };
         let r = ui.add(
-            egui::TextEdit::singleline(draft)
+            crate::controls::floor_singleline(ui, draft)
                 .hint_text(tr!("ed-procgen-filter-attr-op-value", "filter: attr op value"))
                 .text_color(color)
                 .desired_width(180.0),
@@ -2920,13 +3102,14 @@ fn table_ui(ui: &mut egui::Ui, world: &World, panel: &mut ProcPanelUi, edits: &m
                             )));
                         }
                     } else if selected {
+                        let kib_status_color_7 = crate::theme::tone(
+                            ui.ctx(),
+                            crate::theme::Tone::Warn,
+                            egui::Color32::from_rgb(255, 210, 60),
+                        );
                         ui.colored_label(
-                            crate::theme::tone(
-                                ui.ctx(),
-                                crate::theme::Tone::Warn,
-                                egui::Color32::from_rgb(255, 210, 60),
-                            ),
-                            cell.text(),
+                            kib_status_color_7,
+                            crate::controls::status_line(crate::theme::Tone::Warn, cell.text()),
                         );
                     } else {
                         ui.label(cell.text());
@@ -2956,6 +3139,30 @@ fn apply(ctx: &egui::Context, world: &mut World, edits: Vec<PanelEdit>, pointer_
                     doc::connect(c, (from.0, &from.1), (id, &input))
                 })
             }
+            PanelEdit::Splice {
+                ty,
+                at,
+                remove,
+                input,
+                output,
+            } => doc::edit(world, "splice node", None, |c| {
+                let id = doc::add_node(c, &ty, at)?;
+                doc::disconnect(c.graph, (remove.0.0, &remove.0.1), (remove.1.0, &remove.1.1));
+                doc::connect(c, (remove.0.0, &remove.0.1), (id, &input))?;
+                doc::connect(c, (id, &output), (remove.1.0, &remove.1.1))?;
+                Ok(())
+            }),
+            PanelEdit::DropMesh(path) => doc::edit(world, "drop mesh", None, |c| {
+                let id = doc::add_node(c, "spawn.mesh", (0.0, 0.0))?;
+                let entries = SettingValue::List(vec![SettingValue::Record(
+                    None,
+                    vec![
+                        ("mesh".into(), SettingValue::Str(path.clone())),
+                        ("weight".into(), SettingValue::Float(1.0)),
+                    ],
+                )]);
+                doc::set_setting(c, id, "entries", entries)
+            }),
             PanelEdit::Remove(ids) => doc::edit(world, "remove nodes", None, |c| {
                 doc::remove_nodes(c.graph, &ids);
                 Ok(())
@@ -3760,5 +3967,207 @@ mod cull_tests {
             depth + 1,
             "remove and connect are one undo step"
         );
+    }
+
+    #[test]
+    fn kib_editor_graph_interaction_procgen_splice_is_one_undo() {
+        let g = doc::blank_graph();
+        let mut app = note_test_app(BTreeMap::from([("splice.pgraph.ron".into(), g.to_ron())]));
+        doc::open(app.world_mut(), "splice.pgraph.ron").expect("open");
+        let ctx = egui::Context::default();
+        let depth = app.world().resource::<crate::command::UndoStack>().undo_depth();
+        apply(
+            &ctx,
+            app.world_mut(),
+            vec![PanelEdit::Splice {
+                ty: "reroute".into(),
+                at: (420.0, 40.0),
+                remove: ((2, "out".into()), (3, "in".into())),
+                input: "in".into(),
+                output: "out".into(),
+            }],
+            false,
+        );
+        assert_eq!(
+            app.world().resource::<crate::command::UndoStack>().undo_depth(),
+            depth + 1
+        );
+        let graph = &app.world().resource::<ProcGraphDoc>().graph;
+        let spliced = graph
+            .nodes
+            .iter()
+            .find(|(_, n)| n.ty == "reroute")
+            .map(|(id, _)| *id)
+            .expect("spliced reroute");
+        let edges: Vec<_> = graph
+            .edges
+            .iter()
+            .map(|e| ((e.from.0, e.from.1.as_str()), (e.to.0, e.to.1.as_str())))
+            .collect();
+        assert!(
+            edges.contains(&((2, "out"), (spliced, "in")))
+                && edges.contains(&((spliced, "out"), (3, "in")))
+                && !edges.iter().any(|e| e.0.0 == 2 && e.1.0 == 3),
+            "spliced: {edges:?}"
+        );
+        assert!(crate::command::undo_world(app.world_mut()));
+        let graph = &app.world().resource::<ProcGraphDoc>().graph;
+        assert!(graph.nodes.values().all(|n| n.ty != "reroute"));
+        assert!(graph.edges.iter().any(|e| e.from.0 == 2 && e.to.0 == 3));
+    }
+
+    #[test]
+    fn kib_editor_graph_interaction_procgen_relink_is_one_undo() {
+        let g = doc::blank_graph();
+        let mut app = note_test_app(BTreeMap::from([("relink.pgraph.ron".into(), g.to_ron())]));
+        doc::open(app.world_mut(), "relink.pgraph.ron").expect("open");
+        let ctx = egui::Context::default();
+        let depth = app.world().resource::<crate::command::UndoStack>().undo_depth();
+        apply(
+            &ctx,
+            app.world_mut(),
+            vec![PanelEdit::Rewire(
+                "relink wire",
+                vec![((2, "out".into()), (3, "in".into()))],
+                vec![((1, "out".into()), (3, "in".into()))],
+            )],
+            false,
+        );
+        assert_eq!(
+            app.world().resource::<crate::command::UndoStack>().undo_depth(),
+            depth + 1
+        );
+        let edges: Vec<(u32, u32)> = app
+            .world()
+            .resource::<ProcGraphDoc>()
+            .graph
+            .edges
+            .iter()
+            .map(|e| (e.from.0, e.to.0))
+            .collect();
+        assert!(edges.contains(&(1, 3)) && !edges.contains(&(2, 3)), "{edges:?}");
+        assert!(crate::command::undo_world(app.world_mut()));
+        let edges: Vec<(u32, u32)> = app
+            .world()
+            .resource::<ProcGraphDoc>()
+            .graph
+            .edges
+            .iter()
+            .map(|e| (e.from.0, e.to.0))
+            .collect();
+        assert!(edges.contains(&(2, 3)) && !edges.contains(&(1, 3)), "{edges:?}");
+    }
+
+    #[test]
+    fn kib_editor_graph_interaction_procgen_drop_is_one_undo() {
+        let g = doc::blank_graph();
+        let mut app = note_test_app(BTreeMap::from([("drop.pgraph.ron".into(), g.to_ron())]));
+        doc::open(app.world_mut(), "drop.pgraph.ron").expect("open");
+        let ctx = egui::Context::default();
+        let depth = app.world().resource::<crate::command::UndoStack>().undo_depth();
+        let before = app.world().resource::<ProcGraphDoc>().graph.nodes.len();
+        apply(
+            &ctx,
+            app.world_mut(),
+            vec![PanelEdit::DropMesh("assets/Rock.glb".into())],
+            false,
+        );
+        assert_eq!(
+            app.world().resource::<crate::command::UndoStack>().undo_depth(),
+            depth + 1
+        );
+        let graph = &app.world().resource::<ProcGraphDoc>().graph;
+        let spawned = graph
+            .nodes
+            .iter()
+            .find(|(_, node)| node.ty == "spawn.mesh")
+            .map(|(id, node)| (*id, node.settings.get("entries").cloned()))
+            .expect("spawn.mesh");
+        assert_eq!(graph.nodes.len(), before + 1);
+        assert_eq!(
+            spawned.1,
+            Some(SettingValue::List(vec![SettingValue::Record(
+                None,
+                vec![
+                    ("mesh".into(), SettingValue::Str("assets/Rock.glb".into())),
+                    ("weight".into(), SettingValue::Float(1.0)),
+                ],
+            )]))
+        );
+        assert!(crate::command::undo_world(app.world_mut()));
+        assert!(
+            app.world()
+                .resource::<ProcGraphDoc>()
+                .graph
+                .nodes
+                .values()
+                .all(|node| node.ty != "spawn.mesh")
+        );
+    }
+}
+
+#[cfg(test)]
+mod biome_picker_tests {
+    use super::*;
+    use regia_agent::{AgentConfig, AgentPermissions, LocalReply, call_local};
+    use serde_json::json;
+
+    use super::super::presets::TOOL_BIOME_AREA_PATH;
+    use super::super::tools::{Brush, ProcViewportMode, ToolKind};
+
+    fn agent_world() -> World {
+        let mut world = World::new();
+        world.insert_resource(regia_agent::AgentSettings { project_dir: None });
+        world.insert_resource(AgentPermissions {
+            config: AgentConfig::default(),
+            source: None,
+        });
+        world.init_resource::<crate::command::UndoStack>();
+        world.init_resource::<regia_app::prelude::Time>();
+        crate::agent_ext::install(&mut world);
+        world
+    }
+
+    fn armed(world: &World) -> Option<String> {
+        world.get_resource::<ProcViewportMode>().map(|m| format!("{m:?}"))
+    }
+
+    /// The Area tool's biome picker and Arm button (a panel edit applied after drawing) and
+    /// `editor.procgen_tool { mode: { tool: "area", preset, biome } }` arm the same viewport tool.
+    #[test]
+    fn procgen_biome_picker_and_method_arm_the_same_tool() {
+        for biome in ["biomes/alpine.biome.ron", "biomes/marsh.biome.ron"] {
+            let mut panel = agent_world();
+            apply(
+                &egui::Context::default(),
+                &mut panel,
+                vec![PanelEdit::ArmWith {
+                    kind: ToolKind::Area,
+                    preset: TOOL_BIOME_AREA_PATH.to_string(),
+                    biome: Some(biome.to_string()),
+                    brush: Brush::default(),
+                }],
+                false,
+            );
+            let mut agent = agent_world();
+            let params =
+                json!({ "mode": { "tool": "area", "preset": TOOL_BIOME_AREA_PATH, "biome": biome } });
+            match call_local(&mut agent, "editor.procgen_tool", params, Some("procgen-test")) {
+                LocalReply::Done(result) => {
+                    result.unwrap_or_else(|e| panic!("editor.procgen_tool arms the tool: {e:?}"));
+                }
+                LocalReply::Pending(_) => panic!("editor.procgen_tool answers at once"),
+            }
+            let mode = agent
+                .get_resource::<ProcViewportMode>()
+                .unwrap_or_else(|| panic!("the method armed no tool"));
+            assert_eq!(mode.kind, ToolKind::Area);
+            assert_eq!(mode.biome.as_deref(), Some(biome));
+            assert_eq!(
+                armed(&panel),
+                armed(&agent),
+                "the picker and the method arm the same tool"
+            );
+        }
     }
 }

@@ -349,13 +349,14 @@ fn draw(
     });
     if let Some(err) = designer.error.clone() {
         ui.horizontal(|ui| {
+            let kib_status_color_1 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Error,
+                egui::Color32::from_rgb(230, 110, 90),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
-                    crate::theme::Tone::Error,
-                    egui::Color32::from_rgb(230, 110, 90),
-                ),
-                err,
+                kib_status_color_1,
+                crate::controls::status_line(crate::theme::Tone::Error, err),
             );
             if crate::a11y_audit::glyph_button(
                 ui,
@@ -386,15 +387,19 @@ fn draw(
         return;
     };
     if doc.comments_lost {
+        let kib_status_color_2 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Warn,
+            egui::Color32::from_rgb(220, 180, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
+            kib_status_color_2,
+            crate::controls::status_line(
                 crate::theme::Tone::Warn,
-                egui::Color32::from_rgb(220, 180, 90),
-            ),
-            tr!(
-                "ed-ui-designer-panel-the-last-save-wrote-the",
-                "The last save wrote the canonical form: the file's comments were not kept."
+                tr!(
+                    "ed-ui-designer-panel-the-last-save-wrote-the",
+                    "The last save wrote the canonical form: the file's comments were not kept."
+                ),
             ),
         );
     }
@@ -539,7 +544,7 @@ fn toolbar(
 ) {
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut state.open_path)
+            crate::controls::floor_singleline(ui, &mut state.open_path)
                 .hint_text(tr!(
                     "ed-ui-designer-panel-assets-ui-hud-ui-ron",
                     "assets/ui/hud.ui.ron"
@@ -859,10 +864,10 @@ fn hierarchy(
                 ui.horizontal(|ui| {
                     ui.add_enabled(false, egui::Label::new(text.as_str()));
                     let btn = ui
-                        .small_button(tr!(
+                        .add(crate::controls::floor_button(ui, tr!(
                             "ed-ui-designer-panel-copy-to-document",
                             "Copy to document"
-                        ))
+                        )))
                         .on_hover_text(tr!(
                             "ed-ui-designer-panel-copy-inherited-child-hint",
                             "Copy this component into the document as ordinary editable nodes and select this child (one undo step)"
@@ -974,6 +979,8 @@ fn preview_view(
     error: &mut Option<String>,
 ) {
     ui.heading(tr!("ed-ui-designer-panel-preview", "Preview"));
+    #[cfg(test)]
+    test_rect(ui, "preview clip", ui.clip_rect());
     ui.horizontal_wrapped(|ui| {
         let current = SIZE_PRESETS
             .iter()
@@ -1010,7 +1017,7 @@ fn preview_view(
         let mut locale = doc.preview.locale.clone().unwrap_or_default();
         if ui
             .add(
-                egui::TextEdit::singleline(&mut locale)
+                crate::controls::floor_singleline(ui, &mut locale)
                     .hint_text(tr!("ed-ui-designer-panel-locale", "locale"))
                     .desired_width(60.0),
             )
@@ -1097,13 +1104,14 @@ fn preview_view(
         }
     }
     if let Some(e) = &state.themed_error {
+        let kib_status_color_3 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 110, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 110, 90),
-            ),
-            e,
+            kib_status_color_3,
+            crate::controls::status_line(crate::theme::Tone::Error, e),
         );
     }
     // Pictures named by asset path (ADR-3148), by document path, and their textures.
@@ -2141,12 +2149,12 @@ fn inspector_rows(
     ui.label(tr!("ed-ui-designer-panel-field-json", "Field (JSON)"));
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut state.field_key)
+            crate::controls::floor_singleline(ui, &mut state.field_key)
                 .hint_text(tr!("ed-ui-designer-panel-style-size", "style.size"))
                 .desired_width(90.0),
         );
         ui.add(
-            egui::TextEdit::singleline(&mut state.field_value)
+            crate::controls::floor_singleline(ui, &mut state.field_value)
                 .hint_text(tr!("ed-ui-designer-panel-200-auto", "[200, \"Auto\"]"))
                 .desired_width(120.0),
         );
@@ -2441,7 +2449,10 @@ fn picture_rows(
     ui.horizontal(|ui| {
         ui.label(tr!("ed-ui-designer-panel-picture", "Picture"));
         if ui
-            .small_button(tr!("ed-ui-designer-panel-refresh", "Refresh"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-ui-designer-panel-refresh", "Refresh"),
+            ))
             .on_hover_text(tr!(
                 "ed-ui-designer-panel-read-the-project-s-pictures",
                 "Read the project's pictures again"
@@ -3126,7 +3137,7 @@ fn text_row(ui: &mut egui::Ui, label: &str, value: String, apply: impl FnOnce(St
         let mut text = ui
             .data_mut(|d| d.get_temp::<String>(id))
             .unwrap_or_else(|| value.clone());
-        let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(160.0));
+        let response = ui.add(crate::controls::floor_singleline(ui, &mut text).desired_width(160.0));
         #[cfg(test)]
         test_rect(ui, label, response.rect);
         #[cfg(test)]
@@ -3148,7 +3159,7 @@ fn locked_text_row(ui: &mut egui::Ui, label: &str, value: &str) {
         ui.label(label);
         let mut text = value.to_owned();
         ui.add(
-            egui::TextEdit::singleline(&mut text)
+            crate::controls::floor_singleline(ui, &mut text)
                 .desired_width(160.0)
                 .interactive(false),
         )
@@ -3532,7 +3543,10 @@ fn component_palette(ui: &mut egui::Ui, doc: &UiDesign, state: &mut UiDesignerPa
             }
         }
         rescan = ui
-            .small_button(tr!("ed-ui-designer-panel-rescan", "Rescan"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-ui-designer-panel-rescan", "Rescan"),
+            ))
             .clicked();
     });
     if rescan {
@@ -3737,13 +3751,14 @@ fn instance_rows(
             }
         }
         Err(e) => {
+            let kib_status_color_4 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Error,
+                egui::Color32::from_rgb(230, 110, 90),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
-                    crate::theme::Tone::Error,
-                    egui::Color32::from_rgb(230, 110, 90),
-                ),
-                e.to_string(),
+                kib_status_color_4,
+                crate::controls::status_line(crate::theme::Tone::Error, e.to_string()),
             );
         }
     }
@@ -3754,13 +3769,14 @@ fn instance_rows(
         .map(|(_, _, problems)| problems.clone())
         .unwrap_or_default();
     for p in problems {
+        let kib_status_color_5 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 110, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 110, 90),
-            ),
-            p,
+            kib_status_color_5,
+            crate::controls::status_line(crate::theme::Tone::Error, p),
         );
     }
 }
@@ -3928,7 +3944,7 @@ fn number_field(ui: &mut egui::Ui, key: &str, value: &mut u32) -> bool {
         .data_mut(|d| d.get_temp::<String>(id))
         .unwrap_or_else(|| value.to_string());
     let response = ui
-        .add(egui::TextEdit::singleline(&mut text).desired_width(44.0))
+        .add(crate::controls::floor_singleline(ui, &mut text).desired_width(44.0))
         .on_hover_text(key);
     #[cfg(test)]
     test_rect(ui, key, response.rect);
@@ -3994,7 +4010,7 @@ fn make_component_rows(
         tr!("ed-ui-designer-panel-make-component", "Make component"),
         |ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut state.make_path)
+                crate::controls::floor_singleline(ui, &mut state.make_path)
                     .hint_text(tr!(
                         "ed-ui-designer-panel-ui-health-bar-ui-ron",
                         "ui/health_bar.ui.ron"
@@ -6166,6 +6182,10 @@ mod tests {
         panel.state.themed = true;
         panel.state.theme_names = Some((choice.files.clone(), names));
         panel.frame(Vec::new());
+        assert!(
+            panel.rect("preview clip").contains_rect(panel.rect("theme")),
+            "the theme picker fits inside the preview column"
+        );
         panel.click(panel.rect("theme").center());
         panel.click(panel.rect("theme:night").center());
         assert_eq!(panel.doc().preview.theme.as_deref(), Some("night"));

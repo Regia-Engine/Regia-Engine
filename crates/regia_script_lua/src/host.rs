@@ -719,6 +719,7 @@ impl LuaMod {
             side,
         )
         .map_err(|e| ModError::new(LuaErrorCode::Runtime, format!("installing the host API: {e}")))?;
+        sandbox::engage_luau_sandbox(&sandbox.lua)?;
         sandbox::seal(&sandbox.lua, &limits)?;
         Ok(Self {
             manifest,

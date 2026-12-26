@@ -109,3 +109,30 @@ same result. An agent can make the same checks from `include_uvs`.
 
 `regia bake-lightmaps` still unwraps with `lightmap_uv` (ADR-860), which projects planar charts and packs
 rectangles. The lightmap work in v0.3.0 is meant to switch it to this generator.
+
+## Sprite atlas pack report
+
+This section is the cooked sprite atlas (`.atlas.ron`), not the UV unwrap above.
+
+`atlas.pack_report` reports how a loaded sprite atlas was packed:
+
+```text
+atlas.pack_report {"atlas": "hero"}
+```
+
+```json
+{ "pages": 1, "occupancy": 0.375, "largest_free_rect": [3, 0, 5, 4] }
+```
+
+`pages` is how many pages the cook wrote. `occupancy` is sprite area divided by page area, from 0
+to 1. `largest_free_rect` is the largest empty axis-aligned rectangle on any page, `[x, y, width,
+height]`, origin top-left. A full page reports `[0, 0, 0, 0]`.
+
+The cook clamps the page edge to 4096 on Android and iOS and 8192 on desktop. A sprite that does
+not fit spills onto another page. It is not scaled down. A linear atlas is cooked with mipmaps and
+at least one pixel of edge extrusion; extrude 0 on a linear atlas is raised to 1 and logged as
+`atlas_extrude_linear`.
+
+`atlas` must be a non-empty name of a loaded atlas. Otherwise the call returns `atlas_bad_params`
+(missing or empty) or `atlas_not_loaded` (no 2D asset store, or that name is not loaded).
+

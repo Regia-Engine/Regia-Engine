@@ -59,6 +59,17 @@ $ regia agent call world.pick '{"origin":[0,0,0],"direction":[0,0,0]}' --project
 error: method call failed: `direction` must not be zero (-32602): {"code":"F0002","hint":"check the method's parameters in the agent guide"}
 ```
 
+## The editor's 2D view
+
+`view` is `"3d"` (the default: the ray above) or `"2d"`. With `view: "2d"` the call picks in the editor's 2D scene
+view, as a click does, and takes no ray: pass `point` `[x, y]` in world units, or `screen` `[x, y]` in pane pixels
+from the top left. It returns `{ entity, name, point, candidates, view }`. Without an editor, or while the viewport shows the 3D
+layout, it is refused with `mode2d_not_2d_view`. See [The 2D editor](editor-2d.md).
+
+```json
+{ "method": "world.pick", "params": { "view": "2d", "screen": [320, 180] } }
+```
+
 ## A tunnel mouth
 
 Put a tunnel's meshes on their own `MapLayer`. A ray into the mouth passes the terrain hole and hits the

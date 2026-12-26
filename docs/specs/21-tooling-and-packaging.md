@@ -5,6 +5,7 @@
 ```
 regia new <name> [--template blank|first_person|third_person|top_down|quick|net_game] [--path DIR]
 regia editor [PROJECT_DIR] [--headless]  # runs the regia-editor binary on the project; --headless: no window (specs/23 § 2, ADR-2412)
+regia editor --headless --render-job FILE [--level L]   # the supported path-shot host (ADR-16650): renders a .render_job.ron over a level and exits 0 done, 1 not started, 2 bad input, 3 failed, 4 cancelled, 5 no GPU
 regia run [--release] [--dev] [--level L] [--json]   # desktop dev run of launcher; --dev = live asset reload (specs/12 § 8, ADR-126); --level = start in L (REGIA_START_LEVEL, opened after the game's Startup)
 regia preview <asset> [--exit-after-frames N] # windowed standalone asset viewer (M4, specs/12 § 9)
 regia cook --platform <linux|windows|android|macos> [--quality fast|final] [--clean] [--json]     # macos: BC textures like the other desktops (ADR-8821, ADR-8827)
@@ -23,6 +24,8 @@ regia mcp token [--url]               # print the running `regia mcp --http` bea
 regia agent call <method> [json]      # one-off agent-protocol call (scripts, CI)
 regia gen run <name> | verify [<name>] # run / verify generators (specs/23 § 6, ADR-2412; diagnostics ADR-11340)
 regia steam upload --branch <b> [--live]   # steamcmd upload of a --steam package (specs/24)
+regia update --from DIR [--verify-only] [--trust-key KEY|FILE]... [--artifact NAME] [--install-dir DIR] [--json]   # engine self-update from a release folder: minisign-signed SHA256SUMS, then the archive hash, then an atomic swap that keeps the old binaries (§ 7, ADR-15344)
+regia update --rollback | --apply-pending [--install-dir DIR] [--json]   # put the kept version back; put in place binaries a Windows update scheduled because they were in use
 ```
 - Pure Rust; uses `std::process::Command` for cargo, gradle, adb, codesign. Human output by default,
   `--json` for CI/editor integration. As built (ADR-7217): `regia cook` (a plain cook too, not only its
@@ -676,3 +679,96 @@ editor flags.
 **Effort.** One lane, 5–7 h calendar on one work sessions, plus runs on the test machine (about 1 h), mini-windows (about 1 h
 for the Windows dist build) and the test Mac (about 1 h, owed as a Mac check if the Mac is away): editor flags and stamp
 2 h, the three xtask commands 2 h, tests and the nightly rows 1 h, the rest runs and build waits.
+
+## 8. Release trust chain and updates (ADR-15344)
+
+One trust chain covers the engine and editor binaries and the games built with them. Nothing is unpacked or swapped
+before its signature and its hash check pass, and every swap keeps the version it replaced.
+
+### 8.1 What a release publishes
+
+Every engine release publishes, next to its archives (`regia-v<ver>-linux-x86_64.tar.gz`,
+`regia-v<ver>-windows-x64.zip`, `regia-v<ver>-macos-arm64.dmg`):
+- `SHA256SUMS`: one GNU `sha256sum` line per asset, `<64 lowercase hex>  <name>` (a `*` binary marker is accepted).
+- `SHA256SUMS.minisig`: a minisign signature of `SHA256SUMS` in the prehashed mode (Ed25519 over the BLAKE2b-512 of
+  the file, plus a global signature over the signature and its trusted comment). The legacy non-prehashed mode is
+  refused.
+
+The signer key is pinned in the engine (`regia_cli::commands::engine_update::PINNED_RELEASE_KEYS`): at most two keys,
+so a rotation can publish under the new key while builds that pin only the old key are retired. The key is chosen by
+its minisign key id. A signature whose id is not pinned is `wrong_signer`. A signature that names a pinned id but
+does not verify under it is `bad_signature`.
+
+**Maintainer step.** Generating and keeping the private key is the release owner's job and is never done by the engine,
+its tests or an agent. Make the key with the stock `minisign -G` on an offline machine, keep the secret key
+password-protected and out of every repository, sign each release with `minisign -Sm SHA256SUMS`, and put the public
+key line into `PINNED_RELEASE_KEYS` through a reviewed change. `book/user-guide/release-signing.md` is the checklist.
+Until a key is pinned, every update needs `--trust-key`. Tests sign with a throwaway key made from a fixed seed
+(`regia_update::sums::test_signer`, feature `test-support`).
+
+### 8.2 Verify before anything changes
+
+`regia_update::sums::verify(sums, signature, signers)`:
+1. Bounds: `SHA256SUMS` ≤ 1 MiB, the signature ≤ 4 KiB, at most 4096 lines, at most two signers.
+2. Reads the key id from the signature and picks the pinned signer with that id.
+3. Checks the signature and the global signature. Only then is a single line of `SHA256SUMS` parsed.
+4. Parses strictly. Each line is UTF-8, CRLF is tolerated and blank lines are skipped. The name is one plain file
+   name that every host accepts (no separator, no `..`, no Windows-reserved character, no control character, no
+   trailing dot or space, at most 255 bytes). A malformed, unsafe or repeated name refuses the whole file
+   (`bad_sums`).
+
+`SignedSums::check_file(name, path)` streams the file's SHA-256 and compares it with the signed line. A changed file
+and a cut-short download both fail as `hash_mismatch`. A name the file does not list is `not_listed`.
+
+### 8.3 Atomic swap with rollback (`regia_update::replace`)
+
+`Replacer::new(root, work_dir)` replaces named files in `root` and uses `root/<work_dir>/` (the engine uses
+`.regia-update/`) for `incoming/`, `previous/`, `pending/`, `failed/` and the `journal.json`, `previous.json` and
+`pending.json` records.
+1. **Stage**: each new file is copied to `incoming/<name>.part`, synced, re-hashed against the expected SHA-256
+   (a mismatch stops here with nothing in `root` touched), marked executable where asked, then renamed into place.
+2. **Journal**: `journal.json` is written and synced before the first rename. A run that is cut off is undone by the
+   next `Replacer` call (`recover`). A damaged journal is set aside as `journal.json.bad` and reported, never guessed at.
+3. **Swap per file**:
+   - Unix: hard-link the live file into `previous/`, then rename the staged copy over the live name. The live name
+     is never missing, and a running binary keeps its inode.
+   - Windows: rename the live file into `previous/` (Windows allows that for a running image), then rename the
+     staged copy onto the now free name. A file still at the live name is never renamed onto or written over.
+     When the move aside is refused (sharing violation or access denied: another process holds the file open
+     without delete sharing), the staged copy moves to `pending/` and is recorded in `pending.json`.
+     `apply_pending` re-hashes and swaps it at a later start (`regia update --apply-pending`).
+   - Any other failure undoes the files already swapped and reports `swap_failed`, or `swap_failed_unrecovered`
+     when the undo itself fails.
+4. **Keep**: `previous.json` records the versions (`from`, `to`) and, per file, whether an old copy existed and
+   whether the new one is still scheduled. `roll_back` moves each new file to `failed/` and the kept one back (a file
+   that was new is removed, a still-scheduled copy is dropped) and then deletes the record, so a second rollback is
+   `no_previous`. The next update replaces the kept version. Old Windows images in `previous/` are deleted then,
+   once nothing runs them.
+
+The Windows rules are a pure function of the host kind (`plan`, `when_refused`). `Replacer::with_host(Host::Windows)`
+runs them on any machine, and the unit tests cover a running binary, a refused move aside and its later apply, a
+failure part way and a cut-off swap on both host kinds.
+
+### 8.4 `regia update` for the engine
+
+`regia update --from DIR` verifies `DIR/SHA256SUMS` and its signature, then picks the archive. That is `--artifact
+NAME`, or else the one entry ending `-linux-x86_64.tar.gz` (Linux x86-64) or `-windows-x64.zip` (Windows x86-64).
+`--verify-only` stops after the hash check and writes nothing. Otherwise the archive is first copied into the work
+folder and that copy is hashed, so the file that passed the check is the file unpacked. It is unpacked with the safe
+unpacker (`regia_update::archive`) into the work folder, and `regia` and `regia-editor` (with the platform's
+executable suffix, at the top of the archive or in its one top folder) are swapped into the folder of the running
+`regia` (`--install-dir` overrides it). `--rollback` puts the kept version back. With no flag, `regia update` prints
+the kept version, anything scheduled and whether a key is pinned. `--json` prints one object (`ok`, or `ok: false`
+with `error: {code, message}`). The codes are listed in `book/agents/engine-update.md`. macOS installs from the
+`.dmg` and does not update an app bundle in place: `regia update --from DIR --artifact <name>.dmg --verify-only`
+checks a downloaded dmg.
+
+### 8.5 Exported games
+
+A game's self-updater (`regia_update::Install`, ADR-14442, ADR-14850) uses the same order with its own trust root.
+The game pins one or two Ed25519 keys and a signing context (`Trust`). The release manifest is verified before it is
+parsed. `Http::download` checks the size and SHA-256 that the signed manifest names before it returns. The archive
+is unpacked into staging. The journaled swap keeps `previous/` for rollback and marks a failed version bad. A game
+release may also publish a signed `SHA256SUMS` for players who download by hand. `regia update --from DIR
+--verify-only --trust-key <the game's minisign key> --artifact <archive>` checks it. Network download for the engine
+(`--from URL`) is not built. The engine path reads a folder the user downloaded.

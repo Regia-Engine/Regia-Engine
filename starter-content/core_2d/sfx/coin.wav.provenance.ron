@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sfx/coin.wav",
+    origin: Generated(
+        generator: "regia_templates:audiogen",
+        seed: 902,
+        params_hash: "b3:15a9b9227ed0d60d9a1a35eb381efe14627ed40c43832d3c2f9641dde62a6208",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:ecbf045ecf38d7b4619392a079e3e66fc3f141bc98f4c4bda78929e7bbeab707",
+)

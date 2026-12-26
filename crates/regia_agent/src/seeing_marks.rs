@@ -57,6 +57,8 @@ pub struct MarkView {
     pub eye: [f32; 3],
     /// Look-at point, world space.
     pub target: [f32; 3],
+    /// Up direction of the picture (+Y without roll).
+    pub up: [f32; 3],
     /// Vertical field of view, radians.
     pub fov_y: f32,
     /// Near plane, meters.
@@ -72,6 +74,7 @@ impl MarkView {
         Self {
             eye: camera.eye,
             target: camera.target,
+            up: camera.up,
             fov_y: camera.fov_y,
             near: camera.near,
             far: camera.far,
@@ -95,7 +98,7 @@ impl MarkView {
         let view = regia_render::view_math::look_at_view(
             Vec3::from_array(self.eye),
             Vec3::from_array(self.target),
-            Vec3::Y,
+            Vec3::from_array(self.up),
         );
         let (fov_y, near, far) = regia_render::view_math::usable_projection(self.fov_y, self.near, self.far);
         let aspect = width.max(1) as f32 / height.max(1) as f32;
@@ -594,6 +597,7 @@ mod tests {
         MarkView {
             eye: [0.0, 0.0, 5.0],
             target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
             fov_y: std::f32::consts::FRAC_PI_3,
             near: 0.1,
             far: 100.0,

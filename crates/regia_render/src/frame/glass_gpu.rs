@@ -73,8 +73,8 @@ impl GlassSet {
 pub(super) struct GlassPipes {
     bgl: Option<wgpu::BindGroupLayout>,
     layout: Option<wgpu::PipelineLayout>,
-    /// `(encode, per-frame blocks)` → compiled `GLASS` module.
-    modules: HashMap<(bool, crate::ForwardExtras), wgpu::ShaderModule>,
+    /// `(encode, per-frame blocks, BRDF model tag)` → compiled `GLASS` module.
+    modules: HashMap<(bool, crate::ForwardExtras, u8), wgpu::ShaderModule>,
     sets: HashMap<PipelineKey, GlassSet>,
 }
 
@@ -174,7 +174,7 @@ impl GlassPipes {
                 })
             })
             .clone();
-        let module = self.module(d, key.encode, key.extras)?;
+        let module = self.module(d, key.encode, key.extras, key.brdf)?;
         let multisample = wgpu::MultisampleState {
             count: key.samples,
             mask: u64::MAX,
@@ -234,32 +234,37 @@ impl GlassPipes {
         Ok((set, bgl))
     }
 
-    /// The `GLASS` module for `encode` and the per-frame blocks `extras` (ADR-10861), compiled
-    /// once and shared by both cull modes.
+    /// The `GLASS` module for `encode`, the per-frame blocks `extras` (ADR-10861) and `brdf`,
+    /// compiled once and shared by both cull modes. The front-layer energy terms stay on the
+    /// legacy form; the module itself is not shared across BRDF models.
     fn module(
         &mut self,
         d: &wgpu::Device,
         encode: bool,
         extras: crate::ForwardExtras,
+        brdf: crate::BrdfEnergy,
     ) -> Result<wgpu::ShaderModule, RenderError> {
-        if let Some(module) = self.modules.get(&(encode, extras)) {
+        let tag = crate::brdf_energy::module_cache_tag(brdf);
+        if let Some(module) = self.modules.get(&(encode, extras, tag)) {
             return Ok(module.clone());
         }
-        let mut defs = HashMap::new();
-        defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
-        defs.insert("GLASS".to_string(), ShaderDefValue::Bool(true));
-        if !encode {
-            defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
-        }
-        crate::forward_variants::add_extras_defs(&mut defs, extras);
-        let module = shader_module(
-            d,
-            "lab_forward_glass",
-            include_str!("../../shaders/lab_forward.wgsl"),
-            "lab_forward.wgsl",
-            defs,
-        )?;
-        self.modules.insert((encode, extras), module.clone());
+        let module = crate::brdf_energy::compose_with_model(brdf, || {
+            let mut defs = HashMap::new();
+            defs.insert("ALPHA_TEST".to_string(), ShaderDefValue::Bool(true));
+            defs.insert("GLASS".to_string(), ShaderDefValue::Bool(true));
+            if !encode {
+                defs.insert("skip_srgb_encode".to_string(), ShaderDefValue::Bool(true));
+            }
+            crate::forward_variants::add_extras_defs(&mut defs, extras);
+            shader_module(
+                d,
+                "lab_forward_glass",
+                include_str!("../../shaders/lab_forward.wgsl"),
+                "lab_forward.wgsl",
+                defs,
+            )
+        })?;
+        self.modules.insert((encode, extras, tag), module.clone());
         Ok(module)
     }
 }

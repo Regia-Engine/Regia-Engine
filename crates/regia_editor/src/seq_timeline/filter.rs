@@ -239,12 +239,12 @@ pub fn filter_bar(
     let name = tr!("ed-seq-timeline-filter-search", "Filter tracks");
     // The menu button is a glyph; the text field takes the rest (less its frame margins).
     let menu_width = ui.spacing().interact_size.y + 6.0;
-    let edit = ui.add(
-        egui::TextEdit::singleline(&mut filter.text)
-            .hint_text(name.as_str())
-            .margin(egui::Margin::symmetric(3, 1))
-            .desired_width((corner.width() - menu_width - 10.0).max(24.0)),
-    );
+    // `ui` here is the child by value, so the floor is read from a borrow before `add`.
+    let field = crate::controls::floor_singleline(&ui, &mut filter.text)
+        .hint_text(name.as_str())
+        .margin(egui::Margin::symmetric(3, 1))
+        .desired_width((corner.width() - menu_width - 10.0).max(24.0));
+    let edit = ui.add(field);
     crate::a11y_audit::name(edit, egui::WidgetType::TextEdit, &name).on_hover_text(tr!(
         "ed-seq-timeline-filter-search-help",
         "Shows the tracks whose name or binding contains this text"

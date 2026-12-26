@@ -27,7 +27,8 @@ use regia_core::glam::camera::rh::proj::directx::perspective;
 use regia_core::glam::{Mat4, Quat, Vec3};
 use regia_render::view_math::look_at_view;
 use regia_render::{
-    CpuMesh, ExtractedMesh, FrameMesh, Frustum, LabMaterial, LabVertex, SHADOW_LOD_MESH_TAG, ShadowCast,
+    CpuMesh, ExtractedCamera, ExtractedMesh, FrameMesh, Frustum, LabMaterial, LabVertex, SHADOW_LOD_MESH_TAG,
+    ShadowCast,
 };
 
 use super::ScatterError;
@@ -39,8 +40,9 @@ use super::impostor::{
 use super::painted::{PAINT_TILE_SIZE_M, PaintedScatter};
 use super::placement::{
     DensityMap, DensityMaps, Ground, PlacedInstance, PlacementGrid, PlacementInputs, PlacementOrigin,
-    place_class_cell_on,
+    ScatterSurface, place_class_cell_surface_on,
 };
+use super::proxies::MeshSeat;
 use super::season::{ScatterSeason, leaf_present, leaf_rank};
 use super::set::{ScatterClass, ScatterSet};
 use crate::holes::HolesMask;
@@ -297,6 +299,10 @@ pub struct ScatterView {
     /// sun throws a much longer shadow, so the per-instance [`ShadowCast::Local`] reach follows
     /// it instead of assuming a sun above ~20°.
     pub sun_dir: [f32; 3],
+    /// Optional unit vectors toward shadow-casting extra directional lights (+Y up, ADR-16567):
+    /// the shadow reach and off-screen caster margin follow the lowest elevation among the sun
+    /// and every active extra light so low-angle extra lights do not cull casters prematurely.
+    pub extra_light_dirs: [Option<[f32; 3]>; regia_render::MAX_EXTRA_DIRECTIONAL],
 }
 
 /// Elevation of the default sun [`ScatterView::look_at`] assumes, radians (20°). The old fixed
@@ -309,7 +315,33 @@ impl ScatterView {
     /// renderer's convention). The sun defaults to 20° above the horizon, toward −Z.
     #[must_use]
     pub fn look_at(eye: [f32; 3], target: [f32; 3], fov_y: f32, aspect: f32, near: f32, far: f32) -> Self {
-        let view = look_at_view(Vec3::from_array(eye), Vec3::from_array(target), Vec3::Y);
+        let camera = ExtractedCamera {
+            eye,
+            target,
+            up: [0.0, 1.0, 0.0],
+            fov_y,
+            near,
+            far,
+        };
+        Self::of_camera(&camera, aspect)
+    }
+
+    /// The view of an extracted camera, its roll included ([`Self::look_at`] is its level form).
+    #[must_use]
+    pub fn of_camera(camera: &ExtractedCamera, aspect: f32) -> Self {
+        let ExtractedCamera {
+            eye,
+            target,
+            up,
+            fov_y,
+            near,
+            far,
+        } = *camera;
+        let view = look_at_view(
+            Vec3::from_array(eye),
+            Vec3::from_array(target),
+            Vec3::from_array(up),
+        );
         // The renderer's clip planes (ADR-869): an infinite far plane would be NaN here.
         let (fov, near, far) = regia_render::view_math::usable_projection(fov_y, near, far);
         let proj = perspective(fov, aspect.max(1e-3), near, far);
@@ -318,6 +350,7 @@ impl ScatterView {
             view_proj: (proj * view).to_cols_array_2d(),
             fov_y,
             sun_dir: [0.0, DEFAULT_SUN_ELEVATION.sin(), -DEFAULT_SUN_ELEVATION.cos()],
+            extra_light_dirs: [None; regia_render::MAX_EXTRA_DIRECTIONAL],
         }
     }
 
@@ -325,6 +358,17 @@ impl ScatterView {
     #[must_use]
     pub fn with_sun(mut self, to_sun: [f32; 3]) -> Self {
         self.sun_dir = to_sun;
+        self
+    }
+
+    /// Records the unit directions toward shadow-casting extra directional lights (+Y up), so
+    /// scatter shadow reach and off-screen culling cover their cascades too (ADR-16567).
+    #[must_use]
+    pub fn with_extra_lights(mut self, to_lights: &[[f32; 3]]) -> Self {
+        self.extra_light_dirs = [None; regia_render::MAX_EXTRA_DIRECTIONAL];
+        for (dst, &dir) in self.extra_light_dirs.iter_mut().zip(to_lights) {
+            *dst = Some(dir);
+        }
         self
     }
 }
@@ -924,6 +968,10 @@ struct PlacerCtx {
     origin: PlacementOrigin,
     /// Tile grid per class under `origin`.
     grids: Vec<TileGrid>,
+    /// Optional underside mask for classes placed on [`ScatterSurface::Underside`] (ADR-16567).
+    underside: Option<HolesMask>,
+    /// Surface side (`Top` or `Underside`) per class index.
+    class_surfaces: Vec<ScatterSurface>,
     /// The heights placement and seating read: `source.map` until the first
     /// [`ScatterField::heights_changed`], then the field's own copy carrying the runtime edits
     /// (ADR-7585). A placement copies the window of it its tile reads (`Self::window`) under the
@@ -1361,6 +1409,98 @@ impl ScatterField {
         Self::new_with(set, source, library, key_base, ScatterBuildOptions::default())
     }
 
+    /// Builds a scatter field whose classes place onto the terrain underside over `underside`
+    /// (`TerrainSharedDraw::set_underside`, ADR-16567): instances appear only inside `underside`
+    /// (outside holes when `avoid_holes` is set) and hang downward from the cave roof.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`].
+    pub fn new_underside(
+        set: &ScatterSet,
+        source: ScatterSource,
+        underside: HolesMask,
+        library: &ScatterLibrary,
+        key_base: u64,
+    ) -> Result<Self, ScatterError> {
+        let mut field = Self::new(set, source, library, key_base)?;
+        let underside = (!underside.is_empty()).then_some(underside);
+        let surfaces = vec![ScatterSurface::Underside; field.classes.len()];
+        field.rebuild_ctx_surface(underside, surfaces);
+        Ok(field)
+    }
+
+    /// Sets (`Some`) or clears (`None`) the underside mask read by classes whose surface is
+    /// [`ScatterSurface::Underside`], dropping cached tiles so placement updates on the next
+    /// [`Self::update`].
+    pub fn set_underside(&mut self, underside: Option<HolesMask>) {
+        let underside = underside.filter(|m| !m.is_empty());
+        if self.ctx.underside == underside {
+            return;
+        }
+        let surfaces = self.ctx.class_surfaces.clone();
+        self.rebuild_ctx_surface(underside, surfaces);
+    }
+
+    /// The underside mask currently bound to this field ([`Self::set_underside`]).
+    #[must_use]
+    pub fn underside(&self) -> Option<&HolesMask> {
+        self.ctx.underside.as_ref()
+    }
+
+    /// Selects which side of the terrain (`Top` or `Underside`) class `class_name` places onto.
+    /// Returns `true` when the class exists.
+    pub fn set_class_surface(&mut self, class_name: &str, surface: ScatterSurface) -> bool {
+        let Some(index) = self.classes.iter().position(|c| c.name == class_name) else {
+            return false;
+        };
+        if self.ctx.class_surfaces.get(index).copied() == Some(surface) {
+            return true;
+        }
+        let mut surfaces = self.ctx.class_surfaces.clone();
+        surfaces[index] = surface;
+        let underside = self.ctx.underside.clone();
+        self.rebuild_ctx_surface(underside, surfaces);
+        true
+    }
+
+    fn rebuild_ctx_surface(&mut self, underside: Option<HolesMask>, class_surfaces: Vec<ScatterSurface>) {
+        let old = &self.ctx;
+        let heights = {
+            let mut h = old
+                .heights
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            FieldHeights {
+                map: std::mem::replace(&mut h.map, Arc::clone(&old.source.map)),
+                edited: std::mem::take(&mut h.edited),
+            }
+        };
+        let crater_zones = old.crater_zones();
+        self.ctx = Arc::new(PlacerCtx {
+            set: old.set.clone(),
+            source: old.source.clone(),
+            proto_of: old.proto_of.clone(),
+            shapes: old.shapes.clone(),
+            tile_cells: old.tile_cells.clone(),
+            key_base: old.key_base,
+            origin: old.origin,
+            grids: old.grids.clone(),
+            underside,
+            class_surfaces,
+            heights: std::sync::RwLock::new(heights),
+            crater_zones: std::sync::RwLock::new(crater_zones),
+        });
+        self.pending.clear();
+        self.tiles.clear();
+        self.resit_queue.clear();
+        self.order.clear();
+        self.order_dirty = true;
+        self.seat_epoch += 1;
+        self.state_generation += 1;
+        self.impostor_generation += 1;
+    }
+
     /// [`Self::new`] with build options ([`ScatterBuildOptions`]).
     ///
     /// # Errors
@@ -1483,6 +1623,7 @@ impl ScatterField {
             map: Arc::clone(&source.map),
             edited: EditedSamples::default(),
         });
+        let class_surfaces = vec![ScatterSurface::Top; set.classes.len()];
         let ctx = Arc::new(PlacerCtx {
             set: set.clone(),
             heights,
@@ -1494,6 +1635,8 @@ impl ScatterField {
             key_base,
             origin,
             grids,
+            underside: None,
+            class_surfaces,
         });
         Ok(Self {
             subsurface_copies: HashMap::new(),
@@ -1604,6 +1747,8 @@ impl ScatterField {
             key_base: old.key_base,
             origin,
             grids,
+            underside: old.underside.clone(),
+            class_surfaces: old.class_surfaces.clone(),
             heights: std::sync::RwLock::new(heights),
             crater_zones: std::sync::RwLock::new(crater_zones),
         });
@@ -3141,6 +3286,13 @@ impl ScatterField {
         mix.f32(view.sun_dir[0]);
         mix.f32(view.sun_dir[1]);
         mix.f32(view.sun_dir[2]);
+        // Extra lights widen the shadow reach, so records built without them cannot be reused.
+        for dir in view.extra_light_dirs {
+            mix.mix(u64::from(dir.is_some()));
+            for value in dir.into_iter().flatten() {
+                mix.f32(value);
+            }
+        }
         mix.f32(self.lod_scale);
         mix.mix(u64::from(self.lod_crossfade));
         mix.mix(u64::from(self.lod_debug));
@@ -3148,6 +3300,11 @@ impl ScatterField {
         mix.mix(self.force_lod.map_or(0xffff, u64::from));
         mix.mix(self.lod_epoch);
         mix.mix(self.seat_epoch);
+        // Seats follow the drawn levels and holes drop instances, and both change under a still
+        // camera.
+        for generation in self.surface.as_ref().map_or([0; 2], |s| s.generations()) {
+            mix.mix(generation);
+        }
         mix.mix(self.state_generation);
         mix.mix(self.impostor_generation);
         mix.mix(self.season_generation);
@@ -3873,7 +4030,10 @@ impl ScatterField {
         // The LOD sizes below are fractions of the half screen height times the field's LOD
         // scale ([`Self::set_lod_scale`], ADR-10126); the distance fade does not use it.
         let inv_tan = self.lod_scale / (view.fov_y * 0.5).tan().max(1e-4);
-        let sun_elevation = sun_elevation(view.sun_dir);
+        let mut sun_elevation = sun_elevation(view.sun_dir);
+        for dir in view.extra_light_dirs.into_iter().flatten() {
+            sun_elevation = sun_elevation.min(self::sun_elevation(dir));
+        }
         let (shadow_eye, snap_err) = snapped_eye(eye);
         let snap_shift = eye - shadow_eye;
         // Block test from the snapped eye, widened by the snap and the sun-following shadow
@@ -4886,7 +5046,8 @@ fn place_tile(ctx: &PlacerCtx, painted: &PaintedScatter, key: TileKey) -> Tile {
         for cx in key.tx * n..(key.tx + 1) * n {
             let block = ((cz - key.tz * n) * BLOCKS / n * BLOCKS + (cx - key.tx * n) * BLOCKS / n) as u8;
             placed.clear();
-            place_class_cell_on(
+            let surface = ctx.class_surfaces.get(ci).copied().unwrap_or(ScatterSurface::Top);
+            place_class_cell_surface_on(
                 &heights,
                 ctx.set.seed,
                 ci,
@@ -4896,6 +5057,8 @@ fn place_tile(ctx: &PlacerCtx, painted: &PaintedScatter, key: TileKey) -> Tile {
                 &ctx.origin,
                 cx,
                 cz,
+                surface,
+                ctx.underside.as_ref(),
                 &mut placed,
             );
             for (ordinal, p) in placed.iter().enumerate() {
@@ -5061,6 +5224,60 @@ fn tile_distance(eye: [f32; 3], tx: i32, tz: i32, side: f32, corner: [f32; 2]) -
     (dx * dx + dz * dz).sqrt()
 }
 
+/// The vertices an instance's bounds and seat come from: LOD 0; with more material parts, every
+/// part's geometry too (a tree's crown is its twig cards, and its billboard spans the crown).
+pub(super) fn seat_points(asset: &ScatterMeshAsset) -> Vec<[f32; 3]> {
+    let mut points: Vec<[f32; 3]> = asset
+        .lods
+        .iter()
+        .take(1)
+        .flat_map(|l| l.vertices.iter().map(|v| v.position))
+        .collect();
+    for part in &asset.parts {
+        points.extend(
+            part.lods
+                .iter()
+                .flat_map(|l| l.vertices.iter().map(|v| v.position)),
+        );
+    }
+    points
+}
+
+/// The bounds of `points` about the pivot, and their lowest Y.
+fn proto_shape(points: &[[f32; 3]]) -> (ProtoShape, f32) {
+    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+    for p in points {
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    let height = (max_y - min_y).max(1e-3);
+    let centre_y = (min_y + max_y) * 0.5;
+    let mut radius = 0.0f32;
+    let mut footprint = 0.0f32;
+    for p in points {
+        radius = radius.max((p[0] * p[0] + (p[1] - centre_y).powi(2) + p[2] * p[2]).sqrt());
+        if p[1] <= min_y + 0.2 * height {
+            footprint = footprint.max((p[0] * p[0] + p[2] * p[2]).sqrt());
+        }
+    }
+    let shape = ProtoShape {
+        radius: radius.max(1e-3),
+        centre_y,
+        footprint: footprint.max(0.05 * radius),
+        height,
+    };
+    (shape, min_y)
+}
+
+/// The part of [`proto_shape`] that [`build_instance`] seats a mesh with.
+pub(super) fn seat_of(points: &[[f32; 3]]) -> MeshSeat {
+    let (shape, _) = proto_shape(points);
+    MeshSeat {
+        footprint_radius: shape.footprint,
+        height: shape.height,
+    }
+}
+
 /// `shared`: per material part (0 = the asset's own), the mesh's shared material and its key
 /// ([`ScatterBuildOptions::shared_materials`]).
 fn build_prototype(
@@ -5070,31 +5287,8 @@ fn build_prototype(
     proto: u64,
     shared: Option<Vec<(Arc<LabMaterial>, u64)>>,
 ) -> Prototype {
-    // Bounds of LOD 0 about the pivot; with more material parts, of every part's geometry (a
-    // tree's crown is its twig cards, and its billboard spans the crown).
-    let mut shape_points: Vec<[f32; 3]> = asset.lods[0].vertices.iter().map(|v| v.position).collect();
-    for part in &asset.parts {
-        shape_points.extend(
-            part.lods
-                .iter()
-                .flat_map(|l| l.vertices.iter().map(|v| v.position)),
-        );
-    }
-    let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
-    for p in &shape_points {
-        min_y = min_y.min(p[1]);
-        max_y = max_y.max(p[1]);
-    }
-    let height = (max_y - min_y).max(1e-3);
-    let centre_y = (min_y + max_y) * 0.5;
-    let mut radius = 0.0f32;
-    let mut footprint = 0.0f32;
-    for p in &shape_points {
-        radius = radius.max((p[0] * p[0] + (p[1] - centre_y).powi(2) + p[2] * p[2]).sqrt());
-        if p[1] <= min_y + 0.2 * height {
-            footprint = footprint.max((p[0] * p[0] + p[2] * p[2]).sqrt());
-        }
-    }
+    let (shape, min_y) = proto_shape(&seat_points(asset));
+    let height = shape.height;
     // Every LOD carries two unreferenced vertices at the corners of the union box of all LODs
     // (of every part), so the renderer derives the same bounds for every LOD: a LOD switch leaves
     // the caster's shadow-page footprint unchanged and dirties no page (nothing is drawn
@@ -5286,12 +5480,7 @@ fn build_prototype(
         still: main.still,
         parts,
         shadow_lod: usize::from(asset.shadow_lod).min(asset.lods.len() - 1),
-        shape: ProtoShape {
-            radius: radius.max(1e-3),
-            centre_y,
-            footprint: footprint.max(0.05 * radius),
-            height,
-        },
+        shape,
     }
 }
 
@@ -5304,7 +5493,14 @@ fn build_instance(
 ) -> Instance {
     let up = Vec3::from_array(p.up).normalize_or(Vec3::Y);
     let normal = Vec3::from_array(p.normal).normalize_or(Vec3::Y);
-    let rotation = Quat::from_rotation_arc(Vec3::Y, up) * Quat::from_rotation_y(p.yaw);
+    // Antiparallel guard: straight-down ceiling instances (`up = -Y`) rotate 180 degrees around X
+    // deterministically rather than picking an arbitrary axis in `from_rotation_arc`.
+    let align = if up.y < -0.999_99 {
+        Quat::from_rotation_x(std::f32::consts::PI)
+    } else {
+        Quat::from_rotation_arc(Vec3::Y, up)
+    };
+    let rotation = align * Quat::from_rotation_y(p.yaw);
     // Bury `sink` of the height, plus the gap a tilted-off-slope base leaves on its downhill side.
     let cos = up.dot(normal).clamp(0.2, 1.0);
     let residual_tan = (1.0 - cos * cos).sqrt() / cos;
@@ -5460,6 +5656,135 @@ mod tests {
         let mut bands = queue.take_frame();
         assert_eq!(bands.len(), 1);
         bands.remove(0)
+    }
+
+    /// The bake's proxy instances (ADR-17161) stand where the field draws the mesh: the same pivot,
+    /// rotation and scale on sloped ground, for a leaning class that sinks and yaws. Without
+    /// proxies the bake is the sphere bake.
+    #[test]
+    fn baked_proxies_stand_where_the_field_draws_the_mesh() {
+        use crate::scatter::colliders::{
+            MeshExtent, SceneryColliderSettings, bake_scenery, bake_scenery_colliders,
+        };
+        use crate::scatter::proxies::SceneryProxy;
+        use regia_asset::collision_set::{
+            CollisionAxis, CollisionCapsule, CookedCollisionGeometry, CookedCollisionSet,
+            CookedCollisionShape,
+        };
+        // Hills steep enough for a residual tilt between the ground's normal and the mesh's up.
+        let heights = (0..65 * 65)
+            .map(|i| {
+                let (c, r) = ((i % 65) as f32, (i / 65) as f32);
+                0.5 + 0.25 * (c * 0.4).sin() + 0.25 * (r * 0.3).cos()
+            })
+            .collect();
+        let map = Arc::new(TerrainMap::from_heights(65, 65, heights, 256.0, 30.0, 0.0).expect("map"));
+        let mut set = set();
+        set.classes[0].cell_size = 8.0;
+        set.classes[0].tilt_jitter = 0.3;
+        set.classes[0].fade_start = 900.0;
+        set.classes[0].fade_end = 1000.0;
+        let library = library();
+        let mut f =
+            ScatterField::new(&set, ScatterSource::new(Arc::clone(&map)), &library, 1).expect("field");
+        f.update([0.0, 12.0, 0.0]);
+        let drawn = f.instance_models();
+        assert!(drawn.len() > 200, "{} drawn", drawn.len());
+
+        let asset = library.get("rock_a").expect("asset");
+        let proxies = CookedCollisionSet::new(vec![CookedCollisionShape {
+            node: "collision_capsule_a".into(),
+            requested: regia_asset::CollisionProxyKind::Capsule,
+            translation: [0.1, 0.2, 0.3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            geometry: CookedCollisionGeometry::Capsule(CollisionCapsule {
+                half_height: 0.3,
+                radius: 0.1,
+                axis: CollisionAxis::Y,
+            }),
+        }]);
+        let inputs = PlacementInputs {
+            map: &map,
+            holes: None,
+            layers: None,
+            density_maps: None,
+        };
+        let settings = SceneryColliderSettings {
+            threshold_m: 0.0,
+            ..SceneryColliderSettings::default()
+        };
+        let extent_of = |_: &str| MeshExtent::from_asset(asset);
+        let bake = |settings: &SceneryColliderSettings, with: bool| {
+            let proxy_of = |_: &str| {
+                with.then(|| SceneryProxy {
+                    seat: MeshSeat::from_asset(asset).expect("seat"),
+                    set: proxies.clone(),
+                })
+            };
+            bake_scenery(
+                &set,
+                inputs,
+                &PlacementOrigin::MapEdge,
+                None,
+                extent_of,
+                proxy_of,
+                settings,
+            )
+            .expect("bake")
+        };
+        let model_of = |i: &crate::scatter::proxies::SceneryProxyInstance| {
+            let t = i.transform();
+            Mat4::from_scale_rotation_translation(t.scale, t.rotation, t.translation)
+        };
+        let baked = bake(&settings, true);
+        assert!(baked.spheres.is_empty(), "a mesh with proxies also got a sphere");
+        assert_eq!(baked.meshes.len(), 1);
+        assert_eq!(baked.meshes[0].set, proxies);
+        assert_eq!(baked.shape_count(), baked.instances.len());
+        let models: Vec<Mat4> = baked.instances.iter().map(model_of).collect();
+        let mut leaning = 0;
+        for model in &drawn {
+            let want = Mat4::from_cols_array_2d(model);
+            leaning += u32::from(want.y_axis.y < 0.97 * want.y_axis.length());
+            assert!(
+                models.iter().any(|m| m.abs_diff_eq(want, 1e-3)),
+                "no proxy instance at {want}"
+            );
+        }
+        assert!(leaning > 50, "{leaning} leaning instances");
+
+        // Mirrored: every point of the set lands at −x.
+        let mirrored = bake(
+            &SceneryColliderSettings {
+                mirror_x: true,
+                ..settings
+            },
+            true,
+        );
+        assert_eq!(mirrored.instances.len(), baked.instances.len());
+        let shape_at = |b: &crate::scatter::proxies::SceneryBake, i: usize| {
+            let t = b.meshes[0].set.shapes[0].translation;
+            model_of(&b.instances[i]).transform_point3(Vec3::from_array(t))
+        };
+        let flipped: Vec<Vec3> = (0..mirrored.instances.len())
+            .map(|i| shape_at(&mirrored, i))
+            .collect();
+        for i in 0..baked.instances.len() {
+            let p = shape_at(&baked, i) * Vec3::new(-1.0, 1.0, 1.0);
+            assert!(
+                flipped.iter().any(|q| q.abs_diff_eq(p, 1e-3)),
+                "nothing mirrored at {p}"
+            );
+        }
+
+        let plain = bake(&settings, false);
+        assert!(plain.instances.is_empty() && plain.meshes.is_empty());
+        assert_eq!(
+            plain.spheres,
+            bake_scenery_colliders(&set, inputs, &PlacementOrigin::MapEdge, extent_of, &settings)
+                .expect("bake")
+        );
+        assert_eq!(plain.spheres.len(), baked.instances.len());
     }
 
     fn crater_field_map() -> Arc<TerrainMap> {
@@ -7130,6 +7455,45 @@ mod tests {
         assert_eq!(
             control.unknown_classes(&f),
             vec!["nope".to_string(), "nor_this".to_string()]
+        );
+    }
+
+    #[test]
+    fn kib_render_shadow_casters_scatter_view_with_extra_lights_extends_reach() {
+        let mut f = field();
+        let eye = [0.0, 2.0, 0.0];
+        f.update(eye);
+        let base =
+            ScatterView::look_at(eye, [0.0, 2.0, -10.0], 0.9, 1.5, 0.1, 200.0).with_sun([0.0, 1.0, 0.0]);
+        let low_dir = [0.97, 0.24, 0.0];
+        let low_sun = ScatterView::look_at(eye, [0.0, 2.0, -10.0], 0.9, 1.5, 0.1, 200.0).with_sun(low_dir);
+        let with_extra = base.with_extra_lights(&[low_dir]);
+        assert_eq!(with_extra.extra_light_dirs[0], Some(low_dir));
+        let mut base_meshes = Vec::new();
+        let mut extra_meshes = Vec::new();
+        let mut low_sun_meshes = Vec::new();
+        f.collect(&base, &mut base_meshes);
+        f.collect(&with_extra, &mut extra_meshes);
+        f.collect(&low_sun, &mut low_sun_meshes);
+        let max_reach = |meshes: &[FrameMesh<'_>]| {
+            meshes
+                .iter()
+                .filter_map(|m| match m.shadow {
+                    ShadowCast::Local { reach, .. } => Some(reach),
+                    _ => None,
+                })
+                .fold(0.0f32, f32::max)
+        };
+        let r_base = max_reach(&base_meshes);
+        let r_extra = max_reach(&extra_meshes);
+        let r_low_sun = max_reach(&low_sun_meshes);
+        assert!(
+            r_extra > r_base,
+            "low-angle extra directional light must widen scatter ShadowCast::Local reach: {r_extra} vs {r_base}"
+        );
+        assert!(
+            (r_extra - r_low_sun).abs() < 1e-4,
+            "low-angle extra directional light must match equivalent sun elevation reach: {r_extra} vs {r_low_sun}"
         );
     }
 }

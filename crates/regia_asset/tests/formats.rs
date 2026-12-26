@@ -369,6 +369,27 @@ fn material_v2_fixture_migrates_to_v3_defaults() {
     assert!(mat.hard_surface.as_ref().is_some_and(|h| h.detail.is_some()));
 }
 
+/// Beach rock is the first silhouette-POM material: height, scale, steps, and the clip block.
+#[test]
+fn beach_rock_silhouette_material_loads() {
+    let mat = MaterialAssetRon::from_ron(include_bytes!("fixtures/beach_rock_silhouette.material.ron"))
+        .expect("beach rock");
+    assert_eq!(mat.format_version, regia_asset::MATERIAL_FORMAT_VERSION);
+    let parallax = mat
+        .hard_surface
+        .as_ref()
+        .and_then(|hs| hs.parallax.as_ref())
+        .expect("parallax");
+    assert!((parallax.scale - 0.04).abs() < 1e-6);
+    assert_eq!((parallax.min_steps, parallax.max_steps), (8, 16));
+    assert!(parallax.height_map.is_some());
+    let block = mat.silhouette_pom.expect("silhouette block");
+    assert_eq!((block.fade_start, block.fade_end), (12.0, 24.0));
+    assert!(block.opt_in && block.clip_mask);
+    let text = mat.to_ron_string().expect("ron");
+    assert_eq!(MaterialAssetRon::from_ron(text.as_bytes()).expect("reload"), mat);
+}
+
 /// A v3 material with glass fields round-trips through `.material.ron` and the cooked payload.
 #[test]
 fn material_v3_glass_round_trips_ron_and_cooked() {

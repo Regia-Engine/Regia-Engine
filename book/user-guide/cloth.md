@@ -248,6 +248,25 @@ Garment layers and reaction torque (ADR-2425): a cooked asset's `layer` map puts
 (`ClothSolver::set_layers`; inner layers push outer layers, never the reverse), and with `reaction: true` the body
 under the cloth also receives the torque of the contact impulses about its center of mass.
 
+## Garment files
+
+`.garment.ron` describes a garment made of several cloth layers: a tunic under a coat, the stitches between them, a
+padded trim, the body colliders, and what each LOD asks for (`docs/formats/garment.md`). **It is a file format only.**
+The engine reads, checks and writes it, but does not cook or simulate it yet. To put a cloth on a character today, use
+a `.cloth.ron` as described above.
+
+```rust
+use regia::physics::cloth::{GarmentError, GarmentSource};
+
+fn canonical_garment(text: &str) -> Result<String, GarmentError> {
+    let garment = GarmentSource::from_ron_str(text)?; // refuses unknown fields and values out of range
+    garment.to_ron_string()                           // checks again, then writes the canonical text
+}
+```
+
+An error has a stable code such as `garment_bad_stitch` (`GarmentError::code`) and names the layer, stitch or field.
+`regia upgrade-project` lists garment files with the other formats.
+
 ## Scene wind and the Cloth panel
 
 Cloth placed with `ClothSim` (or `ClothSimSource` in a level) moves with the scene wind: when the scene has a

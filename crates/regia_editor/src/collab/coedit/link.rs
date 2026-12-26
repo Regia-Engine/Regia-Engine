@@ -9,13 +9,14 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
 use super::client::EditClient;
-use super::frame::MAX_FRAME;
 use super::host::{ChannelId, EditHost};
+use super::noise::{self, Records};
 use super::{Admissions, EditWorld, HOST_LEFT, NO_EDIT_CHANNEL, SLOW_CONSUMER};
+use regia_net::ServerIdentity;
 
 /// Bytes read from one connection per pump step: the § 4.3 budget of eight 512 KiB asset chunks
 /// plus one frame of envelope.
-pub const READ_PER_STEP: usize = 4 * (1 << 20) + MAX_FRAME;
+pub const READ_PER_STEP: usize = super::SEND_BUFFER / 2;
 /// Connections a host accepts per pump step.
 pub const ACCEPTS_PER_STEP: usize = 8;
 /// Closure code for a participant whose connection ended.
@@ -26,6 +27,7 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 /// One nonblocking connection with the bytes it still has to write.
 struct Conn {
     stream: TcpStream,
+    records: Records,
     pending: Vec<u8>,
     written: usize,
 }
@@ -36,18 +38,23 @@ enum ReadState {
 }
 
 impl Conn {
-    fn new(stream: TcpStream) -> io::Result<Self> {
+    fn new(stream: TcpStream, records: Records, pending: Vec<u8>) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
         Ok(Self {
             stream,
-            pending: Vec::new(),
+            records,
+            pending,
             written: 0,
         })
     }
 
     /// Reads what is available, at most [`READ_PER_STEP`] bytes, into `sink`.
-    fn read(&mut self, mut sink: impl FnMut(&[u8])) -> io::Result<ReadState> {
+    fn read(
+        &mut self,
+        identity: Option<&ServerIdentity>,
+        mut sink: impl FnMut(&[u8]),
+    ) -> Result<ReadState, super::Refusal> {
         let mut buffer = vec![0u8; 64 * 1024];
         let mut total = 0;
         while total < READ_PER_STEP {
@@ -55,11 +62,12 @@ impl Conn {
                 Ok(0) => return Ok(ReadState::Eof),
                 Ok(n) => {
                     total += n;
-                    sink(&buffer[..n]);
+                    self.records
+                        .receive(&buffer[..n], identity, &mut self.pending, &mut sink)?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
+                Err(error) => return Err(super::Refusal::new(GONE, error.to_string())),
             }
         }
         Ok(ReadState::Open)
@@ -87,17 +95,20 @@ impl Conn {
 
     /// Takes the core's next bytes only once the last batch is written, so a peer that stops
     /// reading backs up into the core's bounded send buffer (§ 4.3) rather than here.
-    fn feed(&mut self, take: impl FnOnce() -> Vec<u8>) {
-        if self.idle() {
-            self.pending = take();
+    fn feed(&mut self, take: impl FnOnce() -> Vec<u8>) -> Result<(), super::Refusal> {
+        if self.idle() && self.records.ready() {
+            self.pending.clear();
+            self.records.seal(&take(), &mut self.pending)?;
             self.written = 0;
         }
+        Ok(())
     }
 }
 
 /// The host's listening edit channel and its connections.
 pub struct HostLink {
     listener: TcpListener,
+    identity: ServerIdentity,
     conns: BTreeMap<ChannelId, Conn>,
 }
 
@@ -118,11 +129,20 @@ impl HostLink {
     ///
     /// The listener cannot be set nonblocking.
     pub fn from_listener(listener: TcpListener) -> io::Result<Self> {
+        Self::with_identity(listener, noise::identity(None)?)
+    }
+
+    pub(super) fn with_identity(listener: TcpListener, identity: ServerIdentity) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
+            identity,
             conns: BTreeMap::new(),
         })
+    }
+
+    pub(super) fn fingerprint(&self) -> String {
+        noise::fingerprint(self.identity.public())
     }
 
     /// The listening address (reported as `edit_channel`).
@@ -154,7 +174,7 @@ impl HostLink {
                     if !crate::collab::transport::lan_ip(peer.ip()) {
                         continue;
                     }
-                    if let Ok(conn) = Conn::new(stream) {
+                    if let Ok(conn) = Conn::new(stream, Records::responder(), Vec::new()) {
                         let id = host.open_channel(peer);
                         self.conns.insert(id, conn);
                     }
@@ -165,7 +185,10 @@ impl HostLink {
         }
         let mut ended = vec![];
         for (id, conn) in &mut self.conns {
-            match conn.read(|bytes| host.receive(*id, bytes)) {
+            if !host.wants_read(*id) {
+                continue;
+            }
+            match conn.read(Some(&self.identity), |bytes| host.receive(*id, bytes)) {
                 Ok(ReadState::Open) => {}
                 Ok(ReadState::Eof) | Err(_) => ended.push(*id),
             }
@@ -177,9 +200,9 @@ impl HostLink {
         }
         let mut dead = vec![];
         for (id, conn) in &mut self.conns {
-            conn.feed(|| host.take_output(*id));
+            let sealed = conn.feed(|| host.take_output(*id));
             let flushed = conn.flush();
-            if flushed.is_err() || (host.closed(*id).is_some() && conn.idle()) {
+            if sealed.is_err() || flushed.is_err() || (host.closed(*id).is_some() && conn.idle()) {
                 dead.push(*id);
             }
         }
@@ -217,9 +240,25 @@ impl ClientLink {
     /// `collab_no_edit_channel` when the channel cannot be reached: the joiner refuses a session
     /// without one (§ 3).
     pub fn connect(host: SocketAddr) -> Result<Self, &'static str> {
+        Self::connect_project(host, None)
+    }
+
+    pub(super) fn connect_project(
+        host: SocketAddr,
+        project: Option<std::path::PathBuf>,
+    ) -> Result<Self, &'static str> {
+        let (records, init) = Records::initiator(host, project).map_err(|e| e.code)?;
         let stream = TcpStream::connect_timeout(&host, CONNECT_TIMEOUT).map_err(|_| NO_EDIT_CHANNEL)?;
-        let conn = Conn::new(stream).map_err(|_| NO_EDIT_CHANNEL)?;
+        let conn = Conn::new(stream, records, init).map_err(|_| NO_EDIT_CHANNEL)?;
         Ok(Self { conn, host })
+    }
+
+    pub(super) fn fingerprint(&self) -> Option<String> {
+        self.conn.records.key.map(noise::fingerprint)
+    }
+
+    pub(super) fn pinned(&self) -> bool {
+        self.conn.records.pinned
     }
 
     /// The host's edit-channel address.
@@ -233,15 +272,21 @@ impl ClientLink {
         if client.closed().is_some() {
             return;
         }
-        let ended = !matches!(self.conn.read(|bytes| client.receive(bytes)), Ok(ReadState::Open));
+        let ended = match self.conn.read(None, |bytes| client.receive(bytes)) {
+            Ok(ReadState::Open) => false,
+            Ok(ReadState::Eof) => true,
+            Err(error) => {
+                client.transport_closed(error.code);
+                return;
+            }
+        };
         // Frames that arrived before the end (a refusal) are read first.
         client.pump(step, world);
         if ended {
             client.transport_closed(HOST_LEFT);
             return;
         }
-        self.conn.feed(|| client.take_output());
-        if self.conn.flush().is_err() {
+        if self.conn.feed(|| client.take_output()).is_err() || self.conn.flush().is_err() {
             client.transport_closed(HOST_LEFT);
         }
     }

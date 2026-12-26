@@ -172,7 +172,11 @@ impl Audio {
         }
         let mut patches = std::mem::take(&mut self.patches);
         for player in &mut patches {
-            match self.build_patch_layers(&player.patch, &player.params) {
+            match self.build_patch_layers(
+                &player.patch,
+                &player.params,
+                player.space.as_ref().map(|s| s.hearing),
+            ) {
                 Ok(layers) => player.layers = layers,
                 Err(error) => {
                     tracing::warn!(target: "regia_audio", patch = player.id, "patch recovery failed: {error}")

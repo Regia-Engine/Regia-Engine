@@ -144,12 +144,19 @@ Light that is not in the lightmap stays live at runtime. By default the direct s
 `--unwrap atlas` (the default, `build_atlas_layout`, ADR-2024) uses the UV atlas generator
 (`book/agents/atlas.md`) for the charts and packs each mesh by the charts' footprints, cropped to its rectangle; rules
 2 to 5 below hold, with the chart's size coming from its flattened outline. `--unwrap charts`
-(`build_lightmap_layout`, ADR-860) uses rule 1. `--unwrap uv2` (ADR-12171) generates nothing: a receiver takes its
-glTF `TEXCOORD_1` as its chart. One receiver takes the whole atlas (`--atlas-size N`, else rule 2's square for its
-area, through `mesh_layout`); several receivers get one rectangle each, sized by rule 2 from the receiver's area in
-the aspect ratio of its authored coordinates' bounding box, and shelf-packed into one atlas. The UV2 is stored
-rectangle-local with the entry's `scale_offset`, and `.flmap` holds it like any other unwrap (cooked meshes carry no
-UV2; `lightmap_uv_missing` when the glTF has none).
+(`build_lightmap_layout`, ADR-860) uses rule 1. `--unwrap uv2` (ADR-12171, ADR-16579) generates nothing: a receiver
+takes its authored `TEXCOORD_1` (from a glTF scene or a `CookedMesh` v4 / `GpuMesh` v4 `stream_uv1` on a level) as its
+chart. Authored `TEXCOORD_1` is validated for `[0, 1]` bounds (`lightmap_uv_invalid_mesh`) and interior triangle
+overlaps (`lightmap_uv_overlap` via 2D SAT after U-axis sweep-and-prune; shared edges and zero-area degenerate triangles
+are allowed). One receiver takes the whole atlas (`--atlas-size N`, else rule 2's square for its area, through
+`mesh_layout`); several receivers get one rectangle each, sized by rule 2 from the receiver's area in the aspect ratio
+of its authored coordinates' bounding box, and shelf-packed into one atlas. The UV2 is stored rectangle-local with the
+entry's `scale_offset`, and `.flmap` holds it like any other unwrap (`lightmap_uv_missing` when the source or cooked
+mesh has none).
+
+Terrain mesh-layer chunks (ADR-16579, spec 26 § 2a.13) carry stable entry names `meshlayer:<layer>/<x>_<z>` inside the
+existing `.flmap` v7 entry table (`LightmapLayerChunkKey`), so reordered chunks, reordered layers, renamed layers,
+missing entries and coarser LODs (`lod > 0`) cannot alias lightmap data.
 
 1. **Charts.** Triangles are grouped over shared edges, with positions welded so that UV0 or normal seams in the
    source do not cut a chart. A triangle joins while its normal stays within `--chart-angle` (default 60°) of the

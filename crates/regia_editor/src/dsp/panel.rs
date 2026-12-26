@@ -227,7 +227,7 @@ pub fn dsp_graph_panel(ui: &mut egui::Ui, world: &mut World) {
 
     ui.horizontal(|ui| {
         ui.label(tr!("ed-dsp-panel-file", "File"));
-        let r = ui.add(egui::TextEdit::singleline(&mut scratch.path).desired_width(220.0));
+        let r = ui.add(crate::controls::floor_singleline(ui, &mut scratch.path).desired_width(220.0));
         reg(scratch, "path", &r);
         let r = ui.button(tr!("ed-dsp-panel-open", "Open"));
         reg(scratch, "open", &r);
@@ -356,7 +356,7 @@ pub fn dsp_graph_panel(ui: &mut egui::Ui, world: &mut World) {
             .response;
         reg(scratch, "add_mod.kind", &r);
         let r = ui.add(
-            egui::TextEdit::singleline(&mut scratch.mod_name)
+            crate::controls::floor_singleline(ui, &mut scratch.mod_name)
                 .hint_text(tr!("ed-dsp-panel-hint-name", "name"))
                 .desired_width(90.0),
         );
@@ -369,7 +369,7 @@ pub fn dsp_graph_panel(ui: &mut egui::Ui, world: &mut World) {
                 _ => "game parameter",
             };
             let r = ui.add(
-                egui::TextEdit::singleline(&mut scratch.mod_text_a)
+                crate::controls::floor_singleline(ui, &mut scratch.mod_text_a)
                     .hint_text(hint)
                     .desired_width(90.0),
             );
@@ -377,7 +377,7 @@ pub fn dsp_graph_panel(ui: &mut egui::Ui, world: &mut World) {
         }
         if kind == "patch_param" {
             let r = ui.add(
-                egui::TextEdit::singleline(&mut scratch.mod_text_b)
+                crate::controls::floor_singleline(ui, &mut scratch.mod_text_b)
                     .hint_text(tr!("ed-dsp-panel-hint-parameter", "parameter"))
                     .desired_width(90.0),
             );
@@ -442,14 +442,14 @@ pub fn dsp_graph_panel(ui: &mut egui::Ui, world: &mut World) {
         reg(scratch, "add_modulation.kind", &r);
         let kind = TARGET_KINDS[scratch.target_kind.min(TARGET_KINDS.len() - 1)];
         let r = ui.add(
-            egui::TextEdit::singleline(&mut scratch.target_a)
+            crate::controls::floor_singleline(ui, &mut scratch.target_a)
                 .hint_text(if kind == "patch_parameter" { "patch" } else { "bus" })
                 .desired_width(90.0),
         );
         reg(scratch, "add_modulation.a", &r);
         if matches!(kind, "send_level" | "patch_parameter") {
             let r = ui.add(
-                egui::TextEdit::singleline(&mut scratch.target_b)
+                crate::controls::floor_singleline(ui, &mut scratch.target_b)
                     .hint_text(if kind == "send_level" { "send" } else { "parameter" })
                     .desired_width(90.0),
             );
@@ -492,7 +492,7 @@ pub fn dsp_graph_panel(ui: &mut egui::Ui, world: &mut World) {
             count = def.layout.notes.len()
         ));
         let r = ui.add(
-            egui::TextEdit::singleline(&mut scratch.note)
+            crate::controls::floor_singleline(ui, &mut scratch.note)
                 .hint_text(tr!("ed-dsp-panel-hint-note", "note"))
                 .desired_width(160.0),
         );

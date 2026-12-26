@@ -65,8 +65,8 @@
 //! scene's sun the bake traced. Version 1 to 5 files read with a zero [`GiComponent::ExtraSuns`]
 //! record per probe and no extra suns (their extra suns' bounce, if any, is in
 //! [`GiComponent::SunBounce`]); the older writers ([`BakedGiVolume::to_bytes_v5`] and below) refuse
-//! a volume with extra suns. The renderer's buffer keeps [`RUNTIME_SH_COMPONENTS`] records per probe,
-//! with the extra suns folded into the sun bounce ([`BakedGiVolume::runtime_sh_bytes`]).
+//! a volume with extra suns. The renderer's buffer holds all [`RUNTIME_SH_COMPONENTS`] records per
+//! probe unchanged ([`BakedGiVolume::runtime_sh_bytes`], ADR-15791).
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -86,9 +86,9 @@ pub const GI_COMPONENTS: usize = 5;
 /// [`GiComponent::ExtraSuns`].
 pub const LEGACY_GI_COMPONENTS: usize = 4;
 /// SH records per probe in the renderer's volume buffer ([`BakedGiVolume::runtime_sh_bytes`],
-/// [`VolumeLayout::runtime_buffer_bytes`]): [`GiComponent::ExtraSuns`] is folded into
-/// [`GiComponent::SunBounce`] until the renderer's lookup reads a fifth record (ADR-10494).
-pub const RUNTIME_SH_COMPONENTS: usize = 4;
+/// [`VolumeLayout::runtime_buffer_bytes`]): all five components, including
+/// [`GiComponent::ExtraSuns`] (ADR-10494 decision 4, ADR-15791).
+pub const RUNTIME_SH_COMPONENTS: usize = GI_COMPONENTS;
 /// Most extra suns [`BakeLights::extra_suns`] records: the bake description's suns past the
 /// scene's (`.bake.ron` v3 holds the sun and at most three more, ADR-7818).
 pub const MAX_BAKE_EXTRA_SUNS: usize = 3;
@@ -1659,64 +1659,19 @@ impl BakedGiVolume {
         &self.sh
     }
 
-    /// The SH section as the renderer's volume buffer holds it: [`RUNTIME_SH_COMPONENTS`] records
-    /// per probe in [`GiComponent`] order up to [`GiComponent::Emissive`], the
-    /// [`GiComponent::ExtraSuns`] record folded into the [`GiComponent::SunBounce`] one (their
-    /// decoded SH summed and encoded again at the sun bounce's exposure, which
-    /// [`Self::from_probes`] chose to hold the sum). A probe without extra-sun light keeps its
-    /// sun-bounce record byte for byte, so a volume read from a format version 1 to 5 file gives
-    /// that file's SH section unchanged (ADR-10494).
+    /// The SH section as the renderer's volume buffer holds it: all [`RUNTIME_SH_COMPONENTS`]
+    /// records per probe in [`GiComponent`] order, matching [`Self::sh_bytes`] without folding
+    /// [`GiComponent::ExtraSuns`] into [`GiComponent::SunBounce`] (ADR-10494 decision 4, ADR-15791).
     #[must_use]
     pub fn runtime_sh_bytes(&self) -> Vec<u8> {
-        let n = self.probe_count();
-        let mut out = Vec::with_capacity(n * RUNTIME_SH_COMPONENTS * SH_RECORD_BYTES);
-        for i in 0..n {
-            out.extend_from_slice(&self.runtime_sun_record(i));
-            let at = i * GI_COMPONENTS * SH_RECORD_BYTES;
-            let rest = at + SH_RECORD_BYTES..at + RUNTIME_SH_COMPONENTS * SH_RECORD_BYTES;
-            match self.sh.get(rest) {
-                Some(b) => out.extend_from_slice(b),
-                None => out.resize(out.len() + (RUNTIME_SH_COMPONENTS - 1) * SH_RECORD_BYTES, 0),
-            }
-        }
-        out
+        self.sh.clone()
     }
 
     /// Decoded SH of probe `i`, component `c`, as the renderer reads it ([`Self::runtime_sh_bytes`]):
-    /// [`GiComponent::SunBounce`] holds the extra suns' light too, [`GiComponent::ExtraSuns`] is zero,
-    /// the rest as [`Self::probe_sh`].
+    /// each component stays separate, matching [`Self::probe_sh`] (ADR-15791).
     #[must_use]
     pub fn runtime_probe_sh(&self, i: usize, c: GiComponent) -> ShRgb {
-        match c {
-            GiComponent::SunBounce => decode_sh(
-                &self.runtime_sun_record(i),
-                self.exposure[GiComponent::SunBounce as usize],
-            ),
-            GiComponent::ExtraSuns => [[0.0; 4]; 3],
-            _ => self.probe_sh(i, c),
-        }
-    }
-
-    /// The sun-bounce record of probe `i` in the renderer's buffer (zero when out of range).
-    fn runtime_sun_record(&self, i: usize) -> [u8; SH_RECORD_BYTES] {
-        let record = |c: GiComponent| -> [u8; SH_RECORD_BYTES] {
-            let at = (i * GI_COMPONENTS + c as usize) * SH_RECORD_BYTES;
-            self.sh
-                .get(at..at + SH_RECORD_BYTES)
-                .and_then(|b| b.try_into().ok())
-                .unwrap_or([0; SH_RECORD_BYTES])
-        };
-        let sun = record(GiComponent::SunBounce);
-        let extra = record(GiComponent::ExtraSuns);
-        // A zero L0 decodes to zero whatever the other bytes hold.
-        if extra[0..4] == [0; 4] {
-            return sun;
-        }
-        let e_sun = self.exposure[GiComponent::SunBounce as usize];
-        let s = decode_sh(&sun, e_sun);
-        let x = decode_sh(&extra, self.exposure[GiComponent::ExtraSuns as usize]);
-        let sum: ShRgb = std::array::from_fn(|ch| std::array::from_fn(|m| s[ch][m] + x[ch][m]));
-        encode_sh(&sum, e_sun)
+        self.probe_sh(i, c)
     }
 
     /// The SH section a format version 1 to 5 file stores ([`LEGACY_GI_COMPONENTS`] records per
@@ -2599,10 +2554,10 @@ mod tests {
             assert_eq!(GiComponent::ExtraSuns as usize, 4);
             assert_eq!(GiComponent::ALL[4], GiComponent::ExtraSuns);
             assert_eq!(GiComponent::ExtraSuns.name(), "extra_suns");
-            // 16 more bytes per probe in the file, none in the renderer's buffer.
+            // 16 more bytes per probe in both the file and the renderer's buffer (ADR-15791).
             let v = volume();
             assert_eq!(v.sh_bytes().len(), v.probe_count() * 5 * SH_RECORD_BYTES);
-            assert_eq!(v.runtime_sh_bytes().len(), v.probe_count() * 4 * SH_RECORD_BYTES);
+            assert_eq!(v.runtime_sh_bytes(), v.sh_bytes());
         }
 
         #[test]
@@ -2621,14 +2576,16 @@ mod tests {
                 assert!(old.probe_sh(i, GiComponent::SunBounce)[0][0] > 0.0);
             }
             assert_eq!(old, v);
-            // The file's four records per probe are the renderer's buffer unchanged.
+            // The file's four records per probe match `legacy_sh_bytes()`, and the runtime buffer
+            // holds those four plus a zero fifth record per probe.
             let len = u32::from_le_bytes([v5[8], v5[9], v5[10], v5[11]]) as usize;
             let header: VolumeHeaderV5 = postcard::from_bytes(&v5[12..12 + len]).expect("v5 header");
             let s = header.sections[1];
             assert_eq!(
                 &v5[s.offset as usize..(s.offset + s.len) as usize],
-                old.runtime_sh_bytes().as_slice()
+                old.legacy_sh_bytes().expect("legacy").as_slice()
             );
+            assert_eq!(old.runtime_sh_bytes(), old.sh_bytes());
             // Migrated: written at v6 with a zero fifth record, read back unchanged.
             let v6 = old.to_bytes().expect("v6 bytes");
             assert_eq!(u32::from_le_bytes([v6[4], v6[5], v6[6], v6[7]]), 6);
@@ -2724,45 +2681,28 @@ mod tests {
         }
 
         #[test]
-        fn the_runtime_buffer_folds_the_extra_suns_into_the_sun_bounce() {
-            // No extra-sun light: the renderer's records are the version 5 file's, byte for byte.
+        fn the_runtime_buffer_keeps_extra_suns_separate_from_sun_bounce() {
+            // Without extra suns, the runtime buffer still holds five records per probe with a zero fifth record.
             let plain = volume();
-            assert_eq!(plain.runtime_sh_bytes(), plain.legacy_sh_bytes().expect("legacy"));
+            assert_eq!(plain.runtime_sh_bytes(), plain.sh_bytes());
             let v = with_extra_sun();
             let runtime = v.runtime_sh_bytes();
+            assert_eq!(runtime, v.sh_bytes());
             for i in 0..v.probe_count() {
-                let sun = v.probe_sh(i, GiComponent::SunBounce);
-                let extra = v.probe_sh(i, GiComponent::ExtraSuns);
-                let folded = v.runtime_probe_sh(i, GiComponent::SunBounce);
-                for ch in 0..3 {
-                    let want = sun[ch][0] + extra[ch][0];
-                    assert!(
-                        (folded[ch][0] - want).abs() <= want * 4e-3,
-                        "probe {i}: {folded:?}"
-                    );
-                    for m in 1..4 {
-                        let want_m = sun[ch][m] + extra[ch][m];
-                        assert!(
-                            (folded[ch][m] - want_m).abs() <= want * 0.02,
-                            "probe {i}: {folded:?}"
-                        );
-                    }
-                }
-                assert_eq!(v.runtime_probe_sh(i, GiComponent::ExtraSuns), [[0.0; 4]; 3]);
-                for c in [GiComponent::Sky, GiComponent::Fill, GiComponent::Emissive] {
+                for c in GiComponent::ALL {
                     assert_eq!(v.runtime_probe_sh(i, c), v.probe_sh(i, c));
+                    let at = (i * RUNTIME_SH_COMPONENTS + c as usize) * SH_RECORD_BYTES;
+                    let mut rec = [0u8; SH_RECORD_BYTES];
+                    rec.copy_from_slice(&runtime[at..at + SH_RECORD_BYTES]);
+                    assert_eq!(decode_sh(&rec, v.exposure()[c as usize]), v.probe_sh(i, c));
                 }
-                let at = i * RUNTIME_SH_COMPONENTS * SH_RECORD_BYTES;
-                let mut rec = [0u8; SH_RECORD_BYTES];
-                rec.copy_from_slice(&runtime[at..at + SH_RECORD_BYTES]);
-                assert_eq!(decode_sh(&rec, v.exposure()[0]), folded);
             }
         }
 
         #[test]
-        fn a_bright_extra_sun_does_not_clip_the_folded_sun_bounce() {
-            // A dim scene sun and an extra sun 10 000 times brighter: the sun bounce's exposure
-            // holds their sum, so the renderer's folded record is not clamped at RGB9E5's top.
+        fn a_bright_extra_sun_does_not_clip_either_component() {
+            // A dim scene sun and an extra sun 10 000 times brighter: each stays separate at its own
+            // exposure and neither clips the other.
             let l = layout();
             let probes: Vec<ProbeData> = (0..l.probe_count())
                 .map(|i| {
@@ -2775,10 +2715,14 @@ mod tests {
             let v = BakedGiVolume::from_probes(&l, BakeLights::default(), BakeInfo::default(), &probes)
                 .expect("encode");
             for i in 0..v.probe_count() {
-                let folded = v.runtime_probe_sh(i, GiComponent::SunBounce);
-                for row in folded {
-                    assert!((row[0] - 100.01).abs() <= 100.01 * 4e-3, "{folded:?}");
-                    assert!((row[1] - 10.0).abs() <= 100.01 * 0.02, "{folded:?}");
+                let sun = v.runtime_probe_sh(i, GiComponent::SunBounce);
+                let extra = v.runtime_probe_sh(i, GiComponent::ExtraSuns);
+                for row in sun {
+                    assert!((row[0] - 0.01).abs() <= 0.01 * 4e-3, "{sun:?}");
+                }
+                for row in extra {
+                    assert!((row[0] - 100.0).abs() <= 100.0 * 4e-3, "{extra:?}");
+                    assert!((row[1] - 10.0).abs() <= 100.0 * 0.02, "{extra:?}");
                 }
             }
             // The other components keep the exposure of their own light.
@@ -3243,18 +3187,18 @@ mod tests {
         assert_eq!(BakedEmitter::from_object_bounds([0.0; 3], [1.0; 3], &bad), None);
     }
 
-    /// Review baked-light #4: the runtime binding size is the probes' records (8 meta + 4 × 16
-    /// SH + 4 per moment texel), the ground heights and 48 bytes per brick.
+    /// The runtime binding size is the probes' records (8 meta + 5 × 16 SH + 4 per moment texel),
+    /// the ground heights and 48 bytes per brick.
     #[test]
     fn runtime_buffer_bytes_counts_every_section() {
         let mut l = layout();
-        // 72 probes × (8 + 64 + 16 × 4) + 15 ground heights × 4 + 1 brick × 48 + the brick grid
+        // 72 probes × (8 + 80 + 16 × 4) + 15 ground heights × 4 + 1 brick × 48 + the brick grid
         // (ADR-1835: 8 header words, 2 words per cell, one list entry per binned brick).
         let grid = crate::baked_gi_grid::BrickGrid::build(&l.bricks).word_count() as u64 * 4;
         assert!(grid > 0);
-        assert_eq!(l.runtime_buffer_bytes(), 72 * 136 + 15 * 4 + 48 + grid);
+        assert_eq!(l.runtime_buffer_bytes(), 72 * 152 + 15 * 4 + 48 + grid);
         l.moment_resolution = 8;
-        assert_eq!(l.runtime_buffer_bytes(), 72 * (8 + 64 + 256) + 15 * 4 + 48 + grid);
+        assert_eq!(l.runtime_buffer_bytes(), 72 * (8 + 80 + 256) + 15 * 4 + 48 + grid);
         let empty = VolumeLayout {
             terrain: None,
             bricks: Vec::new(),
@@ -3263,12 +3207,8 @@ mod tests {
         };
         assert_eq!(empty.runtime_buffer_bytes(), 16, "the renderer's minimum buffer");
         let v = volume();
-        // The renderer uploads four SH records per probe (ADR-10494: the extra suns folded into the
-        // sun bounce), not the file's five.
-        assert_eq!(
-            v.runtime_sh_bytes().len() * GI_COMPONENTS,
-            v.sh_bytes().len() * RUNTIME_SH_COMPONENTS
-        );
+        // The renderer uploads all five SH records per probe unchanged (ADR-15791).
+        assert_eq!(v.runtime_sh_bytes().len(), v.sh_bytes().len());
         let sections = v.meta_bytes().len() + v.runtime_sh_bytes().len() + v.moment_bytes().len();
         assert_eq!(
             v.layout().runtime_buffer_bytes(),

@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "ui/frame_pause.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 810,
+        params_hash: "b3:7a214f3f3ed9cc3710007588b15a0f6d817eab4b09ce44317f58a51072353b8a",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:5e07cd78dff00c767fa3f240e3c4192f752255b668642b465e8ea022227ae7b1",
+)

@@ -515,6 +515,10 @@ That unparks the S-24 "Marketplace" row below.
 | Order group 4 (phase 1, before v1.0-alpha) | **Phase 1, the free library**: the signed index snapshot from a public git repository (no server, no running cost), the permissive-license allow-list checked by CI, PR curation and yanking, `regia library` CLI, `library.*` agent methods, the editor Library panel (desktop only), lockfile, offline use, clean uninstall, no code run at install, seed entries (starter pack, templates, sample projects, sample plugins). Lanes `v095-library-*`, 10.5 lane-days (spec 145 § 12.1). Its four new formats join format batch 4 (Sun 2027-01-10) or ship marked unstable. |
 | v1.0.x (after the company is registered, early January) | **Phase 2, the paid marketplace**: entry format 2 with `[commerce]` (free entries stay format 1, older engines read `snapshot/v1`), license keys and DRM-free downloads, checkout through a merchant of record or a payment processor, payouts, refunds, takedown with a DMCA agent, revenue split (proposed 88/12, project decision). Every server and spending item needs owner approval, item by item (spec 145 § 8.8). Lanes `v10x-market-*`, 9 lane-days without a backend, 13 with one. |
 
+## v0.9.6 (lead to confirm)
+
+Live dials (`regia_tune`, ADR-16389, spec 146): a shipped baseline and a tick-queued overlay, `.tune.ron` v1, and the `tune.*` agent methods. A set seeded from code matches those values with no file loaded. `save_as_shipped` can be turned off (`tune_shipped_pinned`). `is_tuned` and `tune_fingerprint` mark a session that left the shipped numbers. No panel in this row.
+
 ## Parked appendix: the spec-out rows O-SPECOUT parked (ADR-12195, 2026-12-01)
 
 The **Parked** row of the version table lists device targets. This appendix is the second parked list: the burn-down
@@ -544,6 +548,7 @@ owner un-parks it (ADR-10625 point 1; `xtask/tests/specout_format_rows.rs`).
 | S-24 | ABI and signing | `v09-plugin-dynamic-ext-a`, `v09-plugin-dynamic-ext-b` | spec 57 |
 | S-25 | Ability replication (the built part) | `v08-ability-replication` | ADR-10429; not re-parked |
 | S-25 | Visual dialogue editor: the Conversation panel (`regia_editor::conversation_panel`, `editor.conversation_*`) | `conversation-graph-editor` | ADR-3298; spec 56 § 13 is what ships; not re-parked |
+| L-08 | Hair (strand and groom format, glTF guide-curve import, strand rendering and guide dynamics; spring-bone chains also ship) | `v098-hair-groom-format-import` | un-parked for pre-alpha (ADR-15803; `docs/formats/groom.md`, spec 55 § 13) |
 
 ### Parked rows (the plan's § 2.2 spec-excluded table)
 
@@ -557,11 +562,10 @@ The parked item is the addition named in the second column. What a spec already 
 | N-28 | Peer-to-peer mesh | spec 103 § 15; spec 120 § 1.2 |
 | L-08 | Full-body IK retarget | spec 85 § 9 |
 | L-08 | Finger curl | spec 85 § 9 |
-| L-08 | Vertex-animation textures | spec 85 § 9 |
+| L-08 | Vertex-animation textures (per-vertex position frames; GPU pose evaluation from bone-matrix clip textures is spec 146 § 7, ADR-15606) | spec 85 § 9 |
 | L-08 | Motion-matching graph node | spec 52 § 11 |
-| L-08 | GPU cloth (CPU cloth ships) | spec 55 § 11 |
-| L-08 | Hair (strand and groom simulation and rendering; spring-bone chains ship, `regia_animation::spring`) | spec 55 § 11 |
-| L-08 | Tearing (re-meshed; the optional per-edge cut of spec 55 § 2.5 ships) | spec 55 § 11 |
+| L-08 | GPU cloth (CPU cloth ships; learned GPU cloth for character clothing is spec 55 § 11, ADR-15602) | spec 55 § 13 |
+| L-08 | Tearing (re-meshed; the optional per-edge cut of spec 55 § 2.5 ships) | spec 55 § 13 |
 | W-25 | Road bridges and tunnels | spec 64 § 12 |
 | W-25 | Traffic (lanes, lane graphs, simulation) | spec 64 § 12 |
 | W-25 | Rivers with flow | spec 64 § 12 |
@@ -584,7 +588,3 @@ The parked item is the addition named in the second column. What a spec already 
 | S-25 | VP9/AV1 alpha and HDR video | spec 50 § 11 |
 | S-24 | Marketplace (the registry or marketplace; signing is kept, S-24 above). Unparked 2026-12-12 by ADR-15279: free library in order group 4 (was v0.9.5), paid marketplace in v1.0.x | spec 145 (was spec 57 § 11) |
 | S-24 | Luau (a second scripting backend) | spec 84 § 10 |
-
-## v0.9.6 (lead to confirm)
-
-Live dials (`regia_tune`, ADR-16389, spec 146): a shipped baseline and a tick-queued overlay, `.tune.ron` v1, and the `tune.*` agent methods. A set seeded from code matches those values with no file loaded. `save_as_shipped` can be turned off (`tune_shipped_pinned`). `is_tuned` and `tune_fingerprint` mark a session that left the shipped numbers. No panel in this row.

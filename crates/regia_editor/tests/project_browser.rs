@@ -1262,16 +1262,18 @@ fn the_new_project_dialog_validates_inline_and_cancels() {
     ui.state.parent = dir.display().to_string();
     ui.state.name = String::new();
     ui.click("New project");
-    for label in [
-        "Create project",
-        "Cancel",
-        "Blank",
-        "First Person",
-        "Third Person",
-        "Top Down",
-        "Browse…",
-    ] {
-        assert!(ui.drawn(label), "{label} in the dialog: {:?}", ui.texts);
+    for label in ["Next", "Cancel", "Blank", "First Person", "Third Person"] {
+        assert!(ui.drawn(label), "{label} on the template page: {:?}", ui.texts);
+    }
+    ui.click("More");
+    ui.frame(vec![]);
+    ui.click("Top Down");
+    assert_eq!(ui.state.template, "top_down");
+    ui.click("Next");
+    ui.click("Next");
+    ui.frame(vec![]);
+    for label in ["Create project", "Back", "Cancel", "Browse…"] {
+        assert!(ui.drawn(label), "{label} on the folder page: {:?}", ui.texts);
     }
     // No name yet: Create is disabled, without an error before anything was typed.
     assert!(!ui.drawn("Give the project a name."), "{:?}", ui.texts);
@@ -1297,16 +1299,16 @@ fn the_new_project_dialog_validates_inline_and_cancels() {
     assert_eq!(ui.click("Create project"), None);
     // A good name creates with the chosen template.
     ui.state.name = "Fresh Game".into();
-    ui.click("Top Down");
-    assert_eq!(ui.state.template, "top_down");
     assert_eq!(ui.click("Create project"), Some(BrowserAction::Create));
     ui.frame(vec![]);
     assert!(!ui.drawn("Create project"), "Create closes the dialog");
     // Cancel closes it without an action.
     ui.click("New project");
+    ui.frame(vec![]);
+    assert!(ui.drawn("Next"), "the dialog reopens on the template page");
     assert_eq!(ui.click("Cancel"), None);
     ui.frame(vec![]);
-    assert!(!ui.drawn("Create project"), "{:?}", ui.texts);
+    assert!(!ui.drawn("Next") && !ui.drawn("Create project"), "{:?}", ui.texts);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

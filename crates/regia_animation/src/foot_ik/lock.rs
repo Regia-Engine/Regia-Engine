@@ -9,7 +9,8 @@
 //!
 //! * [`super::FootPlanter`] decides stance from a contact weight or the clip foot's lift and speed,
 //!   measures drift horizontally, and releases with [`PlantRelease::Follow`] (the held offset from
-//!   the moving clip foot fades, so the foot never catches up faster than it swings).
+//!   the moving clip foot fades, so the foot never catches up faster than it swings), or, for the
+//!   feet of a retargeted clip, with [`PlantRelease::FollowAfterLift`].
 //! * The motion-matching [`crate::motion_matching::FootLocker`] takes the cooked contact labels,
 //!   measures drift in 3D and releases with [`PlantRelease::Fixed`] (the host blends from the
 //!   animated foot toward a fixed pin by the weight).
@@ -41,6 +42,11 @@ pub enum PlantRelease {
     /// ended fades with the weight ([`PlantLock::pin`] is updated every frame of the release; its
     /// height stays the touchdown height).
     Follow,
+    /// As [`Self::Follow`], but the frame the stance ends only records the offset: the weight
+    /// stays 1 and starts to fall on the next frame. A stance that ends once the clip foot already
+    /// swings otherwise adds two speeds in that frame, the swing the held foot has to pick up and
+    /// the fade of the offset. The release takes one frame longer.
+    FollowAfterLift,
 }
 
 /// What [`PlantLock::update`] did this frame.
@@ -103,6 +109,8 @@ impl PlantLock {
     /// In stance the weight is 1. When the stance ends, a [`PlantRelease::Follow`] lock records
     /// the pin's horizontal offset from `now`; every release frame then lowers the weight and, for
     /// `Follow`, moves the pin to `now` plus that offset times the weight.
+    /// [`PlantRelease::FollowAfterLift`] does the same, but keeps the weight on the frame the
+    /// stance ends.
     pub fn update(
         &mut self,
         down: bool,
@@ -128,7 +136,11 @@ impl PlantLock {
                 self.release_offset = Vec3::new(self.pin.x - now.x, 0.0, self.pin.z - now.z);
             }
             self.weight = if release_time > 0.0 {
-                (self.weight - dt / release_time).max(0.0)
+                if step.lifted && release == PlantRelease::FollowAfterLift {
+                    self.weight
+                } else {
+                    (self.weight - dt / release_time).max(0.0)
+                }
             } else {
                 0.0
             };
@@ -138,7 +150,7 @@ impl PlantLock {
             self.weight = 0.0;
         }
         self.down = down;
-        if release == PlantRelease::Follow && self.weight > 0.0 && !down {
+        if release != PlantRelease::Fixed && self.weight > 0.0 && !down {
             let anchor = now + self.release_offset * self.weight;
             self.pin = Vec3::new(anchor.x, self.pin.y, anchor.z);
         }
@@ -232,6 +244,25 @@ mod tests {
         let w = 1.0 - DT / 0.2;
         let anchor = swing + Vec3::new(a.x - swing.x, 0.0, a.z - swing.z) * w;
         assert_eq!(lock.pin(), Vec3::new(anchor.x, a.y, anchor.z));
+
+        // Follow after the lift: the frame the stance ends leaves the foot where it was held, and
+        // the offset fades from the next frame on.
+        let mut late = PlantLock::default();
+        late.update(true, false, a, DT, 0.2, PlantRelease::FollowAfterLift);
+        let step = late.update(false, false, swing, DT, 0.2, PlantRelease::FollowAfterLift);
+        assert!(step.lifted);
+        assert_eq!(late.weight(), 1.0);
+        assert!((late.pin() - a).length() < 1.0e-6);
+        let offset = Vec3::new(a.x - swing.x, 0.0, a.z - swing.z);
+        let next = swing + Vec3::X * 0.1;
+        late.update(false, false, next, DT, 0.2, PlantRelease::FollowAfterLift);
+        assert_eq!(late.weight(), w);
+        let anchor = next + offset * w;
+        assert_eq!(late.pin(), Vec3::new(anchor.x, a.y, anchor.z));
+        for _ in 0..4 {
+            late.update(false, false, next, DT, 0.2, PlantRelease::FollowAfterLift);
+        }
+        assert!(!late.pinned());
 
         // A touchdown during a release pins where the foot landed, not at the old pin.
         let landed = a + Vec3::Z * 0.1;

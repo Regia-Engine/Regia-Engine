@@ -35,6 +35,7 @@ export (+Y up). The file then already faces glTF +Z.
 | Authored LOD | same stem plus `_LOD0`, `_LOD1`, … | `_LOD0` is the most detailed. Consecutive indexes from 0. If no `_LOD` suffix is present, the mesh is LOD 0 and lower LODs may be generated at cook (`specs/12` § 7) |
 | Socket | empty node, name starts with `socket_` | The rest of the name is the socket id (`socket_turret`). No mesh, or the mesh is ignored |
 | Collision | name starts with `collision_` | Authored collision proxy. Not rendered. `collision_box_*`, `collision_sphere_*`, `collision_capsule_*`, `collision_convex_*` and `collision_mesh_*` cook into a box, sphere, capsule, convex hull or static triangle mesh; any other `collision_*` name into a convex hull. The shapes go to the file's `collision` sub-asset ([collision-set.md](collision-set.md), ADR-2341) |
+| Guide curves | `guides_<group>`, `guide_<name>`, `groom_<group>`, or bare `guides` / `groom` | Authored guide curves (`Mode::LineStrip`, `Mode::Lines`, `Mode::LineLoop`) for hair grooms and feather cards ([groom.md](groom.md), ADR-15803). Skipped by the standard mesh cook; read by `regia_asset_pipeline::guide_curves`, which binds roots to the LOD0/untagged triangle mesh in the same file |
 
 Reserved prefixes are case-sensitive. A node that does not match is an ordinary scene node.
 

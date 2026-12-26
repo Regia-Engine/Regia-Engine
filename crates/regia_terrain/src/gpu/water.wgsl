@@ -84,7 +84,7 @@ fn height_w(xz: vec2<f32>) -> f32 {
     // Square maps keep the historical expression. A rectangular map (ADR-8369) maps Z
     // through the depth lane, the same split as `terrain.wgsl` `sample_coord`.
     var s = (xz + vec2<f32>(terrain.half_width)) / terrain.world_width * terrain.sample_max;
-    if (terrain.depth.y != terrain.world_width) {
+    if (terrain.depth.y != terrain.world_width || terrain.depth.x != terrain.half_width) {
         s = (xz + vec2<f32>(terrain.half_width, terrain.depth.x)) / vec2<f32>(terrain.world_width, terrain.depth.y) * terrain.sample_max;
     }
     return height_at(s);

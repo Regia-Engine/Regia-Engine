@@ -132,27 +132,7 @@ impl Source for Curve {
 
     fn key(&self, index: usize) -> Option<Key> {
         let key = self.keys.get(index)?;
-        let (ease, tangent) = match key.kind {
-            CurveKeyKind::Constant => (Ease::Step, None),
-            CurveKeyKind::Linear => (Ease::Linear, None),
-            CurveKeyKind::Cubic {
-                left_tangent,
-                right_tangent,
-            } => (
-                Ease::Bezier,
-                Some(Tangents {
-                    slopes: (left_tangent, right_tangent),
-                    visible: (true, true),
-                    broken: false,
-                }),
-            ),
-        };
-        Some(Key {
-            time: key.location,
-            value: key.value,
-            ease,
-            tangent,
-        })
+        Some(animation_key(key, key.kind, false))
     }
 
     fn time(&self, index: usize) -> f32 {
@@ -165,6 +145,72 @@ impl Source for Curve {
 
     fn bounds(&self) -> [f32; 4] {
         self.bounds()
+    }
+}
+
+/// A borrowed clip curve. The selected row and background rows both use this sampler.
+#[derive(Clone, Copy)]
+pub(crate) struct Authored<'a> {
+    pub(crate) curve: &'a Curve,
+    pub(crate) handles: &'a [regia_animation::curve_tangents::CurveKeyHandles],
+}
+
+impl Source for Authored<'_> {
+    fn len(&self) -> usize {
+        self.curve.keys.len()
+    }
+
+    fn key(&self, index: usize) -> Option<Key> {
+        use regia_animation::curve_tangents::{TangentMode, resolved_kind};
+
+        let keys = &self.curve.keys;
+        let key = keys.get(index)?;
+        if self.handles.len() != keys.len() {
+            return self.curve.key(index);
+        }
+        let kind = resolved_kind(keys, self.handles, index);
+        let broken = matches!(self.handles[index].mode, TangentMode::Broken | TangentMode::Free);
+        Some(animation_key(key, kind, broken))
+    }
+
+    fn time(&self, index: usize) -> f32 {
+        self.curve.keys[index].location
+    }
+
+    fn sample(&self, time: f32) -> Option<f32> {
+        Some(regia_animation::curve_tangents::value_at_authored(
+            self.curve,
+            self.handles,
+            time,
+        ))
+    }
+
+    fn bounds(&self) -> [f32; 4] {
+        self.curve.bounds()
+    }
+}
+
+fn animation_key(key: &regia_animation::curve::CurveKey, kind: CurveKeyKind, broken: bool) -> Key {
+    let (ease, tangent) = match kind {
+        CurveKeyKind::Constant => (Ease::Step, None),
+        CurveKeyKind::Linear => (Ease::Linear, None),
+        CurveKeyKind::Cubic {
+            left_tangent,
+            right_tangent,
+        } => (
+            Ease::Bezier,
+            Some(Tangents {
+                slopes: (left_tangent, right_tangent),
+                visible: (true, true),
+                broken,
+            }),
+        ),
+    };
+    Key {
+        time: key.location,
+        value: key.value,
+        ease,
+        tangent,
     }
 }
 
@@ -370,6 +416,9 @@ fn span_of_raw(raw: Option<(usize, usize)>, len: usize) -> Option<(usize, usize)
         .map(|(a, b)| (a.min(b), a.max(b)))
 }
 
+/// Height the canvas asks for when its panel has none left, in interact-size rows.
+pub(crate) const MIN_CANVAS_ROWS: f32 = 4.5;
+
 #[tracing::instrument(target = "regia_editor", skip_all, name = "curve_widget")]
 pub(crate) fn show(
     ui: &mut egui::Ui,
@@ -500,7 +549,7 @@ pub(crate) fn show(
         let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
         size.y -= row * (doc.len().clamp(1, 5) + 1) as f32;
     }
-    let min = ui.spacing().interact_size * egui::vec2(3.0, 4.5);
+    let min = ui.spacing().interact_size * egui::vec2(3.0, MIN_CANVAS_ROWS);
     // A short panel reports less height than the floor. Raising the request past that
     // remainder places the canvas below the screen, so a pointer on the bottom key never lands.
     let height = if size.y > 1.0 { size.y } else { min.y };
@@ -1146,7 +1195,10 @@ pub(crate) fn numeric_rows(
                                 ));
                             }
                         }
-                        let button = ui.small_button(tr!("ed-curve-widget-remove", "Remove"));
+                        let button = ui.add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-curve-widget-remove", "Remove"),
+                        ));
                         if crate::a11y_audit::name(
                             button,
                             egui::WidgetType::Button,
@@ -1488,15 +1540,39 @@ pub struct MultiCurve {
     pub hidden: std::collections::BTreeSet<String>,
     /// Locked curves: drawn, but their keys cannot be edited.
     pub locked: std::collections::BTreeSet<String>,
+    /// Curves drawn alone while this set is non-empty. An empty set draws every curve that is not hidden.
+    pub solo: std::collections::BTreeSet<String>,
+    /// Time snap step in seconds. Zero is off.
+    pub snap_time: f32,
+    /// Value snap step. Zero is off.
+    pub snap_value: f32,
     /// The layout (overlay, stacked, normalized) and the ghost of the curve before edits.
     pub display: CurveDisplay,
 }
 
 impl MultiCurve {
-    /// Whether the curve `key` is drawn.
+    /// Whether the curve `key` is drawn. A non-empty solo set draws only those curves.
     #[must_use]
     pub fn visible(&self, key: &str) -> bool {
+        if !self.solo.is_empty() {
+            return self.solo.contains(key);
+        }
         !self.hidden.contains(key)
+    }
+
+    /// Whether the curve `key` is soloed.
+    #[must_use]
+    pub fn is_solo(&self, key: &str) -> bool {
+        self.solo.contains(key)
+    }
+
+    /// Solos or unsolos the curve `key`.
+    pub fn set_solo(&mut self, key: &str, solo: bool) {
+        if solo {
+            self.solo.insert(key.to_string());
+        } else {
+            self.solo.remove(key);
+        }
     }
 
     /// Whether the curve `key` is locked.
@@ -1584,6 +1660,37 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn authored_canvas_samples_weighted_segments_and_keeps_split_slopes() {
+        use regia_animation::curve::CurveKey;
+        use regia_animation::curve_tangents::{CurveKeyHandles, TangentMode};
+        let kind = CurveKeyKind::Cubic {
+            left_tangent: 2.0,
+            right_tangent: 2.0,
+        };
+        let curve = Curve::from(vec![CurveKey::new(0.0, 0.0, kind), CurveKey::new(3.0, 0.0, kind)]);
+        let handles = [CurveKeyHandles {
+            mode: TangentMode::Broken,
+            left_weight: 0.5,
+            right_weight: 0.5,
+        }; 2];
+        let view = Authored {
+            curve: &curve,
+            handles: &handles,
+        };
+        // At Bezier parameter 1/4, the controls (1.5, 3) and (1.5, -3) give this point.
+        let sample = view.sample(0.890625).expect("sample");
+        assert!((sample - 0.84375).abs() < 1e-5, "{sample}");
+        assert_ne!(sample, curve.value_at(0.890625));
+        assert!(view.key(0).expect("key").tangent.expect("handles").broken);
+        let missing = Authored {
+            curve: &curve,
+            handles: &handles[..1],
+        };
+        assert_eq!(missing.sample(0.890625), curve.sample(0.890625));
+        assert!(!missing.key(0).expect("key").tangent.expect("handles").broken);
+    }
 
     struct CountedKeys {
         time_reads: Cell<usize>,

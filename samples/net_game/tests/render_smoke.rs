@@ -125,7 +125,7 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 #[test]
 fn a_rendered_client_shows_both_players() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
-    let project = regia_test_utils::temp::unique_temp_dir("net-game-render");
+    let project = regia_test_utils::temp::unique_drive_project("net-game-render");
     let clock = LinkClock::Manual {
         start_ms: 0,
         step_us: 16_667,
@@ -272,7 +272,7 @@ fn differs(a: [i32; 3], b: [i32; 3]) -> i32 {
 #[test]
 fn a_rendered_client_shows_its_hud_where_the_agent_says() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
-    let project = regia_test_utils::temp::unique_temp_dir("net-game-hud-render");
+    let project = regia_test_utils::temp::unique_drive_project("net-game-hud-render");
     let clock = LinkClock::Manual {
         start_ms: 0,
         step_us: 16_667,

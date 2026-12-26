@@ -24,13 +24,16 @@ pub struct LaunchEnv {
     pub value: String,
 }
 
+/// The targets a profile can name.
+pub const TARGETS: [&str; 5] = ["standalone", "android", "external", "ios-simulator", "ios-device"];
+
 /// One named recipe for the editor launcher.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchProfile {
     /// Human-readable unique name (1–128 bytes, no control characters).
     pub name: String,
-    /// `standalone`, `android` or `external`.
+    /// One of [`TARGETS`].
     pub target: String,
     /// `dev`, `shipping`, or a named project build profile. Unused when `target` is `external`.
     pub build_profile: String,
@@ -39,7 +42,8 @@ pub struct LaunchProfile {
     pub cook: String,
     /// Whether to package before deployment/start. Ignored when `target` is `external`.
     pub package: bool,
-    /// Android device serial; `None` chooses the only usable device.
+    /// Android device serial, or the UDID of an iOS Simulator or device; `None` chooses the only
+    /// usable one (Simulator: the booted or newest iPhone).
     pub device: Option<String>,
     /// Optional level path under the project's assets directory.
     pub start_level: Option<String>,
@@ -83,8 +87,8 @@ impl LaunchProfile {
         if self.name.trim().is_empty() || self.name.len() > 128 || self.name.chars().any(char::is_control) {
             return Err("Profile name must contain 1–128 bytes without control characters".into());
         }
-        if !matches!(self.target.as_str(), "standalone" | "android" | "external") {
-            return Err("Target is standalone, android or external".into());
+        if !TARGETS.contains(&self.target.as_str()) {
+            return Err(format!("Target is one of {}", TARGETS.join(", ")));
         }
         if self.build_profile.is_empty()
             || self.build_profile.len() > 128
@@ -111,7 +115,7 @@ impl LaunchProfile {
         if let Some(device) = &self.device
             && (device.is_empty() || device.len() > 512 || device.chars().any(char::is_control))
         {
-            return Err("Device must be a nonempty adb serial without control characters".into());
+            return Err("Device must be a nonempty adb serial or iOS UDID without control characters".into());
         }
         if self.extra_arguments.len() > 128
             || self

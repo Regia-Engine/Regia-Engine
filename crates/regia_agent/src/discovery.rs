@@ -1354,7 +1354,7 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                render_out_aov_depth, render_out_aov_motion: render.out_start aovs accepts id, depth \
                and motion. render_out_aov_material: aovs also accepts normal, normal_view, \
                roughness, metalness, base_color and material_id. shot_rotation_keys: camera.set_path rotation keys; agent.hello's \
-               shots_ron_version is 3. render_out_audio and render_out_audio_stems: listed only when \
+               shots_ron_version is 4. render_out_audio and render_out_audio_stems: listed only when \
                the world has an Audio resource (render.out_start audio answers F0013 without one). \
                editor_tools: the editor hosts tools (editor.tool_*). Guide page: capability-markers.",
     },
@@ -1861,6 +1861,17 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                book/agents/gltf-conventions.md.",
     },
     GuideTopic {
+        name: "mesh-attach-points",
+        summary: "Named attachment points on static meshes",
+        text: "editor.mesh_attach_points {action: list|add|move|rename|remove, path, name?, \
+               new_name?, position?, rotation?} reads and edits the named points stored under \
+               attach_points in a static mesh's .meta sidecar; every edit is one undo step and \
+               keeps the other import settings. {action: targets, entity} lists the points an \
+               entity can snap to, and {action: attach, entity, name} snaps it. The cook merges \
+               the points into the mesh's prefab/sockets. See \
+               book/agents/kib-static-attachment-import.md.",
+    },
+    GuideTopic {
         name: "tunnels",
         summary: "Mesh tunnels through a heightfield",
         text: "MeshTunnel is a HolesMask on the heightfield, an interior mesh, and a trimesh \
@@ -1890,7 +1901,7 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                never over an existing material). \
                assets.texture_coverage { asset, cutoff? } \
                reports each mip's alpha-test coverage of a cooked texture (a thinning canopy shows as a falling \
-               coverage; alpha_cutoff in the texture's .meta keeps it). assets.texpack_dry_run { path } checks a \
+               coverage; a glTF MASK material or alpha_cutoff in the texture's .meta keeps it). assets.texpack_dry_run { path } checks a \
                .texpack.ron channel-pack recipe and its sources without cooking. assets.handles { kind? } lists generic assets \
                (registered loaders) and the built-in kinds mesh, texture, image and material: \
                strong-handle counts, pinned typed loads, released assets counting down their \
@@ -1949,6 +1960,10 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                audio.set_extended_source cover spatial acoustics (tiers, partial occlusion with \
                diffraction, geometry-derived rooms and early reflections, line and area sources; \
                book/agents/audio-acoustics.md). \
+               audio.supersonic_state, audio.arrival_time and audio.set_supersonic cover \
+               retarded-time propagation, supersonic Doppler (silence ahead of the Mach cone and \
+               time-reversed approaching playback inside it), N-wave double sonic booms and \
+               kilometer-scale ISO 9613-1 air absorption (book/agents/audio-supersonic.md). \
                audio.mix lists every bus (layout, host and applied dB, mute — the layout a \
                project's config/audio.ron defines, spec 16 § 1), the master \
                limiter, the output meter and stall_watchdog (recoveries > 0: a live device \
@@ -1992,7 +2007,7 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                reports every convolver and the zone IR; audio.ambience_play, audio.ambience_stop and \
                audio.ambience_list run .ambience.ron files; audio.time_stretch_probe measures the \
                WSOLA time stretch. See book/agents/audio-convolution.md. audio.patch_state lists the \
-               spawned parametric patches (.audiopatch.ron v3): parameters with their reflected-field \
+               spawned parametric patches (.audiopatch.ron v4), hover drive controls, rate sources, and reflected-field \
                bindings (`Component.field`, or `resource:Type.field` for a resource), and loop, \
                key-set, one-shot and granular layers with their shot and grain \
                counts; audio.patch_trigger fires a one-shot layer now (patch_unknown, \
@@ -2139,9 +2154,12 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                type defaults to the graph's declaration. Verify a transition by stepping and polling \
                anim.get_state's state, then a screenshot. anim.spring_list shows every rig's spring \
                bones (hair, tails, cloth strips): the simulated joint positions, LOD state and binding \
-               problems; anim.spring_set tunes a chain (stiffness, damping, gravity, hit radius) live, \
-               anim.spring_limits_get / anim.spring_limits_set read and update per-joint cone and twist \
-               angle limits in radians, and anim.spring_reset re-seeds after a teleport. Character rigs: anim.rig_attach \
+                problems; anim.spring_set tunes a chain (stiffness, damping, gravity, hit radius) live, \
+                anim.spring_limits_get / anim.spring_limits_set read and update per-joint cone and twist \
+                angle limits in radians, anim.spring_reset re-seeds after a teleport, and \
+                anim.spring_bake_report reports the seek-deterministic checkpoint cache (byte usage vs \
+                budget, checkpoints, evictions, restored step, resimulated substeps and state digest) used \
+                by timeline scrubbing and render-out. Character rigs: anim.rig_attach \
                compiles a .drivers.ron (twist chains, helper joints, drivers, pose-space correctives) \
                onto a rig, anim.rig_state reads what it computed, and anim.profile_check tests a \
                skeleton against a skeleton profile. anim.gaze_get / anim.gaze_set drive eye gaze \
@@ -2257,7 +2275,13 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                editor.logic_state, editor.logic_edit { ops } (add_event, add_condition, add_action, \
                connect with pin-type checks, set_condition_mode, ...; one undo step a call), \
                editor.logic_save (refused with invalid_graph while issues remain; reloads running \
-               graphs during play) and editor.logic_validate { text | path }. The panel's \
+               graphs during play) and editor.logic_validate { text | path }. \
+               editor.logic_attach { entity, event? } gives a scene entity a graph file and a \
+               LogicGraphRef (the Inspector's + Rule) and opens it; editor.logic_edit's \
+               set_action_param { rule, action, key, value } sets a documented action parameter; \
+               editor.logic_state lists each rule's sentence and, with palette: true, the tasks \
+               grouped by TaskDoc category; rules read their firing's payload as event/other, \
+               event/amount, event/name and event/value. The panel's \
                debugger and authoring helpers: editor.logic_palette_search { query, from?, side? } \
                (fuzzy, filtered by a dragged wire's pin), editor.logic_variables, \
                editor.logic_variable_set and editor.logic_variable_remove (one undo step each), \
@@ -2524,7 +2548,13 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                objects (spawn points, triggers); tilemap.get_tile returns the tile at a cell \
                (row 0 = top) or under a world point, with flips, collision (solid / one_way) and \
                properties. view2d.get reports the 2D camera, the pixel-perfect virtual resolution \
-               and last frame's sprite/tile/batch counts. Use seeing.screenshot for the picture. \
+               and last frame's sprite/tile/batch counts. game2d.get reports the project's [game2d] \
+               settings with every key resolved and their source (regia_toml, default or code); \
+               audio.listener_info says mode camera2d when the ears follow the 2D camera. Use seeing.screenshot for the picture. \
+               In the editor, editor.project2d_get reports { is_2d, config, path } and \
+               editor.project2d_set { <keys>, remove? } rewrites the [game2d] table of Regia.toml \
+               (other tables keep their bytes) as one undo step; errors game2d_bad_params and \
+               game2d_no_project. \
                Writes: tilemap.set_tile writes one tile; tilemap.autotile_register registers \
                .autotile.ron rules, tilemap.autotile_list lists them, tilemap.paint paints a terrain \
                (or erases) over cells and the neighbors re-resolve to edge and corner tiles, \
@@ -3408,7 +3438,8 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                audio and gameplay time pause. lifecycle.get reports state, resume_count, the drill \
                queue and the surface audit (clean, violations with codes \
                surface_kept_while_suspended, surface_missing_after_resume, surface_count_mismatch, \
-               gpu_submit_while_suspended; submits_while_suspended must stay 0). \
+               gpu_submit_while_suspended; submits_while_suspended counts every queue submit and must \
+               stay 0), and the Bonjour advertisement of an iOS device's agent listener. \
                A drill while not running answers refused lifecycle_not_running. thermal.get shows \
                the reading, override and governor; thermal.set_override { status, headroom } forces \
                a reading (clear: true removes it) so the governor's render-scale steps, frame caps \
@@ -3687,8 +3718,10 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                passes and the tile. Shallow-water swash run-up (ADR-16505, off by default, visual \
                look system, not a deterministic sim path): water.swash_enable toggles the GPU \
                shallow-water solver and surf pass; water.swash_set_strip sets strip size, cell \
-               spacing, wave forcing, breaking index, foam and drying timescale; water.swash_stats \
-               reports strip stats and the exported Rg32Float wetness/last-wet-time mask. \
+               spacing, wave forcing, breaking index, foam and drying timescale, and \
+               { bed: { source: terrain | slope | grid } } gives a scene whose sand is a mesh its \
+               real bed heights; water.swash_stats reports strip stats and the exported Rg32Float \
+               wetness/last-wet-time mask. \
                water.hull_floaters lists HullFloater bodies and the last \
                water force (F0003 when entity names a body with no HullFloater). water.hull_step \
                runs the deterministic hull step; hull_water_bad_mesh, hull_water_bad_params and \
@@ -4259,6 +4292,19 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                path tracer samples the same lobe. .material.ron v5 stores it as transmission_roughness. \
                F0002 for a value out of range; F0003 when the entity has no MeshRenderer. See \
                book/agents/rough-transmission.md.",
+    },
+    GuideTopic {
+        name: "material-real-size",
+        summary: "Material physical tile size in millimetres (real_size_mm), world-aligned UV scale, and 16-bit height maps",
+        text: "material.real_size {entity} returns {entity, real_size_mm, world_uv_scale, height_map: \
+               {present, bit_depth, width, height}}. real_size_mm is [width_mm, height_mm] of one UV tile \
+               from .material.ron v8 or glTF extras.real_size_mm (null when unset). world_uv_scale is \
+               [1000 / width_mm, 1000 / height_mm] tiles per metre for world-aligned or triplanar mapping \
+               (500 mm tiles twice per metre). material.set_real_size {entity, real_size_mm} sets \
+               [width_mm, height_mm] or null on a per-entity copy of the material. 16-bit PNG material \
+               height maps cook to R16_UNORM KTX2 textures and upload as Rg16Unorm (or Rg16Float fallback) \
+               without 8-bit quantization. F0002 for invalid real_size_mm; F0003 when the entity has no \
+               MeshRenderer. See book/agents/material-real-size.md.",
     },
     GuideTopic {
         name: "blue-noise",
@@ -5001,9 +5047,15 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                cell; anchored ones build cells around anchors: procgen.tiles lists cells and states, \
                procgen.anchors the anchors, procgen.tiles_wait waits until the cells around an anchor are \
                resident, procgen.tiles_set tunes a tier's radii live and procgen.tiles_rebuild re-runs \
-               cells. procgen.wfc_solve { size, tiles + rules or sample + n, constraints?, seed?, periodic? } \
-               runs Wave Function Collapse in memory and answers the grid (data.reason wfc_contradiction or \
-               wfc_backtrack_limit when it cannot). procgen.profile { entity, threads? } runs a generator \
+               cells. procgen.wfc_solve { size, tiles + rules or sample + n, constraints?, tile_tags?, border?, \
+               count?, path?, max_restarts?, block_repair_attempts?, seed?, periodic? } \
+               runs Wave Function Collapse in memory and answers the grid (data.reason wfc_contradiction, \
+               wfc_backtrack_limit, wfc_unsatisfiable or wfc_gave_up when it cannot). procgen.wfc_generate \
+               { rules, size, seed?, fixed?, periodic?, max_backtracks?, occupancy?, tile_tags?, border?, \
+               count?, path?, max_restarts?, block_repair_attempts? } solves a versioned socket tile set and \
+               answers the grid plus stats (data.reason wfc_bad_params, wfc_tileset_invalid, wfc_invalid_model, \
+               wfc_contradiction, wfc_backtrack_limit, wfc_unsatisfiable or wfc_gave_up when it cannot). \
+               See book/agents/wfc-constraints.md for path, border and count constraints. procgen.profile { entity, threads? } runs a generator \
                at several thread counts without publishing and answers per-node times and whether the \
                outputs are identical. procgen.fingerprint { records? } digests instances the \
                caller already quantized (node, instance, position_mm, yaw_mdeg) so two bakes compare without \
@@ -5592,8 +5644,16 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                per_tier), the digest (equal digests = identical output) and one agent's gait, \
                weight, phase, rate and tier. F0003: no rig, clip ([unknown_clip]), crowd or agent; \
                F0002 with [bad_setup], [missing_joint], [no_common_roles], [bad_skeleton], \
-               [bad_agent], or [unknown_clip] when clip is not a string. Guide page: \
-               retarget-crowds.",
+               [bad_agent], or [unknown_clip] when clip is not a string. solver (Transfer or \
+               WholeBody) and foot_plant override the setup ([bad_solver], [bad_foot_plant]); with \
+               either, or compare, comparison holds both solvers' foot_slide, joint_limit_hits and \
+               hand_reach_error on the clip. Live poses: anim.retarget_live_start { source, target, \
+               setup?, solver?, foot_plant?, look_back? } opens a session, anim.retarget_live_push \
+               { session, poses | clip, time?, frames?, dt? } returns the newest retargeted pose, \
+               anim.retarget_live_stop { session } returns the last one. foot_plant answers one \
+               frame late. Codes: [bad_look_back], [too_many_live_sessions], \
+               [unknown_live_session], [bad_live_pose]. Guide pages: retarget-crowds, \
+               bvh-import.",
     },
     GuideTopic {
         name: "occlusion",
@@ -7135,15 +7195,15 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
         name: "physics-audio",
         summary: "Contact sounds: impacts, scrapes, rolls and breaks from physics material pairs",
         text: "regia_framework::physics_audio::PhysicsAudioPlugin (opt-in) turns ContactForce messages into \
-               sound through the ImpactBank (.impactbank.ron v1): a material pair resolves to the pair's set, \
-               then the faster body's material, then the other's, then default_material. An impact plays when \
+               sound through the ImpactBank (.impactbank.ron v1). ImpactSetRef on a prefab or collider supplies \
+               per-kind asset recordings (struck side first), then pair, faster material, other material, default. An impact plays when \
                the impulse and the approach speed before the step pass the curve minimums, no dynamic body in \
                it played one within cooldown_steps, and it is among the loudest max_new_impacts_per_step of the \
                step (the rest are counted in dropped_by_budget). A sliding pair plays its scrape loop (level \
                from slip speed times normal force), a rolling pair its roll loop (angular speed times radius, \
                slip at most roll_slip_ratio of it); both fade to silence over fade_steps after the motion \
                stops. DestructionFxMessage gives one break per destructible per step. audio.impacts reports the \
-               bank and the live pairs; audio.impact_probe { a, b, impulse_ns, normal_speed_m_s, slip_m_s, \
+               bank and live pairs with set, source and asset_role; audio.impact_probe { a, b, struck_set?, other_set?, impulse_ns, normal_speed_m_s, slip_m_s, \
                rolling_speed_m_s, normal_force_n, seed?, ron? } answers offline; audio.impacts_set { ron, \
                seed?, enabled? } replaces the bank. Reasons: impacts_bad_param, impacts_no_bank, impacts_no_set, \
                impactbank_parse, impactbank_version, impactbank_name, impactbank_value, impactbank_sounds. See \
@@ -7194,7 +7254,9 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                requested, pending, platform_default, switched_schedules, switches and deterministic_parallel \
                { threads, applied_threads, schedules [{ schedule, mode, systems, waves, widest_wave, \
                pool_systems, work_us, wait_us, commit_us, parallel_jobs }], jobs [{ schedule, name, \
-               work_us, wait_us, pooled }], rejected [{ schedule, reason, pairs }] }. \
+               work_us, wait_us, pooled }], rejected [{ schedule, reason, pairs: [{ a, b, conflicts, \
+               exclusive }] }] }. A pair names the two systems and the component or resource they share; \
+               exclusive is true and conflicts is empty when one system takes the whole world. \
                work_us is time inside systems, wait_us is queue wait plus the calling thread's join, \
                commit_us is deferred buffers applied in schedule order, and parallel_jobs counts jobs \
                that shared a wave. executor.set { executor: \
@@ -7591,12 +7653,14 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                and opposite_side; editor.set_viewport takes invert, speed, speed_step, speed_with_distance, \
                orbit_selection, zoom_to_cursor, navigation_preset, fov, near and far; editor.camera_to_selection and \
                editor.selection_to_camera (one undo step) move the perspective camera to the selection and back; \
-               editor.viewport_layout { preset?, kinds?, active? } sets the 1-4 pane layout and active pane. \
-               Axis widget and keypad steps (ADR-12769): editor.pane_view { pane?, view?, end?, projection?, \
-               orbit? } reads one pane's view and axis ends or sets it as the widget does (end: +x..-z, the same \
-               end twice gives the opposite view; projection: perspective|orthographic|toggle; orbit: [yaw, \
-               pitch] degrees); editor.camera_step { step: orbit_left|orbit_right|orbit_up|orbit_down| \
-               turn_around|toggle_projection, pane? } runs the 15 degree keypad steps. Neither adds an undo step. \
+               editor.viewport_layout { instance?, preset?, kinds?, active? } sets the 1-4 pane layout and active pane \
+               of the main viewport or one independent viewport (pane 0 may be orthographic; an unknown instance is not found). \
+               Axis widget and keypad steps (ADR-12769): editor.pane_view { instance?, pane?, view?, end?, projection?, \
+               orbit? } reads one pane's view and axis ends or sets it as the widget does on the main viewport or one \
+               independent viewport (end: +x..-z, the same end twice gives the opposite view; projection: \
+               perspective|orthographic|toggle; orbit: [yaw, pitch] degrees); editor.camera_step { step: \
+               orbit_left|orbit_right|orbit_up|orbit_down|turn_around|toggle_projection, instance?, pane? } runs the \
+               15 degree keypad steps. Neither adds an undo step. \
                See book/agents/viewport-axis-widget.md. \
                Per pane (ADR-7770, ADR-14089): editor.set_viewport { pane, quality, view_mode, grid, origin, \
                icons, bounds, outline, proxies, stats, info, preview_light, colliders, colliders_selected, light_radii, \
@@ -7651,8 +7715,9 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                intersect {planes} keeps the inside of a convex solid, uv_planar {axis: x|y|z, scale?, offset?}, \
                uv_box {scale?, offset?}, translate {by}, scale {by}, merge {recipe} (a solid that does not \
                overlap). watertight means every welded edge is used once in each direction; volume is \
-               positive when the faces point outward. The hash is the same on every platform, so it pins a \
-               recipe in a test. Pure: no world or renderer needed. Errors (data.code): gen_invalid_recipe, \
+               positive when the faces point outward. Primitive hashes agree across platforms; solid booleans \
+               retain the backend transcendental limitation (guide mesh-boolean). Hashes pin recipes in \
+               tests. Pure: no world or renderer needed. Errors (data.code): gen_invalid_recipe, \
                gen_invalid_input, gen_bevel_too_wide, gen_cap_not_closed, gen_too_large. The Rust crate \
                regia_gen has the same operations without the limits. See book/agents/gen-mesh.md.",
     },
@@ -7711,7 +7776,8 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                editor.viewport_stats, editor.inspect_selection. agents/editor-budget.md: editor.budget. \
                agents/viewports.md: editor.capture_viewport_instance, editor.viewport_instance_remove, \
                editor.viewport_instance_set, editor.viewport_instances, editor.viewport_link. \
-               agents/reference-image.md: editor.clear_reference. agents/gltf-hierarchy.md: \
+               agents/reference-image.md: editor.clear_reference. agents/matcap-view.md: \
+               editor.get_matcap, editor.set_matcap. agents/gltf-hierarchy.md: \
                editor.collision_layer, editor.spawn_gltf_hierarchy. agents/content-chunks-panel.md: \
                editor.content_chunks_references, editor.content_chunks_set_rule, \
                editor.content_chunks_size_map, editor.content_chunks_state, editor.content_chunks_why, \
@@ -7721,6 +7787,7 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                agents/content-unused.md: editor.content_unused, editor.content_recent. \
                agents/content-chips.md: editor.content_chips. agents/bvh-import.md: editor.bvh_inspect. \
                agents/mesh-image-import.md: editor.ply_inspect, editor.stl_inspect, editor.psd_inspect. \
+               agents/gaussian-splats.md: editor.splat_inspect. \
                agents/hierarchy.md: editor.delete, editor.duplicate, editor.group, editor.hierarchy, \
                editor.reparent, editor.select_hierarchy. agents/fbx-import.md: editor.fbx_inspect, \
                editor.obj_inspect, editor.usd_inspect. agents/fracture.md: editor.fracture_preview, \
@@ -7757,8 +7824,8 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                editor.theme_panel_lint, editor.theme_panel_open, editor.theme_panel_save, \
                editor.theme_panel_set, editor.theme_panel_state, editor.theme_panel_import, \
                editor.theme_panel_generate. agents/thumbnails.md: editor.thumbnails. \
-               agents/editor-tools.md: editor.tool_call, editor.tool_click, editor.tool_launch, \
-               editor.tool_list, editor.tool_methods, editor.tool_panel, editor.tool_poll, \
+               agents/editor-tools.md: editor.tool_call, editor.tool_click, editor.tool_health, \
+               editor.tool_launch, editor.tool_list, editor.tool_methods, editor.tool_panel, editor.tool_poll, \
                editor.tool_progress, editor.tool_reply, editor.tool_set_view, editor.tool_status, \
                editor.tool_stop. agents/xr.md: editor.xr_settings, editor.xr_simulator. \
                agents/seq-curve-panel.md: editor.seq_curve_edit, editor.seq_curve_open, editor.seq_curve_save, \
@@ -8081,6 +8148,15 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                agents/editor-2d.md (ADR-12771): editor.view2d_zoom (the 2D \
                front pane's zoom readout: step, preset, set or reset to 100 %, integer-only stops) and \
                editor.view2d_frame (center on selection keeping zoom, or fit selection). \
+               agents/editor-2d.md (ADR-15329): editor.set_viewport {layout: 2d} switches to the 2D \
+               scene view (front ortho, no Z handles; remembered per project; mode2d_not_2d_view when it is \
+               off); editor.view2d_get and editor.view2d_set (center, zoom in pane pixels per virtual pixel, \
+               pane, frame: selection, level or camera; mode2d_bad_zoom); editor.pick in 2D is alpha-tested \
+               in draw order, repeated clicks cycle, box selects; world.pick {view: 2d, point or screen} \
+               answers the same entity; editor.gizmo_drag in 2D takes axis x, y or xy, shift and invert_grid \
+               and refuses Z with mode2d_axis_locked; editor.set_snap pixel, grid2d, rotation2d_deg; \
+               editor.handle2d_list and editor.handle2d_drag (rect handles resize Sprite::size, anchor kept, \
+               9-slice borders the minimum). \
                agents/viewport-tools.md (ADR-12771): editor.go_to_position, editor.reset_transform. \
                agents/sprite-cut.md (ADR-13237): editor.sprite_cut \
                (cut a project texture by a grid or by opaque islands into sprite images, a frame-strip \
@@ -8350,6 +8426,16 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                draw_meshes}. terrain.set_shell_settings {enabled?, hide_ground?, draw_meshes?} sets \
                the fields that were sent and inserts the resource when it is missing. A non-boolean \
                or unknown field is shell_settings_invalid. See book/agents/terrain-mesh-layers.md.",
+    },
+    GuideTopic {
+        name: "co-editing",
+        summary: "Host-ordered level editing, leases, asset claims and session archives",
+        text: "agents/co-editing.md: editor.collab_edit_scope {participant, capabilities} grants session capabilities. \
+               editor.collab_lock {action, entities} takes or releases entity leases. editor.collab_locks {} lists holders. \
+               editor.collab_log {from, count} reads committed rows. editor.collab_resync {} requests catch-up. \
+               editor.collab_assets {action, path, bytes_b64, offset, total_size, blake3, base_counter, done, is_meta} \
+               operates on the manifest and verifies chunked transfers. editor.collab_export_log {enabled} controls \
+               opt-in metadata exports. editor.collab_archive {action, epoch, from, count, author} reads saved session logs.",
     },
     GuideTopic {
         name: "collaboration",
@@ -8650,7 +8736,7 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
     GuideTopic {
         name: "terrain-source",
         summary: "Count-based terrain import and north-up shaded overviews",
-        text: "terrain.inspect_source {path,png?} validates schema-2 JSON or grayscale PNG and reports meter heights, dimensions, datum and sample origin. PNG settings require meters_per_count and cell_m; datum_keyword defaults to terrain_zero_counts; zero_counts or center_zero explicitly selects a missing-datum fallback. terrain.bake_overview {path,png?,output,overview?} atomically writes a north-up RGB PNG under the project root; assets permission. Overview options: size, fit, layer, passable_max_slope_deg, relief, contour_step_m, blur_passes, light, ambient, contrast, frame_pixels. Neither method changes a scene. Import limits: 128 MiB encoded, 16,777,216 samples; output at most 4,194,304 pixels. Errors: height_io_read, height_io_decode, height_io_bad_format, height_io_write. Cook mapping (ADR-8471): a terrain's heightfield.json with \"schema\": 2 grid/units keeps the datum, scale, cell and first-sample registration through regia cook (terrain index v2) into the level; inspect_source {mapping: <heightfield.json>} previews it and reports world_min, world_max, mapping and runtime_map.loadable; a level refuses an inexact mapping with level_terrain_mapping. See book/agents/terrain-source.md.",
+        text: "terrain.inspect_source {path,png?} validates schema-2 JSON or grayscale PNG and reports meter heights, dimensions, datum and sample origin. PNG settings require meters_per_count and cell_m; datum_keyword defaults to terrain_zero_counts; zero_counts or center_zero explicitly selects a missing-datum fallback. terrain.bake_overview {path,png?,output,overview?} atomically writes a north-up RGB PNG under the project root; assets permission. Overview options: size, fit, layer, passable_max_slope_deg, relief, contour_step_m, blur_passes, light, ambient, contrast, frame_pixels. Neither method changes a scene. Import limits: 128 MiB encoded, 16,777,216 samples; output at most 4,194,304 pixels. Errors: height_io_read, height_io_decode, height_io_bad_format, height_io_write. Cook mapping (ADR-8471, ADR-16594): a terrain's heightfield.json with \"schema\": 2 grid/units (and optional heightfield.raster.json v2) keeps the datum, scale, X/Z spacing, independent 2D origin and accepted valid mask (missing_data: holes) through regia cook (terrain index v3) into the level; inspect_source {mapping, raster?} previews it and reports world_min, world_max, mapping and runtime_map.loadable; rectangular, off-center, anisotropic and holes-masked grids load directly, while an inexact mapping or unaccepted missing samples are refused with level_terrain_mapping. See book/agents/terrain-source.md.",
     },
     GuideTopic {
         name: "desync-hash-ecs",
@@ -9025,7 +9111,11 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                and both maps share the spacing). pin_altitude pins the layer altitude range to this terrain. \
                Instances painted by hand on the terrain (terrain.scatter_stroke) are baked with the seeded \
                ones; painted: false leaves them out, and painted in the result counts them. \
-               Error reasons: scatter_colliders_extent, scatter_colliders_place, scatter_rules_read, \
+               A mesh whose cooked glTF has collision_* proxies (a tree with branch capsules) gives no sphere: \
+               authored lists the pose of each instance and, per mesh, how many shapes it has \
+               (assets.collision_report shows them); authored: false fits spheres to every mesh. \
+               Error reasons: scatter_colliders_authored, scatter_colliders_extent, scatter_colliders_place, \
+               scatter_rules_read, \
                scatter_rules_invalid. See book/agents/terrain-scatter-colliders.md.",
     },
     GuideTopic {
@@ -9288,12 +9378,12 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
     GuideTopic {
         name: "terrain-source-budgets",
         summary: "Bound terrain source memory, work and nesting (CT-18)",
-        text: "terrain.inspect_source and terrain.bake_overview accept limits {max_bytes,max_samples,max_json_depth,max_unknown_values}. Each effective ceiling is the minimum of the request, the host TerrainSourcePolicy and the fixed engine maximum (128 MiB, 16777216 samples, depth 32, 65536 ignored values/keys). Reports include effective_limits (inside source for bake); source errors include data.effective_limits. JSON charges samples before decoding/storage growth, including counts before dimensions; unknown metadata is bounded. PNG keeps predecode dimension checks. Limit codes: height_source_limit_bytes, height_source_limit_samples, height_source_limit_depth, height_source_limit_metadata; allocation refusal: height_source_allocation. Native from_json_with_observer reports counters and can cancel with height_source_cancelled, returning no partial source. fuzz.run targets terrain.source_json and terrain.source_png use small fixed budgets. Both also accept raster (a descriptor path or object, raster_descriptor 1, ADR-8542): spacing_m [X,Z], registration center|edge, row0 south|north, col0 west|east, origin_m, nodata_counts, valid_mask; reports add spacing_m, missing_samples and raster (declared/canonical axes, missing_cells), bakes paint missing pixels magenta (missing_pixels); codes terrain_raster_version, terrain_raster_transform, terrain_raster_mask, terrain_raster_missing_data. A path ending .tiles.json is a source tile set (terrain_source_tiles 1, ADR-8595): tiles are checked against the descriptor and each other, read in bounded bands, and reports add tile_set (tiles, coverage, overlapping_pairs, seam_samples_checked, peak_charged_samples, assembled); codes terrain_tiles_version, terrain_tiles_limit, terrain_tiles_path, terrain_tiles_bounds, terrain_tiles_overlap, terrain_tiles_gap, terrain_tiles_dimensions, terrain_tiles_mapping, terrain_tiles_misregistered, terrain_tiles_seam; a monolithic source over a budget carries a hint to split it. See book/agents/terrain-source.md and book/user-guide/terrain-sources.md.",
+        text: "terrain.inspect_source and terrain.bake_overview accept limits {max_bytes,max_samples,max_json_depth,max_unknown_values}. Each effective ceiling is the minimum of the request, the host TerrainSourcePolicy and the fixed engine maximum (128 MiB, 16777216 samples, depth 32, 65536 ignored values/keys). Reports include effective_limits (inside source for bake); source errors include data.effective_limits. JSON charges samples before decoding/storage growth, including counts before dimensions; unknown metadata is bounded. PNG keeps predecode dimension checks. Limit codes: height_source_limit_bytes, height_source_limit_samples, height_source_limit_depth, height_source_limit_metadata; allocation refusal: height_source_allocation. Native from_json_with_observer reports counters and can cancel with height_source_cancelled, returning no partial source. fuzz.run targets terrain.source_json and terrain.source_png use small fixed budgets. Both also accept raster (a descriptor path or object, raster_descriptor 2 with v1 migration, ADR-8542, ADR-16594): spacing_m [X,Z], registration center|edge, row0 south|north, col0 west|east, origin_m, nodata_counts, valid_mask, missing_data refuse|holes; reports add spacing_m, missing_samples and raster (declared/canonical axes, missing_cells, missing_data), bakes paint missing pixels magenta (missing_pixels); codes terrain_raster_version, terrain_raster_transform, terrain_raster_mask, terrain_raster_missing_data. A path ending .tiles.json is a source tile set (terrain_source_tiles 1, ADR-8595): tiles are checked against the descriptor and each other, read in bounded bands, and reports add tile_set (tiles, coverage, overlapping_pairs, seam_samples_checked, peak_charged_samples, assembled); codes terrain_tiles_version, terrain_tiles_limit, terrain_tiles_path, terrain_tiles_bounds, terrain_tiles_overlap, terrain_tiles_gap, terrain_tiles_dimensions, terrain_tiles_mapping, terrain_tiles_misregistered, terrain_tiles_seam; a monolithic source over a budget carries a hint to split it. See book/agents/terrain-source.md and book/user-guide/terrain-sources.md.",
     },
     GuideTopic {
         name: "terrain-source-workflow",
         summary: "Import and reimport a count source onto a terrain with preview and cancel (CT-20)",
-        text: "Editor workflow (ADR-8541), see book/agents/terrain-source.md: editor.terrain_source_start {path,png?,mapping?,limits?,entity?,conversion?} starts job terrain_source:<n> (read permission; nothing changes); wait with play.wait_until {events_contain:{kind:\"terrain_source\",contains:\"<job> staged\"}}; editor.terrain_source_status {job?} answers state running|staged|applied|cancelled|failed and, once staged, preview {source (the terrain.inspect_source value), digest, destination, mapping {grid_match, resampled_from, registration_match, registration_shift_m, heights_in_range, requantized, needs}, changes {changed,total,dirty,max_delta_m,clamped_low,clamped_high}, undo {limit,undoable,acknowledge_required}}; start conversion resample (ADR-10219) fits a source of another grid size onto the terrain grid (bilinear, corner to corner; without it terrain_source_grid_mismatch); editor.terrain_source_apply {job?,conversion?: [registration, clamp_heights], acknowledge_undo_limit?} (edit_scene permission) applies: at most the undo limit changed samples is one undo step, a larger import needs acknowledge_undo_limit and writes the original heights as a 16-bit PNG backup first; editor.terrain_source_cancel {job?} before apply changes nothing; editor.terrain_source_reimport {entity?} repeats the recorded source and conversions. Errors: terrain_source_bad_params, terrain_source_no_project, terrain_source_no_terrain, terrain_source_busy, terrain_source_failed, terrain_source_not_found, terrain_source_not_ready, terrain_source_grid_mismatch, terrain_source_mapping_mismatch, terrain_source_stale, terrain_source_destination_changed, terrain_source_undo_limit, terrain_source_backup_failed, terrain_source_no_record. CLI: regia terrain source-inspect and source-import --dest <heightfield.png> [--adopt-source] [--dry-run]; a *.tiles.json source publishes the tile set beside the destination as heightfield.tiles.json (terrain_tiles_ambiguous beside a single-file heightfield).",
+        text: "Editor workflow (ADR-8541, ADR-16594), see book/agents/terrain-source.md: editor.terrain_source_start {path,png?,mapping?,raster?,limits?,entity?,conversion?} starts job terrain_source:<n> (read permission; nothing changes); wait with play.wait_until {events_contain:{kind:\"terrain_source\",contains:\"<job> staged\"}}; editor.terrain_source_status {job?} answers state running|staged|applied|cancelled|failed and, once staged, preview {source (the terrain.inspect_source value), digest, destination, mapping {grid_match, resampled_from, registration_match, registration_shift_m, heights_in_range, requantized, needs}, changes {changed,total,dirty,max_delta_m,clamped_low,clamped_high}, undo {limit,undoable,acknowledge_required}}; start conversion resample (ADR-10219) fits a source of another grid size onto the terrain grid (bilinear, corner to corner; without it terrain_source_grid_mismatch; resampling across missing samples is refused); an exact-grid masked source with raster missing_data holes cuts SOURCE_VALID_MASK_HOLE_ID onto terrain holes on apply; editor.terrain_source_apply {job?,conversion?: [registration, clamp_heights], acknowledge_undo_limit?} (edit_scene permission) applies: at most the undo limit changed samples is one undo step, a larger import needs acknowledge_undo_limit and writes the original heights as a 16-bit PNG backup first; editor.terrain_source_cancel {job?} before apply changes nothing; editor.terrain_source_reimport {entity?} repeats the recorded source and conversions. Errors: terrain_source_bad_params, terrain_source_no_project, terrain_source_no_terrain, terrain_source_busy, terrain_source_failed, terrain_source_not_found, terrain_source_not_ready, terrain_source_grid_mismatch, terrain_source_mapping_mismatch, terrain_source_stale, terrain_source_destination_changed, terrain_source_undo_limit, terrain_source_backup_failed, terrain_source_no_record. CLI: regia terrain source-inspect and source-import --dest <heightfield.png> [--raster <desc>] [--adopt-source] [--dry-run]; unequal spacing or missing_data holes writes heightfield.raster.json beside heightfield.png and heightfield.json; a *.tiles.json source publishes the tile set beside the destination as heightfield.tiles.json (terrain_tiles_ambiguous beside a single-file heightfield).",
     },
     GuideTopic {
         name: "terrain-overview",
@@ -9799,14 +9889,20 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                picks and starts a move (a translating control or a skeleton root) or a turn about the view \
                axis (an FK control, or a root with turn), double picks a bone and selects its IK chain's \
                effector, move follows the ray, release pushes one undo entry, cancel restores the pose and \
-               pushes nothing, toggle_mode switches the selected IK effector between FK and IK. Errors are \
-               F0002 with \
+               pushes nothing, toggle_mode switches the selected IK effector between FK and IK. \
+               riggraph.panel { action?, path?, control?, on?, mode?, direction?, axis?, view?, step?, clip?, \
+               name? } presses one Rig Graph panel control through the panel's own request (open, new, save, \
+               select, show, mode, nudge, reset, mirror, mirror_follow, axis, view, time, seed, preset_save, \
+               preset_apply, preset_delete) and answers the panel's view state { open, path, dirty, axis, \
+               view, selected, mirror_follow, clip_time, preset_name, hidden, clips, presets, pose_hash }. \
+               Errors are F0002 with \
                data.reason: rig_not_open, invalid_document, the format's codes (duplicate_*, unknown_*, \
                chain_not_a_chain, chain_not_two_bone, cyclic_constraint, bad_setting, bad_mirror), \
                solve_diverged, bad_path, open_failed, save_failed, unknown_clip, path_outside_project, no_rig, \
                rig_mismatch. agents/rig-graph.md: riggraph.open, riggraph.state, riggraph.control, \
                riggraph.chain, riggraph.constraint, riggraph.mirror, riggraph.pose, riggraph.solve, \
-               riggraph.save, riggraph.viewport, riggraph.pick, riggraph.key, riggraph.gesture.",
+               riggraph.save, riggraph.viewport, riggraph.pick, riggraph.key, riggraph.gesture, \
+               riggraph.panel.",
     },
     GuideTopic {
         name: "dsp-graph-editor",
@@ -9924,6 +10020,21 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                player's radii. Codes: crowd_cap_reached, crowd_not_agent, crowd_already_promoted, \
                crowd_not_promoted, crowd_not_running, crowd_client_side, bad_agent, bad_entity. Guide page: \
                crowd-promotion.",
+    },
+    GuideTopic {
+        name: "crowd-files",
+        summary: "Crowd files from a tool: the five formats, their required fields, crowd.validate, regia crowd check",
+        text: "Spec 146, ADR-15606, ADR-16641. A crowd is authored in four RON files: .crowdbrain.ron (what an agent \
+               decides), .motiontree.ron (which clips it plays), .crowdplace.ron (where agents stand) and \
+               .crowdarchetype.ron (meshes, clips, gaits and bake settings of one kind of agent). The engine writes \
+               .crowdbake.bin from an archetype; a tool does not write it. Every file starts with format_version: 1, \
+               and an unknown field is an error at any depth. crowd.validate { path } or { text, format } runs the \
+               loader and answers { ok, format, name, canonical, errors: [{ code, path, message }] }; a file that \
+               does not load is ok false, not an RPC error. Without a running app: regia crowd check <file>... \
+               [--json]. Codes end in _version, _parse or _invalid after crowd_brain, crowd_motion, crowd_place or \
+               crowd_archetype; a bake has crowd_bake_magic, crowd_bake_version and crowd_bake_invalid; a file \
+               with another suffix is crowd_file_format and one that cannot be read crowd_file_io. Guide page: \
+               crowd-files.",
     },
     GuideTopic {
         name: "wind-field",
@@ -10114,6 +10225,34 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                reference_malformed, reference_not_found, reference_bad_form, reference_none_copied, \
                reference_field_unknown, reference_field_not_entity. See book/agents/outliner.md: \
                editor.entity_reference_copy, editor.entity_reference_resolve, editor.entity_reference_paste.",
+    },
+    GuideTopic {
+        name: "ide-files",
+        summary: "Write IDE workspace and debug-launch files for the game",
+        text: "editor.ide_files { ides?, overwrite?, dry_run? } (ADR-13414; Tools > Write IDE debug files) writes \
+               IDE files into the open project so the IDE builds the game and starts it under its debugger, or \
+               attaches to a running one: vscode (.vscode/launch.json with a CodeLLDB debug entry and an attach \
+               entry, plus a Visual Studio debugger entry on Windows; .vscode/tasks.json; .vscode/extensions.json), \
+               zed (.zed/debug.json) and jetbrains (.run/regia-<binary>.run.xml). The game is the root Cargo.toml \
+               [package], else launcher/Cargo.toml's; the binary is its first [[bin]], else the package. JSON files \
+               merge by entry name, keeping the user's entries; a file with comments or that is not JSON is skipped \
+               with a reason unless overwrite; identical files are unchanged. Each file answers created, merged, \
+               replaced, unchanged or skipped. Needs the build permission; never on the undo stack. Refusals: \
+               no_project, ide_files_no_game, ide_files_unknown_ide, ide_files_write_failed. See \
+               book/agents/ide-files.md.",
+    },
+    GuideTopic {
+        name: "pie-modes",
+        summary: "Play window placement, always on top, and the dock on play and stop",
+        text: "Preferences, never on the undo stack (ADR-13414). editor.play_window_placement { placement?, monitor?, \
+               on_top? } sets play.window_placement (remembered, centered or system), play.window_monitor (-1 for the \
+               editor window's monitor) and play.window_on_top, all or nothing; the answer lists the monitors seen at \
+               the last open and where that window was placed (last). on_top applies to an open play window on the \
+               next frame. Wayland reports no monitors or positions, so the window system places the window there. \
+               editor.play_dock { tab_on_play?, tab_on_stop?, clear_log_on_play? } picks the dock tab brought forward \
+               when play starts and stops (none, viewport, output_log, outliner, inspector, content, net, problems) \
+               and whether the Output Log is emptied on play (the engine log ring keeps every line). Refusals: \
+               play_window_placement_invalid, play_dock_bad_tab, bad_pref_value. See book/agents/pie-modes.md.",
     },
     GuideTopic {
         name: "terrain-tile-atlas",
@@ -10428,6 +10567,20 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                loc_panel_bad_point, loc_panel_bad_world, loc_panel_no_pick, loc_panel_key_not_found. \
                agents/editor-ui-preview.md: editor.preview_theme. agents/editor-localization.md: \
                editor.loc_text_pick.",
+    },
+    GuideTopic {
+        name: "subdivision",
+        summary: "Catmull-Clark with creases: session modifier, edge and vertex sharpness, limit preview",
+        text: "editor.model_subdivision {enabled?, level?, boundary?, uv_interpolation?, clear_creases?} \
+               configures an undoable session modifier; levels 1 through 4, boundary edges or \
+               edges_and_corners, UV interpolation linear or smooth_boundary. editor.model_crease \
+               {edges?: [[a,b]], vertices?: [v], sharpness: number | inf} sets sharpness 0 through 64 \
+               or the string inf. Indices name control-cage vertices; zero clears a crease. \
+               editor.model_subdivision_preview {include_mesh?} returns limit positions, per-corner \
+               normals and geometric tangents, counts and mesh_hash. Caches are scoped to the cage \
+               revision. Cage edits reset settings. Saves and exports keep the authored cage, and \
+               settings do not survive reopening. Codes: model_no_document, model_invalid_input, \
+               model_limit_reached. See agents/subdivision.md.",
     },
     GuideTopic {
         name: "polygon-modeling",
@@ -11404,6 +11557,30 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                editor.tag_unknown, editor.tag_cleanup.",
     },
     GuideTopic {
+        name: "mesh-map-bake",
+        summary: "Bake tangent-space mesh maps from a high mesh onto a low mesh",
+        text: "The Mesh maps panel (panel id mesh_maps, ADR-15356) bakes tangent-space maps in the editor and \
+               the asset pipeline. The runtime does not link the baker. mesh.bake_maps takes a low mesh and a \
+               high mesh (inline objects or low_path and high_path OBJ files), maps (normal, ambient_occlusion \
+               or ao, curvature, thickness, world_position, object_position, material_id, vertex_color, \
+               bent_normal, height), resolution 1..=4096, format unorm8 or unorm16 or float, device cpu or gpu, an auto \
+               or user cage, front, rear, max_ray_distance, padding, ao_rays, ao_distance, curvature_radius, \
+               thickness_distance and an optional world_from_object matrix. The height map stores the signed \
+               distance to the high surface and the result reports its range (height_range sets it). \
+               match_by_name pairs parts by the _low and _high suffixes so neighboring parts do not bleed. \
+               ray_direction averaged closes the ray gaps at hard edges and skew straightens the details \
+               again. mesh.bake_batch runs a manifest of bakes at up to 8192 and returns a report with a \
+               BLAKE3 hash per file. wait true joins the worker. \
+               Otherwise the call returns { job, state: running }. mesh.bake_status reads that job, or reports \
+               state idle, and with link plus high_hash or high_path says whether the .meshbake.ron sidecar is \
+               stale. mesh.bake_cancel stops the live bake. A finished bake reports covered_texels, \
+               missed_texels and missed coordinates. out_dir writes the textures and the sidecar. Codes: \
+               mesh_bake_bad_params, mesh_bake_too_large, mesh_bake_running, mesh_bake_no_device, \
+               mesh_bake_cancelled, mesh_bake_gpu, mesh_bake_io, mesh_bake_failed, mesh_bake_no_job, \
+               mesh_bake_no_pipeline. \
+               agents/mesh-map-bake.md: mesh.bake_maps, mesh.bake_batch, mesh.bake_status, mesh.bake_cancel.",
+    },
+    GuideTopic {
         name: "debris-replay",
         summary: "Bounded Strict debris tick replay and shared swept support",
         text: "physics.debris_replay evaluates one piece over an explicit plane without scene changes. Supply all launch, gravity, plane, restitution, rest, and work-limit fields. Returns finite state and a hash, or debris_invalid_input, debris_overflow, debris_tick_budget, or debris_collision_budget. Rust providers also report debris_unsupported_sweep. See book/agents/debris-replay.md for the exact discrete integration and IEEE environment contract.",
@@ -11823,6 +12000,25 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                count, house, editor, grid, stroke_width, icons: [{ name, origin, path }] }; origin is house or \
                editor and path is the SVG under crates/regia_editor/assets/icons. Read-only, no errors. \
                agents/editor-icons.md: editor.icons.",
+    },
+    GuideTopic {
+        name: "silhouette-pom",
+        summary: "Flat and curved silhouette-clipped parallax occlusion, CURVATURE attribute, and displaced depth",
+        text: "material.silhouette_pom {entity} returns {scale, min_steps, max_steps, fade_start, \
+               fade_end, opt_in, clip_mask, active, has_curvature, curvature_vertices, curved_active, \
+               profile_enabled, unsupported}. scale is the UV amplitude and the maximum inset in metres; \
+               0 leaves the geometric surface. fade_start and fade_end of 0 select 12 m and 24 m. \
+               fade_end below 0 skips the distance fade. opt_in displaces on mobile and web. clip_mask \
+               also rejects a hit whose height-map green channel is below one half. When CURVATURE \
+               ([k_t, k_b] in 1/m, positive = convex, quadric z = -0.5*(k_t*u^2 + k_b*v^2)) is attached, \
+               the ray marches against the curved base surface and discards when leaving the quadric's \
+               depth range; without CURVATURE the shader runs the exact flat Part A path. \
+               material.set_silhouette_pom {entity, scale?, min_steps?, max_steps?, fade_start?, \
+               fade_end?, opt_in?, clip_mask?, compute_curvature?} edits the factors; compute_curvature \
+               true fits CURVATURE from mesh normals and attaches MeshCurvature, false clears it. \
+               Errors: F0002 for a non-finite number, a negative scale, or steps outside 1..=16; \
+               F0003 when the entity has no MeshRenderer. book/agents/silhouette-pom.md, \
+               docs/formats/mesh-curvature.md. ADR-16683, ADR-16822.",
     },
     GuideTopic {
         name: "terrain-corridor",
@@ -12252,6 +12448,557 @@ pub const GUIDE_TOPICS: &[GuideTopic] = &[
                rules transfer sync state (idle, pending, synced, rules_mismatch), both hashes, \
                apply_tick, and refusal or integrity-failure reasons (error: rules_transfer_bad_params). \
                See book/agents/net-play-feel.md and book/agents/pie-net.md.",
+    },
+    GuideTopic {
+        name: "collision-aware-decomposition",
+        summary: "Collision-aware hull cooking with sampled concavity and fixed-seed MCTS",
+        text: "physics.decompose { asset | mesh: { vertices, triangles }, params? } returns hulls and stats. \
+               params: threshold (0,1], max_hulls 1..64, resolution 32..16384 samples, seed u64, \
+               mcts_iterations 1..512, mcts_nodes 1..16, mcts_depth 1..6, max_depth 1..16, merge bool. \
+               Check stats.threshold_met; max_concavity is sampled, not a continuous bound. \
+               Closed consistently wound meshes only. Read-only, heavy. Errors: bad_source, bad_params, \
+               bad_mesh, mesh_limit, empty_mesh, mesh_not_closed, flat_mesh, no_asset_server, asset_read. \
+               Missing asset F0016. Worker replies are deferred; one active call per world. \
+               decompose_busy means wait for the running call; decompose_worker is an internal failure. \
+               See book/agents/collision-aware-decomposition.md.",
+    },
+    GuideTopic {
+        name: "skin-decomposition",
+        summary: "Fit deformation caches to rigid bones and sparse weights",
+        text: "asset.decompose { clip: { rest_positions, frames }, bone_count, iterations?, max_influences? } runs the desktop asset pipeline in a cancellable background job. Poll agent.job_status for skeleton, per-frame local poses, sparse weights and measured RMSE. Coordinates are absolute object-space positions in stable vertex order. No files are written. Limits: 64 bones, 8 influences, 1000 iterations, one million vertex/frame samples, two billion estimated work units. The result is an approximation; inspect normalized_rmse. Errors: decompose_unavailable, decompose_invalid_input, decompose_limit, decompose_numerical, decompose_cancelled, decompose_busy, decompose_worker. See book/agents/skin-decomposition.md.",
+    },
+    GuideTopic {
+        name: "geometry-nodes",
+        summary: "Author typed geometry graphs, evaluate cooked assets and inspect dirty-node caches",
+        text: "Editor-host methods that share the Geometry nodes tab of the Procedural Graph panel and its undo stack. \
+               geonodes.create {sample?} starts a graph (sample: twelve nodes); geonodes.catalog {} lists every operator with \
+               parameter defaults and typed sockets (mesh, curve, points, float, vector, int, bool, field); geonodes.add_node \
+               {op, position?} answers {node} and selects it as output; geonodes.connect {from, to, input} needs identical \
+               socket types; geonodes.disconnect {node, input}; geonodes.set_params {node, params} patches existing literals; \
+               geonodes.set_output {node}; geonodes.remove_node {node} drops its connections too. geonodes.evaluate {} answers \
+               {hash, kind, vertices, triangles, executed, cached, node_hashes}: executed holds only the dirty nodes, cached \
+               the reused ones. geonodes.stats {} repeats the last result and is unavailable after a geometry edit; \
+               geonodes.document {} returns the graph. geonodes.save {path} and geonodes.load {path} take project-relative \
+               .geonodes.json paths, at most 2 MiB. Mutations need edit_scene, save needs assets, the others read. Errors: \
+               geonodes_invalid, geonodes_connection (graph unchanged), geonodes_cycle, geonodes_limit, geonodes_version, \
+               geonodes_geometry, geonodes_no_graph, geonodes_not_evaluated, geonodes_io. Games evaluate the same graphs \
+               through regia_gen::geometry_graph. See book/agents/geometry-nodes.md.",
+    },
+    GuideTopic {
+        name: "sculpt",
+        summary: "CPU mesh brushes, dynamic topology, multiresolution displacement and voxel remeshing",
+        text: "sculpt.begin {brush, mesh? | sphere?: {longitude, latitude, radius}} initializes a CPU mesh or begins a new stroke. \
+               Brush fields are kind, radius, strength, falloff, symmetry: {x,y,z}, spacing and detail: {world} or {screen}. \
+               Kinds: draw, clay_strips, inflate, smooth, flatten, pinch, crease, grab, snake_hook and mask. \
+               sculpt.stroke {sample: {center, normal, pressure, delta, world_per_pixel}, background?} applies one explicit object-space sample. \
+               Coordinates and delta are three-element arrays; pressure is 0..1. Input order and values determine replay on the same build/platform. \
+               sculpt.end {cancel?} commits or restores the stroke. sculpt.undo {} restores a completed transaction. \
+               sculpt.set_level {level, create?} selects an existing level or subdivides the selected finest level. \
+               sculpt.remesh {voxel_size} reconstructs a closed, consistently oriented mesh through an SDF and surface nets; \
+               its result reports input, raw and corrected volume plus the centroid scale. Volume error is at most two percent. \
+               Initialization, remesh, level changes, undo, cancellation, multires completion and adaptive/spaced samples return {job}; \
+               poll agent.job_status until done before the next sample. background: true also offloads ordinary samples. \
+               sculpt.stats {mesh?} returns stats with vertices, triangles, level, levels, hash, volume, stroke_active and undo counters. \
+               mesh: true includes arrays up to 65536 vertices. play.expect and play.wait_until inspect the Sculpt resource. \
+               Mutations require edit_scene; stats requires read. Dyntopo and multires are mutually exclusive; grab cannot use dyntopo. \
+               Maximum one million vertices, two million triangles, eight levels, 4096 stamps per sample and two million grid points. \
+               Errors: sculpt_busy, sculpt_invalid_input, sculpt_limit, sculpt_state and sculpt_topology. See book/agents/sculpt.md.",
+    },
+    GuideTopic {
+        name: "geometry-processing",
+        summary: "Remesh, fair, fill holes, curvature, geodesics and decimation on editable meshes",
+        text: "# Geometry processing Use `gen.remesh_uniform`, `gen.remesh_adaptive`, `gen.fair`, `gen.fill_holes`, \
+               `gen.curvature`, `gen.geodesic` or `gen.decimate` on explicit mesh arrays. These pure read-permission calls \
+               take `{ mesh, options? }`. A mesh is `{ positions: [[x,y,z]], uvs: [[u,v]], triangles: [[a,b,c]], materials: \
+               [slot] }`. UVs may be empty; otherwise one pair per position. Material slots are 0..255, one per triangle. \
+               Indices are zero-based and triangles consistently oriented. No project, renderer, file access or GPU is \
+               needed. | Operation | Options and defaults | |---|---| | `gen.remesh_uniform` | `edge_length: 0.1`, \
+               `iterations: 5`, `project: true` | | `gen.remesh_adaptive` | `min_edge_length: 0.05`, `max_edge_length: 0.2`, \
+               `approx_error: 0.01`, `iterations: 5`, `project: true` | | `gen.fair` | `objective: \"area\"` or `\"curvature\"`, \
+               `locked_vertices: []`, `max_iterations: 2048`, `tolerance: 1e-9` | | `gen.fill_holes` | `max_edges: 256`, \
+               `material: 0`, `refine: true`, `refinement_iterations: 5` | | `gen.curvature` | `smoothing_steps: 0` | | \
+               `gen.geodesic` | Required nonempty `sources: [vertex]`, optional `max_distance` | | `gen.decimate` | \
+               `target_triangles: 1000`, optional `max_error` (accumulated squared plane error) | Editing calls return `{ \
+               mesh, stats, hash }`. The output mesh has the same shape as input; hash is the complete EditMesh hash, \
+               including UVs and materials. Stats contain `vertices`, `triangles`, `edges`, `min_edge_length`, \
+               `max_edge_length`, `mean_edge_length`, `edges_in_band`, `splits`, `collapses`, `flips`, `holes_filled`, \
+               `solver_iterations`, and `target_reached`. Fields for other operations are zero/false. Remesh band counts use \
+               [0.8, 4/3] times the local target; locked edges are included. Decimation can stop above the face target; \
+               always check `target_reached`. Curvature returns `{ values, stats: { vertices, evaluated } }`; each value is \
+               `{ mean, gaussian, min, max }` or null. Mean and principal values use the unsigned Laplacian convention; \
+               Gaussian curvature retains its sign. Units are inverse mesh units for mean/principal, inverse square units for \
+               Gaussian. Boundary values interpolate from interior neighbors; isolated vertices and boundaries without such \
+               neighbors are null. Geodesic returns `{ distances, reached, stats: { vertices, reached } }`; null means \
+               unreachable or beyond the cutoff. Distances approximate intrinsic surface distance, not a chord. Obtuse \
+               stencils use an edge fallback; refinement improves accuracy. ```json \
+               {\"method\":\"gen.geodesic\",\"params\":{\"mesh\":{\"positions\":[[0,0,0],[1,0,0],[0,1,0]],\"uvs\":[],\"triangles\":[[0,1,2]],\"materials\":[0]},\"options\":{\"sources\":[0]}}} \
+               ``` This answers distances `[0,1,1]`. Repeat the call to verify deterministic values. For a unit sphere, \
+               mean/principal curvature approaches 1 and Gaussian approaches 1; for radius R, these approach 1/R and 1/(R*R). \
+               To fair a closed mesh, supply at least one fixed vertex per component. Area fairing fixes boundaries; \
+               curvature fairing also fixes their one-ring to preserve tangents. A closed mesh without constraints is \
+               refused. Hole filling uses Liepa triangulation, new-edge refinement, uniform Laplacian relaxation and \
+               curvature fairing of the new vertices. Existing edges and positions remain fixed. Set `refine: false` for \
+               triangulation alone. A single isolated triangle cannot be capped without creating a duplicate face and is \
+               refused. ## Editor document The Modeling toolbar's **Mesh tools** menu uses the same kernels. Its counterparts \
+               are `editor.model_remesh_uniform`, `editor.model_remesh_adaptive`, `editor.model_fair`, \
+               `editor.model_fill_holes`, `editor.model_curvature`, `editor.model_geodesic`, and `editor.model_decimate`. \
+               Each takes `{ options? }` on the open modeling document and returns `{ job: \"geometry:<n>\" }` immediately. \
+               Poll `agent.job_status { job }`; its final `result` has the same shape as the pure call. Analysis needs read \
+               permission; edits need edit_scene. Each successful edit is one `editor.undo` step; analysis adds no history. \
+               Cancel with `agent.job_cancel { job }` or `editor.cancel_job { id: job }`. Cancellation discards the result \
+               after the bounded kernel finishes. Closing, replacing or editing the document during work fails the job with \
+               `geometry_stale_document`. The fairing menu uses vertices touched by the current selection as additional fixed \
+               anchors (`options.locked_vertices`); the editor agent method accepts this list explicitly. Topology tools \
+               refuse documents with extra UV channels or explicit marked seam edges, preserving their side data. They lock \
+               UV0 attribute seams, boundaries and material interfaces. Fairing retains indices and extra channels. The menu \
+               shows completion statistics; the complete analysis arrays are in the job result. ## Limits and errors At most \
+               32768 input and output vertices. Remesh iterations 1..16; smoothing steps 0..16; hole edge limit 3..256 \
+               (larger holes are skipped), refinement passes 1..10; fairing iterations 1..4096 and relative tolerance \
+               1e-12..1e-2; decimation face target at least 4. Lengths and approximation errors must be positive finite \
+               numbers. The optional geodesic cutoff and quadric error bound must be nonnegative finite numbers. Unrecognized \
+               options are refused. No operation mutates its input on error. - `geometry_invalid_params`: malformed \
+               mesh/options or unknown operation. Fix the field named in the message. - `gen_invalid_input`: invalid \
+               topology, degenerate/duplicate face, non-manifold vertex/edge, inconsistent orientation, invalid parameter, \
+               missing fairing constraints, solver nonconvergence or impossible hole triangulation. - `gen_too_large`: \
+               vertex/triangle bound exceeded, including remesh growth. Use a coarser target or a smaller mesh. - \
+               `model_no_document`: open a modeling document with `editor.model_new`. - `geometry_busy`: finish/cancel the \
+               current mesh job or viewport drag. - `geometry_attributes_locked`: topology tools cannot preserve the \
+               document's extra UV channels or marked seam side data; process a separate copy. - `geometry_stale_document`: \
+               rerun against the current document. - `job_start_failed`: the worker thread could not start; retry when \
+               resources allow. The kernels use ordered connectivity and stable tie breaks. Projection currently scans the \
+               reference triangles; these tools suit bounded editing meshes. No wall-clock performance guarantee is implied. \
+               No saved content format changes.",
+    },
+    GuideTopic {
+        name: "gaussian-splats",
+        summary: "Load, inspect and budget Gaussian captures",
+        text: "splat.load {path} accepts a project-relative .gsplat or typed .fckd capture and returns {job}. Poll agent.job_status until done; agent.job_cancel cancels publication. splat.inspect reports resident count, SH degree, enabled override, max_splats, rendered_count, sort_ms and raster_ms. Timings are null when unsupported or pending. splat.set {enabled, max_splats} updates runtime settings atomically; enabled:null restores profile defaults (Mobile off), max_splats:0 disables. Captures are world-space, single-sample HDR; opaque mesh depth occludes splats and splats blend over farther meshes before tonemapping. Transparent mesh ordering follows sorted-alpha limits. Errors: splat_bad_param, splat_busy, splat_io, splat_thread, splat_header, splat_version, splat_limit, splat_length, splat_checksum, splat_invalid_record, splat_type. The Splats resource predicate exposes the same snapshot to play.expect and play.wait_until; seeing.screenshot sees splat-only scenes. See agents/gaussian-splats.md.",
+    },
+    GuideTopic {
+        name: "usd-export",
+        summary: "Write a binary USD crate and read the exchange report",
+        text: "editor.usd_export { path, meshes?, materials?, xforms?, skeleton?, skin?, materialx? } \
+               writes a .usdc crate: meshes, translate samples, a UsdPreviewSurface, a translation-only \
+               skeleton, skin weights and MaterialX standard_surface shaders. The path is confined \
+               before the scene is read, and the name must end with .usdc. \
+               editor.usd_import_report { path? or text?, scale?, meters_per_unit?, up_axis? } reads a \
+               USD file or inline .usda and reports mesh counts, skeleton joint names, clip duration, \
+               preview materials, unmapped MaterialX ids and the transform sample count. \
+               Writes are atomic. A locked destination or a file error returns usd_io. \
+               agents/usd-export.md: editor.usd_export, editor.usd_import_report.",
+    },
+    GuideTopic {
+        name: "lua-dialect",
+        summary: "Lua 5.1 or Luau for mods, chosen at build time, with a binding type-check",
+        text: "Script mods speak one dialect per build (ADR-15578). The default is Lua 5.1 (`lua51`). \
+               The `luau` feature builds Luau instead and is not combined with `lua` or `lua51`: \
+               `cargo test -p regia_script_lua --no-default-features --features luau`, or `regia` with \
+               `--features luau` and without `lua`. Native code generation stays off. \
+               A standalone script host adds the ecs feature for LuaModsPlugin and its agent methods. \
+               lua.dialect reports dialect (`lua51` or `luau`), native_codegen (false) and sandbox \
+               (`libraries` or `readonly`). lua.typecheck compiles a chunk and does not run it; the \
+               analyzer is `bindings`, and definitions is the generated `.d.luau` stub. Errors use \
+               lua_syntax, lua_unknown_binding, lua_arity and lua_too_large. lua.run takes an optional \
+               dialect of `lua51` or `luau`; a different dialect returns lua_dialect and does not run \
+               the chunk. Omit dialect to run on this build. On Luau the instruction budget counts \
+               interrupts at calls and loop back-edges, each charged 1, and library \
+               tables are read-only while regia stays writable. Book page book/agents/lua-dialect.md.",
+    },
+    GuideTopic {
+        name: "curve-editor",
+        summary: "Bezier curve editor: channels, tangent modes, weighted handles, Euler unwrap, sample at t",
+        text: "The Clip panel curve editor (ADR-15570). editor.curve_view { panel, curve?, visible?, locked?, \
+               layout?, ghost?, solo? } lists channels and sets visibility, lock, solo, layout and ghost. \
+               panel is anim_clip or seq_curve. curve is curve:<name>, property:<path> or track:<index>:<component>. \
+               visible and locked show or lock one channel. layout is overlay, stacked or normalized. ghost shows \
+               the curve before edits. solo draws only soloed channels. editor.curve_editor { panel, curve, op, \
+               index?, time?, value?, mode?, left?, right?, weight_left?, weight_right?, period?, t? } edits one \
+               anim_clip curve: op add_key, move_key, set_tangent, euler_filter or evaluate. index counts from 0. \
+               time and value place a key. mode is auto, auto_clamped, linear, constant, free, aligned or broken. \
+               left and right are slopes. weight_left and weight_right are handle weights in 0..=1 (1/3 is \
+               unweighted). period is the Euler unwrap (default 360). t is the sample time for evaluate. \
+               Euler unwrap and retime retain weights. The canvas and evaluate use the same samples. \
+               Codes: curve_editor_bad_op, curve_editor_bad_mode, curve_editor_bad_index, curve_editor_bad_time, \
+               curve_editor_locked, unknown_curve, curve_view_bad_layout. agents/curve-editor.md: \
+               editor.curve_editor, editor.curve_view.",
+    },
+    GuideTopic {
+        name: "fps-kit",
+        summary: "First-person weapon feel kit: sway, deterministic recoil, ADS, hand IK, and montage hooks",
+        text: "ADR-16614, book/agents/fps-kit.md: engine-side first-person weapon feel kit in \
+               regia_framework::fps_kit and regia_animation::fps_layer. Drives frame-rate independent \
+               look/strafe/walk/breath weapon sway (exact critically damped springs + WalkBobState gait \
+               phase), deterministic fixed-tick recoil patterns (.recoil.ron v1, seeded PCG32 RNG, \
+               counter-recoil cancellation, spring-recovered visual kick), sight-socket aligned ADS \
+               with world/view-model FOV and sensitivity blending, two-bone hand IK onto weapon sockets, \
+               and fire/reload/equip hooks on MontagePlayer. Methods: fps_kit.state (read), \
+               fps_kit.set_params (edit_scene), fps_kit.action (edit_scene). Errors: fps_kit_bad_param, \
+               fps_kit_bad_pattern, fps_kit_no_rig, fps_kit_unknown_montage.",
+    },
+    GuideTopic {
+        name: "lava-haze",
+        summary: "Screen-space heat haze above lava, masked so the crust and nearer objects stay sharp",
+        text: "render.lava_heat_haze reads { strength, preset, records_pass }. \
+               render.set_lava_heat_haze { strength } sets the render profile's lava_heat_haze field \
+               (0..=4). 0 records no pass. Desktop High and Ultra default to 1; Low, mobile and Deck \
+               default to 0. The pass offsets scene-linear texels before tonemap by a scrolling value \
+               noise scaled by the per-pixel heat weight. A hit on the crust and any object nearer than \
+               the lava are not smeared. The HUD is drawn after tonemap, so it is not. Errors: \
+               lava_haze_bad_strength. See book/agents/lava-haze.md.",
+    },
+    GuideTopic {
+        name: "gpu-physics",
+        summary: "Tier-1 GPU physics status, per-platform picker, CPU fallback, zero-readback draw, and lockstep guard",
+        text: "Spec 146, ADR-15690, ADR-15780, book/agents/gpu-physics.md: gpu_physics.status, \
+               gpu_physics.set_mode, gpu_physics.tag_body, and gpu_physics.untag_body control the \
+               non-authoritative tier-1 rigid-body debris tier. Under default features the tier runs \
+               its CPU fallback; enable experimental_gpu_physics for GPU compute and zero-readback \
+               instanced debris draw straight from GpuBodyBuffers via regia_render::PoseInstancedPass \
+               (staging_copies == 0). The per-platform picker covers Linux discrete, Windows discrete, \
+               Steam Deck, macOS Metal, iOS Metal, Android Mali, Android Adreno (strictly separate \
+               from Mali), and lavapipe (always CPU under auto, forceable to gpu). Mode switches via \
+               gpu_physics.set_mode (mode: auto | gpu | cpu) take effect at the next frame boundary \
+               with GPU<->CPU pose handoff and no double-stepping. Lockstep worlds (Mode::Strict, \
+               regia_detsim, and partner-game authoritative sims) refuse GPU bodies with \
+               lockstep_refused, allocate zero GPU buffers, report mode off / reason lockstep_refused \
+               / body_cap 0 on gpu_physics.status, and expose the GpuPhysics resource snapshot to \
+               play.expect. Parameters: mode, body, generation. Errors: bad_params, body_cap, \
+               compute_unavailable, lockstep_refused, shape_unsupported, unknown_body.",
+    },
+    GuideTopic {
+        name: "camera-highspeed",
+        summary: "Long optical zoom, high-speed motion blur, shock-wave tumble shake, flash glare and stabilized gimbal",
+        text: "ADR-15937, book/agents/camera-highspeed.md: camera.zoom starts or updates a smooth multi-second \
+               LensZoom (curve optical|linear, easing smoothstep|smootherstep|linear|ease_out, focus_mode \
+               parfocal|rack|track_target|hyperfocal, exposure_policy preserve|compensate_iso|lock_manual_ev, \
+               optional aperture_ramp and dof_mode); camera.zoom_state reads active zoom, EV100 and \
+               max_blur_fraction. render.set_physical_camera accepts max_blur_fraction (0.005..0.25) to clamp \
+               high-speed motion blur (120-150 m/s) isotropically in pixels with tile-based foreground scatter \
+               and no tile seams. render.set_lens_effects accepts glare_intensity (0..4) and glare_falloff (0..1) \
+               for multi-scale optical veiling glare alongside flare, starburst and dirt; render.lens_effects \
+               reports glare state. camera.gimbal and camera.set_gimbal read and configure a stabilized \
+               CameraGimbal with horizon_mode locked|locked_with_bank|free, carrier-local angular limits, \
+               soft_stop_deg, slew cap, and live telemetry (automatically attaches CameraFullOrientation so roll \
+               renders). camera.shock_wave emits a deterministic ShockWaveEvent (preset crater_blast|sonic_boom, \
+               sharp onset, decaying multi-axis tumble, rattle, fixed-step arrival delay); camera.shake also \
+               accepts presets shock_wave and sonic_boom. Error reasons: camera_missing, not_a_camera, \
+               unknown_field, invalid_value, invalid_mode, nothing_to_remove, shock_no_channels, missing_target.",
+    },
+    GuideTopic {
+        name: "drone-flight",
+        summary: "Multirotor drone flight: quad/hex rotors, motor lag, boost, flip-and-burn, tumble recovery, gimbal/chase camera",
+        text: "Playable multirotor drones (regia_physics::multirotor and regia_framework::drone, ADR-15927). \
+               Add regia_framework::drone::DronePlugin after regia_physics::PhysicsPlugin. \
+               drone.spawn {layout?, position?, rotation?, velocity?, mass?, boost_thrust?, with_camera?, view_mode?, bind_input?} \
+               creates a quad_x or hex_x multirotor body with optional stabilized first-person gimbal / third-person chase camera \
+               and procedural 3D visual model. drone.command {entity, mode?, pitch?, roll?, yaw?, climb?, collective?, boost?, \
+               altitude_hold?, target_altitude?, target_heading_deg?, target_velocity?, flip_and_burn?, cancel_flip?, auto_recovery?, \
+               camera_view?, gimbal_pitch_deg?, gimbal_yaw_deg?, wind?} sets flight controls, triggers flip-and-burn or toggles \
+               first_person/third_person camera and model visibility. drone.apply_impulse {entity, impulse?, torque_impulse?} delivers \
+               a shock-wave linear/angular impulse through the narrow physics seam. drone.state {entity?} reads pose, world and body \
+               velocity, attitude, phase, tumble rotations, recovery/flip durations, per-rotor rpm/load/thrust/torque and camera state. \
+               Errors: drone_invalid_config, drone_invalid_layout, drone_invalid_mode, drone_invalid_pose, drone_invalid_view, \
+               drone_no_rotors, drone_too_many_rotors, drone_singular_mixer, drone_chassis_missing. See book/agents/drone-flight.md.",
+    },
+    GuideTopic {
+        name: "sim-event-audio",
+        summary: "Simulation-driven sound emitters (fire, cooling metal) and event sound hooks (air wake, startle, shock shake, limb creaks)",
+        text: "regia_framework::sim_event_audio::SimEventAudioPlugin (opt-in) connects physical and gameplay \
+               simulation state to data-driven audio cues through SimEventAudioBank. FireSoundEmitter drives \
+               roar level, pitch, and deterministic Poisson crackle density from fire size and crossflow air \
+               speed, binding to VFX instances (VfxScene), named v9 EffectInputDrive inputs, or FireLights. \
+               CoolingTickEmitter decays temperature exponentially with a time constant and emits random-timed \
+               ticks whose rate and pitch fall with temperature and stop below stop_temp_c. Event hooks route \
+               air wakes past fast bodies (CameraBody, AirWakeSource, WindAutoSources), ambient creature \
+               startle events (StartleableCreature and ADR-1502 Bird fleeing with cues), ShockArrived camera \
+               shock shakes, and plant limb-bend creaks from FoliageDynamicsRuntime above bend_threshold_rad. \
+               Methods: audio.sim_events, audio.sim_events_set, audio.fire_probe, audio.cooling_probe, \
+               audio.trigger_sim_event. Errors: F0013, sim_sound_bad_param, sim_sound_name, \
+               sim_sound_not_installed, sim_sound_parse, sim_sound_unknown_kind, sim_sound_value, \
+               sim_sound_version. See book/agents/sim-event-audio.md.",
+    },
+    GuideTopic {
+        name: "foliage_blowdown",
+        summary: "External foliage forces (downwash cone, radial shock front), permanent lean/flattening, tree fracture, and 50k forest blowdown",
+        text: "ADR-15928 (book/agents/foliage-blowdown.md). External force sources feed the foliage dynamics \
+               solver alongside wind: a downwash_cone (rotor wash radius and induced velocity derived from \
+               thrust_n, with a ground-effect radial wall jet and optional follow_entity tracking) and a \
+               shock_front (expanding radial ring with front_speed_m_per_s, distance-attenuated \
+               peak_overpressure_pa, short Friedlander duration_s, and Rankine-Hugoniot dynamic pressure). \
+               Bending beyond a preset yield limit leaves permanent lean or flattening in FoliageBlowdownState \
+               (persisted with scenes) and BlowdownForest snapshots (50k-instance SoA solver). Stress beyond \
+               flaw-scaled modulus of rupture fractures branches or the trunk, gating rigid debris through \
+               DebrisBudget and emitting FoliageFractureEvent plus DestructionFxMessage audio cues carrying \
+               position, size, and species. Grass flattens radially through GrassTrample. Methods: \
+               foliage.add_force_source (play), foliage.remove_force_source (play), foliage.force_sources \
+               (read), foliage.blowdown_state (read). Errors: F0002 names the field, F0003 when the resource \
+               is absent, foliage_force_source_limit, foliage_unknown_force_source, foliage_not_a_plant.",
+    },
+    GuideTopic {
+        name: "rotor-audio",
+        summary: "Multirotor motor whine, blade-pass tones, beating, jet-boost, and air-wake synthesis",
+        text: "ADR-15930, book/agents/rotor-audio.md: Put regia_audio::RotorAudio and RotorAudioInputs on an \
+               entity (with AudioEmitter added via #[require]) and add regia_audio::RotorAudioPlugin. Each rotor \
+               synthesizes blade-pass harmonics at (rpm / 60) * blades and brushless electric motor whine \
+               harmonics at (rpm / 60) * (pole_count / 2), with amplitude and spectral brightness following load; \
+               summing rotors at distinct RPMs produces natural acoustic beating. Includes a two-band jet-boost \
+               layer and a broadband air-wake layer whose level and filter band follow airspeed, spatialized \
+               through existing AudioEmitters (distance, pan, HRTF, occlusion, air absorption, Doppler) with \
+               per-sample smoothing and zero zipper noise. audio.rotor_audio { entity? } reads live synthesized \
+               parameters, inputs, budget verdicts, and per-voice CPU cost telemetry. audio.rotor_audio_set \
+               { entity?, preset?, blades?, pole_count?, rotor_count?, rotors?, jet_boost?, airspeed_mps?, \
+               remove?, budget? } attaches, configures, drives, or removes a multirotor voice and sets the \
+               budget. audio.rotor_audio_probe { preset?, blades?, pole_count?, rotor_count?, rpm?, load?, \
+               rotors?, jet_boost?, airspeed_mps?, render_ms? } evaluates settled parameters offline and \
+               optionally renders PCM to report RMS/peak dB, spectral centroid, and per-voice CPU cost. \
+               Errors: rotor_audio_bad_config, rotor_audio_bad_input, rotor_audio_no_plugin, \
+               rotor_audio_unknown_preset.",
+    },
+    GuideTopic {
+        name: "impact-vfx",
+        summary: "High-speed velocity-inheriting trails, far flash bloom/exposure, shock-front rings, impact sets and persistent fire",
+        text: "ADR-15935, book/agents/impact-vfx.md: vfx.far_flash triggers a range-fitted bright HDR flash \
+               with multi-mip bloom excitation and fast-attack / slow-recovery camera exposure stop-down. \
+               vfx.attached_trail spawns an entity with AttachedEmitter (sub-frame spawning, body velocity \
+               inheritance at 120-150+ m/s, optional attached heat haze). vfx.shock_ring spawns a shock-front \
+               ring expanding at a set speed_mps with dust/condensation rim particles and a radial screen-space \
+               distortion edge. vfx.impact_set coordinates shock-front ring, ballistic ejecta, budgeted mesh \
+               debris, optional flash and optional persistent aftermath fire. vfx.persistent_fire spawns \
+               long-running distance-LOD crash-site fire and smoke with indefinite flickering lights and flat \
+               memory usage over hours. vfx.impact_state inspects active flashes, exposure stop-down, shock \
+               rings, attached emitters, persistent fire LOD/counts and scene container sizes. Error reasons: \
+               missing_param, invalid_param, non_finite_value, speed_out_of_range, radius_out_of_range, \
+               radiance_out_of_range, budget_out_of_range, unknown_effect, vfx_not_installed.",
+    },
+    GuideTopic {
+        name: "water-offscreen-reflections",
+        summary: "Budgeted off-screen planar reflections for water across every tier with SSR blending",
+        text: "ADR-15932, book/agents/water-offscreen-reflections.md: hardware RT reflections run before \
+               translucent water passes and do not cover water (rt_reflections_cover_water is false). \
+               water.reflections reads the active WaterReflectionPolicy, all seven preset tier rows \
+               (including MobileLow, MobileHigh and Deck), per-body WaterReflector entities and \
+               last_frame telemetry (bodies, drawn, texels, cpu_ms, gpu_ms, rows). water.set_reflections \
+               toggles enabled, overrides mode (auto, off, budgeted_planar, planar_with_ssr), \
+               resolution_scale, max_distance, clip_plane_bias, max_draw_distance, ssr_blend, or \
+               attaches/removes per-body WaterReflector. Works on planes, outline lakes, level or \
+               gently sloped ribbon streams and mesh water, blending with SSR where SSR is valid and \
+               following moving objects with zero lag. Errors: water_reflection_invalid_mode, \
+               water_reflection_out_of_range.",
+    },
+    GuideTopic {
+        name: "matcap-view",
+        summary: "Matcap viewport mode: view-space normal material capture, built-in presets and session-custom images",
+        text: "Matcap viewport mode (ADR-15975, DebugViewMode::Matcap): shades every surface from a \
+               material-capture image indexed by view-space shading normal (with normal maps applied), \
+               bypassing scene lights, shadows, sky, fog, exposure and the post-processing stack. Five \
+               built-in 256x256 procedural presets ship (clay, grey_clay, ceramic, chrome, normal), plus \
+               a user-chosen session image. In the editor: editor.set_matcap { pane?, view?, enabled?, \
+               view_mode?, preset?, path?, png_base64?, label? } selects the mode and matcap; \
+               editor.get_matcap { pane?, view? } reads the active state; editor.set_viewport { view_mode: \
+               \"matcap\" } and editor.capture_viewport { debug_view: \"matcap\" } also select it. In \
+               runtime apps: render.set_matcap { enabled?, preset?, path?, png_base64?, label? }, \
+               render.get_matcap {} and render.set_debug_view { mode: \"matcap\" }. Guide page: \
+               book/agents/matcap-view.md.",
+    },
+    GuideTopic {
+        name: "script-font-coverage",
+        summary: "Optional CJK and Indic OFL script font pack, locale fallback chains, and coverage probes",
+        text: "CJK (ja, zh-Hans, zh-Hant, ko) and Indic (hi, bn, ta, te, kn, ml, gu, pa) coverage ships as an \
+               optional OFL-1.1 script font pack (`font-packs/script-coverage`, ADR-15348), not embedded in the \
+               base download. text.font_coverage { locale, text? } evaluates per-locale font fallback, reports \
+               pack_required, pack_installed, missing_pack_fonts, covered, missing_glyphs, fonts_used, \
+               indic_conjunct_shaped, and a clear install message when the pack is missing (codes: bad_locale, \
+               bad_text, text_too_long, ui_not_installed). editor.script_fonts { action?: status | install | \
+               uninstall, locale?, source_dir?, install_dir? } manages the editor's installed pack and reloads \
+               both editor egui fonts and the viewport TextSystem. `regia package` pulls only the pack fonts \
+               and OFL notices needed by a project's shipping locales into `assets/fonts/script-pack/`. \
+               See book/agents/script-font-coverage.md.",
+    },
+    GuideTopic {
+        name: "2d-sort-filter",
+        summary: "Sprite sort layers, texture filters and atlas pack reports",
+        text: "sprite.get and sprite.list report sort_layer (null when the sprite has no sort layer), \
+               order and filter (nearest or linear). atlas.pack_report { atlas } returns \
+               { pages, occupancy, largest_free_rect } for a loaded sprite atlas. A sheet larger than \
+               the platform page cap spills onto more pages and is never scaled down. Errors: \
+               atlas_bad_params, atlas_not_loaded. book/agents/2d.md, book/agents/atlas.md: \
+               atlas.pack_report.",
+    },
+    GuideTopic {
+        name: "2d-lights",
+        summary: "2D point, spot and ambient lights",
+        text: "light2d.list { limit? } returns { total, lights: [{ entity, kind, position, color, \
+               intensity, radius, shadows, visible }], ambient: { color, intensity }, dropped }. \
+               light2d.get { entity } returns one light with every field (falloff, height, layers, \
+               and for a spot the direction and cone angles; those three are null on a point light). \
+               A point and a spot on the same entity are reported as the spot. visible is true when \
+               the light is inside the camera view and survived the platform cap. dropped is how many \
+               visible lights the last frame dropped. The camera entity's ambient light wins over the \
+               ambient resource. Errors: light2d_bad_params, light2d_not_light. book/agents/2d.md: \
+               light2d.list, light2d.get.",
+    },
+    GuideTopic {
+        name: "2d-shadows",
+        summary: "2D light occluders, tile occlusion chunks, and polar shadows",
+        text: "light2d.occluders { entity?, rect? } returns { segments: [{ a, b, self_lit, layers }], \
+               chunks: [{ map, chunk, segments }] }. entity filters to one Occluder2d or TileMap entity; \
+               rect is [min_x, min_y, max_x, max_y] in world units. Tile occluders come from \
+               regia.occlusion_polygons on visible tile layers whose regia.casts_shadows is not false, \
+               cached per 16x16-cell chunk and rebuilt only on load or edit. Hard shadows rasterize one \
+               512-column polar row per shadowed light (R16Float, or R32Float fallback). Errors: \
+               light2d_bad_params, occluder_bad_polygon (fewer than 2 points, non-finite, or more than \
+               4096 points), F0003. book/agents/2d.md: light2d.occluders.",
+    },
+    GuideTopic {
+        name: "addon-package",
+        summary: "Install an out-of-process add-on",
+        text: "plugin.install { path, user_dir? } checks a package directory and copies it into \
+               <user_dir>/extensions/<id>, recording id, version, publisher and package hash. \
+               plugin.uninstall { id, user_dir? } removes that record and directory. \
+               plugin.update { id, path, user_dir? } replaces a recorded package of the same id and \
+               warns when publisher or the package hash changes. path is a directory that holds \
+               regia-plugin.toml; an archive path returns addon_archive (use `regia plugin install` \
+               for .tar.gz, .tgz or .zip). user_dir defaults to the engine user directory. \
+               `id` is the extension id. Errors: addon_already_installed, addon_not_installed, \
+               addon_id_mismatch, addon_check_failed, addon_archive, manifest_invalid, \
+               manifest_too_new, path_escape, io_failed. agents/addon-package.md: plugin.install, \
+               plugin.uninstall, plugin.update.",
+    },
+    GuideTopic {
+        name: "addon-manager",
+        summary: "Out-of-process add-on manager, per-tool dock tabs, saved extension tabs, start-on-open allowlist",
+        text: "Out-of-process add-ons appear in the Extensions panel alongside project and engine extensions \
+               (ADR-15350). editor.addon_list { refresh? } lists managed add-ons with version, publisher, \
+               local version_check (compatible, incompatible, unchecked), enabled state and start_on_open. \
+               editor.addon_set_enabled { id, enabled } toggles an extension or installed add-on in \
+               Regia.toml [extensions]. editor.addon_update { id, source } runs an offline local update \
+               from a local directory (network URLs are refused with addon_network_disabled; no marketplace). \
+               editor.tool_view_open { tool } opens Panel::ToolView(id) in its own dock tab (showing a \
+               not-installed stub when missing), also reachable from the Tools tab and Window > Tools; \
+               layouts save tool:<id> and ext:<id> tabs across restarts. editor.addon_start_on_open_get \
+               and editor.addon_start_on_open_set { ids } manage Regia.toml [extensions] start_on_open: \
+               only installed user-level or packaged add-ons start, project manifests are refused \
+               (project_manifest_refused), and safe mode skips all entries (safe_mode). Codes: \
+               addon_network_disabled, addon_not_installed, addon_source_not_found, addon_id_mismatch, \
+               addon_update_unsupported, addon_project_required, engine_incompatible, manifest_invalid, \
+               manifest_too_new, path_escape, io_failed. agents/addon-manager.md: editor.addon_list, \
+               editor.addon_set_enabled, editor.addon_update, editor.tool_view_open, \
+               editor.addon_start_on_open_get, editor.addon_start_on_open_set.",
+    },
+    GuideTopic {
+        name: "tool-grants",
+        summary: "Project-local yes/no before an out-of-process add-on launches, and provider job polls",
+        text: "The first launch of an editor tool that asks for a permission other than read, in an open \
+               project, shows that ask in plain words. The yes or no is stored in the project state \
+               directory as tool-grants.toml, not in the tool manifest. A later manifest that asks for \
+               more asks again. A read-only tool never asks. editor.tool_grant { tool, allow } records \
+               the current manifest ask (allow true or false) and needs edit_scene; a launched tool is \
+               refused with tool_grant_caller. No project answers tool_grant_no_project. A read-only \
+               manifest stores nothing and returns read_only true. editor.tool_grants { tool? } lists \
+               the stored rows. A headless or agent launch with no covering grant returns \
+               tool_grant_required and does not open a dialog; a stored no returns tool_grant_denied. \
+               A grant file that cannot be read safely (a symbolic link, a newer format, corrupt text) \
+               returns tool_grant_io and is not treated as a yes. An in-process editor.tool_call wakes \
+               the editor the same way a queued master-listener request does. editor.generative_asset \
+               start calls editor.tool_call with timeout_ms 600000. A reply that is exactly \
+               {\"pending\": job} stays in the provider phase; a later tick polls editor.tool_call with \
+               params { job }, or editor.tool_reply delivers the later result. A pending object with \
+               any other field is generative_bad_output and is not staged. agents/editor-tools.md: \
+               editor.tool_grant, editor.tool_grants, editor.tool_call, editor.tool_reply.",
+    },
+    GuideTopic {
+        name: "tool-view-items",
+        summary: "Typed controls, local images and confirmed actions for out-of-process add-ons",
+        text: "editor.tool_set_view { items } replaces a view with at most 256 items including row \
+               cells and buttons. It accepts image {path,width?}, text_input {id,label,value}, \
+               number_input {id,label,value,min,max,step}, toggle {id,label,value}, \
+               choice {id,label,options,value} and row {cells,buttons}; the seven original kinds remain. \
+               Images stay under the project or the tool's own folder, decode on a worker and cache by path/mtime. \
+               Text is capped at 4096 UTF-8 bytes. Unknown kinds are skipped with one log line. \
+               editor.tool_change {tool,item,value} shares panel validation and sends a typed change event \
+               only when the value differs. editor.tool_status {tool} reads current values. \
+               editor.tool_click {tool,item} on a button with confirm=true opens a dialog instead of sending \
+               the click. Read editor.dialogs and answer editor.tool_confirm {tool,item,accept:true|false}; \
+               this requires tools without edit_scene. Generic editor.dialog_answer also checks tools for these dialogs. \
+               No is the default; headless tool confirmations wait for an explicit answer. \
+               A replaced view or restarted tool invalidates an unanswered confirmation. \
+               editor.tool_poll takes change/click events. All control ids are unique; number values stay \
+               in min..=max and choice values are option strings. See book/agents/tool-view-items.md \
+               and book/agents/editor-tools.md (ADR-15397).",
+    },
+    GuideTopic {
+        name: "project-creation",
+        summary: "Creating a project: template, gameplay, starter content, platforms, agent seat, name",
+        text: "project.templates lists the template descriptors (id, title, summary, kind, dimension, gameplay, \
+               gallery, platforms, starter_default) with each gallery thumbnail as an absolute path and whether \
+               that file exists. project.new { name, path?, parent?, template?, gameplay?, starter?, platforms?, seat? } \
+               creates a project without opening it and returns { root, crate_name, id, warnings, seat }; \
+               parent is an alias for path; both values must match if supplied together. \
+               editor.new_project takes the same params, creates and opens the project and also returns warning. \
+               Defaults: template blank (editor.new_project, project.new) or first_person (the editor wizard), \
+               gameplay the template's first variant, starter on when the template has a pack, platforms the \
+               host OS, seat assist. gameplay is visual or rust; starter is on, off or a pack id; platforms is an \
+               array or a comma list of linux, windows, macos, android, ios, deck, web; seat is drive, assist or \
+               off. Regia.toml gets [project] gameplay, [platforms.<p>] enabled, [starter] pack and [agent] seat. \
+               Codes (data.code): template_not_found, template_unavailable (quick: use regia new), name_invalid, \
+               target_exists, starter_pack_missing, gameplay_unavailable, platform_unknown, seat_invalid, \
+               location_not_writable (checkout or file IO), invalid_params (conflicting path and parent). \
+               If opening fails after creation, editor.new_project returns the created root and warning. \
+               regia new takes --gameplay, --starter, --platforms and --seat and asks the six questions on a \
+               terminal. See book/agents/project-creation.md.",
+    },
+    GuideTopic {
+        name: "agent-seat",
+        summary: "Maker-selected drive, assist and off ceilings",
+        text: "project.seat {} reads the seat. project.seat_set {seat: assist} lowers it; raising returns seat_owner_only and unknown values return seat_invalid. Assist stages editor edits in Agent Changes while reads and play run directly; undo, redo, save and non-editor mutations return seat_staging_unsupported. Drive uses the profile and lists applied edits in Agent Changes. Off hides agent UI and refuses ordinary assistant calls; project.seat and the handshake remain available. Maker automation uses a separate scoped run grant; refusals are seat_grant_scope and seat_grant_revoked. Lowering cancels pending proposals and revokes run grants; queued calls return seat_lowered. editor.seat_client {session: 1, action: allow|disconnect} is a maker control for an off-seat connection. editor.save {path: levels/main.level.ron} uses File Save and is refused in Propose. regia project seat drive and Project Settings can raise the seat. Setup connect maps local/copilot to assist and orchestrate to drive, but refuses off. This is cooperative control, not a sandbox: shell access can change the manifest or run the CLI. editor.notifications_post {text: Review this, show_me: {entity: 1}} adds an optional Show me action. See book/agents/agent-seat.md.",
+    },
+    GuideTopic {
+        name: "hair-groom",
+        summary: "Hair groom format (.groom.ron v1) and shared glTF guide-curve import",
+        text: "hair.groom_import imports guide curves from a project-relative .glb or .gltf file (line \
+               primitives Mode::LineStrip/Lines/LineLoop, or mesh plus guides_*/guide_*/groom_* line-strip \
+               nodes with automatic closest-triangle root binding to any triangle mesh in the file) and \
+               writes a validated .groom.ron v1 document atomically (or summarizes in memory with dry_run: \
+               true). Requires the desktop pipeline hook installed by the editor (GroomImportHook). \
+               hair.groom_get reads and validates a project-relative .groom.ron v1 file (works in every \
+               build), returning guide/point/binding counts, length/width stats, bounds, interpolation \
+               settings (strands_per_guide, clumping, seed, root_radius_m), shading parameters (melanin, \
+               red_melanin, roughness, azimuthal_roughness, cuticle_tilt, per_strand_variation, root_color, \
+               tip_color), and optional per-guide records when include_guides is true. Error codes: \
+               groom_bad_path, groom_gltf, groom_importer_unavailable, groom_invalid, groom_io, \
+               groom_no_guides, groom_parse, groom_version, groom_wrong_extension. See \
+               book/agents/hair-groom.md and docs/formats/groom.md.",
+    },
+    GuideTopic {
+        name: "mesh-boolean",
+        summary: "Closed mesh booleans with provenance, hull-scale Rust API and jobs",
+        text: "mesh.boolean {a, b, op} starts a job over {asset: path_or_id} or {entity: id} operands. \
+               Assets must be loaded. op is union, difference or intersection. Scene transforms are baked \
+               into world space, assets use their object coordinates. Poll agent.job_status {job}; its result \
+               contains id (new scene entity), triangles, seam_edges (count), hash and provenance. One boolean \
+               runs per world; agent.job_cancel prevents insertion after the kernel returns. Inputs stay unchanged. \
+               Errors: mesh_boolean_input, mesh_boolean_asset, mesh_boolean_entity, mesh_boolean_limit, \
+               mesh_boolean_busy, mesh_boolean_failed. Rust: regia_mesh_bool::boolean / boolean_many / verify_closed; \
+               regia_gen::boolean_with_provenance for CpuMesh attributes. See book/agents/mesh-boolean.md.",
+    },
+    GuideTopic {
+        name: "engine-update",
+        summary: "Signed SHA256SUMS release check, engine binary swap with rollback (regia update)",
+        text: "Every engine release publishes SHA256SUMS (GNU sha256sum lines) and SHA256SUMS.minisig (minisign \
+               prehashed Ed25519; the legacy mode is refused), signed by a key pinned in the build (at most two, \
+               for rotation; ADR-15344). regia update --from DIR --verify-only [--trust-key KEY]... [--artifact \
+               NAME] --json checks the signature first, then streams the archive's SHA-256 against its signed line \
+               and writes nothing; without --verify-only it unpacks the archive into .regia-update/ and swaps \
+               regia and regia-editor in the install folder: staged, re-hashed, journaled, the old files kept in \
+               .regia-update/previous/. On Windows a running binary is moved aside, never written over, and a \
+               refused move waits for regia update --apply-pending. regia update --rollback restores the kept \
+               version once; regia update alone reports version, previous, pending and pinned_keys. Failures \
+               print {ok: false, error: {code, message}} and exit 1. Codes: no_pinned_key, too_many_keys, \
+               bad_key, bad_signature_file, wrong_signer, bad_signature, bad_sums, not_listed, hash_mismatch, io, \
+               unsupported_host, no_artifact, ambiguous_artifact, unsupported_artifact, unpack_failed, \
+               binary_missing, bad_name, swap_failed, swap_failed_unrecovered, no_previous, rollback_failed. \
+               Making the release signing key is an owner step (user-guide/release-signing.md). \
+               agents/engine-update.md: regia update.",
     },
 ];
 
@@ -13948,8 +14695,20 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
         (
             "render_job_unbound",
             p::INVALID_PARAMS,
-            "An entry of the job's `bindings` table names no entity: no entity has that Name, or none has that guid (render.out_job).",
-            "scene.query lists entity names and guids; fix the job's `bindings` table.",
+            "An entry of the job's `bindings` table, or its `camera`, names no entity: no entity has that Name, or none has that guid (render.out_job).",
+            "scene.query_entities lists entity names and guids; fix the job's `bindings` table or its `camera`.",
+        ),
+        (
+            "render_job_no_camera",
+            p::INVALID_PARAMS,
+            "The job's `camera` names an entity without a Camera component, or a camera that draws into a texture (render.out_job).",
+            "scene.query_entities { component: \"Camera\" } lists the level's cameras; name one that draws to the window.",
+        ),
+        (
+            "render_job_setup_failed",
+            p::INVALID_PARAMS,
+            "A call of the job's `setup` list was refused, or answers on a later frame; data.setup_call is its index and data.cause its error code (render.out_job).",
+            "Make the call by hand to see it fail; agent.discover describes every method's parameters.",
         ),
         (
             "render_job_bad_package",
@@ -15067,6 +15826,42 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
             p::NOT_FOUND,
             "The source rig does not play that clip, or `clip` is not a string (anim.retarget_check).",
             "anim.clip_report lists the clips of an animator.",
+        ),
+        (
+            "bad_solver",
+            p::INVALID_PARAMS,
+            "`solver` is not Transfer or WholeBody (anim.retarget_check, anim.retarget_live_start).",
+            "Use Transfer or WholeBody, or leave it out for the setup's solver.",
+        ),
+        (
+            "bad_foot_plant",
+            p::INVALID_PARAMS,
+            "`foot_plant` is not a boolean (anim.retarget_check, anim.retarget_live_start).",
+            "Use true or false, or leave it out for the setup's value.",
+        ),
+        (
+            "bad_look_back",
+            p::INVALID_PARAMS,
+            "`look_back` is not a number of seconds from 0 to 30 (anim.retarget_live_start).",
+            "Two strides are enough: leave it out for 2 seconds.",
+        ),
+        (
+            "too_many_live_sessions",
+            p::INVALID_PARAMS,
+            "Four live retarget sessions are open (anim.retarget_live_start).",
+            "End one with anim.retarget_live_stop.",
+        ),
+        (
+            "unknown_live_session",
+            p::NOT_FOUND,
+            "No live retarget session has this id (anim.retarget_live_push, anim.retarget_live_stop).",
+            "anim.retarget_live_start returns the id in `session`; a stopped session is gone.",
+        ),
+        (
+            "bad_live_pose",
+            p::INVALID_PARAMS,
+            "A pushed pose, or the clip range to push, is malformed; nothing was pushed (anim.retarget_live_push).",
+            "Give 1 to 240 poses with `rotations` in source_joints order, or `clip` with frames 1 to 240 and dt 0 to 1.",
         ),
         (
             "bad_agent",
@@ -17567,7 +18362,7 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
         (
             "impacts_no_set",
             p::INVALID_PARAMS,
-            "Neither material, their pair nor the bank's default material has a set (audio.impact_probe).",
+            "No asset entry or material fallback resolves for this contact (audio.impact_probe).",
             "Add a set for one of the materials or for default_material.",
         ),
         (
@@ -18672,7 +19467,7 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
             "utility_panel_bad_params",
             p::INVALID_PARAMS,
             "editor.utility_panels: an unknown op, a missing id or input, or an input the panel's document refused (bad node or value).",
-            "op is list, open, input or state; input is { action, node, text?, value?, index? } with a node path or #name.",
+            "op is list, open, input, state or install_starter; input is { action, node, text?, value?, index? } with a node path or #name. install_starter needs a project and never overwrites an existing file.",
         ),
         (
             "utility_panel_parse",
@@ -19286,6 +20081,12 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
             p::INVALID_PARAMS,
             "terrain.unit_view: team, viewer or units is missing or not the documented shape.",
             "Pass team, viewer [x, y, z] and units [{id, team, pos, underground, entrance, lit, headlights, ping}]. See book/agents/covered-overview.md.",
+        ),
+        (
+            "scatter_colliders_authored",
+            p::INVALID_PARAMS,
+            "The cooked collision set or drawn mesh of a scattered glTF cannot be read (terrain.scatter_colliders).",
+            "Cook the project again, check the mesh with assets.collision_report, or pass authored: false for fitted spheres. See book/agents/terrain-scatter-colliders.md.",
         ),
         (
             "scatter_colliders_extent",
@@ -19925,7 +20726,7 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
             "terrain_raster_missing_data",
             p::INVALID_PARAMS,
             "A terrain source has samples without data (mask or nodata_counts) and the caller refuses missing data, or no sample holds data.",
-            "Fill the samples in the source, or select the explicit hole policy (MissingDataPolicy::Holes) where the host supports it; nothing is filled implicitly.",
+            "Fill the samples in the source, or set missing_data to \"holes\" in a v2 raster descriptor (MissingDataPolicy::Holes) where the host supports it; nothing is filled implicitly.",
         ),
         (
             "terrain_raster_transform",
@@ -19937,7 +20738,7 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
             "terrain_raster_version",
             p::INVALID_PARAMS,
             "A terrain raster descriptor names a raster_descriptor version this build does not read.",
-            "Write raster_descriptor 1, or update the engine; see docs/formats/terrain-raster-descriptor.schema.json.",
+            "Write raster_descriptor 2 (version 1 still loads with missing_data = refuse), or update the engine; see docs/formats/terrain-raster-descriptor.schema.json.",
         ),
         (
             "terrain_tiles_bounds",
@@ -21318,6 +22119,66 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
             "Use those three ids. See book/agents/terrain-build-report.md.",
         ),
         (
+            "mesh_bake_bad_params",
+            p::INVALID_PARAMS,
+            "mesh.bake_maps, mesh.bake_batch, mesh.bake_status or mesh.bake_cancel: a parameter is missing, the wrong type, or outside the bake rules.",
+            "Pass a low mesh and a high mesh, a non-empty maps list, and finite cage distances. The message names the parameter. See book/agents/mesh-map-bake.md.",
+        ),
+        (
+            "mesh_bake_too_large",
+            p::INVALID_PARAMS,
+            "The mesh-map bake is above the resolution cap, the triangle cap or the position cap. Nothing was baked.",
+            "Lower the resolution or use a smaller high mesh. See book/agents/mesh-map-bake.md.",
+        ),
+        (
+            "mesh_bake_running",
+            p::INVALID_PARAMS,
+            "mesh.bake_maps or mesh.bake_batch was called while a mesh-map bake is still running.",
+            "Call mesh.bake_status, or mesh.bake_cancel, and wait until state is not running. See book/agents/mesh-map-bake.md.",
+        ),
+        (
+            "mesh_bake_no_device",
+            p::INVALID_PARAMS,
+            "device gpu could not open a headless renderer. The bake did not fall back to the CPU.",
+            "Pass device cpu, or run where a Vulkan device is available. See book/agents/mesh-map-bake.md.",
+        ),
+        (
+            "mesh_bake_cancelled",
+            p::INVALID_PARAMS,
+            "The mesh-map bake stopped because cancel was set.",
+            "Start a new mesh.bake_maps or mesh.bake_batch call. See book/agents/mesh-map-bake.md.",
+        ),
+        (
+            "mesh_bake_gpu",
+            p::INVALID_PARAMS,
+            "The mesh-map compute dispatch or its readback failed.",
+            "Retry with device cpu. See book/agents/mesh-map-bake.md.",
+        ),
+        (
+            "mesh_bake_io",
+            p::INVALID_PARAMS,
+            "A mesh-map texture, the .meshbake.ron sidecar, a mesh file, a batch manifest or its report could not be written or read.",
+            "Check out_dir, the input paths and the link path. See book/agents/mesh-map-bake.md.",
+        ),
+        (
+            "mesh_bake_failed",
+            p::INVALID_PARAMS,
+            "The mesh-map bake stopped for a reason that is not one of the other mesh_bake codes.",
+            "Read the message and mesh.bake_status. See book/agents/mesh-map-bake.md.",
+        ),
+        (
+            "mesh_bake_no_job",
+            p::INVALID_PARAMS,
+            "mesh.bake_status or mesh.bake_cancel named a bake that is not the live one, or no bake has been started.",
+            "Omit job to read the live bake, or pass the numeric suffix mesh.bake_maps returned. See book/agents/mesh-map-bake.md.",
+        ),
+        (
+            "mesh_bake_no_pipeline",
+            p::INVALID_PARAMS,
+            "mesh.bake_maps, mesh.bake_batch or mesh.bake_status with a link was called in a build that has not installed regia_agent::MeshBakeHook.",
+            "Run the bake in the editor, which installs the hook, or install regia_asset_pipeline::mesh_map_bake::agent_bake, agent_bake_batch and agent_stale. See book/agents/mesh-map-bake.md.",
+        ),
+        (
             "debris_invalid_input",
             p::INVALID_PARAMS,
             "A debris parameter, vector, normal, or callback result is invalid.",
@@ -22552,6 +23413,647 @@ fn error_explanations() -> Vec<(&'static str, i64, &'static str, &'static str)> 
             "net.rules_transfer was called with an unexpected parameter or a non-object params value.",
             "Pass {} (net.rules_transfer takes no parameters). See book/agents/pie-net.md.",
         ),
+        (
+            "decompose_unavailable",
+            p::INVALID_PARAMS,
+            "No desktop decomposition backend is installed.",
+            "Open the desktop editor, or install DecompositionBackend in the host.",
+        ),
+        (
+            "decompose_invalid_input",
+            p::INVALID_PARAMS,
+            "The deformation cache or fitting options are invalid.",
+            "Use finite object-space positions with fixed vertex count and order; check guide skin-decomposition.",
+        ),
+        (
+            "decompose_limit",
+            p::INVALID_PARAMS,
+            "The request exceeds the decomposition work or sample budget.",
+            "Reduce vertex count, frame count, bones or iterations.",
+        ),
+        (
+            "decompose_numerical",
+            p::INVALID_PARAMS,
+            "A decomposition factorization or runtime conversion failed.",
+            "Inspect cache scale and conditioning; see guide skin-decomposition.",
+        ),
+        (
+            "decompose_cancelled",
+            p::INVALID_PARAMS,
+            "The decomposition callback stopped fitting.",
+            "Start another decomposition if a new fit is needed.",
+        ),
+        (
+            "decompose_busy",
+            p::INVALID_PARAMS,
+            "A decomposition is already running in this app.",
+            "asset.decompose: poll agent.job_status or request agent.job_cancel first. physics.decompose: wait for the active reply.",
+        ),
+        (
+            "decompose_worker",
+            p::INVALID_PARAMS,
+            "A decomposition worker could not start, or it stopped before it replied.",
+            "Retry after host thread and memory resources are available; if it repeats, check the log for a panic.",
+        ),
+        (
+            "sculpt_busy",
+            p::INVALID_PARAMS,
+            "A sculpt mesh operation is running in a background job.",
+            "Poll agent.job_status until it completes before the next sculpt call.",
+        ),
+        (
+            "sculpt_invalid_input",
+            p::INVALID_PARAMS,
+            "A sculpt parameter or mesh is malformed, non-finite or outside its documented range.",
+            "Correct the field named in the message; book/agents/sculpt.md lists the input shapes and bounds.",
+        ),
+        (
+            "sculpt_limit",
+            p::INVALID_PARAMS,
+            "A sculpt operation exceeds its vertex, triangle, subdivision, grid or stroke-spacing work limit.",
+            "Use a smaller mesh, fewer levels, a larger detail or voxel size, or shorter sample segments.",
+        ),
+        (
+            "sculpt_state",
+            p::INVALID_PARAMS,
+            "The sculpt session or active stroke is in the wrong state for this operation.",
+            "Initialize a mesh with sculpt.begin, then follow begin/stroke/end; end or cancel before structural operations.",
+        ),
+        (
+            "sculpt_topology",
+            p::INVALID_PARAMS,
+            "A sculpt operation would create invalid triangles or cannot reconstruct a closed, volume-preserving surface.",
+            "Use a closed consistently oriented mesh for remesh, reduce deformation strength, or choose a finer voxel size.",
+        ),
+        (
+            "geometry_invalid_params",
+            p::INVALID_PARAMS,
+            "Geometry processing: mesh/options are malformed or the operation id is unknown.",
+            "Fix the named field; see book/agents/geometry-processing.md for the mesh and options shapes.",
+        ),
+        (
+            "geometry_busy",
+            p::INVALID_PARAMS,
+            "A geometry job or modeling drag is already running.",
+            "Finish or cancel it before starting another mesh operation.",
+        ),
+        (
+            "geometry_attributes_locked",
+            p::INVALID_PARAMS,
+            "A topology operation cannot preserve extra UV channels or marked seam side data.",
+            "Keep the original document and process a separate single-UV copy; see book/agents/geometry-processing.md.",
+        ),
+        (
+            "geometry_stale_document",
+            p::INVALID_PARAMS,
+            "The modeling document changed while a geometry worker was running. Its result was discarded.",
+            "Run the operation again against the current document.",
+        ),
+        (
+            "job_start_failed",
+            p::INVALID_PARAMS,
+            "The editor could not start a background worker thread.",
+            "Retry when resources allow; the document is unchanged.",
+        ),
+        (
+            "model_no_document",
+            p::INVALID_PARAMS,
+            "The editor operation needs an open modeling document.",
+            "Open one with editor.model_new.",
+        ),
+        (
+            "splat_bad_param",
+            p::INVALID_PARAMS,
+            "The capture path type, enabled override or count budget is invalid.",
+            "Supply a project-relative path, a boolean or null override, and a count from zero through one million. See book/agents/gaussian-splats.md.",
+        ),
+        (
+            "splat_busy",
+            p::INVALID_PARAMS,
+            "A capture load is already pending.",
+            "Wait for its job to finish or cancel it before loading another capture. See book/agents/gaussian-splats.md.",
+        ),
+        (
+            "splat_io",
+            p::INVALID_PARAMS,
+            "The capture could not be read as a regular file.",
+            "Check the file path, permissions and file type. See book/agents/gaussian-splats.md.",
+        ),
+        (
+            "splat_thread",
+            p::INVALID_PARAMS,
+            "The capture worker could not start or disconnected.",
+            "Inspect the job failure and retry after freeing worker resources. See book/agents/gaussian-splats.md.",
+        ),
+        (
+            "splat_header",
+            p::INVALID_PARAMS,
+            "The capture or cooked header is malformed.",
+            "Recook the original capture with a supported importer. See book/agents/gaussian-splats.md.",
+        ),
+        (
+            "splat_version",
+            p::INVALID_PARAMS,
+            "The capture format version is unsupported.",
+            "Use a supported capture version or an available project migrator. See book/agents/gaussian-splats.md.",
+        ),
+        (
+            "splat_limit",
+            p::INVALID_PARAMS,
+            "The capture exceeds a count or byte limit.",
+            "Reduce the source capture below the documented format limits. See book/agents/gaussian-splats.md.",
+        ),
+        (
+            "splat_length",
+            p::INVALID_PARAMS,
+            "The capture is truncated or has trailing bytes.",
+            "Restore an intact file or recook the source. See book/agents/gaussian-splats.md.",
+        ),
+        (
+            "splat_checksum",
+            p::INVALID_PARAMS,
+            "The capture integrity checksum does not match.",
+            "Restore an intact file or recook the source. See book/agents/gaussian-splats.md.",
+        ),
+        (
+            "splat_invalid_record",
+            p::INVALID_PARAMS,
+            "A capture record is nonfinite or outside its semantic bounds.",
+            "Repair the source values and recook the capture. See book/agents/gaussian-splats.md.",
+        ),
+        (
+            "splat_type",
+            p::INVALID_PARAMS,
+            "The cooked payload contains another asset type.",
+            "Select a cooked Gaussian capture or a raw .gsplat file. See book/agents/gaussian-splats.md.",
+        ),
+        (
+            "fps_kit_bad_param",
+            p::INVALID_PARAMS,
+            "fps_kit.*: a parameter has the wrong type, is non-finite, is unknown, or lies outside its accepted range.",
+            "Call fps_kit.state to inspect current parameter names and pass finite values in range.",
+        ),
+        (
+            "fps_kit_bad_pattern",
+            p::INVALID_PARAMS,
+            "fps_kit.set_params: recoil_pattern_ron failed RON parsing or RecoilPattern validation.",
+            "Pass a valid version 1 .recoil.ron document with at least one finite shot entry.",
+        ),
+        (
+            "fps_kit_no_rig",
+            p::NOT_FOUND,
+            "fps_kit.*: no FpsWeaponRig entity exists in the world, or the requested entity lacks FpsWeaponRig.",
+            "Spawn an entity with FpsWeaponRig (and FpsWeaponPlugin) or pass an entity id from scene.query_entities.",
+        ),
+        (
+            "fps_kit_unknown_montage",
+            p::INVALID_PARAMS,
+            "fps_kit.action: montage is not one of \"fire\", \"reload\", or \"equip\".",
+            "Pass \"fire\", \"reload\", or \"equip\" for the montage parameter.",
+        ),
+        // render.set_lava_heat_haze (ADR-16606, book/agents/lava-haze.md).
+        (
+            "lava_haze_bad_strength",
+            p::INVALID_PARAMS,
+            "`strength` is missing or not a finite number from 0 to 4 (render.set_lava_heat_haze).",
+            "Pass { \"strength\": 1.0 } for the desktop default, or 0 to record no pass.",
+        ),
+        // Tier-1 GPU physics (spec 146, ADR-15690, ADR-15780, book/agents/gpu-physics.md).
+        (
+            "body_cap",
+            p::INVALID_PARAMS,
+            "gpu_physics.tag_body: the tier-1 GPU physics body cap has been reached.",
+            "Untag bodies with gpu_physics.untag_body or raise PickerConfig::body_cap. See book/agents/gpu-physics.md.",
+        ),
+        (
+            "compute_unavailable",
+            p::UNSUPPORTED,
+            "gpu_physics.set_mode: GPU mode was forced, but no compute-capable GPU device is attached or available.",
+            "Use mode \"auto\" or \"cpu\", or run on a build and adapter with experimental_gpu_physics and compute support. See book/agents/gpu-physics.md.",
+        ),
+        (
+            "lockstep_refused",
+            p::INVALID_REQUEST,
+            "A lockstep or authoritative simulation world (Mode::Strict, regia_detsim, or partner-game sim) refused tier-1 GPU physics.",
+            "Keep tier-1 GPU physics on non-authoritative Mode::Fast cosmetic debris worlds only. Query gpu_physics.status or play.expect on resource GpuPhysics. See book/agents/gpu-physics.md.",
+        ),
+        (
+            "shape_unsupported",
+            p::INVALID_PARAMS,
+            "gpu_physics.tag_body: the body's shape is not supported on tier-1 GPU physics (supported: sphere, capsule, convex hull with <= 64 vertices).",
+            "Keep unsupported shapes on the CPU world or simplify the convex hull to at most 64 vertices. See book/agents/gpu-physics.md.",
+        ),
+        (
+            "unknown_body",
+            p::NOT_FOUND,
+            "gpu_physics.tag_body or gpu_physics.untag_body: the { body, generation } pair does not match a live (or tagged) body.",
+            "Pass a live BodyId index and matching generation from the core physics World. See book/agents/gpu-physics.md.",
+        ),
+        (
+            "drone_chassis_missing",
+            p::INVALID_PARAMS,
+            "The multirotor's dynamic rigid body is missing, not dynamic or has non-positive mass (drone.apply_impulse).",
+            "Respawn the drone with drone.spawn and check that its PhysicsWorld body was not removed.",
+        ),
+        (
+            "drone_invalid_config",
+            p::INVALID_PARAMS,
+            "A multirotor configuration parameter is out of range or not finite (drone.spawn).",
+            "Pass positive finite mass, inertia, rotor thrust and non-negative boost thrust (book/agents/drone-flight.md).",
+        ),
+        (
+            "drone_invalid_layout",
+            p::INVALID_PARAMS,
+            "The requested multirotor layout preset is unknown (drone.spawn).",
+            "Pass `quad_x` or `hex_x`.",
+        ),
+        (
+            "drone_invalid_mode",
+            p::INVALID_PARAMS,
+            "The requested drone flight mode is unknown (drone.command).",
+            "Pass `stabilized` or `acro`.",
+        ),
+        (
+            "drone_invalid_pose",
+            p::INVALID_PARAMS,
+            "The drone spawn position, quaternion or velocity is non-finite or degenerate (drone.spawn).",
+            "Pass finite [x, y, z] vectors and a non-zero [x, y, z, w] quaternion.",
+        ),
+        (
+            "drone_invalid_view",
+            p::INVALID_PARAMS,
+            "The requested drone camera view mode is unknown (drone.spawn, drone.command).",
+            "Pass `first_person`, `third_person` (or `toggle` in drone.command).",
+        ),
+        (
+            "drone_no_rotors",
+            p::INVALID_PARAMS,
+            "A multirotor configuration has fewer than 4 lift rotors (drone.spawn).",
+            "Configure between 4 and 8 lift rotors.",
+        ),
+        (
+            "drone_singular_mixer",
+            p::INVALID_PARAMS,
+            "The multirotor rotor layout cannot independently control thrust, pitch, yaw and roll.",
+            "Balance CW and CCW spin directions and rotor arm positions (e.g. quad_x or hex_x).",
+        ),
+        (
+            "drone_too_many_rotors",
+            p::INVALID_PARAMS,
+            "A multirotor configuration exceeds the 8-rotor limit (drone.spawn).",
+            "Configure at most 8 lift rotors.",
+        ),
+        // Simulation-driven sound emitters and event hooks (ADR-15931, book/agents/sim-event-audio.md).
+        (
+            "sim_sound_bad_param",
+            p::INVALID_PARAMS,
+            "A simulation-sound parameter is missing, of the wrong type, or outside its valid range.",
+            "See book/agents/sim-event-audio.md for parameter names and ranges.",
+        ),
+        (
+            "sim_sound_name",
+            p::INVALID_PARAMS,
+            "A required bus or name field in a simulation-sound spec or bank is empty.",
+            "Provide a non-empty bus name (such as \"World\").",
+        ),
+        (
+            "sim_sound_not_installed",
+            p::INVALID_PARAMS,
+            "SimEventAudioPlugin (or SimEventAudioBank) is not installed in this app.",
+            "Add regia_framework::sim_event_audio::SimEventAudioPlugin or pass `ron`.",
+        ),
+        (
+            "sim_sound_parse",
+            p::INVALID_PARAMS,
+            "The SimEventAudioBank RON text could not be parsed.",
+            "Check RON syntax against book/agents/sim-event-audio.md.",
+        ),
+        (
+            "sim_sound_unknown_kind",
+            p::INVALID_PARAMS,
+            "The `kind` passed to audio.trigger_sim_event is not a known simulation event hook.",
+            "Use `air_wake`, `startle`, `shock_shake`, or `limb_creak`.",
+        ),
+        (
+            "sim_sound_value",
+            p::INVALID_PARAMS,
+            "A numeric field in a simulation-sound spec or bank is non-finite or out of range.",
+            "See book/agents/sim-event-audio.md for valid parameter bounds.",
+        ),
+        (
+            "sim_sound_version",
+            p::INVALID_PARAMS,
+            "The SimEventAudioBank RON format_version is unsupported by this build.",
+            "Use format_version 1.",
+        ),
+        // External foliage force sources and blowdown (ADR-15928, book/agents/foliage-blowdown.md).
+        (
+            "foliage_force_source_limit",
+            p::INVALID_PARAMS,
+            "foliage.add_force_source: 64 external foliage force sources are already active.",
+            "Remove an unneeded source with foliage.remove_force_source; foliage.force_sources lists active ids. See book/agents/foliage-blowdown.md.",
+        ),
+        (
+            "foliage_unknown_force_source",
+            p::NOT_FOUND,
+            "foliage.remove_force_source: no active external foliage force source has that id.",
+            "Call foliage.force_sources to inspect active source ids. See book/agents/foliage-blowdown.md.",
+        ),
+        (
+            "rotor_audio_bad_config",
+            p::INVALID_PARAMS,
+            "A multirotor audio configuration field is out of range or invalid (for example an odd pole_count or zero blades).",
+            "Pass valid ranges (blades 1..=12, even pole_count 2..=64, rotor_count 1..=8). See book/agents/rotor-audio.md.",
+        ),
+        (
+            "rotor_audio_bad_input",
+            p::INVALID_PARAMS,
+            "A multirotor drive parameter or budget field is non-finite, fractional where an integer is required, or out of range.",
+            "Pass finite values within documented bounds (rpm 0..=100000, load 0..=1, jet_boost 0..=1, airspeed_mps 0..=2000, rotors length 1..=8).",
+        ),
+        (
+            "rotor_audio_no_plugin",
+            p::UNSUPPORTED,
+            "Multirotor audio is not running in this app (audio.rotor_audio_set).",
+            "Add regia_audio::RotorAudioPlugin.",
+        ),
+        (
+            "rotor_audio_unknown_preset",
+            p::INVALID_PARAMS,
+            "The multirotor audio preset name is not recognized.",
+            "Use quadcopter, hexacopter, or boosted_drone.",
+        ),
+        (
+            "water_reflection_invalid_mode",
+            p::INVALID_PARAMS,
+            "water.set_reflections: `mode` is not one of the accepted water off-screen reflection modes.",
+            "Pass \"auto\", \"off\", \"budgeted_planar\", \"planar_with_ssr\", or null. See book/agents/water-offscreen-reflections.md.",
+        ),
+        (
+            "water_reflection_out_of_range",
+            p::INVALID_PARAMS,
+            "water.set_reflections: a numeric reflection parameter is non-finite or outside its documented bounds.",
+            "resolution_scale is 0.0625..=1.0, max_distance is 0..=10000, clip_plane_bias is 0..=2, max_draw_distance is 1..=10000.",
+        ),
+        (
+            "light2d_bad_params",
+            p::INVALID_PARAMS,
+            "A light2d.* call is missing a parameter or has one of the wrong shape (light2d.list, light2d.get, light2d.occluders).",
+            "Check limit, entity, or rect [min_x, min_y, max_x, max_y] against book/agents/2d.md.",
+        ),
+        (
+            "light2d_not_light",
+            p::NOT_FOUND,
+            "light2d.get: the entity is missing or holds no 2D point or spot light.",
+            "Pass an entity that light2d.list returns. See book/agents/2d.md.",
+        ),
+        (
+            "atlas_bad_params",
+            p::INVALID_PARAMS,
+            "An atlas.* call is missing a parameter or has one of the wrong shape: the atlas name of atlas.pack_report, or the mesh, segments or chart settings of an unwrap.",
+            "Check the parameters against book/agents/atlas.md; atlas.pack_report needs a non-empty atlas name.",
+        ),
+        (
+            "atlas_not_loaded",
+            p::NOT_FOUND,
+            "atlas.pack_report: the app has no 2D asset store, or no atlas of that name is loaded.",
+            "Load the atlas first, then pass its name. See book/agents/2d.md.",
+        ),
+        (
+            "occluder_bad_polygon",
+            p::INVALID_PARAMS,
+            "An Occluder2d polygon has fewer than 2 points, a non-finite coordinate, or more than 4096 points (light2d.occluders).",
+            "Provide 2..=4096 finite [x, y] vertices. See book/agents/2d.md#shadows.",
+        ),
+        (
+            "tool_version_range",
+            p::INVALID_REQUEST,
+            "The editor version is outside the tool's requires.regia range or the add-on's engine window. The tool stays listed.",
+            "editor.tool_list shows launchable and reason. Widen the range or use an editor inside it.",
+        ),
+        (
+            "addon_already_installed",
+            p::INVALID_PARAMS,
+            "plugin.install found the id already recorded, or the destination directory already exists.",
+            "plugin.update replaces a recorded add-on. A directory with no record is left untouched.",
+        ),
+        (
+            "addon_not_installed",
+            p::NOT_FOUND,
+            "plugin.uninstall or plugin.update did not find the id in the installed-add-ons record.",
+            "plugin.install the package first. A directory with no record is not an install.",
+        ),
+        (
+            "addon_id_mismatch",
+            p::INVALID_PARAMS,
+            "plugin.update's package id is not the id that was asked for. Nothing was replaced.",
+            "Pass the package's own id, or install it as a new add-on.",
+        ),
+        (
+            "addon_check_failed",
+            p::INVALID_PARAMS,
+            "The add-on check reported an error (a missing dependency, a bad capability, a layer violation).",
+            "regia plugin check on a project that enables the id lists every diagnostic. An engine window outside this build does not block install.",
+        ),
+        (
+            "addon_archive",
+            p::INVALID_PARAMS,
+            "plugin.install and plugin.update take a directory. The path is a .tar.gz, .tgz or .zip archive.",
+            "Use `regia plugin install` or `regia plugin update` for an archive.",
+        ),
+        (
+            "path_escape",
+            p::INVALID_PARAMS,
+            "A manifest path leaves the package, or the package contains a symlink.",
+            "Keep every path relative, with no `..`, and do not pack symlinks.",
+        ),
+        (
+            "manifest_too_new",
+            p::INVALID_PARAMS,
+            "A regia-plugin.toml format_version, or the installed-add-ons record format, is newer than this build reads.",
+            "Update the engine, or write format_version = 1 and record format = 1.",
+        ),
+        (
+            "tool_grant_required",
+            p::PERMISSION_DENIED,
+            "This tool asks for more than read, and this project has no covering yes yet.",
+            "editor.tool_grant { tool, allow: true } records a yes, or Allow in the Tools panel. A headless run cannot wait on a dialog.",
+        ),
+        (
+            "tool_grant_denied",
+            p::PERMISSION_DENIED,
+            "This project already refused this ask (or a wider one).",
+            "editor.tool_grant { tool, allow: true } records a yes, or change the manifest so it asks for more and answer again.",
+        ),
+        (
+            "tool_grant_caller",
+            p::PERMISSION_DENIED,
+            "A launched tool called editor.tool_grant. A tool cannot approve itself or another tool.",
+            "Call editor.tool_grant with the editor's own token, not the tool token.",
+        ),
+        (
+            "tool_grant_no_project",
+            p::INVALID_REQUEST,
+            "editor.tool_grant or editor.tool_grants was called with no project open.",
+            "Open a project. The record lives in the project, not in the tool manifest.",
+        ),
+        (
+            "tool_grant_io",
+            p::INTERNAL_ERROR,
+            "The grant file could not be read or written safely, or it is a newer or corrupt record. It was not treated as a yes.",
+            "The file must be a regular file in the project state directory. A symbolic link is refused. See book/agents/editor-tools.md.",
+        ),
+        (
+            "seat_disconnected",
+            p::PERMISSION_DENIED,
+            "The assistant connection closed or its credential was replaced.",
+            "Reconnect with the current project credential. See book/agents/agent-seat.md.",
+        ),
+        (
+            "seat_grant_revoked",
+            p::PERMISSION_DENIED,
+            "The maker run grant ended or the project seat changed.",
+            "Start a new maker run to obtain a fresh scoped grant. See book/agents/agent-seat.md.",
+        ),
+        (
+            "seat_grant_scope",
+            p::PERMISSION_DENIED,
+            "The maker run grant does not allow this method or permission.",
+            "Use a maker-issued grant scoped to the required operation. See book/agents/agent-seat.md.",
+        ),
+        (
+            "seat_invalid",
+            p::PERMISSION_DENIED,
+            "The seat value or project manifest is invalid.",
+            "Use drive, assist or off and check Regia.toml. See book/agents/agent-seat.md.",
+        ),
+        (
+            "seat_io",
+            p::PERMISSION_DENIED,
+            "The seat manifest or listener advertisement could not be read or written.",
+            "Check project access; restart the listener if loopback rebinding failed. See book/agents/agent-seat.md.",
+        ),
+        (
+            "seat_lowered",
+            p::PERMISSION_DENIED,
+            "The seat or project changed before a queued mutation was dispatched.",
+            "Review the destination seat and submit a fresh request. See book/agents/agent-seat.md.",
+        ),
+        (
+            "seat_off",
+            p::PERMISSION_DENIED,
+            "The project has disabled assistant calls.",
+            "The maker can change the seat or allow the connection for this session. See book/agents/agent-seat.md.",
+        ),
+        (
+            "seat_owner_only",
+            p::PERMISSION_DENIED,
+            "An assistant attempted to raise the project seat.",
+            "Use Project Settings or regia project seat from the maker terminal. See book/agents/agent-seat.md.",
+        ),
+        (
+            "seat_permission_denied",
+            p::PERMISSION_DENIED,
+            "The requested permission exceeds the assist seat ceiling.",
+            "Use a permitted operation or ask the maker to choose Drive. See book/agents/agent-seat.md.",
+        ),
+        (
+            "seat_staging_unsupported",
+            p::PERMISSION_DENIED,
+            "The mutation cannot be staged as an editor proposal.",
+            "Use a supported editor edit or ask the maker to perform the operation. See book/agents/agent-seat.md.",
+        ),
+        // Hair groom format and glTF guide-curve importer (book/agents/hair-groom.md, ADR-15803).
+        (
+            "groom_bad_path",
+            p::INVALID_PARAMS,
+            "The groom's binding_mesh path is not a canonical project-relative path (contains .., leading /, \\, # or empty/. segments).",
+            "Use a clean project-relative path with `/` separators such as assets/characters/hero.glb.",
+        ),
+        (
+            "groom_gltf",
+            p::INVALID_PARAMS,
+            "The glTF/GLB source file failed header, structure, URI, or buffer validation during guide-curve import.",
+            "Export a valid glTF 2.0 .glb/.gltf file with accessible buffers and try hair.groom_import again.",
+        ),
+        (
+            "groom_importer_unavailable",
+            p::INVALID_PARAMS,
+            "No glTF guide-curve importer hook is installed in this build (hair.groom_import requires the desktop asset pipeline).",
+            "Call hair.groom_import against the editor or a desktop host that installs regia_agent::groom::GroomImportHook.",
+        ),
+        (
+            "groom_invalid",
+            p::INVALID_PARAMS,
+            "A groom structural or parameter rule failed (empty guides, fewer than 2 points, width length mismatch, non-positive width, zero-length curve, invalid barycentric weights, or out-of-range interpolation/shading field).",
+            "Fix the invalid field or geometry reported in the error message; see docs/formats/groom.md for valid ranges.",
+        ),
+        (
+            "groom_io",
+            p::INVALID_PARAMS,
+            "The .glb/.gltf source or .groom.ron file could not be read or written on disk.",
+            "Verify the file exists inside the project root and the output directory is writable.",
+        ),
+        (
+            "groom_no_guides",
+            p::INVALID_PARAMS,
+            "The glTF/GLB source contained no usable guide curves matching the requested line primitives or group filter.",
+            "Export guide curves as glTF LineStrip/Lines primitives (or guides_*/guide_*/groom_* nodes) and check the group filter.",
+        ),
+        (
+            "groom_parse",
+            p::INVALID_PARAMS,
+            "The .groom.ron file exceeds the 32 MiB cap, is not UTF-8, is malformed RON, or contains an unknown field.",
+            "Check RON syntax and remove any field not listed in docs/formats/groom.md.",
+        ),
+        (
+            "groom_version",
+            p::INVALID_PARAMS,
+            "The .groom.ron format_version is 0 or newer than this build supports (v1).",
+            "Use format_version: 1 or upgrade the engine before reading a newer groom file.",
+        ),
+        (
+            "groom_wrong_extension",
+            p::INVALID_PARAMS,
+            "source does not end with .glb/.gltf, or output/path does not end with .groom.ron.",
+            "Pass a .glb/.gltf file for source and a <name>.groom.ron file for output or path.",
+        ),
+        (
+            "mesh_boolean_input",
+            p::INVALID_PARAMS,
+            "Invalid mesh boolean selector, operation, transform or non-rigid input.",
+            "Use exactly asset or entity, a valid operation and rigid geometry.",
+        ),
+        (
+            "mesh_boolean_asset",
+            p::INVALID_PARAMS,
+            "The mesh asset is unknown or not loaded.",
+            "Call assets.load with the asset path or ID first.",
+        ),
+        (
+            "mesh_boolean_entity",
+            p::INVALID_PARAMS,
+            "The operand entity has no mesh renderer.",
+            "Use scene.query_entities to select a mesh.",
+        ),
+        (
+            "mesh_boolean_limit",
+            p::INVALID_PARAMS,
+            "A mesh boolean exceeds the operand or output budget.",
+            "Reduce tessellation; see agents/mesh-boolean.",
+        ),
+        (
+            "mesh_boolean_busy",
+            p::INVALID_PARAMS,
+            "Another mesh boolean is pending in this world.",
+            "Poll agent.job_status before starting another.",
+        ),
+        (
+            "mesh_boolean_failed",
+            p::INVALID_PARAMS,
+            "Mesh validation, the boolean kernel, f32 conversion or worker execution failed.",
+            "Read the job error message; repair or rescale the geometry.",
+        ),
     ]
 }
 
@@ -23037,6 +24539,39 @@ mod tests {
         let topic = guide(&json!({ "topic": "testing" })).expect("reads");
         assert!(topic["text"].as_str().unwrap_or("").contains("wait_until"));
         assert!(guide(&json!({ "topic": "nope" })).is_err());
+    }
+
+    #[test]
+    fn guide_lists_each_exchange_dialect_and_curve_topic_once_with_its_operations() {
+        let topics = guide(&json!({})).expect("topic list");
+        let rows = topics["topics"].as_array().expect("list of topics");
+        for (name, methods, code) in [
+            (
+                "usd-export",
+                ["editor.usd_export", "editor.usd_import_report"],
+                "usd_io",
+            ),
+            ("lua-dialect", ["lua.dialect", "lua.typecheck"], "lua_dialect"),
+            (
+                "curve-editor",
+                ["editor.curve_view", "editor.curve_editor"],
+                "curve_editor_bad_index",
+            ),
+        ] {
+            assert_eq!(
+                rows.iter().filter(|row| row["topic"] == name).count(),
+                1,
+                "{name}"
+            );
+            let topic = guide(&json!({ "topic": name })).expect("read topic");
+            let body = topic["text"].as_str().expect("topic text");
+            assert!(body.contains(&format!("agents/{name}.md")), "{name}");
+            for method in methods {
+                assert!(body.contains(method), "{name} misses {method}");
+                assert!(guide_mentions(method), "{method}");
+            }
+            assert!(body.contains(code), "{name} misses {code}");
+        }
     }
 
     #[test]

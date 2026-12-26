@@ -22,6 +22,12 @@ use crate::viewport::{GizmoMode, GizmoState};
 /// Installs the editor methods on the world's [`regia_agent::extension::AgentExtension`]
 /// resource (creating it when absent).
 pub fn install(world: &mut World) {
+    world.insert_resource(regia_agent::seat::SeatRoot(agent_root));
+    world.insert_resource(regia_agent::seat::SeatHook(crate::agent_sessions::seat_dispatch));
+    world.insert_resource(regia_agent::seat::SeatLowered(
+        crate::agent_sessions::seat_lowered,
+    ));
+    world.insert_resource(crate::skin_decompose_agent::backend());
     world.insert_resource(regia_agent::AuditUndoSource {
         current: |world| {
             world
@@ -36,6 +42,7 @@ pub fn install(world: &mut World) {
     world.insert_resource(regia_agent::SceneEditHook {
         edit: crate::undo_agent::scene_edit,
     });
+    world.insert_resource(regia_agent::Pick2dHook(crate::mode2d::scene_view::pick_hook));
     crate::mesh_source::register_level_types(world);
     crate::blockout::register(world);
     crate::l10n::runtime::register(world);
@@ -212,6 +219,10 @@ pub fn install(world: &mut World) {
     // `import.materialx_report` runs the pipeline's MaterialX importer (ADR-3341).
     world.insert_resource(regia_agent::materialx_report::MaterialXReporter(
         regia_asset_pipeline::materialx_import::agent_report,
+    ));
+    // `hair.groom_import` runs the pipeline's shared glTF guide-curve importer (ADR-15803).
+    world.insert_resource(regia_agent::groom::GroomImportHook(
+        regia_asset_pipeline::guide_curves::agent_groom_import,
     ));
     crate::procgen::install(world);
     if !world.contains_resource::<crate::tools::ToolHost>() {
@@ -949,41 +960,45 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.new_project",
                 tool: "new_project",
-                description: "Create a Blank project (the same scaffolding as `regia new`) and open it.",
-                params: &[
-                    ParamSchema {
-                        name: "name",
-                        kind: "string",
-                        required: true,
-                        description: "Display name. The folder and crate name are its snake_case form.",
-                    },
-                    ParamSchema {
-                        name: "path",
-                        kind: "string",
-                        required: false,
-                        description: "Parent directory (default: the current directory).",
-                    },
-                    ParamSchema {
-                        name: "template",
-                        kind: "string",
-                        required: false,
-                        description: "Template id: `blank`, `first_person`, `third_person`, or \
-                                     `top_down` (same set as `regia new` minus `quick`).",
-                    },
-                    ParamSchema {
-                        name: "revision_control",
-                        kind: "boolean",
-                        required: false,
-                        description: "Set up revision control in the new project, as \
-                                     `editor.vcs_setup` does (default false). A setup failure is a \
-                                     line in `warning`; the project stays open.",
-                    },
-                ],
-                result: "{ root, warning, revision_control? }",
+                description: "Create a project (the same scaffolding and choices as `regia new`) and open it with its \
+                              startup level. See project.new for the params and error codes. Opening refusals \
+                              return the created root with a warning. `revision_control` also sets up git.",
+                params: EDITOR_NEW_PROJECT_PARAMS,
+                result: "{ root, warning, crate_name, id, warnings, seat, revision_control? }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
             editor_new_project as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "project.new",
+                tool: "project_new",
+                description: "Create a project from a template with its gameplay, starter content, platforms and \
+                              agent seat, without opening it (docs/specs/143 § 3.7). Codes (data.code): \
+                              template_not_found, template_unavailable, name_invalid, target_exists, \
+                              starter_pack_missing, gameplay_unavailable, platform_unknown, seat_invalid, \
+                              location_not_writable, invalid_params (conflicting path and parent).",
+                params: NEW_PROJECT_PARAMS,
+                result: "{ root, crate_name, id, warnings, seat }",
+                mutating: true,
+                permission: Permission::EditScene,
+            },
+            project_new as Handler,
+        ),
+        (
+            MethodSchema {
+                name: "project.templates",
+                tool: "project_templates",
+                description: "The project templates: descriptor fields, the gallery thumbnail as an absolute path \
+                              (null without an engine checkout) and whether that file exists.",
+                params: &[],
+                result: "{ templates: [{ id, title, summary, kind, dimension, gameplay, gallery, platforms, \
+                         starter_default, thumbnail, thumbnail_exists, editor }], engine }",
+                mutating: false,
+                permission: Permission::Read,
+            },
+            project_templates as Handler,
         ),
         (
             MethodSchema {
@@ -1125,6 +1140,28 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
             editor_edit_material as Handler,
         ),
     ];
+    methods.push((MethodSchema {
+        name: "editor.seat_client", tool: "editor_seat_client", description: "Disconnect an outside assistant or allow it for this editor session; maker control.",
+        params: &[ParamSchema { name: "session", kind: "integer", required: true, description: "The connected session id." }, ParamSchema { name: "action", kind: "string", required: true, description: "disconnect or allow" }],
+        result: "session state", permission: Permission::EditScene, mutating: true,
+    }, crate::agent_sessions::seat_client as Handler));
+    methods.push((
+        MethodSchema {
+            name: "editor.save",
+            tool: "editor_save",
+            description: "Save the open level to disk; alias of editor.save_level.",
+            params: &[ParamSchema {
+                name: "path",
+                kind: "string",
+                required: false,
+                description: "Project-relative level path; defaults to its last path.",
+            }],
+            result: "{ path, bytes }",
+            permission: Permission::EditScene,
+            mutating: true,
+        },
+        editor_save_level as Handler,
+    ));
     methods.extend(crate::viewport_agent::methods());
     methods.extend(crate::theme::methods());
     // Independent viewports (`editor.viewport_instance*`, `editor.viewport_link`).
@@ -1205,6 +1242,8 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::blockout::methods());
     // Polygon modeling documents and their GLB export (`editor.model_*`, spec 127 § 11).
     methods.extend(crate::modeling_export::methods());
+    methods.extend(crate::geometry_processing::methods());
+    methods.extend(crate::model_subdivision::methods());
     // UV editor channels, seams, unwrap, pack, align/distribute, view and save (`editor.uv_*`, ADR-14250).
     methods.extend(crate::uv_editor::agent::methods());
     // Layer delete with the `layer_in_use` refusal (`editor.layer_delete`, spec 37 § 4.4).
@@ -1278,6 +1317,7 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::lightmap_panel::methods());
     // Editor tools (ADR-1523); `editor.tool_call` and `editor.tool_poll` are deferred, see `install`.
     methods.extend(crate::tools::agent::methods());
+    methods.extend(crate::addon_manager::methods());
     // The UI designer (`editor.ui_designer_*`, ADR-1811).
     methods.extend(crate::ui_designer_agent::methods());
     methods.extend(crate::ui_inspector::methods());
@@ -1299,6 +1339,8 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::mesh_image_agent::methods());
     // The 2D mode (`editor.mode2d_*`, `editor.tile_stroke`, `editor.tilemap_save`, ADR-1889).
     methods.extend(crate::mode2d::methods());
+    methods.extend(crate::mode2d::scene_view::methods());
+    methods.extend(crate::handles::handle2d::methods());
     // The gameplay data panels (`editor.tables_panel_*`, ..., `book/agents/editor-data-panels.md`, ADR-2031).
     methods.extend(crate::tables_panel::methods());
     methods.extend(crate::abilities_panel::methods());
@@ -1326,6 +1368,8 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     // The editor baseline: preferences, keymap, layout, Project Settings (ADR-2321).
     methods.extend(crate::baseline_agent::methods());
     methods.extend(crate::project_settings_ext::methods());
+    // The [game2d] table (`editor.project2d_get`, `editor.project2d_set`, ADR-15289).
+    methods.extend(crate::project2d::methods());
     // The physics layer matrix (`editor.physics_layers_get`, `editor.physics_layers_edit`, ADR-7233).
     methods.extend(crate::physics_matrix::methods());
     // Named render layers (`editor.render_layers_get`, `editor.render_layers_edit`, ADR-13580).
@@ -1516,6 +1560,12 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     methods.extend(crate::inspector::asset_field_agent::methods());
     // Launch standalone and on an Android device (`editor.launch*`, ADR-8980).
     methods.extend(crate::launch::methods());
+    // The dock on play and stop (`editor.play_dock`, ADR-13414).
+    methods.extend(crate::pie_dock::methods());
+    // Play window placement and always-on-top (`editor.play_window_placement`, ADR-13414).
+    methods.extend(crate::play_placement::methods());
+    // IDE workspace and debug-launch files (`editor.ide_files`, ADR-13414).
+    methods.extend(crate::ide_files::methods());
     // Launched-game IDE code watch (`editor.launch_code_watch`, spec 20 § 7.1, ADR-14453).
     methods.extend(crate::launch_code_watch::methods());
     methods.extend(crate::device_mirror::methods());
@@ -1590,6 +1640,7 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     // `editor.mesh_helper`, ADR-7771).
     methods.extend(crate::preview_scene::methods());
     methods.extend(crate::asset_viewer::mesh_helper_methods());
+    methods.extend(crate::mesh_attach_points::methods());
     // Outliner rows: configuration warnings, change kind, columns, tags, unique names (ADR-7772).
     methods.extend(crate::config_checks::methods());
     methods.extend(crate::change_kind::methods());
@@ -1776,6 +1827,7 @@ pub fn all_methods() -> Vec<(MethodSchema, Handler)> {
     // Agent focus, changes outline and camera follow (`editor.agent_focus`,
     // `editor.agent_changes_highlight`, `editor.collab_follow`; ADR-16516).
     methods.extend(crate::agent_presence::methods());
+    methods.extend(crate::geometry_nodes::methods());
     methods
 }
 
@@ -3284,7 +3336,10 @@ fn editor_create_asset(world: &mut World, params: &Value) -> Result<Value, RpcEr
             .to_string();
         regia_agent::req_path::project_path_in(&root, "parent", &format!("assets/{parent_rel}"))?;
         return match crate::content::create_material_instance(&root, path, &parent_rel) {
-            Ok(created) => Ok(json!({ "path": created })),
+            Ok(created) => {
+                crate::content_actions::record_created_asset(world, &root, &created);
+                Ok(json!({ "path": created }))
+            }
             Err(message) => Err(RpcError::invalid_params(format!(
                 "cannot create {path}: {message}"
             ))),
@@ -3296,7 +3351,10 @@ fn editor_create_asset(world: &mut World, params: &Value) -> Result<Value, RpcEr
         .cloned();
     let guard = registry.as_ref().map(|r| r.read());
     match crate::content::create_asset_of_type(&root, kind, path, type_path, guard.as_deref()) {
-        Ok(created) => Ok(json!({ "path": created })),
+        Ok(created) => {
+            crate::content_actions::record_created_asset(world, &root, &created);
+            Ok(json!({ "path": created }))
+        }
         Err(message) => Err(RpcError::invalid_params(format!(
             "cannot create {path}: {message}"
         ))),
@@ -3466,34 +3524,277 @@ fn editor_close_prefab(world: &mut World, params: &Value) -> Result<Value, RpcEr
     }
 }
 
-/// `editor.new_project`.
+/// The params `editor.new_project` and `project.new` share (`docs/specs/143` § 3.7).
+const NEW_PROJECT_PARAMS: &[ParamSchema] = &[
+    ParamSchema {
+        name: "name",
+        kind: "string",
+        required: true,
+        description: "Display name. The folder and crate name are its snake_case form.",
+    },
+    ParamSchema {
+        name: "path",
+        kind: "string",
+        required: false,
+        description: "Parent directory (default: the current directory).",
+    },
+    ParamSchema {
+        name: "parent",
+        kind: "string",
+        required: false,
+        description: "Parent directory alias for path. When both are supplied, their values must match.",
+    },
+    ParamSchema {
+        name: "template",
+        kind: "string",
+        required: false,
+        description: "Template id or alias from project.templates (default `blank`). `quick` answers \
+                      template_unavailable: `regia new --template quick` creates it.",
+    },
+    ParamSchema {
+        name: "gameplay",
+        kind: "string",
+        required: false,
+        description: "`visual` or `rust` (default: the template's first variant).",
+    },
+    ParamSchema {
+        name: "starter",
+        kind: "string|bool",
+        required: false,
+        description: "`on`, `off` or a starter pack id (default: on when the template has a pack).",
+    },
+    ParamSchema {
+        name: "platforms",
+        kind: "array|string",
+        required: false,
+        description: "Target platforms, an array or a comma list (default: the host OS).",
+    },
+    ParamSchema {
+        name: "seat",
+        kind: "string",
+        required: false,
+        description: "Agent seat: `drive`, `assist` or `off` (default `assist`).",
+    },
+];
+
+/// The params of `editor.new_project`: the shared list and the revision control choice, which needs
+/// the opened project.
+const EDITOR_NEW_PROJECT_PARAMS: &[ParamSchema] = &[
+    ParamSchema {
+        name: "name",
+        kind: "string",
+        required: true,
+        description: "Display name. The folder and crate name are its snake_case form.",
+    },
+    ParamSchema {
+        name: "path",
+        kind: "string",
+        required: false,
+        description: "Parent directory (default: the current directory).",
+    },
+    ParamSchema {
+        name: "parent",
+        kind: "string",
+        required: false,
+        description: "Parent directory alias for path. When both are supplied, their values must match.",
+    },
+    ParamSchema {
+        name: "template",
+        kind: "string",
+        required: false,
+        description: "Template id or alias from project.templates (default `blank`). `quick` answers \
+                      template_unavailable: `regia new --template quick` creates it.",
+    },
+    ParamSchema {
+        name: "gameplay",
+        kind: "string",
+        required: false,
+        description: "`visual` or `rust` (default: the template's first variant).",
+    },
+    ParamSchema {
+        name: "starter",
+        kind: "string|bool",
+        required: false,
+        description: "`on`, `off` or a starter pack id (default: on when the template has a pack).",
+    },
+    ParamSchema {
+        name: "platforms",
+        kind: "array|string",
+        required: false,
+        description: "Target platforms, an array or a comma list (default: the host OS).",
+    },
+    ParamSchema {
+        name: "seat",
+        kind: "string",
+        required: false,
+        description: "Agent seat: `drive`, `assist` or `off` (default `assist`).",
+    },
+    ParamSchema {
+        name: "revision_control",
+        kind: "boolean",
+        required: false,
+        description: "Set up revision control in the new project, as `editor.vcs_setup` does (default \
+                      false). A setup failure is a line in `warning`; the project stays open.",
+    },
+];
+
+/// The error a refused project creation answers: `data.code` is the spec 143 § 3.7 code.
+fn creation_error(code: &str, message: impl Into<String>) -> RpcError {
+    let (number, hint) = match code {
+        "template_not_found" => (
+            regia_agent::protocol::NOT_FOUND,
+            "project.templates lists the template ids",
+        ),
+        "template_unavailable" => (
+            regia_agent::protocol::UNSUPPORTED,
+            "create this template with `regia new --template <id>`",
+        ),
+        "target_exists" => (
+            regia_agent::protocol::INVALID_PARAMS,
+            "pick another name or parent directory",
+        ),
+        "location_not_writable" => (
+            regia_agent::protocol::INTERNAL_ERROR,
+            "check that the parent directory exists and is writable",
+        ),
+        _ => (
+            regia_agent::protocol::INVALID_PARAMS,
+            "project.templates lists each template's gameplay variants and platforms",
+        ),
+    };
+    RpcError::new(number, code, message, hint)
+}
+
+/// [`crate::project::NewProjectChoices`] from the shared params.
+fn new_project_choices(params: &Value) -> Result<crate::project::NewProjectChoices, RpcError> {
+    let text = |key: &str| -> Result<Option<String>, RpcError> {
+        match params.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(RpcError::wrong_type(key, "a string")),
+        }
+    };
+    let name = text("name")?.ok_or_else(|| RpcError::invalid_params("`name` is required"))?;
+    let starter = match params.get("starter") {
+        Some(Value::Bool(on)) => Some(if *on { "on" } else { "off" }.to_string()),
+        _ => text("starter")?,
+    };
+    let platforms = match params.get("platforms") {
+        Some(Value::Array(items)) => Some(
+            items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| RpcError::wrong_type("platforms", "an array of strings"))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .join(","),
+        ),
+        _ => text("platforms")?,
+    };
+    let options = regia_templates::CreationOptions::parse(
+        text("gameplay")?.as_deref(),
+        starter.as_deref(),
+        platforms.as_deref(),
+        text("seat")?.as_deref(),
+    )
+    .map_err(|err| creation_error(err.code(), err.to_string()))?;
+    let path = text("path")?;
+    let parent = text("parent")?;
+    if let (Some(path), Some(parent)) = (&path, &parent)
+        && path != parent
+    {
+        return Err(RpcError::new(
+            regia_agent::protocol::INVALID_PARAMS,
+            "invalid_params",
+            "`path` and `parent` must match when both are supplied",
+            "supply one parent directory, or matching path and parent values",
+        ));
+    }
+    Ok(crate::project::NewProjectChoices {
+        name,
+        parent: std::path::PathBuf::from(parent.or(path).unwrap_or_else(|| ".".into())),
+        template: text("template")?.unwrap_or_else(|| "blank".into()),
+        options,
+    })
+}
+
+fn created_json(created: &crate::project::CreatedProjectInfo) -> Value {
+    json!({
+        "root": created.root.display().to_string(),
+        "crate_name": created.crate_name,
+        "id": created.id,
+        "warnings": created.warnings,
+        "seat": created.seat.as_str(),
+    })
+}
+
+/// `editor.new_project`: create, then open.
 fn editor_new_project(world: &mut World, params: &Value) -> Result<Value, RpcError> {
-    let name = params
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| RpcError::invalid_params("`name` is required"))?;
-    let template = params.get("template").and_then(Value::as_str).unwrap_or("blank");
-    let parent = params.get("path").and_then(Value::as_str).unwrap_or(".");
+    let choices = new_project_choices(params)?;
     let revision_control = match params.get("revision_control") {
         None | Some(Value::Null) => false,
         Some(value) => value
             .as_bool()
             .ok_or_else(|| RpcError::wrong_type("revision_control", "a boolean"))?,
     };
-    match crate::project::create_and_open(world, name, std::path::Path::new(parent), template) {
-        Ok(mut opened) => {
-            let setup = revision_control
-                .then(|| crate::project::set_up_revision_control(world, &mut opened))
-                .flatten();
-            let mut answer = opened_json(&opened);
-            if revision_control {
-                answer["revision_control"] = setup.map_or(Value::Null, |report| report.to_json());
-            }
-            Ok(answer)
-        }
-        Err(message) => Err(RpcError::invalid_params(message)),
+    let (created, mut opened) = crate::project::create_and_open_with(world, &choices)
+        .map_err(|failure| creation_error(failure.code, failure.message))?;
+    let setup = revision_control
+        .then(|| crate::project::set_up_revision_control(world, &mut opened))
+        .flatten();
+    let mut out = created_json(&created);
+    if revision_control {
+        out["revision_control"] = setup.map_or(Value::Null, |report| report.to_json());
     }
+    if let Value::Object(map) = &mut out {
+        map.insert("root".into(), json!(opened.root.display().to_string()));
+        map.insert("warning".into(), json!(opened.warning));
+    }
+    Ok(out)
+}
+
+/// `project.new`: create without opening.
+fn project_new(_world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let choices = new_project_choices(params)?;
+    crate::project::create_project(&choices)
+        .map(|created| created_json(&created))
+        .map_err(|failure| creation_error(failure.code, failure.message))
+}
+
+/// `project.templates`.
+fn project_templates(_world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+    let engine = crate::scaffold::engine_checkout();
+    let templates: Vec<Value> = regia_templates::descriptors()
+        .iter()
+        .map(|d| {
+            let thumbnail = engine
+                .as_ref()
+                .map(|root| crate::project::template_thumbnail(root, d));
+            json!({
+                "id": d.id,
+                "title": d.title,
+                "summary": d.summary,
+                "kind": format!("{:?}", d.kind).to_ascii_lowercase(),
+                "dimension": d.dimension.as_str(),
+                "gameplay": d.gameplay.iter().map(|g| g.as_str()).collect::<Vec<_>>(),
+                "gallery": d.gallery,
+                "platforms": d.platforms,
+                "starter_default": match &d.starter_default {
+                    regia_templates::StarterDefault::Pack(id) => Some(id.as_str()),
+                    _ => None,
+                },
+                "thumbnail": thumbnail.as_ref().map(|p| p.display().to_string()),
+                "thumbnail_exists": thumbnail.as_ref().is_some_and(|p| p.is_file()),
+                "editor": d.kind != regia_templates::TemplateKind::Minimal,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "templates": templates,
+        "engine": engine.map(|p| p.display().to_string()),
+    }))
 }
 
 /// `editor.open_project`.
@@ -5079,6 +5380,7 @@ mod tests {
             "riggraph.pick",
             "riggraph.key",
             "riggraph.gesture",
+            "riggraph.panel",
         ];
         for required in &riggraph_names {
             assert!(names.contains(required), "missing {required} in {names:?}");
@@ -5086,7 +5388,7 @@ mod tests {
         assert_eq!(
             names.iter().filter(|name| name.starts_with("riggraph.")).count(),
             riggraph_names.len(),
-            "the specified Rig Graph methods (spec 104 § 9, plus the § 7 viewport posing ones), no others"
+            "the specified Rig Graph methods (spec 104 § 9, plus the § 7 viewport posing ones and the panel controls), no others"
         );
         // ADR-11271: `agent.panel` aliases `editor.agent_sessions` (book/agents/agent-panel.md); it is the
         // only other name outside `editor.*` and is registered exactly once.
@@ -5095,11 +5397,37 @@ mod tests {
             1,
             "the agent.panel alias of editor.agent_sessions"
         );
+        let geonodes_names = [
+            "geonodes.create",
+            "geonodes.add_node",
+            "geonodes.connect",
+            "geonodes.set_params",
+            "geonodes.set_output",
+            "geonodes.remove_node",
+            "geonodes.disconnect",
+            "geonodes.evaluate",
+            "geonodes.stats",
+            "geonodes.document",
+            "geonodes.catalog",
+            "geonodes.load",
+            "geonodes.save",
+        ];
+        for required in &geonodes_names {
+            assert!(names.contains(required), "missing {required} in {names:?}");
+        }
+        assert_eq!(
+            names.iter().filter(|name| name.starts_with("geonodes.")).count(),
+            geonodes_names.len()
+        );
+        // Spec 143 § 3.7 names project creation `project.new` and `project.templates`: the editor
+        // registers them because the scaffolding is editor-side.
         for (method, _) in &methods {
             assert!(
                 method.name.starts_with("editor.")
+                    || geonodes_names.contains(&method.name)
                     || riggraph_names.contains(&method.name)
-                    || method.name == "agent.panel",
+                    || method.name == "agent.panel"
+                    || ["project.new", "project.templates"].contains(&method.name),
                 "{}",
                 method.name
             );

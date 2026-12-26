@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "shared/assets/audio/hit.wav",
+    origin: Generated(
+        generator: "regia_templates:audiogen",
+        seed: 1103,
+        params_hash: "b3:d7389fc7ad8c3b9df59d1c8cd40cdf149f462f1c2c93a4a9040e6e65e22cefba",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:3fdea87aca3f391a0e1364ad2ca71badaad282fa1f740994e85066a66afd74ca",
+)

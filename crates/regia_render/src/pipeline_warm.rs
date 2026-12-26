@@ -3206,6 +3206,7 @@ impl crate::FrameRenderer {
         // the probe volume, so a warm at the default tier left an Ultra frame to rebuild the probes.
         self.set_valley_mist(frame.valley_mist.clone());
         self.set_sparse_volumes(&frame.sparse_volumes, frame.volume_quality);
+        self.set_gaussian_splats(frame.splat_scene.clone());
         self.set_dynamic_gi_tier(frame.dynamic_gi_tier);
         self.set_radiance_cache(frame.radiance_cache);
         self.set_two_phase_occlusion(frame.two_phase_occlusion);
@@ -5309,6 +5310,7 @@ pub fn canonical_frame() -> crate::ExtractedFrame {
         camera: ExtractedCamera {
             eye: [0.0, 3.0, 4.0],
             target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 100.0,

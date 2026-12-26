@@ -67,3 +67,10 @@ fn the_sun_trace_ray_query_pass_is_valid_spirv() {
 fn the_rt_reflections_pass_is_valid_spirv() {
     check("rt_reflections_ray_query.wgsl", regia_render::RT_REFLECTIONS_WGSL);
 }
+
+/// ReSTIR GI with global-buffer hit attributes (ADR-16043, ADR-16679): valid SPIR-V without
+/// `wgpu_ray_query_vertex_return`.
+#[test]
+fn the_restir_gi_pass_is_valid_spirv() {
+    check("restir_gi.wgsl", regia_render::restir_gi::RESTIR_GI_WGSL);
+}

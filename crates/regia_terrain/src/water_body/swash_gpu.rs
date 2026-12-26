@@ -1285,6 +1285,19 @@ impl SwashGpu {
         }
     }
 
+    /// Replaces the whole bed with `bed` and restarts the strip from still sea level over it.
+    ///
+    /// Unlike [`Self::sync_bed`], which keeps each cell's water depth through a local edit, this
+    /// leaves no water of the old beach standing on the new one.
+    pub fn rebuild_bed(&mut self, bed: &dyn SwashBedSource) {
+        self.deepest_estimate = estimate_max_depth(&self.config, bed);
+        if let Some(strip) = &mut self.strip {
+            strip.initialize_from_bed(&self.queue, &self.config, bed);
+            self.bed_dirty = false;
+            self.reset();
+        }
+    }
+
     /// Uploads an explicit unpadded `[h, u, v, bed]` state array directly onto the GPU (used by
     /// parity and analytic tests).
     pub fn upload_state(&mut self, unpadded_state: &[[f32; 4]]) {
@@ -1944,7 +1957,7 @@ mod tests {
 
     #[test]
     fn gpu_matches_cpu_reference_on_runup_and_crater_flood() {
-        let device = RenderDevice::headless().expect("headless GPU device");
+        let device = RenderDevice::shared_headless().expect("headless GPU device");
         let cfg = SwashConfig {
             origin: [0.0, 0.0],
             strip_size: [16.0, 16.0],

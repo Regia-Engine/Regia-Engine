@@ -113,7 +113,9 @@ the defaults are shown and `has_lens` is `false`.
 
 Params: `entity` and any of the `lens` fields above (`exposure_mode`, `manual_ev100`, `iso`,
 `shutter_seconds`, `shutter_reference_fps`, `aperture`, `focal_length_mm`, `sensor_height_mm`,
-`focus_distance`, `depth_of_field`, `shutter_angle`, `motion_blur_samples`). `exposure_mode: manual`
+`focus_distance`, `depth_of_field`, `shutter_angle`, `motion_blur_samples`, plus `max_blur_fraction`
+0.005–0.25 for high-speed motion blur clamping via `MotionBlurSettings`; see
+[High-speed camera](camera-highspeed.md)). `exposure_mode: manual`
 needs `manual_ev100` unless the lens is already manual; `manual_ev100` alone retunes a manual lens.
 `focal_length_mm: null` clears the focal length. Result: `{ entity, created, before, after, derived }`.
 

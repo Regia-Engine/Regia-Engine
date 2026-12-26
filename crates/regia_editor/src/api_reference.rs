@@ -30,7 +30,8 @@
 //! - **Agent methods**: the built-in protocol methods ([`regia_agent::schema::METHODS`]) and the
 //!   editor's extension methods, with their parameters, result, permission and (for built-in
 //!   methods) the errors, cost and example from [`regia_agent::contract`]. A method without a
-//!   contract example gets one built from its required parameters.
+//!   contract example gets one built from its required parameters. A method's lifecycle flag
+//!   (`deprecated` or `experimental`) is that entry's badge, the same two words reflected items use.
 //! - **Reflected types** from the editor's [`AppTypeRegistry`]: components, resources and other
 //!   named types, their fields and enum variants, their doc comments, and the
 //!   [`EditorStatus`] attribute as a badge.
@@ -400,6 +401,10 @@ pub fn agent_method_entries<'a>(methods: impl IntoIterator<Item = &'a MethodSche
                 entry.details.push(format!("cost: {}", contract.cost.name()));
             }
             entry.keywords = vec![method.tool.to_owned()];
+            entry.badge = regia_agent::schema::method_lifecycle(method.name).map(|life| match life {
+                regia_agent::schema::MethodLifecycle::Deprecated => Badge::Deprecated,
+                regia_agent::schema::MethodLifecycle::Experimental => Badge::Experimental,
+            });
             let example = contract.map_or_else(|| placeholder_params(method.params), |c| c.example_json());
             entry.example = Some(call_example(method.name, example));
             entry
@@ -605,6 +610,13 @@ pub const LUA_API: &[LuaApiItem] = &[
         example: "regia.emit(\"lamp_toggled\", { on = true })",
     },
     LuaApiItem {
+        name: "regia.emit_vec3",
+        kind: EntryKind::LuaFunction,
+        signature: "regia.emit_vec3(name, x, y, z, target?)",
+        summary: "Sends the same event as regia.emit(name, regia.vec3(x, y, z), target) without making the vector value, so a call every tick leaves no garbage.",
+        example: "regia.emit_vec3(\"wind\", 1.0, 0.0, 0.5)",
+    },
+    LuaApiItem {
         name: "regia.log",
         kind: EntryKind::LuaFunction,
         signature: "regia.log(...)",
@@ -752,11 +764,25 @@ pub const LUA_API: &[LuaApiItem] = &[
         example: "local index = regia.spatial_index({ cell = 32 })\nindex:build(#units, xyz)",
     },
     LuaApiItem {
+        name: "regia.shared_index",
+        kind: EntryKind::LuaFunction,
+        signature: "regia.shared_index() -> index",
+        summary: "Returns a handle to the grid index the host publishes each tick; pass it to regia.query_batch, or read a row with index:position(row).",
+        example: "local index = regia.shared_index()\nlocal out, total = regia.query_batch(index, { kind = \"nearest\", from = { 1, 2 }, radius = 50 })",
+    },
+    LuaApiItem {
         name: "regia.query_batch",
         kind: EntryKind::LuaFunction,
         signature: "regia.query_batch(index, spec, out?) -> out, total",
         summary: "Answers many nearest, within, sector or line queries against a spatial index in one call, in query order.",
         example: "local out, total = regia.query_batch(index, { kind = \"nearest\", from = { 1, 2 }, radius = 50 })",
+    },
+    LuaApiItem {
+        name: "regia.tune",
+        kind: EntryKind::LuaField,
+        signature: "regia.tune: { dial(options), get(id) }",
+        summary: "Live tuning dials: regia.tune.dial{ id, group, kind, value, min, max } registers one, regia.tune.get(id) reads its committed value.",
+        example: "regia.tune.dial({ id = \"car.grip\", group = \"car\", kind = \"f32\", value = 1.0, min = 0.5, max = 2.0 })\nlocal grip = regia.tune.get(\"car.grip\")",
     },
     LuaApiItem {
         name: "e:alive",
@@ -2144,6 +2170,39 @@ mod tests {
         assert_eq!(gizmo.members.len(), 2);
         assert!(entries.iter().all(|e| !e.name.contains('<')));
         assert_eq!(hit_json(gizmo)["badges"], json!(["experimental"]));
+    }
+
+    /// Agent methods take the same deprecated and experimental badges as reflected items, from
+    /// the method lifecycle flag. A stable method has no badge.
+    #[test]
+    fn kib_agent_discovery_contracts_method_badges() {
+        let probe = MethodSchema {
+            name: "agent.lifecycle_probe",
+            tool: "",
+            description: "lifecycle fixture",
+            params: &[],
+            result: "{}",
+            mutating: false,
+            permission: Permission::Read,
+        };
+        let entries = agent_method_entries([&probe]);
+        assert_eq!(entries[0].badge, Some(Badge::Experimental));
+        assert_eq!(hit_json(&entries[0])["badges"], json!(["experimental"]));
+        let retired = MethodSchema {
+            name: "agent.lifecycle_retired",
+            tool: "",
+            description: "lifecycle fixture",
+            params: &[],
+            result: "{}",
+            mutating: false,
+            permission: Permission::Read,
+        };
+        let entries = agent_method_entries([&retired]);
+        assert_eq!(entries[0].badge, Some(Badge::Deprecated));
+        assert_eq!(hit_json(&entries[0])["badges"], json!(["deprecated"]));
+        let hello = regia_agent::schema::method("agent.hello").expect("hello");
+        let entries = agent_method_entries([hello]);
+        assert_eq!(entries[0].badge, None);
     }
 
     #[test]

@@ -525,7 +525,8 @@ pub fn variant_dialog(ctx: &egui::Context, world: &mut World) {
         });
         ui.horizontal(|ui| {
             let label = ui.label(tr!("ed-prefab-variant-edit-file-assets", "File assets/"));
-            ui.text_edit_singleline(&mut dialog.path).labelled_by(label.id);
+            ui.add(crate::controls::floor_text_line(ui, &mut dialog.path))
+                .labelled_by(label.id);
         });
         if let Some(error) = &dialog.error {
             ui.colored_label(ui.visuals().error_fg_color, error);

@@ -166,7 +166,7 @@ fn read_raw(path: &Path, bits: u32) -> Vec<u16> {
 /// A fresh headless app showing a still shaded triangle; runs `script` against its agent with
 /// the output root and returns the project dir (removed by the caller).
 fn run(tag: &str, script: impl FnOnce(&mut Client, &Path) + Send + 'static) -> PathBuf {
-    let project = regia_test_utils::unique_temp_dir(&format!("render-out-frames-{tag}"));
+    let project = regia_test_utils::unique_drive_project(&format!("render-out-frames-{tag}"));
     let out = project.join("out");
 
     let mut app = App::new();

@@ -693,6 +693,7 @@ PhysicsWorld impl BodyOps	impl BodyOps for PhysicsWorld
 PhysicsWorld impl Default	impl Default for PhysicsWorld
 PhysicsWorld impl EventSource	impl EventSource for PhysicsWorld
 PhysicsWorld impl JointOps	impl JointOps for PhysicsWorld
+PhysicsWorld impl MultirotorBodySeam	impl MultirotorBodySeam for PhysicsWorld
 PhysicsWorld impl QueryOps	impl QueryOps for PhysicsWorld
 PhysicsWorld impl Resource	derive(Resource)
 PhysicsWorld impl ShapeOps	impl ShapeOps for PhysicsWorld
@@ -1283,6 +1284,7 @@ authored_collision::AuthoredCollision	pub use AuthoredCollision
 authored_collision::AuthoredCollisionStatus	pub use AuthoredCollisionStatus
 authored_collision::attach_authored_colliders	pub fn attach_authored_colliders(_: Query<(Entity, &AuthoredCollision, Option<&RigidBody>), Pending>, _: Option<ResMut<AssetServer>>, _: Option<Res<regia_ecs::spawn_order::SpawnOrder<AuthoredCollision>>>, _: Commands)
 authored_collision::collider_from_set	pub fn collider_from_set(_: &CookedCollisionSet, _: bool) -> Option<(Collider, usize)>
+authored_collision::collider_from_set_scaled	pub fn collider_from_set_scaled(_: &CookedCollisionSet, _: bool, _: f32) -> Option<(Collider, usize)>
 authored_collision::kind_counts	pub fn kind_counts(_: &CookedCollisionSet) -> [(CollisionProxyKind, usize); 5]
 authored_collision::load_authored_collision	pub fn load_authored_collision(_: &mut AssetServer, _: &str) -> Result<Option<CookedCollisionSet>, (&'static str, String)>
 authored_collision::shape_from_cooked	pub fn shape_from_cooked(_: &CookedCollisionShape, _: bool) -> (Transform, ColliderShape, bool)
@@ -1650,6 +1652,22 @@ cloth::DEFAULT_STIFF_LIMIT	pub const DEFAULT_STIFF_LIMIT: f32
 cloth::DEFAULT_STIFF_TARGET	pub const DEFAULT_STIFF_TARGET: f32
 cloth::DIGEST_VERSION	pub const DIGEST_VERSION: u32
 cloth::FAULT_EVENTS_MAX	pub const FAULT_EVENTS_MAX: usize
+cloth::GarmentError	pub enum GarmentError { AssetInvalid { reason: String }, UnsupportedVersion { found: u32, supported: u32 }, BadLayer { reason: String }, BadStitch { reason: String }, BadPattern { reason: String } }
+cloth::GarmentError impl Clone	derive(Clone)
+cloth::GarmentError impl Debug	derive(Debug)
+cloth::GarmentError impl Eq	derive(Eq)
+cloth::GarmentError impl Error	derive(Error)
+cloth::GarmentError impl PartialEq	derive(PartialEq)
+cloth::GarmentError::code	pub fn code(&self) -> &'static str
+cloth::GarmentSource	pub struct GarmentSource { pub format_version: u32, pub name: String, pub skeleton: Option<String>, pub solver: GarmentSolverChoice, pub model: Option<ModelRef>, pub layers: Vec<GarmentLayerSource>, pub stitches: Vec<StitchDef>, pub tets: Option<GarmentTetPart>, pub collision: GarmentCollision, pub learned_params: LearnedClothParams, pub xpbd_fallback: ClothParams, pub lods: Vec<GarmentLodSource> }
+cloth::GarmentSource impl Clone	derive(Clone)
+cloth::GarmentSource impl Debug	derive(Debug)
+cloth::GarmentSource impl Deserialize	derive(Deserialize)
+cloth::GarmentSource impl PartialEq	derive(PartialEq)
+cloth::GarmentSource impl Serialize	derive(Serialize)
+cloth::GarmentSource::from_ron_str	pub fn from_ron_str(_: &str) -> Result<Self, GarmentError>
+cloth::GarmentSource::to_ron_string	pub fn to_ron_string(&self) -> Result<String, GarmentError>
+cloth::GarmentSource::validate	pub fn validate(&self) -> Result<(), GarmentError>
 cloth::GridEdge	pub enum GridEdge { Top, Bottom, Left, Right }
 cloth::GridEdge impl Clone	derive(Clone)
 cloth::GridEdge impl Copy	derive(Copy)
@@ -2031,6 +2049,141 @@ cloth::asset::cooked_soft_schema_fingerprint	pub fn cooked_soft_schema_fingerpri
 cloth::asset::soft_migration_sources	pub fn soft_migration_sources() -> Vec<u32>
 cloth::asset::soft_schema_fingerprint	pub fn soft_schema_fingerprint() -> String
 cloth::asset::vertex_normals	pub fn vertex_normals(_: &[Vec3], _: &[[u32; 3]], _: &mut Vec<Vec3>)
+cloth::garment	pub mod garment
+cloth::garment::BodyMeshCollider	pub struct BodyMeshCollider { pub mesh: MeshRef, pub contact_radius: f32, pub friction: f32 }
+cloth::garment::BodyMeshCollider impl Clone	derive(Clone)
+cloth::garment::BodyMeshCollider impl Debug	derive(Debug)
+cloth::garment::BodyMeshCollider impl Deserialize	derive(Deserialize)
+cloth::garment::BodyMeshCollider impl PartialEq	derive(PartialEq)
+cloth::garment::BodyMeshCollider impl Serialize	derive(Serialize)
+cloth::garment::GARMENT_FORMAT_VERSION	pub const GARMENT_FORMAT_VERSION: u32
+cloth::garment::GARMENT_MAP_NAMES	pub const GARMENT_MAP_NAMES: [&str; 10]
+cloth::garment::GarmentCollision	pub struct GarmentCollision { pub proxies: Vec<String>, pub stand_ins: Vec<StandInProxy>, pub body_mesh: Option<BodyMeshCollider> }
+cloth::garment::GarmentCollision impl Clone	derive(Clone)
+cloth::garment::GarmentCollision impl Debug	derive(Debug)
+cloth::garment::GarmentCollision impl Default	derive(Default)
+cloth::garment::GarmentCollision impl Deserialize	derive(Deserialize)
+cloth::garment::GarmentCollision impl PartialEq	derive(PartialEq)
+cloth::garment::GarmentCollision impl Serialize	derive(Serialize)
+cloth::garment::GarmentError	pub use cloth::GarmentError
+cloth::garment::GarmentLayerSource	pub struct GarmentLayerSource { pub name: String, pub layer_index: u8, pub sim_mesh: MeshRef, pub render_mesh: Option<RenderMeshRef>, pub layer_gap: f32, pub pattern_rest: PatternRestKind, pub rest_dihedrals: RestDihedralMode, pub maps: BTreeMap<String, MapData> }
+cloth::garment::GarmentLayerSource impl Clone	derive(Clone)
+cloth::garment::GarmentLayerSource impl Debug	derive(Debug)
+cloth::garment::GarmentLayerSource impl Deserialize	derive(Deserialize)
+cloth::garment::GarmentLayerSource impl PartialEq	derive(PartialEq)
+cloth::garment::GarmentLayerSource impl Serialize	derive(Serialize)
+cloth::garment::GarmentLodLayerRef	pub struct GarmentLodLayerRef { pub name: String, pub sim_mesh: MeshRef, pub render_mesh: Option<RenderMeshRef> }
+cloth::garment::GarmentLodLayerRef impl Clone	derive(Clone)
+cloth::garment::GarmentLodLayerRef impl Debug	derive(Debug)
+cloth::garment::GarmentLodLayerRef impl Deserialize	derive(Deserialize)
+cloth::garment::GarmentLodLayerRef impl Eq	derive(Eq)
+cloth::garment::GarmentLodLayerRef impl PartialEq	derive(PartialEq)
+cloth::garment::GarmentLodLayerRef impl Serialize	derive(Serialize)
+cloth::garment::GarmentLodSource	pub struct GarmentLodSource { pub distance_m: f32, pub preferred_solver: GarmentSolverChoice, pub layers: Vec<GarmentLodLayerRef>, pub xpbd_overrides: ClothParamOverrides, pub learned_overrides: LearnedLodOverrides }
+cloth::garment::GarmentLodSource impl Clone	derive(Clone)
+cloth::garment::GarmentLodSource impl Debug	derive(Debug)
+cloth::garment::GarmentLodSource impl Deserialize	derive(Deserialize)
+cloth::garment::GarmentLodSource impl PartialEq	derive(PartialEq)
+cloth::garment::GarmentLodSource impl Serialize	derive(Serialize)
+cloth::garment::GarmentSolverChoice	pub enum GarmentSolverChoice { Auto, LearnedGpu, Xpbd, Skinned }
+cloth::garment::GarmentSolverChoice impl Clone	derive(Clone)
+cloth::garment::GarmentSolverChoice impl Copy	derive(Copy)
+cloth::garment::GarmentSolverChoice impl Debug	derive(Debug)
+cloth::garment::GarmentSolverChoice impl Default	derive(Default)
+cloth::garment::GarmentSolverChoice impl Deserialize	derive(Deserialize)
+cloth::garment::GarmentSolverChoice impl Eq	derive(Eq)
+cloth::garment::GarmentSolverChoice impl PartialEq	derive(PartialEq)
+cloth::garment::GarmentSolverChoice impl Serialize	derive(Serialize)
+cloth::garment::GarmentSolverChoice::needs_model	pub fn needs_model(self) -> bool
+cloth::garment::GarmentSource	pub use cloth::GarmentSource
+cloth::garment::GarmentTetPart	pub struct GarmentTetPart { pub source: MeshRef, pub tets: Vec<[u32; 4]>, pub youngs_modulus: f32, pub poissons_ratio: f32, pub density: f32, pub attach_stitches: Vec<StitchDef> }
+cloth::garment::GarmentTetPart impl Clone	derive(Clone)
+cloth::garment::GarmentTetPart impl Debug	derive(Debug)
+cloth::garment::GarmentTetPart impl Deserialize	derive(Deserialize)
+cloth::garment::GarmentTetPart impl PartialEq	derive(PartialEq)
+cloth::garment::GarmentTetPart impl Serialize	derive(Serialize)
+cloth::garment::HingeAngleOverride	pub struct HingeAngleOverride { pub edge: (u32, u32), pub angle_rad: f32 }
+cloth::garment::HingeAngleOverride impl Clone	derive(Clone)
+cloth::garment::HingeAngleOverride impl Copy	derive(Copy)
+cloth::garment::HingeAngleOverride impl Debug	derive(Debug)
+cloth::garment::HingeAngleOverride impl Deserialize	derive(Deserialize)
+cloth::garment::HingeAngleOverride impl PartialEq	derive(PartialEq)
+cloth::garment::HingeAngleOverride impl Serialize	derive(Serialize)
+cloth::garment::LearnedClothParams	pub struct LearnedClothParams { pub dt: f32, pub substeps: u32, pub iterations: u32, pub min_iterations: u32, pub dat: bool, pub query_radius: f32, pub gamma: f32, pub contact_radius: f32, pub contact_stiffness: f32, pub friction_eps: f32, pub attach_stiffness: f32, pub stitch_stiffness: f32, pub damping: f32, pub gravity_scale: f32, pub wind_scale: f32, pub inertia_scale: f32, pub teleport_distance: f32, pub learned_max_distance: f32, pub max_substeps_per_frame: u32 }
+cloth::garment::LearnedClothParams impl Clone	derive(Clone)
+cloth::garment::LearnedClothParams impl Copy	derive(Copy)
+cloth::garment::LearnedClothParams impl Debug	derive(Debug)
+cloth::garment::LearnedClothParams impl Default	impl Default for LearnedClothParams
+cloth::garment::LearnedClothParams impl Deserialize	derive(Deserialize)
+cloth::garment::LearnedClothParams impl PartialEq	derive(PartialEq)
+cloth::garment::LearnedClothParams impl Serialize	derive(Serialize)
+cloth::garment::LearnedClothParams::with_overrides	pub fn with_overrides(mut self, _: &LearnedLodOverrides) -> Self
+cloth::garment::LearnedLodOverrides	pub struct LearnedLodOverrides { pub dt: Option<f32>, pub substeps: Option<u32>, pub iterations: Option<u32>, pub min_iterations: Option<u32>, pub dat: Option<bool> }
+cloth::garment::LearnedLodOverrides impl Clone	derive(Clone)
+cloth::garment::LearnedLodOverrides impl Copy	derive(Copy)
+cloth::garment::LearnedLodOverrides impl Debug	derive(Debug)
+cloth::garment::LearnedLodOverrides impl Default	derive(Default)
+cloth::garment::LearnedLodOverrides impl Deserialize	derive(Deserialize)
+cloth::garment::LearnedLodOverrides impl PartialEq	derive(PartialEq)
+cloth::garment::LearnedLodOverrides impl Serialize	derive(Serialize)
+cloth::garment::MAX_GARMENT_COLLIDERS	pub const MAX_GARMENT_COLLIDERS: usize
+cloth::garment::MAX_GARMENT_LAYERS	pub const MAX_GARMENT_LAYERS: usize
+cloth::garment::MAX_GARMENT_LODS	pub const MAX_GARMENT_LODS: usize
+cloth::garment::MAX_GARMENT_NAME_BYTES	pub const MAX_GARMENT_NAME_BYTES: usize
+cloth::garment::MAX_GARMENT_STITCHES	pub const MAX_GARMENT_STITCHES: usize
+cloth::garment::MAX_GARMENT_TETS	pub const MAX_GARMENT_TETS: usize
+cloth::garment::MAX_LAYER_NAME_BYTES	pub const MAX_LAYER_NAME_BYTES: usize
+cloth::garment::ModelRef	pub struct ModelRef { pub path: String, pub blake3: String }
+cloth::garment::ModelRef impl Clone	derive(Clone)
+cloth::garment::ModelRef impl Debug	derive(Debug)
+cloth::garment::ModelRef impl Deserialize	derive(Deserialize)
+cloth::garment::ModelRef impl Eq	derive(Eq)
+cloth::garment::ModelRef impl PartialEq	derive(PartialEq)
+cloth::garment::ModelRef impl Serialize	derive(Serialize)
+cloth::garment::PatternRestKind	pub enum PatternRestKind { UvPattern { uv_set: u8, meters_per_uv: f32 }, RestMesh3d }
+cloth::garment::PatternRestKind impl Clone	derive(Clone)
+cloth::garment::PatternRestKind impl Copy	derive(Copy)
+cloth::garment::PatternRestKind impl Debug	derive(Debug)
+cloth::garment::PatternRestKind impl Deserialize	derive(Deserialize)
+cloth::garment::PatternRestKind impl PartialEq	derive(PartialEq)
+cloth::garment::PatternRestKind impl Serialize	derive(Serialize)
+cloth::garment::RestDihedralMode	pub enum RestDihedralMode { Flat, FromRestMesh, Authored { default_rad: f32, overrides: Vec<HingeAngleOverride> } }
+cloth::garment::RestDihedralMode impl Clone	derive(Clone)
+cloth::garment::RestDihedralMode impl Debug	derive(Debug)
+cloth::garment::RestDihedralMode impl Deserialize	derive(Deserialize)
+cloth::garment::RestDihedralMode impl PartialEq	derive(PartialEq)
+cloth::garment::RestDihedralMode impl Serialize	derive(Serialize)
+cloth::garment::StandInAxis	pub enum StandInAxis { X, Y, Z }
+cloth::garment::StandInAxis impl Clone	derive(Clone)
+cloth::garment::StandInAxis impl Copy	derive(Copy)
+cloth::garment::StandInAxis impl Debug	derive(Debug)
+cloth::garment::StandInAxis impl Deserialize	derive(Deserialize)
+cloth::garment::StandInAxis impl Eq	derive(Eq)
+cloth::garment::StandInAxis impl PartialEq	derive(PartialEq)
+cloth::garment::StandInAxis impl Serialize	derive(Serialize)
+cloth::garment::StandInProxy	pub struct StandInProxy { pub joint: String, pub shape: StandInShape, pub offset: (f32, f32, f32), pub friction: f32 }
+cloth::garment::StandInProxy impl Clone	derive(Clone)
+cloth::garment::StandInProxy impl Debug	derive(Debug)
+cloth::garment::StandInProxy impl Deserialize	derive(Deserialize)
+cloth::garment::StandInProxy impl PartialEq	derive(PartialEq)
+cloth::garment::StandInProxy impl Serialize	derive(Serialize)
+cloth::garment::StandInShape	pub enum StandInShape { Sphere { radius: f32 }, Capsule { half_height: f32, radius: f32, axis: StandInAxis } }
+cloth::garment::StandInShape impl Clone	derive(Clone)
+cloth::garment::StandInShape impl Copy	derive(Copy)
+cloth::garment::StandInShape impl Debug	derive(Debug)
+cloth::garment::StandInShape impl Deserialize	derive(Deserialize)
+cloth::garment::StandInShape impl PartialEq	derive(PartialEq)
+cloth::garment::StandInShape impl Serialize	derive(Serialize)
+cloth::garment::StitchDef	pub struct StitchDef { pub a_layer: u32, pub a_vertex: u32, pub b_layer: u32, pub b_vertex: u32, pub rest_length: f32, pub stiffness: Option<f32>, pub weld: bool }
+cloth::garment::StitchDef impl Clone	derive(Clone)
+cloth::garment::StitchDef impl Copy	derive(Copy)
+cloth::garment::StitchDef impl Debug	derive(Debug)
+cloth::garment::StitchDef impl Deserialize	derive(Deserialize)
+cloth::garment::StitchDef impl PartialEq	derive(PartialEq)
+cloth::garment::StitchDef impl Serialize	derive(Serialize)
+cloth::garment::StitchDef::stiffness_or_default	pub fn stiffness_or_default(&self, _: &LearnedClothParams) -> f32
+cloth::garment::garment_migration_sources	pub fn garment_migration_sources() -> Vec<u32>
+cloth::garment::garment_schema_fingerprint	pub fn garment_schema_fingerprint() -> String
 cloth::gather_cloth_wind	pub fn gather_cloth_wind(_: Query<(Entity, &WindField, &regia_scene::GlobalTransform, Option<&regia_scene::prelude::EntityGuid>)>, _: Option<Res<regia_ecs::spawn_order::SpawnOrder<WindField>>>, _: ResMut<ClothSet>, _: Local<Vec<(WindSortKey, WindField, Vec3, regia_core::math::Quat)>>)
 cloth::lod	pub mod lod
 cloth::lod::BLEND_IN_STEPS	pub const BLEND_IN_STEPS: u32
@@ -2214,6 +2367,34 @@ convex_decomposition::MAX_HULLS	pub const MAX_HULLS: u32
 convex_decomposition::MAX_HULL_VERTICES	pub const MAX_HULL_VERTICES: u32
 convex_decomposition::MAX_RESOLUTION	pub const MAX_RESOLUTION: u32
 convex_decomposition::MIN_RESOLUTION	pub const MIN_RESOLUTION: u32
+convex_decomposition::collision_aware	pub mod collision_aware
+convex_decomposition::collision_aware::Error	pub enum Error { BadParams(&'static str), EmptyMesh, NotClosed, FlatMesh, BadMesh, MeshLimit }
+convex_decomposition::collision_aware::Error impl Clone	derive(Clone)
+convex_decomposition::collision_aware::Error impl Debug	derive(Debug)
+convex_decomposition::collision_aware::Error impl Error	derive(Error)
+convex_decomposition::collision_aware::Error impl PartialEq	derive(PartialEq)
+convex_decomposition::collision_aware::Error::code	pub fn code(&self) -> &'static str
+convex_decomposition::collision_aware::Output	pub struct Output { pub hulls: Vec<ConvexHull>, pub stats: Stats }
+convex_decomposition::collision_aware::Output impl Clone	derive(Clone)
+convex_decomposition::collision_aware::Output impl Debug	derive(Debug)
+convex_decomposition::collision_aware::Output impl PartialEq	derive(PartialEq)
+convex_decomposition::collision_aware::Params	pub struct Params { pub threshold: f32, pub max_hulls: u32, pub resolution: u32, pub seed: u64, pub mcts_iterations: u32, pub mcts_nodes: u32, pub mcts_depth: u32, pub max_depth: u32, pub merge: bool }
+convex_decomposition::collision_aware::Params impl Clone	derive(Clone)
+convex_decomposition::collision_aware::Params impl Copy	derive(Copy)
+convex_decomposition::collision_aware::Params impl Debug	derive(Debug)
+convex_decomposition::collision_aware::Params impl Default	impl Default for Params
+convex_decomposition::collision_aware::Params impl Deserialize	derive(Deserialize)
+convex_decomposition::collision_aware::Params impl PartialEq	derive(PartialEq)
+convex_decomposition::collision_aware::Params impl Serialize	derive(Serialize)
+convex_decomposition::collision_aware::Params::validate	pub fn validate(&self) -> Result<(), Error>
+convex_decomposition::collision_aware::Stats	pub struct Stats { pub hull_count: usize, pub max_concavity: f32, pub threshold_met: bool, pub cuts: u32, pub merges: u32, pub candidate_evaluations: u64, pub rollouts: u64 }
+convex_decomposition::collision_aware::Stats impl Clone	derive(Clone)
+convex_decomposition::collision_aware::Stats impl Debug	derive(Debug)
+convex_decomposition::collision_aware::Stats impl Default	derive(Default)
+convex_decomposition::collision_aware::Stats impl PartialEq	derive(PartialEq)
+convex_decomposition::collision_aware::Stats impl Serialize	derive(Serialize)
+convex_decomposition::collision_aware::decompose	pub fn decompose(_: &TriMesh, _: &Params) -> Result<Output, Error>
+convex_decomposition::collision_aware::measure_concavity	pub fn measure_concavity(_: &TriMesh, _: &[ConvexHull], _: u32, _: u64) -> Result<f32, Error>
 convex_decomposition::compound_shape	pub fn compound_shape(_: &[ConvexHull]) -> Option<ColliderShape>
 convex_decomposition::convex_hull_of_points	pub fn convex_hull_of_points(_: &[Vec3], _: u32) -> Option<ConvexHull>
 convex_decomposition::decompose	pub fn decompose(_: &TriMesh, _: &DecompositionParams) -> Result<Vec<ConvexHull>, DecompositionError>
@@ -3105,6 +3286,212 @@ mesh_collider::load_mesh_collider	pub fn load_mesh_collider(_: &mut AssetServer,
 mesh_collider::trimesh_from_cooked_mesh	pub fn trimesh_from_cooked_mesh(_: &CookedMesh) -> Result<MeshTriangles, (&'static str, String)>
 mesh_collider::trimesh_from_meshes	pub fn trimesh_from_meshes(_: &[&CpuMesh]) -> Option<MeshTriangles>
 move_character	pub fn move_character(_: &mut PhysicsWorld, _: &CharacterBody, _: f32, _: f32, _: (Vec3, Quat), _: Vec3, _: f32, _: f32, _: f32, _: Option<rapier3d::dynamics::RigidBodyHandle>, _: f32, _: f32) -> CharacterMove
+multirotor	pub mod multirotor
+multirotor::BoostConfig	pub struct BoostConfig { pub max_thrust_n: f32, pub position: Vec3, pub direction: Vec3, pub spool_up_tau_s: f32, pub spool_down_tau_s: f32 }
+multirotor::BoostConfig impl Clone	derive(Clone)
+multirotor::BoostConfig impl Copy	derive(Copy)
+multirotor::BoostConfig impl Debug	derive(Debug)
+multirotor::BoostConfig impl Default	impl Default for BoostConfig
+multirotor::BoostConfig impl Deserialize	derive(Deserialize)
+multirotor::BoostConfig impl PartialEq	derive(PartialEq)
+multirotor::BoostConfig impl Reflect	derive(Reflect)
+multirotor::BoostConfig impl Serialize	derive(Serialize)
+multirotor::BoostConfig::validate	pub fn validate(&self) -> Result<(), MultirotorError>
+multirotor::ControllerConfig	pub struct ControllerConfig { pub max_tilt_rad: f32, pub max_rates_rad_s: Vec3, pub max_climb_speed_m_s: f32, pub attitude_kp: Vec3, pub rate_kp: Vec3, pub altitude_kp: f32, pub altitude_ki: f32, pub altitude_kd: f32, pub altitude_integral_limit: f32, pub velocity_kp: f32 }
+multirotor::ControllerConfig impl Clone	derive(Clone)
+multirotor::ControllerConfig impl Copy	derive(Copy)
+multirotor::ControllerConfig impl Debug	derive(Debug)
+multirotor::ControllerConfig impl Default	impl Default for ControllerConfig
+multirotor::ControllerConfig impl Deserialize	derive(Deserialize)
+multirotor::ControllerConfig impl PartialEq	derive(PartialEq)
+multirotor::ControllerConfig impl Reflect	derive(Reflect)
+multirotor::ControllerConfig impl Serialize	derive(Serialize)
+multirotor::ControllerConfig::validate	pub fn validate(&self) -> Result<(), MultirotorError>
+multirotor::FlightMode	pub enum FlightMode { Stabilized, Acro }
+multirotor::FlightMode impl Clone	derive(Clone)
+multirotor::FlightMode impl Copy	derive(Copy)
+multirotor::FlightMode impl Debug	derive(Debug)
+multirotor::FlightMode impl Default	derive(Default)
+multirotor::FlightMode impl Deserialize	derive(Deserialize)
+multirotor::FlightMode impl Eq	derive(Eq)
+multirotor::FlightMode impl Hash	derive(Hash)
+multirotor::FlightMode impl PartialEq	derive(PartialEq)
+multirotor::FlightMode impl Reflect	derive(Reflect)
+multirotor::FlightMode impl Serialize	derive(Serialize)
+multirotor::FlightMode::from_name	pub fn from_name(_: &str) -> Option<Self>
+multirotor::FlightMode::name	pub fn name(self) -> &'static str
+multirotor::FlightPhase	pub enum FlightPhase { Normal, FlipPitching, FlipBurning, FlipLevelOut, Tumbling, Recovering }
+multirotor::FlightPhase impl Clone	derive(Clone)
+multirotor::FlightPhase impl Copy	derive(Copy)
+multirotor::FlightPhase impl Debug	derive(Debug)
+multirotor::FlightPhase impl Default	derive(Default)
+multirotor::FlightPhase impl Deserialize	derive(Deserialize)
+multirotor::FlightPhase impl Eq	derive(Eq)
+multirotor::FlightPhase impl Hash	derive(Hash)
+multirotor::FlightPhase impl PartialEq	derive(PartialEq)
+multirotor::FlightPhase impl Reflect	derive(Reflect)
+multirotor::FlightPhase impl Serialize	derive(Serialize)
+multirotor::FlightPhase::name	pub fn name(self) -> &'static str
+multirotor::FlipAndBurnConfig	pub struct FlipAndBurnConfig { pub flip_rate_rad_s: f32, pub flip_accel_rad_s2: f32, pub burn_throttle: f32, pub stop_speed_m_s: f32, pub min_burn_s: f32, pub max_burn_s: f32, pub auto_roll_out: bool }
+multirotor::FlipAndBurnConfig impl Clone	derive(Clone)
+multirotor::FlipAndBurnConfig impl Copy	derive(Copy)
+multirotor::FlipAndBurnConfig impl Debug	derive(Debug)
+multirotor::FlipAndBurnConfig impl Default	impl Default for FlipAndBurnConfig
+multirotor::FlipAndBurnConfig impl Deserialize	derive(Deserialize)
+multirotor::FlipAndBurnConfig impl PartialEq	derive(PartialEq)
+multirotor::FlipAndBurnConfig impl Reflect	derive(Reflect)
+multirotor::FlipAndBurnConfig impl Serialize	derive(Serialize)
+multirotor::FlipAndBurnConfig::validate	pub fn validate(&self) -> Result<(), MultirotorError>
+multirotor::MAX_ROTORS	pub const MAX_ROTORS: usize
+multirotor::MIN_ROTORS	pub const MIN_ROTORS: usize
+multirotor::Multirotor	pub struct Multirotor { .. }
+multirotor::Multirotor impl Clone	derive(Clone)
+multirotor::Multirotor impl Debug	derive(Debug)
+multirotor::Multirotor::apply_impulse	pub fn apply_impulse<S: MultirotorBodySeam>(&mut self, _: &mut S, _: MultirotorImpulse) -> Result<(), MultirotorError>
+multirotor::Multirotor::attach	pub fn attach(_: MultirotorConfig, _: RigidBodyHandle, _: Vec3, _: Quat, _: Vec3) -> Result<Self, MultirotorError>
+multirotor::Multirotor::chassis	pub fn chassis(&self) -> RigidBodyHandle
+multirotor::Multirotor::chassis_collider	pub fn chassis_collider(&self) -> Option<ColliderHandle>
+multirotor::Multirotor::config	pub fn config(&self) -> &MultirotorConfig
+multirotor::Multirotor::last_command	pub fn last_command(&self) -> MultirotorCommand
+multirotor::Multirotor::spawn	pub fn spawn(_: &mut PhysicsWorld, _: MultirotorConfig, _: Vec3, _: Quat, _: Vec3) -> Result<Self, MultirotorError>
+multirotor::Multirotor::steps	pub fn steps(&self) -> u64
+multirotor::Multirotor::telemetry	pub fn telemetry(&self) -> &MultirotorTelemetry
+multirotor::Multirotor::update	pub fn update<S: MultirotorBodySeam>(&mut self, _: &mut S, _: MultirotorCommand, _: &AeroEnvironment, _: Vec3, _: MultirotorWrench, _: f32) -> Result<(), MultirotorError>
+multirotor::MultirotorBodySeam	pub trait MultirotorBodySeam { fn read_body(&self, _: RigidBodyHandle) -> Option<MultirotorBodyState>; fn set_wrench(&mut self, _: RigidBodyHandle, _: MultirotorWrench) -> bool; fn apply_impulse(&mut self, _: RigidBodyHandle, _: MultirotorImpulse) -> bool; .. }
+multirotor::MultirotorBodyState	pub struct MultirotorBodyState { pub translation: Vec3, pub rotation: Quat, pub linear_velocity: Vec3, pub angular_velocity: Vec3, pub mass: f32, pub center_of_mass: Vec3, pub principal_inertia: Vec3 }
+multirotor::MultirotorBodyState impl Clone	derive(Clone)
+multirotor::MultirotorBodyState impl Copy	derive(Copy)
+multirotor::MultirotorBodyState impl Debug	derive(Debug)
+multirotor::MultirotorBodyState impl PartialEq	derive(PartialEq)
+multirotor::MultirotorCommand	pub struct MultirotorCommand { pub mode: FlightMode, pub pitch: f32, pub roll: f32, pub yaw: f32, pub climb: f32, pub collective: f32, pub boost: f32, pub altitude_hold: bool, pub target_altitude: Option<f32>, pub target_heading_rad: Option<f32>, pub target_velocity: Option<Vec3>, pub trigger_flip_and_burn: bool, pub cancel_flip_and_burn: bool, pub auto_recovery: bool }
+multirotor::MultirotorCommand impl Clone	derive(Clone)
+multirotor::MultirotorCommand impl Component	derive(Component)
+multirotor::MultirotorCommand impl Copy	derive(Copy)
+multirotor::MultirotorCommand impl Debug	derive(Debug)
+multirotor::MultirotorCommand impl Default	impl Default for MultirotorCommand
+multirotor::MultirotorCommand impl Deserialize	derive(Deserialize)
+multirotor::MultirotorCommand impl PartialEq	derive(PartialEq)
+multirotor::MultirotorCommand impl Reflect	derive(Reflect)
+multirotor::MultirotorCommand impl Serialize	derive(Serialize)
+multirotor::MultirotorCommand::sanitized	pub fn sanitized(self) -> Self
+multirotor::MultirotorConfig	pub struct MultirotorConfig { pub layout: MultirotorLayout, pub mass: f32, pub center_of_mass: Vec3, pub inertia: Vec3, pub chassis_half_extents: Vec3, pub drag_area: Vec3, pub rotor_linear_drag: f32, pub angular_drag_linear: Vec3, pub angular_drag_quad: Vec3, pub rotors: Vec<RotorConfig>, pub boost: BoostConfig, pub controller: ControllerConfig, pub flip_and_burn: FlipAndBurnConfig, pub recovery: RecoveryConfig }
+multirotor::MultirotorConfig impl Clone	derive(Clone)
+multirotor::MultirotorConfig impl Debug	derive(Debug)
+multirotor::MultirotorConfig impl Default	impl Default for MultirotorConfig
+multirotor::MultirotorConfig impl Deserialize	derive(Deserialize)
+multirotor::MultirotorConfig impl PartialEq	derive(PartialEq)
+multirotor::MultirotorConfig impl Reflect	derive(Reflect)
+multirotor::MultirotorConfig impl Serialize	derive(Serialize)
+multirotor::MultirotorConfig::for_layout	pub fn for_layout(_: MultirotorLayout) -> Self
+multirotor::MultirotorConfig::hex_x	pub fn hex_x() -> Self
+multirotor::MultirotorConfig::hover_collective	pub fn hover_collective(&self, _: f32) -> f32
+multirotor::MultirotorConfig::max_total_thrust_n	pub fn max_total_thrust_n(&self) -> f32
+multirotor::MultirotorConfig::quad_x	pub fn quad_x() -> Self
+multirotor::MultirotorConfig::validate	pub fn validate(&self) -> Result<(), MultirotorError>
+multirotor::MultirotorController	pub struct MultirotorController { pub multirotor: Multirotor, pub last_error: Option<MultirotorError> }
+multirotor::MultirotorController impl Clone	derive(Clone)
+multirotor::MultirotorController impl Component	derive(Component)
+multirotor::MultirotorController impl Debug	derive(Debug)
+multirotor::MultirotorError	pub enum MultirotorError { TooFewRotors { count: usize }, TooManyRotors { count: usize }, InvalidConfig { field: String }, SingularMixer, InvalidPose, InvalidTimeStep, ChassisMissing, NoPhysicsWorld }
+multirotor::MultirotorError impl Clone	derive(Clone)
+multirotor::MultirotorError impl Debug	derive(Debug)
+multirotor::MultirotorError impl Error	derive(Error)
+multirotor::MultirotorError impl PartialEq	derive(PartialEq)
+multirotor::MultirotorError::code	pub fn code(&self) -> &'static str
+multirotor::MultirotorImpulse	pub struct MultirotorImpulse { pub linear: Vec3, pub angular: Vec3 }
+multirotor::MultirotorImpulse impl Clone	derive(Clone)
+multirotor::MultirotorImpulse impl Copy	derive(Copy)
+multirotor::MultirotorImpulse impl Debug	derive(Debug)
+multirotor::MultirotorImpulse impl Default	derive(Default)
+multirotor::MultirotorImpulse impl PartialEq	derive(PartialEq)
+multirotor::MultirotorLayout	pub enum MultirotorLayout { QuadX, HexX }
+multirotor::MultirotorLayout impl Clone	derive(Clone)
+multirotor::MultirotorLayout impl Copy	derive(Copy)
+multirotor::MultirotorLayout impl Debug	derive(Debug)
+multirotor::MultirotorLayout impl Default	derive(Default)
+multirotor::MultirotorLayout impl Deserialize	derive(Deserialize)
+multirotor::MultirotorLayout impl Eq	derive(Eq)
+multirotor::MultirotorLayout impl Hash	derive(Hash)
+multirotor::MultirotorLayout impl PartialEq	derive(PartialEq)
+multirotor::MultirotorLayout impl Reflect	derive(Reflect)
+multirotor::MultirotorLayout impl Serialize	derive(Serialize)
+multirotor::MultirotorLayout::from_name	pub fn from_name(_: &str) -> Option<Self>
+multirotor::MultirotorLayout::name	pub fn name(self) -> &'static str
+multirotor::MultirotorTelemetry	pub struct MultirotorTelemetry { pub position: Vec3, pub rotation: Quat, pub linear_velocity: Vec3, pub body_velocity: Vec3, pub angular_velocity: Vec3, pub body_rates: Vec3, pub speed: f32, pub altitude: f32, pub heading_rad: f32, pub pitch_rad: f32, pub roll_rad: f32, pub boost_throttle: f32, pub boost_thrust_n: f32, pub mode: FlightMode, pub phase: FlightPhase, pub tumble_rotations: f32, pub last_flip_duration_s: Option<f32>, pub last_recovery_duration_s: Option<f32>, pub rotors: Vec<RotorTelemetry>, pub steps: u64 }
+multirotor::MultirotorTelemetry impl Clone	derive(Clone)
+multirotor::MultirotorTelemetry impl Component	derive(Component)
+multirotor::MultirotorTelemetry impl Debug	derive(Debug)
+multirotor::MultirotorTelemetry impl Default	derive(Default)
+multirotor::MultirotorTelemetry impl Deserialize	derive(Deserialize)
+multirotor::MultirotorTelemetry impl PartialEq	derive(PartialEq)
+multirotor::MultirotorTelemetry impl Reflect	derive(Reflect)
+multirotor::MultirotorTelemetry impl Serialize	derive(Serialize)
+multirotor::MultirotorWrench	pub struct MultirotorWrench { pub force: Vec3, pub torque: Vec3 }
+multirotor::MultirotorWrench impl Clone	derive(Clone)
+multirotor::MultirotorWrench impl Copy	derive(Copy)
+multirotor::MultirotorWrench impl Debug	derive(Debug)
+multirotor::MultirotorWrench impl Default	derive(Default)
+multirotor::MultirotorWrench impl PartialEq	derive(PartialEq)
+multirotor::RecoveryConfig	pub struct RecoveryConfig { pub tumble_rate_rad_s: f32, pub tumble_stall_s: f32, pub upset_tilt_rad: f32, pub detumble_gain_scale: f32, pub righting_max_rate_rad_s: f32, pub level_tilt_tol_rad: f32, pub level_rate_tol_rad_s: f32, pub level_vertical_speed_tol_m_s: f32, pub settle_hold_s: f32 }
+multirotor::RecoveryConfig impl Clone	derive(Clone)
+multirotor::RecoveryConfig impl Copy	derive(Copy)
+multirotor::RecoveryConfig impl Debug	derive(Debug)
+multirotor::RecoveryConfig impl Default	impl Default for RecoveryConfig
+multirotor::RecoveryConfig impl Deserialize	derive(Deserialize)
+multirotor::RecoveryConfig impl PartialEq	derive(PartialEq)
+multirotor::RecoveryConfig impl Reflect	derive(Reflect)
+multirotor::RecoveryConfig impl Serialize	derive(Serialize)
+multirotor::RecoveryConfig::validate	pub fn validate(&self) -> Result<(), MultirotorError>
+multirotor::RotorConfig	pub struct RotorConfig { pub position: Vec3, pub spin: SpinDirection, pub max_thrust_n: f32, pub torque_ratio_m: f32, pub max_rpm: f32, pub idle_rpm: f32, pub spin_up_tau_s: f32, pub spin_down_tau_s: f32 }
+multirotor::RotorConfig impl Clone	derive(Clone)
+multirotor::RotorConfig impl Debug	derive(Debug)
+multirotor::RotorConfig impl Deserialize	derive(Deserialize)
+multirotor::RotorConfig impl PartialEq	derive(PartialEq)
+multirotor::RotorConfig impl Reflect	derive(Reflect)
+multirotor::RotorConfig impl Serialize	derive(Serialize)
+multirotor::RotorConfig::idle_thrust_n	pub fn idle_thrust_n(&self) -> f32
+multirotor::RotorConfig::validate	pub fn validate(&self, _: usize) -> Result<(), MultirotorError>
+multirotor::RotorTelemetry	pub struct RotorTelemetry { pub position: Vec3, pub spin: SpinDirection, pub rpm: f32, pub normalized_rpm: f32, pub thrust_n: f32, pub load: f32, pub reaction_torque_nm: f32 }
+multirotor::RotorTelemetry impl Clone	derive(Clone)
+multirotor::RotorTelemetry impl Copy	derive(Copy)
+multirotor::RotorTelemetry impl Debug	derive(Debug)
+multirotor::RotorTelemetry impl Default	impl Default for RotorTelemetry
+multirotor::RotorTelemetry impl Deserialize	derive(Deserialize)
+multirotor::RotorTelemetry impl PartialEq	derive(PartialEq)
+multirotor::RotorTelemetry impl Reflect	derive(Reflect)
+multirotor::RotorTelemetry impl Serialize	derive(Serialize)
+multirotor::SpinDirection	pub enum SpinDirection { Cw, Ccw }
+multirotor::SpinDirection impl Clone	derive(Clone)
+multirotor::SpinDirection impl Copy	derive(Copy)
+multirotor::SpinDirection impl Debug	derive(Debug)
+multirotor::SpinDirection impl Deserialize	derive(Deserialize)
+multirotor::SpinDirection impl Eq	derive(Eq)
+multirotor::SpinDirection impl Hash	derive(Hash)
+multirotor::SpinDirection impl PartialEq	derive(PartialEq)
+multirotor::SpinDirection impl Reflect	derive(Reflect)
+multirotor::SpinDirection impl Serialize	derive(Serialize)
+multirotor::SpinDirection::name	pub fn name(self) -> &'static str
+multirotor::SpinDirection::sign	pub fn sign(self) -> f32
+multirotor::body	pub mod body
+multirotor::body::Multirotor	pub use multirotor::Multirotor
+multirotor::body::MultirotorController	pub use multirotor::MultirotorController
+multirotor::body::drive_multirotors	pub use multirotor::drive_multirotors
+multirotor::body::spawn_multirotor	pub use multirotor::spawn_multirotor
+multirotor::control	pub mod control
+multirotor::control::FlightMode	pub use multirotor::FlightMode
+multirotor::control::FlightPhase	pub use multirotor::FlightPhase
+multirotor::control::MultirotorCommand	pub use multirotor::MultirotorCommand
+multirotor::control::MultirotorTelemetry	pub use multirotor::MultirotorTelemetry
+multirotor::control::RotorTelemetry	pub use multirotor::RotorTelemetry
+multirotor::control::multirotor_attitude	pub use multirotor::multirotor_attitude
+multirotor::drive_multirotors	pub fn drive_multirotors(_: Option<Res<FixedTime>>, _: Option<ResMut<PhysicsWorld>>, _: Option<Res<Gravity>>, _: Option<Res<AeroEnvironment>>, _: Option<Res<regia_ecs::spawn_order::SpawnOrder<MultirotorController>>>, _: DriveMultirotorsQuery, _: Local<Vec<Entity>>)
+multirotor::multirotor_attitude	pub fn multirotor_attitude(_: Quat) -> (f32, f32, f32)
+multirotor::seam	pub mod seam
+multirotor::seam::MultirotorBodySeam	pub use multirotor::MultirotorBodySeam
+multirotor::seam::MultirotorBodyState	pub use multirotor::MultirotorBodyState
+multirotor::seam::MultirotorImpulse	pub use multirotor::MultirotorImpulse
+multirotor::seam::MultirotorWrench	pub use multirotor::MultirotorWrench
+multirotor::spawn_multirotor	pub fn spawn_multirotor(_: &mut World, _: MultirotorConfig, _: Vec3, _: Quat, _: Vec3) -> Result<Entity, MultirotorError>
 parent_warning	pub mod parent_warning
 parent_warning::ParentedBodyWarning	pub use ParentedBodyWarning
 parent_warning::ParentedBodyWarnings	pub use ParentedBodyWarnings
@@ -3140,13 +3527,55 @@ pd::set_body_locked_moving	pub fn set_body_locked_moving(_: &mut PhysicsWorld, _
 pd::set_joint_drive	pub fn set_joint_drive(_: &mut PhysicsWorld, _: Entity, _: Option<JointDrive>)
 pd::touching_contact_points	pub fn touching_contact_points(_: &PhysicsWorld, _: Entity, _: &[Entity], _: &mut Vec<Vec3>)
 physics2d	#[cfg(feature = "physics2d")] pub mod physics2d
-physics2d::Body2dHandle	#[cfg(feature = "physics2d")] pub struct Body2dHandle(pub RigidBodyHandle);
+physics2d::Aabb2dView	#[cfg(feature = "physics2d")] pub struct Aabb2dView { pub mins: Vec2, pub maxs: Vec2 }
+physics2d::Aabb2dView impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::Aabb2dView impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::Aabb2dView impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::Aabb2dView impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::Body2dHandle	#[cfg(feature = "physics2d")] pub struct Body2dHandle(pub RawBody2dHandle);
 physics2d::Body2dHandle impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
 physics2d::Body2dHandle impl Component	#[cfg(feature = "physics2d")] derive(Component)
 physics2d::Body2dHandle impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
 physics2d::Body2dHandle impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
 physics2d::Body2dHandle impl Eq	#[cfg(feature = "physics2d")] derive(Eq)
+physics2d::Body2dHandle impl Hash	#[cfg(feature = "physics2d")] derive(Hash)
 physics2d::Body2dHandle impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::Body2dStore	#[cfg(feature = "physics2d")] pub struct Body2dStore { .. }
+physics2d::Body2dStore impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::Body2dStore impl Default	#[cfg(feature = "physics2d")] derive(Default)
+physics2d::Body2dStore::get	#[cfg(feature = "physics2d")] pub fn get(&self, _: RawBody2dHandle) -> Option<&Body2dView>
+physics2d::Body2dStore::is_empty	#[cfg(feature = "physics2d")] pub fn is_empty(&self) -> bool
+physics2d::Body2dStore::iter	#[cfg(feature = "physics2d")] pub fn iter(&self) -> impl Iterator<Item = (RawBody2dHandle, &Body2dView)>
+physics2d::Body2dStore::len	#[cfg(feature = "physics2d")] pub fn len(&self) -> usize
+physics2d::Body2dView	#[cfg(feature = "physics2d")] pub struct Body2dView { .. }
+physics2d::Body2dView impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::Body2dView impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::Body2dView impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::Body2dView impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::Body2dView::angvel	#[cfg(feature = "physics2d")] pub const fn angvel(&self) -> f32
+physics2d::Body2dView::is_dynamic	#[cfg(feature = "physics2d")] pub const fn is_dynamic(&self) -> bool
+physics2d::Body2dView::is_kinematic	#[cfg(feature = "physics2d")] pub const fn is_kinematic(&self) -> bool
+physics2d::Body2dView::is_sleeping	#[cfg(feature = "physics2d")] pub const fn is_sleeping(&self) -> bool
+physics2d::Body2dView::linvel	#[cfg(feature = "physics2d")] pub const fn linvel(&self) -> Vec2
+physics2d::Body2dView::rotation	#[cfg(feature = "physics2d")] pub const fn rotation(&self) -> &Rotation2dView
+physics2d::Body2dView::translation	#[cfg(feature = "physics2d")] pub const fn translation(&self) -> Vec2
+physics2d::CharacterBody2d	#[cfg(feature = "physics2d")] pub struct CharacterBody2d { pub radius: f32, pub half_height: f32, pub skin_width: f32, pub max_slope_climb_angle: f32, pub min_slope_slide_angle: f32, pub step_height: f32, pub snap_to_ground: f32, pub up: Vec2, pub push_dynamic_bodies: bool, pub mass: f32, pub max_slide_iterations: u8 }
+physics2d::CharacterBody2d impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::CharacterBody2d impl Component	#[cfg(feature = "physics2d")] derive(Component)
+physics2d::CharacterBody2d impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::CharacterBody2d impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::CharacterBody2d impl Default	#[cfg(feature = "physics2d")] impl Default for CharacterBody2d
+physics2d::CharacterBody2d impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::CharacterBody2d impl Reflect	#[cfg(feature = "physics2d")] derive(Reflect)
+physics2d::CharacterMove2d	#[cfg(feature = "physics2d")] pub struct CharacterMove2d { pub translation: Vec2, pub grounded: bool, pub ground_normal: Vec2, pub ground_entity: Option<Entity>, pub ground_velocity: Vec2, pub ceiling_hit: bool, pub wall_hit: bool, pub sliding: bool, pub hits: Vec<Entity> }
+physics2d::CharacterMove2d impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::CharacterMove2d impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::CharacterMove2d impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::ClosestPoint2d	#[cfg(feature = "physics2d")] pub struct ClosestPoint2d { pub entity: Entity, pub point: Vec2, pub distance: f32 }
+physics2d::ClosestPoint2d impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::ClosestPoint2d impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::ClosestPoint2d impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::ClosestPoint2d impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
 physics2d::Collider2d	#[cfg(feature = "physics2d")] pub struct Collider2d { pub shape: ColliderShape2d, pub offset: Vec2, pub friction: f32, pub restitution: f32, pub density: f32, pub sensor: bool }
 physics2d::Collider2d impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
 physics2d::Collider2d impl Component	#[cfg(feature = "physics2d")] derive(Component)
@@ -3156,14 +3585,35 @@ physics2d::Collider2d impl PartialEq	#[cfg(feature = "physics2d")] derive(Partia
 physics2d::Collider2d impl Reflect	#[cfg(feature = "physics2d")] derive(Reflect)
 physics2d::Collider2d::ball	#[cfg(feature = "physics2d")] pub fn ball(_: f32) -> Self
 physics2d::Collider2d::cuboid	#[cfg(feature = "physics2d")] pub fn cuboid(_: f32, _: f32) -> Self
-physics2d::Collider2dHandle	#[cfg(feature = "physics2d")] pub struct Collider2dHandle(pub ColliderHandle);
+physics2d::Collider2dHandle	#[cfg(feature = "physics2d")] pub struct Collider2dHandle(pub RawCollider2dHandle);
 physics2d::Collider2dHandle impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
 physics2d::Collider2dHandle impl Component	#[cfg(feature = "physics2d")] derive(Component)
 physics2d::Collider2dHandle impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
 physics2d::Collider2dHandle impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
 physics2d::Collider2dHandle impl Eq	#[cfg(feature = "physics2d")] derive(Eq)
+physics2d::Collider2dHandle impl Hash	#[cfg(feature = "physics2d")] derive(Hash)
 physics2d::Collider2dHandle impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
-physics2d::ColliderShape2d	#[cfg(feature = "physics2d")] pub enum ColliderShape2d { Ball { radius: f32 }, Cuboid { half_extents: Vec2 }, Capsule { half_height: f32, radius: f32 }, Segment { a: Vec2, b: Vec2 }, ConvexPolygon { points: Vec<Vec2> }, Polyline { points: Vec<Vec2> } }
+physics2d::Collider2dStore	#[cfg(feature = "physics2d")] pub struct Collider2dStore { .. }
+physics2d::Collider2dStore impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::Collider2dStore impl Default	#[cfg(feature = "physics2d")] derive(Default)
+physics2d::Collider2dStore impl Index	#[cfg(feature = "physics2d")] impl Index<RawCollider2dHandle> for Collider2dStore
+physics2d::Collider2dStore::get	#[cfg(feature = "physics2d")] pub fn get(&self, _: RawCollider2dHandle) -> Option<&Collider2dView>
+physics2d::Collider2dStore::is_empty	#[cfg(feature = "physics2d")] pub fn is_empty(&self) -> bool
+physics2d::Collider2dStore::iter	#[cfg(feature = "physics2d")] pub fn iter(&self) -> impl Iterator<Item = (RawCollider2dHandle, &Collider2dView)>
+physics2d::Collider2dStore::len	#[cfg(feature = "physics2d")] pub fn len(&self) -> usize
+physics2d::Collider2dView	#[cfg(feature = "physics2d")] pub struct Collider2dView { .. }
+physics2d::Collider2dView impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::Collider2dView impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::Collider2dView impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::Collider2dView impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::Collider2dView::compute_aabb	#[cfg(feature = "physics2d")] pub const fn compute_aabb(&self) -> Aabb2dView
+physics2d::Collider2dView::density	#[cfg(feature = "physics2d")] pub const fn density(&self) -> f32
+physics2d::Collider2dView::friction	#[cfg(feature = "physics2d")] pub const fn friction(&self) -> f32
+physics2d::Collider2dView::is_sensor	#[cfg(feature = "physics2d")] pub const fn is_sensor(&self) -> bool
+physics2d::Collider2dView::restitution	#[cfg(feature = "physics2d")] pub const fn restitution(&self) -> f32
+physics2d::Collider2dView::rotation	#[cfg(feature = "physics2d")] pub const fn rotation(&self) -> &Rotation2dView
+physics2d::Collider2dView::translation	#[cfg(feature = "physics2d")] pub const fn translation(&self) -> Vec2
+physics2d::ColliderShape2d	#[cfg(feature = "physics2d")] pub enum ColliderShape2d { Ball { radius: f32 }, Cuboid { half_extents: Vec2 }, Capsule { half_height: f32, radius: f32 }, Segment { a: Vec2, b: Vec2 }, ConvexPolygon { points: Vec<Vec2> }, ConcavePolygon { points: Vec<Vec2> }, Polyline { points: Vec<Vec2> }, PlanarOutline { chains: Vec<OutlineChain2d> } }
 physics2d::ColliderShape2d impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
 physics2d::ColliderShape2d impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
 physics2d::ColliderShape2d impl Default	#[cfg(feature = "physics2d")] impl Default for ColliderShape2d
@@ -3176,6 +3626,59 @@ physics2d::Collision2d impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
 physics2d::Collision2d impl Eq	#[cfg(feature = "physics2d")] derive(Eq)
 physics2d::Collision2d impl Message	#[cfg(feature = "physics2d")] derive(Message)
 physics2d::Collision2d impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::DEFAULT_TILEMAP_CHUNK_SIZE	#[cfg(feature = "physics2d")] pub const DEFAULT_TILEMAP_CHUNK_SIZE: usize
+physics2d::IntegrationParameters2d	#[cfg(feature = "physics2d")] pub struct IntegrationParameters2d { pub dt: f32, pub length_unit: f32 }
+physics2d::IntegrationParameters2d impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::IntegrationParameters2d impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::IntegrationParameters2d impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::IntegrationParameters2d impl Default	#[cfg(feature = "physics2d")] impl Default for IntegrationParameters2d
+physics2d::IntegrationParameters2d impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::Joint2d	#[cfg(feature = "physics2d")] pub struct Joint2d { pub connected: Entity, pub kind: Joint2dKind, pub anchor: Vec2, pub connected_anchor: Vec2, pub collide_connected: bool }
+physics2d::Joint2d impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::Joint2d impl Component	#[cfg(feature = "physics2d")] derive(Component)
+physics2d::Joint2d impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::Joint2d impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::Joint2d impl Default	#[cfg(feature = "physics2d")] impl Default for Joint2d
+physics2d::Joint2d impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::Joint2d impl Reflect	#[cfg(feature = "physics2d")] derive(Reflect)
+physics2d::Joint2dHandle	#[cfg(feature = "physics2d")] pub struct Joint2dHandle(pub RawJoint2dHandle);
+physics2d::Joint2dHandle impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::Joint2dHandle impl Component	#[cfg(feature = "physics2d")] derive(Component)
+physics2d::Joint2dHandle impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::Joint2dHandle impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::Joint2dHandle impl Eq	#[cfg(feature = "physics2d")] derive(Eq)
+physics2d::Joint2dHandle impl Hash	#[cfg(feature = "physics2d")] derive(Hash)
+physics2d::Joint2dHandle impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::Joint2dKind	#[cfg(feature = "physics2d")] pub enum Joint2dKind { Revolute { limits: Option<(f32, f32)>, motor: Option<Joint2dMotor>, spring: Option<Joint2dSpring> }, Prismatic { axis: Vec2, limits: Option<(f32, f32)>, motor: Option<Joint2dMotor>, spring: Option<Joint2dSpring> }, Distance { length: f32, min_length: Option<f32>, max_length: Option<f32>, spring: Option<Joint2dSpring> }, Weld { reference_angle: f32, linear_spring: Option<Joint2dSpring>, angular_spring: Option<Joint2dSpring> }, Mouse { target: Vec2, max_force: f32, hertz: f32, damping_ratio: f32 } }
+physics2d::Joint2dKind impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::Joint2dKind impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::Joint2dKind impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::Joint2dKind impl Default	#[cfg(feature = "physics2d")] impl Default for Joint2dKind
+physics2d::Joint2dKind impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::Joint2dKind impl Reflect	#[cfg(feature = "physics2d")] derive(Reflect)
+physics2d::Joint2dMotor	#[cfg(feature = "physics2d")] pub struct Joint2dMotor { pub target_velocity: f32, pub max_effort: f32 }
+physics2d::Joint2dMotor impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::Joint2dMotor impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::Joint2dMotor impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::Joint2dMotor impl Default	#[cfg(feature = "physics2d")] impl Default for Joint2dMotor
+physics2d::Joint2dMotor impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::Joint2dMotor impl Reflect	#[cfg(feature = "physics2d")] derive(Reflect)
+physics2d::Joint2dSpring	#[cfg(feature = "physics2d")] pub struct Joint2dSpring { pub hertz: f32, pub damping_ratio: f32 }
+physics2d::Joint2dSpring impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::Joint2dSpring impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::Joint2dSpring impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::Joint2dSpring impl Default	#[cfg(feature = "physics2d")] impl Default for Joint2dSpring
+physics2d::Joint2dSpring impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::Joint2dSpring impl Reflect	#[cfg(feature = "physics2d")] derive(Reflect)
+physics2d::MAX_POLYLINE_POINTS	#[cfg(feature = "physics2d")] pub const MAX_POLYLINE_POINTS: usize
+physics2d::OutlineChain2d	#[cfg(feature = "physics2d")] pub struct OutlineChain2d { pub points: Vec<Vec2>, pub closed: bool, pub ghost_prev: Option<Vec2>, pub ghost_next: Option<Vec2> }
+physics2d::OutlineChain2d impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::OutlineChain2d impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::OutlineChain2d impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::OutlineChain2d impl Reflect	#[cfg(feature = "physics2d")] derive(Reflect)
+physics2d::OutlineChain2d::closed	#[cfg(feature = "physics2d")] pub fn closed(_: Vec<Vec2>) -> Self
+physics2d::OutlineChain2d::open	#[cfg(feature = "physics2d")] pub fn open(_: Vec<Vec2>) -> Self
+physics2d::OutlineChain2d::with_ghosts	#[cfg(feature = "physics2d")] pub fn with_ghosts(mut self, _: Option<Vec2>, _: Option<Vec2>) -> Self
 physics2d::Physics2dPlugin	#[cfg(feature = "physics2d")] pub struct Physics2dPlugin;
 physics2d::Physics2dPlugin impl Default	#[cfg(feature = "physics2d")] derive(Default)
 physics2d::Physics2dPlugin impl Plugin	#[cfg(feature = "physics2d")] impl Plugin for Physics2dPlugin
@@ -3190,17 +3693,84 @@ physics2d::Physics2dStep impl SystemSet	#[cfg(feature = "physics2d")] derive(Sys
 physics2d::PhysicsWorld2d	#[cfg(feature = "physics2d")] pub struct PhysicsWorld2d { .. }
 physics2d::PhysicsWorld2d impl Default	#[cfg(feature = "physics2d")] impl Default for PhysicsWorld2d
 physics2d::PhysicsWorld2d impl Resource	#[cfg(feature = "physics2d")] derive(Resource)
-physics2d::PhysicsWorld2d.world	#[cfg(feature = "physics2d")] pub world: RapierWorld
+physics2d::PhysicsWorld2d.world	#[cfg(feature = "physics2d")] pub world: World2dView
+physics2d::PhysicsWorld2d::aabb_overlaps	#[cfg(feature = "physics2d")] pub fn aabb_overlaps(&self, _: Vec2, _: Vec2, _: QueryFilter2d) -> Vec<Entity>
 physics2d::PhysicsWorld2d::all_asleep	#[cfg(feature = "physics2d")] pub fn all_asleep(&self) -> bool
 physics2d::PhysicsWorld2d::body_count	#[cfg(feature = "physics2d")] pub fn body_count(&self) -> usize
+physics2d::PhysicsWorld2d::body_handle_of	#[cfg(feature = "physics2d")] pub fn body_handle_of(&self, _: Entity) -> Option<RawBody2dHandle>
+physics2d::PhysicsWorld2d::closest_point	#[cfg(feature = "physics2d")] pub fn closest_point(&self, _: Vec2, _: QueryFilter2d) -> Option<ClosestPoint2d>
+physics2d::PhysicsWorld2d::collider_count	#[cfg(feature = "physics2d")] pub fn collider_count(&self) -> usize
+physics2d::PhysicsWorld2d::collider_handle_of	#[cfg(feature = "physics2d")] pub fn collider_handle_of(&self, _: Entity) -> Option<RawCollider2dHandle>
+physics2d::PhysicsWorld2d::core_world	#[cfg(feature = "physics2d")] pub fn core_world(&self) -> &CoreWorld
+physics2d::PhysicsWorld2d::core_world_mut	#[cfg(feature = "physics2d")] pub fn core_world_mut(&mut self) -> &mut CoreWorld
 physics2d::PhysicsWorld2d::entities_at	#[cfg(feature = "physics2d")] pub fn entities_at(&self, _: Vec2) -> Vec<Entity>
-physics2d::PhysicsWorld2d::entity_of_collider	#[cfg(feature = "physics2d")] pub fn entity_of_collider(&self, _: ColliderHandle) -> Option<Entity>
+physics2d::PhysicsWorld2d::entity_of_body	#[cfg(feature = "physics2d")] pub fn entity_of_body(&self, _: RawBody2dHandle) -> Option<Entity>
+physics2d::PhysicsWorld2d::entity_of_collider	#[cfg(feature = "physics2d")] pub fn entity_of_collider(&self, _: RawCollider2dHandle) -> Option<Entity>
 physics2d::PhysicsWorld2d::gravity	#[cfg(feature = "physics2d")] pub fn gravity(&self) -> Vec2
+physics2d::PhysicsWorld2d::joint_count	#[cfg(feature = "physics2d")] pub fn joint_count(&self) -> usize
+physics2d::PhysicsWorld2d::length_unit	#[cfg(feature = "physics2d")] pub fn length_unit(&self) -> f32
+physics2d::PhysicsWorld2d::mode	#[cfg(feature = "physics2d")] pub fn mode(&self) -> Mode
+physics2d::PhysicsWorld2d::new_with_mode	#[cfg(feature = "physics2d")] pub fn new_with_mode(_: Mode, _: f32) -> Self
 physics2d::PhysicsWorld2d::non_finite_inputs	#[cfg(feature = "physics2d")] pub fn non_finite_inputs(&self) -> u64
+physics2d::PhysicsWorld2d::point_overlaps	#[cfg(feature = "physics2d")] pub fn point_overlaps(&self, _: Vec2, _: QueryFilter2d) -> Vec<Entity>
 physics2d::PhysicsWorld2d::raycast	#[cfg(feature = "physics2d")] pub fn raycast(&self, _: Vec2, _: Vec2, _: f32) -> Option<RaycastHit2d>
+physics2d::PhysicsWorld2d::raycast_all	#[cfg(feature = "physics2d")] pub fn raycast_all(&self, _: Vec2, _: Vec2, _: f32, _: QueryFilter2d) -> Vec<RaycastHit2d>
+physics2d::PhysicsWorld2d::raycast_filtered	#[cfg(feature = "physics2d")] pub fn raycast_filtered(&self, _: Vec2, _: Vec2, _: f32, _: QueryFilter2d) -> Option<RaycastHit2d>
+physics2d::PhysicsWorld2d::remove_tilemap	#[cfg(feature = "physics2d")] pub fn remove_tilemap(&mut self, _: Entity)
+physics2d::PhysicsWorld2d::restore_snapshot	#[cfg(feature = "physics2d")] pub fn restore_snapshot(&mut self, _: &[u8]) -> Result<(), DetStateError>
+physics2d::PhysicsWorld2d::save_snapshot	#[cfg(feature = "physics2d")] pub fn save_snapshot(&self) -> Result<Vec<u8>, DetStateError>
+physics2d::PhysicsWorld2d::sensor_overlaps	#[cfg(feature = "physics2d")] pub fn sensor_overlaps(&self, _: Entity) -> Vec<Entity>
+physics2d::PhysicsWorld2d::set_body_sleep_enabled	#[cfg(feature = "physics2d")] pub fn set_body_sleep_enabled(&mut self, _: RawBody2dHandle, _: bool) -> bool
 physics2d::PhysicsWorld2d::set_gravity	#[cfg(feature = "physics2d")] pub fn set_gravity(&mut self, _: Vec2)
 physics2d::PhysicsWorld2d::set_length_unit	#[cfg(feature = "physics2d")] pub fn set_length_unit(&mut self, _: f32)
+physics2d::PhysicsWorld2d::set_tilemap	#[cfg(feature = "physics2d")] pub fn set_tilemap(&mut self, _: Entity, _: &TilemapCollider2d, _: Vec2) -> usize
+physics2d::PhysicsWorld2d::shape_cast	#[cfg(feature = "physics2d")] pub fn shape_cast(&self, _: &ColliderShape2d, _: Vec2, _: f32, _: Vec2, _: f32, _: QueryFilter2d) -> Option<ShapeCastHit2d>
+physics2d::PhysicsWorld2d::shape_cast_all	#[cfg(feature = "physics2d")] pub fn shape_cast_all(&self, _: &ColliderShape2d, _: Vec2, _: f32, _: Vec2, _: f32, _: QueryFilter2d) -> Vec<ShapeCastHit2d>
+physics2d::PhysicsWorld2d::shape_overlaps	#[cfg(feature = "physics2d")] pub fn shape_overlaps(&self, _: &ColliderShape2d, _: Vec2, _: f32, _: QueryFilter2d) -> Vec<Entity>
+physics2d::PhysicsWorld2d::slab	#[cfg(feature = "physics2d")] pub fn slab(&self) -> f32
+physics2d::PhysicsWorld2d::state_hash	#[cfg(feature = "physics2d")] pub fn state_hash(&self) -> u64
 physics2d::PhysicsWorld2d::steps	#[cfg(feature = "physics2d")] pub fn steps(&self) -> u64
+physics2d::PhysicsWorld2d::update_tilemap_cell	#[cfg(feature = "physics2d")] pub fn update_tilemap_cell(&mut self, _: Entity, _: &mut TilemapCollider2d, _: usize, _: usize, _: TileCell2d) -> bool
+physics2d::QueryFilter2d	#[cfg(feature = "physics2d")] pub struct QueryFilter2d { pub include_static: bool, pub include_kinematic: bool, pub include_dynamic: bool, pub exclude_sensors: bool, pub exclude_entity: Option<Entity> }
+physics2d::QueryFilter2d impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::QueryFilter2d impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::QueryFilter2d impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::QueryFilter2d impl Default	#[cfg(feature = "physics2d")] impl Default for QueryFilter2d
+physics2d::QueryFilter2d impl Eq	#[cfg(feature = "physics2d")] derive(Eq)
+physics2d::QueryFilter2d impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::RawBody2dHandle	#[cfg(feature = "physics2d")] pub struct RawBody2dHandle { .. }
+physics2d::RawBody2dHandle impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::RawBody2dHandle impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::RawBody2dHandle impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::RawBody2dHandle impl Eq	#[cfg(feature = "physics2d")] derive(Eq)
+physics2d::RawBody2dHandle impl Hash	#[cfg(feature = "physics2d")] derive(Hash)
+physics2d::RawBody2dHandle impl Ord	#[cfg(feature = "physics2d")] derive(Ord)
+physics2d::RawBody2dHandle impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::RawBody2dHandle impl PartialOrd	#[cfg(feature = "physics2d")] derive(PartialOrd)
+physics2d::RawBody2dHandle::from_raw_parts	#[cfg(feature = "physics2d")] pub const fn from_raw_parts(_: u32, _: u32) -> Self
+physics2d::RawBody2dHandle::into_raw_parts	#[cfg(feature = "physics2d")] pub const fn into_raw_parts(self) -> (u32, u32)
+physics2d::RawCollider2dHandle	#[cfg(feature = "physics2d")] pub struct RawCollider2dHandle { .. }
+physics2d::RawCollider2dHandle impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::RawCollider2dHandle impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::RawCollider2dHandle impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::RawCollider2dHandle impl Eq	#[cfg(feature = "physics2d")] derive(Eq)
+physics2d::RawCollider2dHandle impl Hash	#[cfg(feature = "physics2d")] derive(Hash)
+physics2d::RawCollider2dHandle impl Ord	#[cfg(feature = "physics2d")] derive(Ord)
+physics2d::RawCollider2dHandle impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::RawCollider2dHandle impl PartialOrd	#[cfg(feature = "physics2d")] derive(PartialOrd)
+physics2d::RawCollider2dHandle::from_raw_parts	#[cfg(feature = "physics2d")] pub const fn from_raw_parts(_: u32, _: u32) -> Self
+physics2d::RawCollider2dHandle::into_raw_parts	#[cfg(feature = "physics2d")] pub const fn into_raw_parts(self) -> (u32, u32)
+physics2d::RawJoint2dHandle	#[cfg(feature = "physics2d")] pub struct RawJoint2dHandle { .. }
+physics2d::RawJoint2dHandle impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::RawJoint2dHandle impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::RawJoint2dHandle impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::RawJoint2dHandle impl Eq	#[cfg(feature = "physics2d")] derive(Eq)
+physics2d::RawJoint2dHandle impl Hash	#[cfg(feature = "physics2d")] derive(Hash)
+physics2d::RawJoint2dHandle impl Ord	#[cfg(feature = "physics2d")] derive(Ord)
+physics2d::RawJoint2dHandle impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::RawJoint2dHandle impl PartialOrd	#[cfg(feature = "physics2d")] derive(PartialOrd)
+physics2d::RawJoint2dHandle::from_raw_parts	#[cfg(feature = "physics2d")] pub const fn from_raw_parts(_: u32, _: u32) -> Self
+physics2d::RawJoint2dHandle::into_raw_parts	#[cfg(feature = "physics2d")] pub const fn into_raw_parts(self) -> (u32, u32)
 physics2d::RaycastHit2d	#[cfg(feature = "physics2d")] pub struct RaycastHit2d { pub entity: Entity, pub point: Vec2, pub normal: Vec2, pub distance: f32 }
 physics2d::RaycastHit2d impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
 physics2d::RaycastHit2d impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
@@ -3213,6 +3783,49 @@ physics2d::RigidBody2d impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
 physics2d::RigidBody2d impl Default	#[cfg(feature = "physics2d")] impl Default for RigidBody2d
 physics2d::RigidBody2d impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
 physics2d::RigidBody2d impl Reflect	#[cfg(feature = "physics2d")] derive(Reflect)
+physics2d::Rotation2dView	#[cfg(feature = "physics2d")] pub struct Rotation2dView { pub re: f32, pub im: f32 }
+physics2d::Rotation2dView impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::Rotation2dView impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::Rotation2dView impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::Rotation2dView impl Default	#[cfg(feature = "physics2d")] impl Default for Rotation2dView
+physics2d::Rotation2dView impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::Rotation2dView::angle	#[cfg(feature = "physics2d")] pub fn angle(self) -> f32
+physics2d::Rotation2dView::cos	#[cfg(feature = "physics2d")] pub const fn cos(self) -> f32
+physics2d::Rotation2dView::from_angle	#[cfg(feature = "physics2d")] pub fn from_angle(_: f32) -> Self
+physics2d::Rotation2dView::rotate	#[cfg(feature = "physics2d")] pub fn rotate(self, _: Vec2) -> Vec2
+physics2d::Rotation2dView::sin	#[cfg(feature = "physics2d")] pub const fn sin(self) -> f32
+physics2d::ShapeCastHit2d	#[cfg(feature = "physics2d")] pub struct ShapeCastHit2d { pub entity: Entity, pub toi: f32, pub point: Vec2, pub normal: Vec2, pub started_overlapping: bool }
+physics2d::ShapeCastHit2d impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::ShapeCastHit2d impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::ShapeCastHit2d impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::ShapeCastHit2d impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::TileCell2d	#[cfg(feature = "physics2d")] pub enum TileCell2d { Empty, Solid, Polygons(Vec<Vec<Vec2>>) }
+physics2d::TileCell2d impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::TileCell2d impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::TileCell2d impl Default	#[cfg(feature = "physics2d")] derive(Default)
+physics2d::TileCell2d impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::TileCell2d impl Reflect	#[cfg(feature = "physics2d")] derive(Reflect)
+physics2d::TileCell2d::from_tile_pixels_y_down	#[cfg(feature = "physics2d")] pub fn from_tile_pixels_y_down(_: &[Vec<[f32; 2]>], _: Vec2, _: Vec2) -> Self
+physics2d::TilemapCollider2d	#[cfg(feature = "physics2d")] pub struct TilemapCollider2d { pub width: usize, pub height: usize, pub tile_size: Vec2, pub origin: Vec2, pub chunk_size: usize, pub cells: Vec<TileCell2d>, pub friction: f32, pub restitution: f32 }
+physics2d::TilemapCollider2d impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::TilemapCollider2d impl Component	#[cfg(feature = "physics2d")] derive(Component)
+physics2d::TilemapCollider2d impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::TilemapCollider2d impl Default	#[cfg(feature = "physics2d")] impl Default for TilemapCollider2d
+physics2d::TilemapCollider2d impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
+physics2d::TilemapCollider2d impl Reflect	#[cfg(feature = "physics2d")] derive(Reflect)
+physics2d::TilemapCollider2d::affected_chunks	#[cfg(feature = "physics2d")] pub fn affected_chunks(&self, _: usize, _: usize) -> Vec<(usize, usize)>
+physics2d::TilemapCollider2d::cell	#[cfg(feature = "physics2d")] pub fn cell(&self, _: usize, _: usize) -> Option<&TileCell2d>
+physics2d::TilemapCollider2d::chunk_dims	#[cfg(feature = "physics2d")] pub fn chunk_dims(&self) -> (usize, usize)
+physics2d::TilemapCollider2d::chunk_of_cell	#[cfg(feature = "physics2d")] pub fn chunk_of_cell(&self, _: usize, _: usize) -> (usize, usize)
+physics2d::TilemapCollider2d::effective_chunk_size	#[cfg(feature = "physics2d")] pub fn effective_chunk_size(&self) -> usize
+physics2d::TilemapCollider2d::is_solid	#[cfg(feature = "physics2d")] pub fn is_solid(&self, _: isize, _: isize) -> bool
+physics2d::Trigger2d	#[cfg(feature = "physics2d")] pub struct Trigger2d { pub sensor: Entity, pub other: Entity, pub entered: bool }
+physics2d::Trigger2d impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
+physics2d::Trigger2d impl Copy	#[cfg(feature = "physics2d")] derive(Copy)
+physics2d::Trigger2d impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::Trigger2d impl Eq	#[cfg(feature = "physics2d")] derive(Eq)
+physics2d::Trigger2d impl Message	#[cfg(feature = "physics2d")] derive(Message)
+physics2d::Trigger2d impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
 physics2d::Velocity2d	#[cfg(feature = "physics2d")] pub struct Velocity2d { pub linear: Vec2, pub angular: f32 }
 physics2d::Velocity2d impl Clone	#[cfg(feature = "physics2d")] derive(Clone)
 physics2d::Velocity2d impl Component	#[cfg(feature = "physics2d")] derive(Component)
@@ -3221,11 +3834,57 @@ physics2d::Velocity2d impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
 physics2d::Velocity2d impl Default	#[cfg(feature = "physics2d")] derive(Default)
 physics2d::Velocity2d impl PartialEq	#[cfg(feature = "physics2d")] derive(PartialEq)
 physics2d::Velocity2d impl Reflect	#[cfg(feature = "physics2d")] derive(Reflect)
-physics2d::step_physics_2d	#[cfg(feature = "physics2d")] pub fn step_physics_2d(_: Res<FixedTime>, _: ResMut<PhysicsWorld2d>, _: MessageWriter<Collision2d>)
+physics2d::World2dView	#[cfg(feature = "physics2d")] pub struct World2dView { pub bodies: Body2dStore, pub colliders: Collider2dStore, pub integration_parameters: IntegrationParameters2d, pub gravity: Vec2 }
+physics2d::World2dView impl Debug	#[cfg(feature = "physics2d")] derive(Debug)
+physics2d::World2dView impl Default	#[cfg(feature = "physics2d")] impl Default for World2dView
+physics2d::build_tilemap_chunk_shape	#[cfg(feature = "physics2d")] pub fn build_tilemap_chunk_shape(_: &TilemapCollider2d, _: Vec2, _: usize, _: usize, _: f32) -> Option<Shape>
+physics2d::capsule_has_headroom_2d	#[cfg(feature = "physics2d")] pub fn capsule_has_headroom_2d(_: &PhysicsWorld2d, _: f32, _: f32, _: Vec2, _: f32, _: f32, _: Option<Entity>) -> bool
+physics2d::character	#[cfg(feature = "physics2d")] pub mod character
+physics2d::character::CharacterBody2d	#[cfg(feature = "physics2d")] pub use physics2d::CharacterBody2d
+physics2d::character::CharacterMove2d	#[cfg(feature = "physics2d")] pub use physics2d::CharacterMove2d
+physics2d::character::capsule_has_headroom_2d	#[cfg(feature = "physics2d")] pub use physics2d::capsule_has_headroom_2d
+physics2d::character::move_character_2d	#[cfg(feature = "physics2d")] pub use physics2d::move_character_2d
+physics2d::joints	#[cfg(feature = "physics2d")] pub mod joints
+physics2d::joints::Joint2d	#[cfg(feature = "physics2d")] pub use physics2d::Joint2d
+physics2d::joints::Joint2dHandle	#[cfg(feature = "physics2d")] pub use physics2d::Joint2dHandle
+physics2d::joints::Joint2dKind	#[cfg(feature = "physics2d")] pub use physics2d::Joint2dKind
+physics2d::joints::Joint2dMotor	#[cfg(feature = "physics2d")] pub use physics2d::Joint2dMotor
+physics2d::joints::Joint2dSpring	#[cfg(feature = "physics2d")] pub use physics2d::Joint2dSpring
+physics2d::joints::RawJoint2dHandle	#[cfg(feature = "physics2d")] pub use physics2d::RawJoint2dHandle
+physics2d::move_character_2d	#[cfg(feature = "physics2d")] pub fn move_character_2d(_: &mut PhysicsWorld2d, _: &CharacterBody2d, _: Vec2, _: Vec2, _: Option<Entity>, _: f32) -> CharacterMove2d
+physics2d::queries	#[cfg(feature = "physics2d")] pub mod queries
+physics2d::queries::ClosestPoint2d	#[cfg(feature = "physics2d")] pub use physics2d::ClosestPoint2d
+physics2d::queries::QueryFilter2d	#[cfg(feature = "physics2d")] pub use physics2d::QueryFilter2d
+physics2d::queries::RaycastHit2d	#[cfg(feature = "physics2d")] pub use physics2d::RaycastHit2d
+physics2d::queries::ShapeCastHit2d	#[cfg(feature = "physics2d")] pub use physics2d::ShapeCastHit2d
+physics2d::shapes	#[cfg(feature = "physics2d")] pub mod shapes
+physics2d::shapes::ColliderShape2d	#[cfg(feature = "physics2d")] pub use physics2d::ColliderShape2d
+physics2d::shapes::MAX_POLYLINE_POINTS	#[cfg(feature = "physics2d")] pub use physics2d::MAX_POLYLINE_POINTS
+physics2d::shapes::OutlineChain2d	#[cfg(feature = "physics2d")] pub use physics2d::OutlineChain2d
+physics2d::step_physics_2d	#[cfg(feature = "physics2d")] pub fn step_physics_2d(_: Res<FixedTime>, _: ResMut<PhysicsWorld2d>, _: MessageWriter<Collision2d>, _: MessageWriter<Trigger2d>)
 physics2d::sync_2d_added	#[cfg(feature = "physics2d")] pub fn sync_2d_added(_: Commands, _: ResMut<PhysicsWorld2d>, _: Query<(Entity, &RigidBody2d, &Transform, &Velocity2d), (Without<Body2dHandle>, Without<LayerParked>)>, _: Query<(Entity, &Collider2d, &Transform), (Without<Collider2dHandle>, Without<LayerParked>)>, _: (Option<Res<regia_ecs::spawn_order::SpawnOrder<RigidBody2d>>>, Option<Res<regia_ecs::spawn_order::SpawnOrder<Collider2d>>>))
-physics2d::sync_2d_inputs	#[cfg(feature = "physics2d")] pub fn sync_2d_inputs(_: ResMut<PhysicsWorld2d>, _: Query<(&Body2dHandle, &RigidBody2d, &Transform)>, _: Query<(&Body2dHandle, &Velocity2d), Changed<Velocity2d>>)
-physics2d::sync_2d_parked	#[cfg(feature = "physics2d")] pub fn sync_2d_parked(_: ResMut<PhysicsWorld2d>, _: Query<Entity, (With<LayerParked>, With<Body2dHandle>)>, _: Query<Entity, (With<LayerParked>, With<Collider2dHandle>)>)
+physics2d::sync_2d_inputs	#[cfg(feature = "physics2d")] pub fn sync_2d_inputs(_: Res<FixedTime>, _: ResMut<PhysicsWorld2d>, _: Query<(&Body2dHandle, &RigidBody2d, &Transform)>, _: Query<(&Body2dHandle, &Velocity2d), Changed<Velocity2d>>)
+physics2d::sync_2d_joints	#[cfg(feature = "physics2d")] pub fn sync_2d_joints(_: Commands, _: ResMut<PhysicsWorld2d>, _: Query<(Entity, Ref<Joint2d>, Option<&Joint2dHandle>), Without<LayerParked>>, _: Option<Res<regia_ecs::spawn_order::SpawnOrder<Joint2d>>>)
+physics2d::sync_2d_parked	#[cfg(feature = "physics2d")] pub fn sync_2d_parked(_: ResMut<PhysicsWorld2d>, _: Query<Entity, (With<LayerParked>, With<Body2dHandle>)>, _: Query<Entity, (With<LayerParked>, With<Collider2dHandle>)>, _: Query<Entity, (With<LayerParked>, With<Joint2dHandle>)>, _: Query<Entity, (With<LayerParked>, With<TilemapCollider2d>)>)
 physics2d::sync_2d_removed	#[cfg(feature = "physics2d")] pub fn sync_2d_removed(_: Commands, _: ResMut<PhysicsWorld2d>)
+physics2d::sync_2d_tilemaps	#[cfg(feature = "physics2d")] pub fn sync_2d_tilemaps(_: ResMut<PhysicsWorld2d>, _: Query<(Entity, &TilemapCollider2d, &Transform), (Or<(Added<TilemapCollider2d>, Changed<TilemapCollider2d>)>, Without<LayerParked>)>, _: Option<Res<regia_ecs::spawn_order::SpawnOrder<TilemapCollider2d>>>)
+physics2d::tilemap	#[cfg(feature = "physics2d")] pub mod tilemap
+physics2d::tilemap::DEFAULT_TILEMAP_CHUNK_SIZE	#[cfg(feature = "physics2d")] pub use physics2d::DEFAULT_TILEMAP_CHUNK_SIZE
+physics2d::tilemap::TileCell2d	#[cfg(feature = "physics2d")] pub use physics2d::TileCell2d
+physics2d::tilemap::TilemapCollider2d	#[cfg(feature = "physics2d")] pub use physics2d::TilemapCollider2d
+physics2d::tilemap::build_tilemap_chunk_shape	#[cfg(feature = "physics2d")] pub use physics2d::build_tilemap_chunk_shape
+physics2d::world	#[cfg(feature = "physics2d")] pub mod world
+physics2d::world::Aabb2dView	#[cfg(feature = "physics2d")] pub use physics2d::Aabb2dView
+physics2d::world::Body2dStore	#[cfg(feature = "physics2d")] pub use physics2d::Body2dStore
+physics2d::world::Body2dView	#[cfg(feature = "physics2d")] pub use physics2d::Body2dView
+physics2d::world::Collider2dStore	#[cfg(feature = "physics2d")] pub use physics2d::Collider2dStore
+physics2d::world::Collider2dView	#[cfg(feature = "physics2d")] pub use physics2d::Collider2dView
+physics2d::world::IntegrationParameters2d	#[cfg(feature = "physics2d")] pub use physics2d::IntegrationParameters2d
+physics2d::world::PhysicsWorld2d	#[cfg(feature = "physics2d")] pub use physics2d::PhysicsWorld2d
+physics2d::world::RawBody2dHandle	#[cfg(feature = "physics2d")] pub use physics2d::RawBody2dHandle
+physics2d::world::RawCollider2dHandle	#[cfg(feature = "physics2d")] pub use physics2d::RawCollider2dHandle
+physics2d::world::Rotation2dView	#[cfg(feature = "physics2d")] pub use physics2d::Rotation2dView
+physics2d::world::World2dView	#[cfg(feature = "physics2d")] pub use physics2d::World2dView
 physics2d::writeback_2d	#[cfg(feature = "physics2d")] pub fn writeback_2d(_: ResMut<PhysicsWorld2d>, _: Query<(&Body2dHandle, &mut Transform, &mut Velocity2d)>)
 platformer2d	pub mod platformer2d
 platformer2d::Actor	pub struct Actor(pub u32);

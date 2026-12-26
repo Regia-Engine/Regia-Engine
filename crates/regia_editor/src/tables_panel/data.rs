@@ -762,7 +762,7 @@ pub(super) fn draw_data(
                         .entry((key.clone(), column.clone()))
                         .or_insert_with(|| current.clone());
                     egui::Frame::new().fill(fill(state)).inner_margin(2.0).show(ui, |ui| {
-                        let mut response = ui.add(egui::TextEdit::singleline(text).desired_width(90.0));
+                        let mut response = ui.add(crate::controls::floor_singleline(ui, text).desired_width(90.0));
                         if let Some(issue) = &issue {
                             response = response.on_hover_text(issue);
                         }
@@ -771,7 +771,7 @@ pub(super) fn draw_data(
                         }
                     });
                 }
-                if ui.small_button("\u{1f5d9}").on_hover_text(tr!("ed-tables-panel-remove-the-row", "Remove the row")).clicked() {
+                if ui.add(crate::controls::floor_button(ui, "\u{1f5d9}")).on_hover_text(tr!("ed-tables-panel-remove-the-row", "Remove the row")).clicked() {
                     edits.push(json!({ "op": "remove_row", "key": key }));
                 }
                 ui.end_row();
@@ -780,7 +780,7 @@ pub(super) fn draw_data(
     });
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut doc.new_key)
+            crate::controls::floor_singleline(ui, &mut doc.new_key)
                 .hint_text(tr!("ed-tables-panel-new-key", "new key"))
                 .desired_width(120.0),
         );

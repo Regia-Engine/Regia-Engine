@@ -55,3 +55,29 @@ not a lightmap. A lightmap is a per-texel `.flmap` from `regia bake-lightmaps`, 
 `look.lightmap`. The path tracer that produces both is an offline tool. It does not draw the
 game frame. How the two sit next to live probes is in
 [Light a level](../how-to/picture/light-a-level.md).
+
+## Mesh maps
+
+The **Mesh maps** tab (bottom dock, next to the terrain tools) bakes a tangent-space normal
+map, ambient occlusion, curvature, thickness, position, material id, vertex color, a
+bent normal and a height map from a high mesh onto a low mesh. Type the low and high OBJ paths, pick the
+maps and the resolution, and press **Bake**. **Cancel** stops the job. The textures and a
+`.meshbake.ron` sidecar land in the output directory when one is set. The runtime does not
+read that sidecar. An agent can do the same bake:
+[Mesh map bake](../agents/mesh-map-bake.md).
+
+Three checkboxes help with common baking faults:
+
+- **Match parts by name** stops parts that touch from baking into each other. Name the
+  parts alike in both files, with `_low` and `_high` at the end: `bolt_low` only receives
+  detail from `bolt_high`.
+- **Averaged rays** close the gaps that appear along hard edges.
+- **Straighten skewed details** corrects details that averaged rays slant. It needs
+  averaged rays.
+
+A height map stores the distance between the two surfaces. The range that black and white
+stand for is written to the sidecar.
+
+The panel bakes up to 4096 texels. To bake many meshes, or up to 8192 texels, write a batch
+manifest and run `regia bake-mesh-maps bake.json`. The agent page above describes the
+manifest.

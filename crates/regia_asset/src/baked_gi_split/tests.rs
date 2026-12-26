@@ -197,17 +197,17 @@ fn check_parts(whole: &BakedGiVolume, parts: &[BakedGiVolume], cap: u64) -> usiz
 /// probe has exactly one owner and the band probes match on both sides (byte for byte).
 #[test]
 fn a_300_mib_layout_splits_into_portable_parts_with_one_owner_per_probe() {
-    // 760 × 760 columns × 4 levels at 4 × 4 moments (136 bytes a probe) plus 40 bricks.
-    let layout = big_layout(760, 760, 40, 4);
+    // 720 × 720 columns × 4 levels at 4 × 4 moments (152 bytes a probe, 5 SH records) plus 40 bricks.
+    let layout = big_layout(720, 720, 40, 4);
     let bytes = layout.runtime_buffer_bytes();
     assert!((290 << 20..=320 << 20).contains(&bytes), "{} MiB", bytes >> 20);
     let whole = patterned(&layout);
     let parts = whole.split_parts(PORTABLE_VOLUME_BYTES).expect("splits");
     assert_eq!(parts.len(), 3, "300 MiB needs three 128 MiB parts");
     let shared = check_parts(&whole, &parts, PORTABLE_VOLUME_BYTES);
-    // Two seams, each four shared columns (band two, guard one each side) of 760 × 4 probes,
+    // Two seams, each four shared columns (band two, guard one each side) of 720 × 4 probes,
     // plus the bricks that straddle a seam.
-    assert!(shared >= 2 * 4 * 760 * 4, "{shared} shared probes");
+    assert!(shared >= 2 * 4 * 720 * 4, "{shared} shared probes");
     let groups: Vec<u64> = parts
         .iter()
         .map(|p| p.split.as_ref().expect("split part").group)

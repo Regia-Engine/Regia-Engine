@@ -228,7 +228,7 @@ impl RestirGiState {
             self.fallback(reason);
             return Ok(());
         }
-        let Some((tlas, scene_epoch)) = sun_trace.restir_scene(
+        let Some((tlas, hit_bindings, scene_epoch)) = sun_trace.restir_scene(
             d,
             q,
             encoder,
@@ -323,6 +323,9 @@ impl RestirGiState {
                 ddgi_data: inputs.ddgi_data,
                 materials,
                 material_count: self.material_records.len() as u32,
+                hit_records: hit_bindings.records,
+                hit_indices: hit_bindings.indices,
+                hit_vertices: hit_bindings.vertices,
                 eye: inputs.scene.eye,
                 far: inputs.scene.far,
             },
@@ -476,7 +479,6 @@ mod tests {
         let d = device.tracked();
         let features = d.features();
         let ray_queries = features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-            && features.contains(wgpu::Features::EXPERIMENTAL_RAY_HIT_VERTEX_RETURN)
             && features.contains(wgpu::Features::SHADER_F16);
         let (small, large) = ((48, 32), (80, 48));
         // Test-owned inputs are created before the first snapshot.

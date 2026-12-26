@@ -40,8 +40,8 @@ wind.apply_preset { "name": "trade" }
 seed, the gust fronts already in flight and `gustiness_override` are left alone, so a weather pin
 still wins. Any other name, and a call with no name, is `unknown_preset`.
 
-```json
-{ "name": "trade", "mean_m_per_s": [6.0, 0.0], "gustiness": 0.08, "inserted": true }
+```text
+→ { "name": "trade", "mean_m_per_s": [6.0, 0.0], "gustiness": 0.08, "inserted": true }
 ```
 
 A steady mean plus the gust factor never rests: the factor stays in 0.4..=1. Palms and broad-leaf

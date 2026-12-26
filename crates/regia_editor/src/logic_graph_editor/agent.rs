@@ -99,7 +99,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                             "palette",
                             "boolean",
                             false,
-                            "Include the event arms, condition kinds and action tasks.",
+                            "Include the event arms, condition kinds, action tasks, the tasks grouped by doc category (groups) and their docs (docs).",
                         ),
                         p(
                             "ron",
@@ -121,8 +121,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 "logic_edit",
                 "One undoable edit of the open graph: `ops` (add_event, add_condition, add_action, \
                  remove_node, move_node, connect, disconnect, set_event, set_condition, \
-                 set_condition_mode, set_task, set_binding, set_local, set_graph, move_rule), applied all or \
-                 nothing, the same operations the panel's gestures make. `select` picks a node, `watch` \
+                 set_condition_mode, set_task, set_binding, set_action_param, set_local, set_graph, move_rule; \
+                 `{ op: name, ... }` or `{ name: { ... } }`), applied all or nothing, the same operations the panel's gestures make. `select` picks a node, `watch` \
                  the play-world graph to show live, `control` pauses, resumes or steps the watched graph.",
                 &const {
                     [
@@ -173,6 +173,43 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 true,
             ),
             logic_save as Handler,
+        ),
+        (
+            m(
+                "editor.logic_attach",
+                "logic_attach",
+                "Give a scene entity logic (the Inspector's + Rule button): an entity without a LogicGraphRef \
+                 gets a new, empty assets/logic/<name>.logic.ron (then <name>_2, ...) and a LogicGraphRef naming \
+                 it, as one undo step (the file stays on undo); an entity that has one keeps it (created: \
+                 false). The graph opens in the Logic Graph panel and, given `event`, a rule on that entity \
+                 event is added (the panel's undo). Refusals: logic_attach_no_entity, logic_attach_unsaved \
+                 (pass discard: true), logic_attach_io, logic_attach_open_failed.",
+                &const {
+                    [
+                        p(
+                            "entity",
+                            "integer",
+                            true,
+                            "The entity (bits, as editor.scene_tree lists them).",
+                        ),
+                        p(
+                            "event",
+                            "string",
+                            false,
+                            "Add a rule on this EntityEvent (trigger_enter, picked_up, ...).",
+                        ),
+                        p(
+                            "discard",
+                            "boolean",
+                            false,
+                            "Replace unsaved work in the Logic Graph panel (default false: refused).",
+                        ),
+                    ]
+                },
+                "{ entity, path, file, created, rule, discarded_unsaved }",
+                true,
+            ),
+            super::attach::logic_attach_method as Handler,
         ),
         (
             m(
@@ -256,7 +293,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
 }
 
 /// `F0002` with `data.reason`.
-fn refused(reason: &str, message: impl Into<String>, hint: &str) -> RpcError {
+pub(super) fn refused(reason: &str, message: impl Into<String>, hint: &str) -> RpcError {
     let mut error = RpcError::new(INVALID_PARAMS, "F0002", message, hint);
     if let Some(Value::Object(data)) = error.data.as_mut() {
         data.insert("reason".into(), json!(reason));
@@ -295,8 +332,8 @@ fn issues_list(issues: &[LogicIssue]) -> Value {
     )
 }
 
-/// The nodes, wires and rule chains of a document.
-fn doc_json(doc: &LogicGraphDoc) -> (Value, Value, Value) {
+/// The nodes, wires and rule chains of a document; each rule carries its sentence.
+fn doc_json(world: &World, doc: &LogicGraphDoc) -> (Value, Value, Value) {
     let nodes: Vec<Value> = doc
         .nodes
         .iter()
@@ -322,6 +359,7 @@ fn doc_json(doc: &LogicGraphDoc) -> (Value, Value, Value) {
                 "event": c.event,
                 "conditions": c.conditions,
                 "actions": c.actions,
+                "sentence": super::rule_sentence(world, doc, c.event),
             })
         })
         .collect();
@@ -418,7 +456,7 @@ fn logic_state(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     super::bindings::ensure(world);
     let issues = diagnose(world);
     let editor = world.resource::<LogicEditor>();
-    let (nodes, wires, rules) = doc_json(&editor.doc);
+    let (nodes, wires, rules) = doc_json(world, &editor.doc);
     let mut out = json!({
         "path": editor.path.as_ref().map(|p| p.display().to_string()),
         "dirty": editor.dirty(),
@@ -448,12 +486,29 @@ fn logic_state(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         "saves": editor.saves,
     });
     if params.get("palette").and_then(Value::as_bool).unwrap_or(false) {
+        let tasks = palette_tasks(world);
+        let docs = super::palette_docs(world, &tasks);
+        let groups: Vec<Value> = super::palette_groups(&tasks, &docs)
+            .into_iter()
+            .map(|(category, items)| {
+                json!({
+                    "category": category,
+                    "tasks": items
+                        .into_iter()
+                        .map(|(task, label)| json!({ "task": task, "label": label }))
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect();
         out["palette"] = json!({
             "events": ["Start", "Timer", "BlackboardChanged", "EntityEvent"],
             "conditions": ["Always", "Key", "Has", "Compare", "Text", "All", "Any", "Not"],
             "modes": ["leaf", "all", "any", "not"],
-            "tasks": palette_tasks(world),
+            "tasks": tasks,
+            "groups": groups,
+            "docs": serde_json::to_value(&docs).unwrap_or(Value::Null),
             "literals": ["Bool", "Int", "Float", "String"],
+            "event_keys": regia_ai::logic::EVENT_KEYS,
         });
     }
     if params.get("ron").and_then(Value::as_bool).unwrap_or(false) {
@@ -484,7 +539,7 @@ fn parse_ops(params: &Value) -> Result<Vec<LogicOp>, RpcError> {
     list.iter()
         .enumerate()
         .map(|(i, op)| {
-            serde_json::from_value::<LogicOp>(op.clone()).map_err(|e| {
+            serde_json::from_value::<LogicOp>(tagged_op(op)).map_err(|e| {
                 refused(
                     "bad_ops",
                     format!("op {i}: {e}"),
@@ -495,9 +550,62 @@ fn parse_ops(params: &Value) -> Result<Vec<LogicOp>, RpcError> {
         .collect()
 }
 
+/// An op in either shape: `{ "op": "set_action_param", ... }`, or the single-key
+/// `{ "set_action_param": { ... } }`, which becomes the first.
+fn tagged_op(op: &Value) -> Value {
+    if let Some(map) = op.as_object()
+        && map.len() == 1
+        && !map.contains_key("op")
+        && let Some((name, Value::Object(fields))) = map.iter().next()
+    {
+        let mut fields = fields.clone();
+        fields.insert("op".into(), json!(name));
+        return Value::Object(fields);
+    }
+    op.clone()
+}
+
+/// Checks each `set_action_param` against the task registry's doc of the action it names (a game
+/// task's doc; the engine's own docs are checked by `apply_op` too). An action an earlier op of
+/// the same batch adds is left to `apply_op`.
+fn check_action_params(world: &World, ops: &[LogicOp]) -> Result<(), RpcError> {
+    let Some(registry) = world.get_resource::<regia_ai::BtTaskRegistry>() else {
+        return Ok(());
+    };
+    let doc = &world.resource::<LogicEditor>().doc;
+    for (i, op) in ops.iter().enumerate() {
+        let LogicOp::SetActionParam {
+            rule,
+            action,
+            key,
+            value,
+        } = op
+        else {
+            continue;
+        };
+        let Ok(node) = logic_edit::action_node(doc, rule, *action) else {
+            continue;
+        };
+        let Some(regia_ai::logic_edit::LogicNodeKind::Action { task, .. }) =
+            doc.nodes.get(&node).map(|n| &n.kind)
+        else {
+            continue;
+        };
+        logic_edit::check_action_param(task, registry.doc(task), key, value).map_err(|e| {
+            refused(
+                e.code,
+                format!("op {i}: {}", e.message),
+                "nothing was changed; see editor.logic_state { palette: true } palette.docs",
+            )
+        })?;
+    }
+    Ok(())
+}
+
 fn logic_edit_method(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     require_open(world)?;
     let ops = parse_ops(params)?;
+    check_action_params(world, &ops)?;
     let select = params.get("select").and_then(Value::as_u64);
     let watch = params.get("watch").and_then(Value::as_u64);
     // The live view's Pause / Resume / Step buttons (`PanelEdit::Control`, ADR-7774).

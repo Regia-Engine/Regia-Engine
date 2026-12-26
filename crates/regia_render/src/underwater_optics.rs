@@ -1163,7 +1163,7 @@ fn view_basis(camera: &LayerCamera) -> ViewBasis {
     use regia_core::glam::Vec3;
     let eye = Vec3::from_array(camera.eye);
     let fwd = (Vec3::from_array(camera.target) - eye).normalize_or(Vec3::NEG_Z);
-    let right = fwd.cross(Vec3::Y).normalize_or(Vec3::X);
+    let right = fwd.cross(Vec3::from_array(camera.up)).normalize_or(Vec3::X);
     let up = right.cross(fwd);
     ViewBasis {
         fwd,

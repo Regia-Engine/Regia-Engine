@@ -340,13 +340,14 @@ fn draw(
     toolbar(ui, editor, state, project.as_ref());
     if let Some(err) = editor.error.clone() {
         ui.horizontal(|ui| {
+            let kib_status_color_1 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Error,
+                egui::Color32::from_rgb(230, 110, 90),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
-                    crate::theme::Tone::Error,
-                    egui::Color32::from_rgb(230, 110, 90),
-                ),
-                err,
+                kib_status_color_1,
+                crate::controls::status_line(crate::theme::Tone::Error, err),
             );
             if crate::a11y_audit::glyph_button(
                 ui,
@@ -390,7 +391,7 @@ fn toolbar(
 ) {
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut state.open_path)
+            crate::controls::floor_singleline(ui, &mut state.open_path)
                 .hint_text(tr!(
                     "ed-ui-anim-panel-assets-ui-hud-uianim-ron",
                     "assets/ui/hud.uianim.ron"
@@ -459,7 +460,7 @@ fn animation_list(
     };
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut state.new_name)
+            crate::controls::floor_singleline(ui, &mut state.new_name)
                 .hint_text(tr!("ed-ui-anim-panel-name", "name"))
                 .desired_width(90.0),
         );
@@ -528,7 +529,7 @@ fn animation_list(
     ui.separator();
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut state.rename)
+            crate::controls::floor_singleline(ui, &mut state.rename)
                 .hint_text(tr!("ed-ui-anim-panel-rename", "rename"))
                 .desired_width(110.0),
         );
@@ -1072,7 +1073,7 @@ fn event_track(
             &tr!("ed-ui-anim-panel-event-time", "Event time"),
         );
         ui.label(tr!("ed-ui-anim-panel-name", "name"));
-        let field = ui.add(egui::TextEdit::singleline(&mut draft.name).desired_width(96.0));
+        let field = ui.add(crate::controls::floor_singleline(ui, &mut draft.name).desired_width(96.0));
         if crate::a11y_audit::name(
             field,
             egui::WidgetType::TextEdit,
@@ -1083,7 +1084,7 @@ fn event_track(
             edited.name.clone_from(&draft.name);
         }
         ui.label(tr!("ed-ui-anim-panel-payload", "payload"));
-        let field = ui.add(egui::TextEdit::singleline(&mut draft.payload).desired_width(96.0));
+        let field = ui.add(crate::controls::floor_singleline(ui, &mut draft.payload).desired_width(96.0));
         if crate::a11y_audit::name(
             field,
             egui::WidgetType::TextEdit,
@@ -1435,9 +1436,11 @@ fn side_view(
             }
         }
         Err(e) => {
+            let kib_status_color_2 =
+                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-                e.to_string(),
+                kib_status_color_2,
+                crate::controls::status_line(crate::theme::Tone::Error, e.to_string()),
             );
         }
     }
@@ -1503,19 +1506,26 @@ fn side_view(
                     }
                 }
                 Err(e) => {
+                    let kib_status_color_3 =
+                        crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
                     ui.colored_label(
-                        crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-                        e.to_string(),
+                        kib_status_color_3,
+                        crate::controls::status_line(crate::theme::Tone::Error, e.to_string()),
                     );
                 }
             },
             None => {
+                let kib_status_color_4 =
+                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
                 ui.colored_label(
-                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-                    tr!(
-                        "ed-ui-anim-panel-the-document-has-no-node",
-                        "The document has no node named `{ $target }`.",
-                        target = target
+                    kib_status_color_4,
+                    crate::controls::status_line(
+                        crate::theme::Tone::Error,
+                        tr!(
+                            "ed-ui-anim-panel-the-document-has-no-node",
+                            "The document has no node named `{ $target }`.",
+                            target = target
+                        ),
                     ),
                 );
             }

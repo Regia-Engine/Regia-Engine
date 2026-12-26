@@ -1,0 +1,18 @@
+TemplateDescriptor(
+    format_version: 1,
+    id: "third_person",
+    aliases: ["third-person"],
+    title: "Third Person",
+    summary: "A third-person starter: a boom camera, a character that runs and jumps, coins, a sword combo, enemies and saves.",
+    kind: Game,
+    dimension: "3d",
+    gameplay: [Rust],
+    gallery: true,
+    thumbnail: "assets/thumbnail.png",
+    platforms: ["linux", "windows", "macos", "android", "ios", "deck"],
+    features: ["3d", "character", "combat", "save"],
+    starter_default: Pack("core"),
+    constraints: [],
+    smoke: Some("game/tests/agent_smoke.rs"),
+    min_engine: "0.9.4",
+)

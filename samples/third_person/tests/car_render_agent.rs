@@ -179,7 +179,7 @@ fn an_agent_drives_the_car_and_sees_it_through_the_chase_camera() {
         eprintln!("skipped: no Vulkan device for the offscreen capture ({err})");
         return;
     }
-    let project = regia_test_utils::unique_temp_dir("regia-wc-third-person-render");
+    let project = regia_test_utils::unique_drive_project("regia-wc-third-person-render");
     let _ = std::fs::create_dir_all(&project);
     let script_ok = Arc::new(AtomicBool::new(false));
     let flag = script_ok.clone();

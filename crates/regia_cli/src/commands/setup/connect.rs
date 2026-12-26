@@ -31,12 +31,15 @@ pub struct ConnectArgs {
     /// Assistant client id (one of `answers::CLIENTS`).
     #[arg(long)]
     pub client: Option<String>,
-    /// Working mode: `copilot` or `orchestrate`.
+    /// Working mode: `local`, `copilot` or `orchestrate`.
     #[arg(long)]
     pub mode: Option<String>,
     /// Disconnect: remove only the `regia` entry and reset `.regia/agent.toml`.
     #[arg(long)]
     pub remove: bool,
+    /// With --remove, also turn the seat off.
+    #[arg(long, value_parser = ["off"], requires = "remove")]
+    pub seat: Option<String>,
     /// The user already agreed to writing the client file and `.regia/agent.toml`.
     #[arg(long)]
     pub yes: bool,
@@ -545,7 +548,7 @@ fn apply_connect(
             "use `--scope project`, or `--client codex`, `gemini-cli`, or `vscode`",
         ));
     }
-    if !matches!(mode, "copilot" | "orchestrate") {
+    if !matches!(mode, "local" | "copilot" | "orchestrate") {
         return Err(SetupError::new(
             "setup_answer_invalid",
             format!("`{mode}` is not a connected mode"),
@@ -565,6 +568,52 @@ fn apply_connect(
     let snippet = fresh_mcp_json(&regia_exe, &abs_project);
     let agent_path = regia_core::brand::project_state_dir(&abs_project).join("agent.toml");
     let agent_text = render_agent_toml(mode)?;
+    let seat = regia_agent::seat::read(&abs_project).map_err(seat_error)?;
+    if seat == regia_agent::seat::Seat::Off {
+        return Err(SetupError::new(
+            "seat_off",
+            "The project's agent seat is off",
+            "choose a seat with regia project seat assist before connecting",
+        ));
+    }
+    let chosen = if mode == "orchestrate" {
+        regia_agent::seat::Seat::Drive
+    } else {
+        regia_agent::seat::Seat::Assist
+    };
+    if mode == "local" {
+        regia_agent::seat::write(&abs_project, chosen).map_err(seat_error)?;
+        return Ok((
+            "Agent seat: assist (local mode)".into(),
+            json!({"schema":SETUP_SCHEMA,"kind":"regia_setup_connect","mode":mode,"seat":"assist","project":abs_project}),
+        ));
+    }
+    // Validate existing MCP data before changing any project setting.
+    if client == "claude-code" && abs_project.join(".mcp.json").is_file() {
+        let path = abs_project.join(".mcp.json");
+        let text = std::fs::read_to_string(&path).map_err(|e| unparsable(&path, e))?;
+        let _ = splice_mcp_json(&text, &path, &regia_exe, &abs_project)?;
+    }
+    let dir = regia_agent::endpoint::agent_dir(&abs_project);
+    regia_agent::endpoint::prepare_dir(&dir)
+        .and_then(|()| {
+            if dir.join("assistant-token").is_file() {
+                return Ok(());
+            }
+            regia_agent::endpoint::write_owner_only(
+                &dir,
+                "assistant-token",
+                regia_agent::endpoint::new_token().as_bytes(),
+            )
+        })
+        .map_err(|_| {
+            SetupError::new(
+                "setup_step_failed",
+                "Cannot write the assistant credential",
+                "check the project's .regia folder permissions",
+            )
+        })?;
+    regia_agent::seat::write(&abs_project, chosen).map_err(seat_error)?;
 
     match client {
         "claude-code" => {
@@ -832,7 +881,7 @@ pub fn run_command(
             "copilot".into()
         }
     });
-    if !matches!(mode.as_str(), "copilot" | "orchestrate") {
+    if !matches!(mode.as_str(), "local" | "copilot" | "orchestrate") {
         let err = SetupError::new(
             "setup_answer_invalid",
             format!("`{mode}` is not a connected mode"),
@@ -842,7 +891,7 @@ pub fn run_command(
         return EXIT_USAGE;
     }
     let writes_file = client == "claude-code" || super::client_config::is_documented_client(&client);
-    if writes_file && !c.dry_run && !c.yes && !terminal {
+    if mode != "local" && writes_file && !c.dry_run && !c.yes && !terminal {
         let file = if super::client_config::is_documented_client(&client) {
             match super::client_config::config_path(host, &project, &client, scope, c.vscode_legacy) {
                 Ok(path) => path,
@@ -1106,6 +1155,27 @@ fn run_remove(
         }
         reset_agent = true;
     }
+    if c.seat.as_deref() == Some("off")
+        && let Err(err) = regia_agent::seat::write(&abs, regia_agent::seat::Seat::Off)
+    {
+        super::report_error(out, c.json, &seat_error(err));
+        return EXIT_FAILED;
+    }
+    let credential = regia_agent::endpoint::agent_dir(&abs).join("assistant-token");
+    if credential.is_file()
+        && let Err(err) = std::fs::remove_file(&credential)
+    {
+        super::report_error(
+            out,
+            c.json,
+            &SetupError::new(
+                "setup_step_failed",
+                err.to_string(),
+                "check credential file permissions",
+            ),
+        );
+        return EXIT_FAILED;
+    }
     state.regia_path = Some(host.regia_exe());
     record_project_mode(state, &abs, "local");
     state
@@ -1248,4 +1318,22 @@ pub fn run_step(ctx: &Ctx, installed: &mut Vec<Installed>) -> Result<String, Set
         &ConnectOpts::project(),
     )?;
     Ok(abs.display().to_string())
+}
+
+fn seat_error(error: regia_agent::protocol::RpcError) -> SetupError {
+    let code = match error
+        .data
+        .as_ref()
+        .and_then(|d| d.get("code"))
+        .and_then(Value::as_str)
+    {
+        Some("seat_invalid") => "seat_invalid",
+        Some("seat_off") => "seat_off",
+        _ => "seat_io",
+    };
+    SetupError::new(
+        code,
+        error.message,
+        "check Regia.toml and choose drive, assist or off",
+    )
 }

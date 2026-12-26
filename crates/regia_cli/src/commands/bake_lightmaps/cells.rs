@@ -132,12 +132,36 @@ pub fn partition(
         .grid()
         .map_err(|e| LightmapCommandError::new(CELLS_NOT_STREAMED, None, e.to_string()))?;
     let mut by_entity: BTreeMap<Guid, Vec<usize>> = BTreeMap::new();
+    let mut layer_chunks: Vec<usize> = Vec::new();
     for part in parts {
-        let root = roots.get(&part.key.entity).copied().unwrap_or(part.key.entity);
-        by_entity.entry(root).or_default().push(part.instance);
+        if let Some(key) = part.key {
+            let root = roots.get(&key.entity).copied().unwrap_or(key.entity);
+            by_entity.entry(root).or_default().push(part.instance);
+        } else {
+            layer_chunks.push(part.instance);
+        }
     }
     let limit = settings.max_entity_extent_cells * settings.cell_size_m;
     let mut out = CellPartition::default();
+    for k in layer_chunks {
+        let cell = match instance_world_bounds(scene, k) {
+            Some((a, b)) if a[0].is_finite() && f64::from((b[0] - a[0]).max(b[2] - a[2])) <= limit => {
+                let (cx, cz) = (0.5 * (a[0] + b[0]), 0.5 * (a[2] + b[2]));
+                Some(
+                    grid.cell_of(f64::from(cx), f64::from(cz))
+                        .map_err(|e| LightmapCommandError::new(CELLS_NOT_STREAMED, None, e.to_string()))?,
+                )
+            }
+            _ => None,
+        };
+        match cell {
+            Some(c) => out.cells.entry(c).or_default().push(k),
+            None => {
+                out.always.push(k);
+                out.always_entities += 1;
+            }
+        }
+    }
     for (guid, instances) in &by_entity {
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
@@ -304,7 +328,13 @@ fn input_hash(
         .as_bytes(),
     );
     for part in parts {
-        h.update(format!("{:?}|{}|{}", part.key, part.density_scale, part.receive).as_bytes());
+        h.update(
+            format!(
+                "{:?}|{:?}|{}|{}",
+                part.key, part.layer_chunk, part.density_scale, part.receive
+            )
+            .as_bytes(),
+        );
         let Some(inst) = scene.instances.get(part.instance) else {
             continue;
         };
@@ -634,12 +664,17 @@ pub fn execute(args: &BakeLightmapsArgs) -> Result<Value, LightmapCommandError> 
     let by_key: HashMap<(Guid, u32), usize> = lb
         .parts
         .iter()
-        .map(|p| ((p.key.entity, p.key.part), p.instance))
+        .filter_map(|p| p.key.map(|k| ((k.entity, k.part), p.instance)))
         .collect();
     let parts_of = |instances: &[usize]| -> Vec<&InstancePart> {
         let set: BTreeSet<usize> = instances.iter().copied().collect();
         let mut v: Vec<&InstancePart> = lb.parts.iter().filter(|p| set.contains(&p.instance)).collect();
-        v.sort_by_key(|p| (p.key.entity, p.key.part));
+        v.sort_by_key(|p| {
+            (
+                p.key.map(|k| (k.entity, k.part)),
+                p.layer_chunk.as_ref().map(|lc| (lc.layer.as_str(), lc.x, lc.z)),
+            )
+        });
         v
     };
     let receivers_of = |instances: &[usize]| parts_of(instances).iter().any(|p| p.receive);
@@ -1424,10 +1459,11 @@ mod tests {
         let parts: Vec<InstancePart> = (0..6)
             .map(|k| InstancePart {
                 instance: k,
-                key: regia_asset::lightmap::LightmapEntryKey {
+                key: Some(regia_asset::lightmap::LightmapEntryKey {
                     entity: g(k as u128 + 1),
                     part: 0,
-                },
+                }),
+                layer_chunk: None,
                 label: String::new(),
                 density_scale: 1.0,
                 receive: true,

@@ -22,6 +22,9 @@ use regia_ecs::prelude::*;
 use crate::crash::{CrashBurst, FireSize, crash_fire_placements};
 use crate::lights::{ParticleLight, VfxFrameLights};
 
+/// Sentinel `lifetime_frames` value for a fire light that never burns out or fades.
+pub const FIRE_LIGHT_PERSISTENT: u64 = u64::MAX;
+
 /// Frames per second the flicker frequencies are expressed against. A fire's `flicker_hz` is a
 /// rate in this 60 Hz frame clock, so the same frame number always gives the same light.
 pub const FIRE_LIGHT_FRAME_HZ: f64 = 60.0;
@@ -92,10 +95,20 @@ impl FireLight {
         }
     }
 
+    /// Whether this light burns indefinitely ([`FIRE_LIGHT_PERSISTENT`]).
+    #[must_use]
+    pub fn is_persistent(&self) -> bool {
+        self.lifetime_frames == FIRE_LIGHT_PERSISTENT
+    }
+
     /// The fade factor in `[0, 1]`: `1` until the last tenth of the life, then a smooth
-    /// non-increasing fall to `0`, and `0` from `lifetime_frames` on.
+    /// non-increasing fall to `0`, and `0` from `lifetime_frames` on. Persistent lights always
+    /// return `1`.
     pub fn fade(&self, frame: u64) -> f32 {
         let life = self.lifetime_frames;
+        if life == FIRE_LIGHT_PERSISTENT {
+            return 1.0;
+        }
         if frame >= life {
             return 0.0;
         }
@@ -394,11 +407,48 @@ impl FireLights {
             .collect()
     }
 
+    /// The point lights of every fire at the current frame within `max_distance_m` of `eye`
+    /// (`None`: all distances), with nonzero intensity.
+    #[must_use]
+    pub fn candidates_within(&self, eye: Vec3, max_distance_m: Option<f32>) -> Vec<ParticleLight> {
+        let max_d2 = max_distance_m
+            .filter(|d| d.is_finite() && *d >= 0.0)
+            .map(|d| d * d);
+        self.fires
+            .iter()
+            .filter_map(|fire| {
+                if let Some(limit2) = max_d2
+                    && (fire.position - eye).length_squared() > limit2
+                {
+                    return None;
+                }
+                let age = self.frame.checked_sub(fire.start_frame)?;
+                let sample = fire.light.sample(age);
+                (sample.intensity > 0.0 && fire.radius > 0.0).then(|| ParticleLight {
+                    position: fire.position,
+                    color: [
+                        sample.color[0] * sample.intensity,
+                        sample.color[1] * sample.intensity,
+                        sample.color[2] * sample.intensity,
+                    ],
+                    radius: fire.radius,
+                })
+            })
+            .collect()
+    }
+
+    /// Drops fires that ended and advances the clock one frame. Persistent lights
+    /// ([`FIRE_LIGHT_PERSISTENT`]) are never dropped.
+    pub fn advance_frame(&mut self) {
+        self.advance();
+    }
+
     /// Drops fires that ended and advances the clock one frame.
     fn advance(&mut self) {
         let frame = self.frame;
-        self.fires
-            .retain(|fire| frame < fire.start_frame.saturating_add(fire.light.lifetime_frames));
+        self.fires.retain(|fire| {
+            fire.light.is_persistent() || frame < fire.start_frame.saturating_add(fire.light.lifetime_frames)
+        });
         self.frame = frame.saturating_add(1);
     }
 }

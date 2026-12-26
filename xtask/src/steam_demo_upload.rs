@@ -340,10 +340,9 @@ pub struct PackageCheck {
     pub problems: Vec<Problem>,
 }
 
-/// Walks `dir` without following links: regular files as relative `/` paths, and a problem for
-/// every link or special file.
-fn walk_regular(dir: &Path, problems: &mut Vec<Problem>) -> Result<Vec<String>> {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, problems: &mut Vec<Problem>) -> Result<()> {
+/// Walks `dir` without following links and records a problem for every link or special file.
+fn walk_regular(dir: &Path, problems: &mut Vec<Problem>) -> Result<()> {
+    fn walk(root: &Path, dir: &Path, problems: &mut Vec<Problem>) -> Result<()> {
         let mut entries: Vec<PathBuf> = fs::read_dir(dir)
             .with_context(|| format!("reading {}", dir.display()))?
             .map(|e| e.map(|e| e.path()))
@@ -359,16 +358,12 @@ fn walk_regular(dir: &Path, problems: &mut Vec<Problem>) -> Result<Vec<String>> 
                     format!("{rel}: a link or special file; depots take regular files only"),
                 ));
             } else if meta.is_dir() {
-                walk(root, &path, out, problems)?;
-            } else {
-                out.push(rel);
+                walk(root, &path, problems)?;
             }
         }
         Ok(())
     }
-    let mut out = Vec::new();
-    walk(dir, dir, &mut out, problems)?;
-    Ok(out)
+    walk(dir, dir, problems)
 }
 
 fn relative(root: &Path, path: &Path) -> Result<String> {
@@ -383,10 +378,10 @@ fn relative(root: &Path, path: &Path) -> Result<String> {
 
 /// Checks a finished demo package: its summary (`demo-package.json`: kind, shipping profile,
 /// `panic = "abort"`, both targets), and for each depot content folder no link or special file,
-/// no partner game path, a shipping `dist-manifest.json` for the right target, and every file's
-/// size and BLAKE3 against it (`dist --verify`). Both depots must be one engine version, and each
-/// depot's build id must be known and equal the one `demo-package.json` records for it (a package
-/// without per-target ids needs one id for both depots; ADR-5002).
+/// a shipping `dist-manifest.json` for the right target, and every file's size and BLAKE3 against
+/// it (`dist --verify`). Both depots must be one engine version, and each depot's build id must be
+/// known and equal the one `demo-package.json` records for it (a package without per-target ids
+/// needs one id for both depots; ADR-5002).
 ///
 /// # Errors
 /// Only when a folder that exists cannot be read; package defects are [`PackageCheck::problems`].
@@ -477,16 +472,7 @@ pub fn check_package(dir: &Path) -> Result<PackageCheck> {
             ));
             continue;
         }
-        let found = walk_regular(&content, &mut check.problems)?;
-        for rel in found.iter().filter(|r| crate::partner_names::marker(r).is_some()) {
-            check.problems.push(Problem::new(
-                "steam_package_partner_content",
-                format!(
-                    "{}/{rel}: partner game content never ships in the demo",
-                    platform.name()
-                ),
-            ));
-        }
+        walk_regular(&content, &mut check.problems)?;
         let manifest_path = content.join(dist::MANIFEST_FILE);
         let Ok(manifest_bytes) = fs::read(&manifest_path) else {
             check.problems.push(Problem::new(
@@ -1331,25 +1317,20 @@ mod tests {
     }
 
     #[test]
-    fn partner_content_paths_and_mixed_builds_are_refused() {
-        let (base, package) = package_fixture("steam_upload_partner", "shipping");
-        // The markers are private data: a tree without the list checks the mixed build only.
-        let marker = crate::partner_names::markers().first();
-        if let Some(marker) = marker {
-            let file = format!("depot/content/windows/content/{marker}_map.ron");
-            write_atomic(&package.join(file), b"x").expect("partner file");
-        }
+    fn unlisted_files_and_mixed_builds_are_refused() {
+        let (base, package) = package_fixture("steam_upload_mixed", "shipping");
+        write_atomic(
+            &package.join("depot/content/windows/content/unlisted_map.ron"),
+            b"x",
+        )
+        .expect("unlisted file");
         let manifest_path = package.join("depot/content/linux").join(dist::MANIFEST_FILE);
         let mut manifest: Value =
             serde_json::from_slice(&fs::read(&manifest_path).expect("read")).expect("json");
         manifest["git"] = json!("another-build");
         write_atomic(&manifest_path, manifest.to_string().as_bytes()).expect("write");
         let found = codes(&check_package(&package).expect("check"));
-        assert_eq!(
-            found.contains(&"steam_package_partner_content"),
-            marker.is_some(),
-            "{found:?}"
-        );
+        assert!(found.contains(&"steam_package_hash_mismatch"), "{found:?}");
         assert!(found.contains(&"steam_package_mismatch"), "{found:?}");
         fs::remove_dir_all(base).expect("cleanup");
     }

@@ -720,14 +720,20 @@ pub fn match_strip(ui: &mut egui::Ui, world: &mut World) {
     }
     if let Some(last) = &state.last_control {
         match &last.code {
-            Some(code) => ui.colored_label(
-                crate::theme::tone(
+            Some(code) => {
+                let kib_status_color_1 = crate::theme::tone(
                     ui.ctx(),
                     crate::theme::Tone::Error,
                     egui::Color32::from_rgb(230, 90, 80),
-                ),
-                format!("{code}: {}", last.message),
-            ),
+                );
+                ui.colored_label(
+                    kib_status_color_1,
+                    crate::controls::status_line(
+                        crate::theme::Tone::Error,
+                        format!("{code}: {}", last.message),
+                    ),
+                )
+            }
             None => ui.weak(&last.message),
         };
     }

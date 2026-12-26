@@ -39,6 +39,32 @@ pub(super) struct ViewModelColorInputs<'a> {
     pub(super) taau_on: bool,
 }
 
+impl<'a> ViewModelColorInputs<'a> {
+    /// The overlay's inputs in a frame of `modes`. `color` is the shaded linear HDR image and
+    /// the output: a linear HDR frame draws into the first, a display-referred one into the second.
+    pub(super) fn new(
+        modes: &super::steps::modes::FrameModes,
+        (hdr, output): (Option<&'a wgpu::TextureView>, &'a wgpu::TextureView),
+        pipeline: Option<&'a wgpu::RenderPipeline>,
+        aspect: f32,
+        (depth_w, depth_h): (u32, u32),
+        samples: u32,
+    ) -> Self {
+        Self {
+            color: if modes.linear_hdr { hdr } else { Some(output) },
+            pipeline,
+            aspect,
+            viewport: modes.viewport,
+            linear_hdr: modes.linear_hdr,
+            depth_w,
+            depth_h,
+            jitter: modes.jitter,
+            samples,
+            taau_on: modes.taau_on,
+        }
+    }
+}
+
 /// One view-model draw after its mesh, material and object uniform exist.
 struct Prepared {
     vb: wgpu::Buffer,

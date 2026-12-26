@@ -217,6 +217,10 @@ struct ActivityPanel {
     open_diff: Option<u64>,
     undo_ids: HashMap<u64, u64>,
     diffs: HashMap<u64, crate::activity_diff::Snap>,
+    /// Frame of the last Session archives request (egui runs the UI twice per frame).
+    archive_action: Option<u64>,
+    /// Refusal message of the last Session archives request.
+    archive_error: Option<String>,
 }
 
 fn begin(world: &mut World) {
@@ -621,17 +625,18 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
     });
     let label = ui.label(tr!("ed-activity-panel-method-filter", "Method filter"));
     ui.add(
-        egui::TextEdit::singleline(&mut panel.method)
+        crate::controls::floor_singleline(ui, &mut panel.method)
             .hint_text(tr!("ed-activity-panel-method-or-command", "Method or command")),
     )
     .labelled_by(label.id);
     let params = json!({"source": panel.source, "method": panel.method});
     world.insert_resource(panel);
+    archives(ui, world);
     let entries = activity(world, &params).unwrap_or_else(|_| json!({"entries": []}));
     let frame = ui.ctx().cumulative_frame_nr();
     // Rows show local wall time, each with the offset in force at its own instant (ADR-8586,
-    // KI-ED-070). The offsets of a quarter hour are remembered for a few hundred frames: the
-    // Windows zone rules are read from the registry.
+    // KI-ED-070). On Windows that is the Dynamic DST rule for the instant's local year. The
+    // offsets of a quarter hour are remembered for a few hundred frames.
     let offsets_id = egui::Id::new("activity-row-offsets");
     let mut offsets: std::collections::HashMap<i64, i32> = if frame.is_multiple_of(OFFSET_CACHE_FRAMES) {
         std::collections::HashMap::new()
@@ -755,6 +760,117 @@ fn draw_diff(ui: &mut egui::Ui, world: &mut World, seq: u64, frame: u64) {
             ui.label(code);
         }
     }
+}
+
+/// Rows the Session archives section draws at most; agents page the rest.
+const ARCHIVE_PANEL_ROWS: usize = 64;
+
+/// The Session archives section (spec 127 § 11.1): the listing (read when the section first draws
+/// and on Refresh archives, never per frame), Open archive per entry, and the open archive's
+/// summary, first rows and Close archive. Every control calls `editor.collab_archive`.
+#[tracing::instrument(skip_all)]
+fn archives(ui: &mut egui::Ui, world: &mut World) {
+    use crate::agent_parity::{ACTIVITY_ARCHIVE_CLOSE, ACTIVITY_ARCHIVE_OPEN, ACTIVITY_ARCHIVE_REFRESH};
+    use crate::collab::coedit::archive::{self, ArchiveView};
+    ui.separator();
+    ui.label(tr!("ed-activity-panel-archives", "Session archives"));
+    let has_project = world
+        .get_resource::<crate::agent_ext::EditorProject>()
+        .is_some_and(|project| project.root.is_some());
+    if !has_project {
+        ui.label(tr!(
+            "ed-activity-panel-archive-no-project",
+            "Open a project to see session archives."
+        ));
+        return;
+    }
+    let mut request = None;
+    // A failed first listing waits for Refresh archives instead of reading the directory again
+    // every frame.
+    let failed = world
+        .get_resource::<ActivityPanel>()
+        .is_some_and(|panel| panel.archive_error.is_some());
+    if !failed
+        && !world
+            .get_resource::<ArchiveView>()
+            .is_some_and(|view| view.listed)
+    {
+        request = Some(json!({"action": "list"}));
+    }
+    if crate::agent_parity::action_button(ui, &ACTIVITY_ARCHIVE_REFRESH).clicked() {
+        request = Some(json!({"action": "list"}));
+    }
+    let view = world.get_resource::<ArchiveView>();
+    let listing = view.map(|view| view.listing.as_slice()).unwrap_or_default();
+    if listing.is_empty() && view.is_some_and(|view| view.listed) {
+        ui.label(tr!("ed-activity-panel-archive-none", "No session archives."));
+    }
+    if view.is_some_and(|view| view.truncated) {
+        ui.label(tr!(
+            "ed-activity-panel-archive-truncated",
+            "Only the newest 256 archives are listed."
+        ));
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("activity-archive-list")
+        .max_height(120.0)
+        .show(ui, |ui| {
+            for entry in listing {
+                let text = tr!(
+                    "ed-activity-panel-archive-open-epoch",
+                    "Open archive { $epoch }",
+                    epoch = entry.epoch
+                );
+                if crate::agent_parity::action_enabled(ui, true, &ACTIVITY_ARCHIVE_OPEN, Some(text)).clicked()
+                {
+                    request = Some(json!({"action": "open", "epoch": entry.epoch}));
+                }
+            }
+        });
+    if let Some(open) = view.and_then(|view| view.open.as_ref()) {
+        let header = &open.header;
+        ui.label(tr!(
+            "ed-activity-panel-archive-summary",
+            "{ $level } · epoch { $epoch } · sequence { $seq } · { $rows } rows",
+            level = header.level,
+            epoch = header.epoch,
+            seq = header.seq,
+            rows = open.rows.len()
+        ));
+        if crate::agent_parity::action_button(ui, &ACTIVITY_ARCHIVE_CLOSE).clicked() {
+            request = Some(json!({"action": "close"}));
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("activity-archive-rows")
+            .max_height(200.0)
+            .show(ui, |ui| {
+                for row in open.rows.iter().take(ARCHIVE_PANEL_ROWS) {
+                    ui.label(format!(
+                        "{} · #{} · {} · {}",
+                        row.seq, row.author, row.method, row.outcome
+                    ));
+                }
+            });
+        if open.rows.len() > ARCHIVE_PANEL_ROWS {
+            ui.label(tr!(
+                "ed-activity-panel-archive-more",
+                "{ $more } more rows are not shown here.",
+                more = open.rows.len() - ARCHIVE_PANEL_ROWS
+            ));
+        }
+    }
+    let frame = ui.ctx().cumulative_frame_nr();
+    let mut panel = world.remove_resource::<ActivityPanel>().unwrap_or_default();
+    if let Some(params) = request
+        && panel.archive_action != Some(frame)
+    {
+        panel.archive_action = Some(frame);
+        panel.archive_error = archive::archive(world, &params).err().map(|error| error.message);
+    }
+    if let Some(error) = panel.archive_error.as_deref() {
+        ui.colored_label(crate::theme::tokens(world).error, error);
+    }
+    world.insert_resource(panel);
 }
 
 /// Frames after which the panel forgets its remembered offsets (a time zone change is picked up).
@@ -979,6 +1095,83 @@ not json
         assert_eq!(rows["entries"].as_array().expect("rows").len(), 3);
         assert_eq!(rows["entries"][2]["entities"], json!([entity.to_bits()]));
     }
+
+    fn us_transition(month: u8, week: u8) -> regia_core::windows_tz::WindowsDstTransition {
+        regia_core::windows_tz::WindowsDstTransition::nth_weekday(month, week, 0, 2, 0).expect("transition")
+    }
+
+    fn us_rules(
+        daylight_month: u8,
+        daylight_week: u8,
+        standard_month: u8,
+        standard_week: u8,
+    ) -> regia_core::windows_tz::WindowsZoneRules {
+        regia_core::windows_tz::WindowsZoneRules::try_new(
+            300,
+            0,
+            -60,
+            Some(us_transition(standard_month, standard_week)),
+            Some(us_transition(daylight_month, daylight_week)),
+        )
+        .expect("rules")
+    }
+
+    /// KI-ED-070: an activity row from before a Windows rules change shows that year's offset.
+    /// 2006-03-15 17:00:00Z is 12:00 EST. The post-2007 rule would show 13:00 EDT.
+    #[test]
+    fn kib_windows_historical_tz_activity_row_shows_the_years_offset() {
+        let through_2006 = us_rules(4, 1, 10, 5);
+        let from_2007 = us_rules(3, 2, 11, 1);
+        let history = regia_core::windows_tz::WindowsZoneHistory::from_years(
+            [(2006, through_2006), (2007, from_2007)],
+            from_2007,
+        );
+        let march_2006 = 1_142_442_000_u64;
+        let offset = history.offset_seconds(i64::try_from(march_2006).expect("secs"));
+        assert_eq!(
+            super::wall_time(march_2006 * 1000, offset),
+            (
+                "12:00:00".to_owned(),
+                "2006-03-15 12:00:00.000 UTC-05:00".to_owned()
+            )
+        );
+        let march_2007 = 1_173_978_000_u64;
+        let offset = history.offset_seconds(i64::try_from(march_2007).expect("secs"));
+        assert_eq!(
+            super::wall_time(march_2007 * 1000, offset),
+            (
+                "13:00:00".to_owned(),
+                "2007-03-15 13:00:00.000 UTC-04:00".to_owned()
+            )
+        );
+    }
+
+    /// A year with no rule of its own rolls back to the fallback offset on the row.
+    #[test]
+    fn kib_windows_historical_tz_activity_row_rolls_back_when_the_year_is_refused() {
+        let through_2006 = us_rules(4, 1, 10, 5);
+        let fallback =
+            regia_core::windows_tz::WindowsZoneRules::try_new(300, 0, 0, None, None).expect("fallback");
+        let history =
+            regia_core::windows_tz::WindowsZoneHistory::from_years([(2006, through_2006)], fallback);
+        // 2007 is outside the table, so it clamps to 2006: July is daylight, 16:00Z is 12:00 EDT.
+        let july_2007 = 1_184_515_200_u64;
+        let offset = history.offset_seconds(i64::try_from(july_2007).expect("secs"));
+        assert_eq!(super::wall_time(july_2007 * 1000, offset).0, "12:00:00");
+        // A hole inside the table refuses that year and shows the fallback standard offset.
+        let history = regia_core::windows_tz::WindowsZoneHistory::from_years(
+            [(2006, through_2006), (2008, us_rules(3, 2, 11, 1))],
+            fallback,
+        );
+        let offset = history.offset_seconds(i64::try_from(july_2007).expect("secs"));
+        assert_eq!(
+            super::wall_time(july_2007 * 1000, offset),
+            (
+                "11:00:00".to_owned(),
+                "2007-07-15 11:00:00.000 UTC-05:00".to_owned()
+            )
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1040,6 +1233,123 @@ mod keyboard_tests {
         }
         assert!(reached, "Tab reaches the named target button");
         assert_eq!(agent.app.world().resource::<Selection>().primary(), Some(target));
+    }
+
+    /// COL-04 / VCS-11: the Activity panel lists session archives, Tab reaches a named Open archive
+    /// button, Enter opens it (the same state `editor.collab_archive` reads), its rows show, and
+    /// Close archive closes it. Nothing reaches the undo stack.
+    #[test]
+    fn activity_panel_opens_a_session_archive_by_keyboard() {
+        use crate::collab::coedit::files;
+        use crate::collab::coedit::host::LogRow;
+        let mut agent = crate::review_notes::acceptance::Agent::new();
+        let project = regia_test_utils::unique_temp_dir("activity-archive");
+        let header = files::ExportHeader {
+            format_version: files::COLLAB_SESSION_LOG_FORMAT_VERSION,
+            kind: files::EXPORT_KIND.to_owned(),
+            epoch: 41,
+            project: "p".into(),
+            level: "levels/yard.level.ron".into(),
+            seq: 1,
+            first: Some(1),
+            rows: 1,
+        };
+        let rows = [LogRow {
+            seq: 1,
+            author: 3,
+            method: "editor.reparent".into(),
+            affected: vec![],
+            outcome: "committed".into(),
+            undo_of: None,
+        }];
+        let path = files::export_path(&project, 41);
+        std::fs::create_dir_all(path.parent().expect("sessions")).expect("sessions dir");
+        std::fs::write(&path, files::format_export(&header, &rows)).expect("archive");
+        agent
+            .app
+            .world_mut()
+            .insert_resource(crate::agent_ext::EditorProject {
+                root: Some(project.clone()),
+            });
+        let undo_before = agent.app.world().resource::<UndoStack>().revision();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let draw = |world: &mut World, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| panel(ui, world));
+                },
+            );
+            output.textures_delta.clear();
+            let update = output.platform_output.accesskit_update.expect("accessible tree");
+            assert!(crate::a11y_audit::unnamed_widgets(&update).is_empty());
+            let focused = update
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == update.focus)
+                .and_then(|(_, node)| node.label())
+                .unwrap_or_default()
+                .to_owned();
+            let texts: Vec<String> = update
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.label().or_else(|| node.value()).map(str::to_owned))
+                .collect();
+            (focused, texts)
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let tab_to = |world: &mut World, label: &str| {
+            for _ in 0..24 {
+                let (focused, _) = draw(world, vec![key(egui::Key::Tab)]);
+                if focused == label {
+                    return true;
+                }
+            }
+            false
+        };
+        draw(agent.app.world_mut(), vec![]);
+        assert!(
+            tab_to(agent.app.world_mut(), "Open archive 41"),
+            "Tab reaches the named Open archive button"
+        );
+        draw(agent.app.world_mut(), vec![key(egui::Key::Enter)]);
+        let (_, texts) = draw(agent.app.world_mut(), vec![]);
+        assert!(
+            texts.iter().any(|text| text.contains("editor.reparent")),
+            "the archive's rows show: {texts:?}"
+        );
+        let page = agent.call("editor.collab_archive", json!({"action": "rows"}));
+        assert_eq!(page["epoch"], json!(41), "{page}");
+        assert_eq!(page["rows"][0]["author"], json!(3), "{page}");
+        assert!(
+            tab_to(agent.app.world_mut(), "Close archive"),
+            "Tab reaches Close archive"
+        );
+        draw(agent.app.world_mut(), vec![key(egui::Key::Enter)]);
+        let closed = agent
+            .try_call("editor.collab_archive", json!({"action": "rows"}))
+            .expect_err("closed");
+        assert_eq!(closed.data.expect("data")["code"], "collab_archive_closed");
+        assert_eq!(
+            agent.app.world().resource::<UndoStack>().revision(),
+            undo_before,
+            "opening an archive is view state"
+        );
+        std::fs::remove_dir_all(project).ok();
     }
 
     #[test]

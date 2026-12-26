@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/player_8dir_hurt.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 204,
+        params_hash: "b3:43dacff54981e14809265ae17e4c4791545098a34a165c78a76a4884b8bdc353",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:15dfd87ca9fb4e665deb2c2f2a7e49237853afacd5f5165704f4719df6ab7dd4",
+)

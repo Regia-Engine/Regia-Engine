@@ -311,7 +311,7 @@ a crate such as `abi_stable`) is a follow-up (§ 11) and would be added behind a
   extension-registered methods (plain `AgentMethodDesc` data defined in `regia_framework::extension`, below) are
   mounted into the method table at startup; in the editor, enable/reload call the editor module through the
   existing editor-handler seam. `regia_framework` never names `regia_agent` types.
-- `regia_cli`: `regia plugin {list,info,check,enable,disable,sync,build,new,tool}`. The bodies live here, not in `regia_editor`, which `regia_cli` does not depend on (ADR-1885).
+- `regia_cli`: `regia plugin {list,info,check,enable,disable,sync,build,new,tool,install,uninstall,update}`. The bodies live here, not in `regia_editor`, which `regia_cli` does not depend on (ADR-1885). `install`, `uninstall` and `update` do not take `--project`; they take an optional `--user-dir` (ADR-15361).
 - `regia` (facade): re-exports `extension::prelude`, and the `register_extensions!` macro. Runtime crates
   never depend on `regia_editor`; editor-audience entries are compiled in a separate crate so the shipping
   graph stays clean.
@@ -502,6 +502,9 @@ name = "dialogue-lint"
 command = "bin/dialogue-lint"                # relative to the extension dir
 capabilities = []                            # `network` only with a grant
 timeout_seconds = 30
+
+[[editor_tool]]
+manifest = "tools/dialogue.tool.toml"        # out-of-process editor tool; must end in .tool.toml
 ```
 
 Rules: unknown top-level keys are warnings (`unknown_field`) so older engines tolerate additions in
@@ -511,6 +514,15 @@ refuses a mismatch with `manifest_invalid`; a crate without the table is not che
 forward-slash, and must not escape the extension directory (`path_escape`). A crate-published
 extension reads its manifest from the crate root (the crate `package.include` must list it; `regia plugin
 check` verifies).
+
+`[[editor_tool]]` names one `<id>.tool.toml` inside the package (`docs/formats/editor-tool-manifest.md`).
+When the extension is enabled, the editor adds that manifest to tool discovery after the project and
+user tool folders, so a local file of the same id still wins (ADR-15361). `regia plugin install <dir|archive>`,
+`uninstall <id>` and `update <id> <dir|archive>` run that check, copy the tree into
+`<user dir>/extensions/<id>/`, and record id, version, publisher and package hash in
+`<user dir>/installed-addons.toml` (`docs/formats/installed-addons.md`). The hash and publisher are a
+record only. Update warns when either changes and still installs. A plain folder of `.tool.toml` files
+keeps working without a package.
 
 ### 4.2 Layout
 
@@ -595,11 +607,7 @@ COVERAGE.md rows, one per method, in the built format (`| method | schema name |
 
 ## 6. Editor surface
 
-An **Extensions** panel lists discovered extensions with state, version, publisher, licence, requested
-versus granted capabilities (with a clear banner stating in-process extensions are trusted native code),
-dependency tree, diagnostics and enable/disable toggles with a restart prompt for code. Extension panels
-dock like built-ins; an inspector customization shows a small badge naming its extension. No editor
-feature exists that the `plugin.*` methods cannot do.
+An **Extensions** panel lists discovered extensions and installed out-of-process add-ons (under `<user dir>/extensions/`) with state, version, publisher, license, local Regia version-check state (`compatible`, `incompatible`, or `unchecked`), requested versus granted capabilities (with a clear banner stating in-process extensions are trusted native code), dependency tree, diagnostics, enable/disable toggles (with a restart prompt for code), a **Start on project open** toggle (`Regia.toml [extensions] start_on_open`), and an offline local **Update** control that runs the local update path from a local package directory or archive (no marketplace and no network check, ADR-15350). Extension panels dock like built-ins and persist in `editor_layout.ron` as `ext:<id>`, keeping their saved dock slot across restarts (showing `(this extension is not loaded)` until the extension registers); an inspector customization shows a small badge naming its extension. No editor feature exists that the `plugin.*` and `editor.addon_*` methods (`book/agents/addon-manager.md`) cannot do.
 
 ## 7. Determinism notes
 

@@ -907,12 +907,17 @@ pub fn clients_panel(ui: &mut egui::Ui, world: &mut World, device: Option<&regia
         let row = client.row();
         ui.label(tr!("ed-pie-worlds-entities-replicated-owned-tick-step", "{ $label }: { $n } · { $entities } entities, { $replicated } replicated, { $owned } owned · tick { $last_applied_tick } · step { $last_update_us } us", label = row.label, n = if row.connected { "connected" } else { "joining" }, entities = row.entities, replicated = row.replicated, owned = row.owned, last_applied_tick = row.last_applied_tick, last_update_us = row.last_update_us));
         if let Some(panic) = &row.panic {
+            let kib_status_color_1 =
+                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-                tr!(
-                    "ed-pie-worlds-stopped-by-a-panic",
-                    "stopped by a panic: { $panic }",
-                    panic = panic
+                kib_status_color_1,
+                crate::controls::status_line(
+                    crate::theme::Tone::Error,
+                    tr!(
+                        "ed-pie-worlds-stopped-by-a-panic",
+                        "stopped by a panic: { $panic }",
+                        panic = panic
+                    ),
                 ),
             );
         }

@@ -51,6 +51,7 @@ pub mod keys;
 pub mod model;
 pub mod ops;
 pub mod preview;
+pub mod script_fonts;
 pub mod text_pick;
 pub mod variants;
 
@@ -482,6 +483,8 @@ enum Action {
         path: String,
         locale: String,
     },
+    InstallScriptFontPack,
+    UninstallScriptFontPack,
 }
 
 fn state_fill(state: CellState) -> egui::Color32 {
@@ -559,6 +562,12 @@ pub fn loc_panel(ui: &mut egui::Ui, world: &mut World, play: Option<&mut World>)
         Some(Action::ScanVariants) => variants::scan_variants(world).map(|_| ()),
         Some(Action::CreateVariant { path, locale }) => {
             variants::create_variant(world, &path, &locale).map(|_| ())
+        }
+        Some(Action::InstallScriptFontPack) => {
+            script_fonts::install_into_editor(world, Some(ui.ctx()), None, None).map(|_| ())
+        }
+        Some(Action::UninstallScriptFontPack) => {
+            script_fonts::uninstall_from_editor(world, Some(ui.ctx()), None).map(|_| ())
         }
     };
     if let Err(e) = result
@@ -656,13 +665,14 @@ fn draw(ui: &mut egui::Ui, panel: &mut LocPanel) -> Option<Action> {
             );
         }
         ui.label(tr!("ed-loc-panel-search", "Search"));
-        if ui.text_edit_singleline(&mut panel.query.search).changed() {
+        if ui.add(crate::controls::floor_text_line(ui, &mut panel.query.search)).changed() {
             panel.page = 0;
         }
     });
     exchange_row(ui, panel, &mut action);
     compile_report(ui, panel, &mut action);
     variants_section(ui, panel, &mut action);
+    script_fonts::section(ui, panel, &mut action);
     if let Some(e) = &panel.error {
         e.draw(ui);
     }
@@ -707,18 +717,22 @@ fn draw_table(ui: &mut egui::Ui, panel: &mut LocPanel, table: &LocTable, action:
         });
     }
     for issue in table.issues.iter().take(5) {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Warn,
+            egui::Color32::from_rgb(230, 150, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
+            kib_status_color_1,
+            crate::controls::status_line(
                 crate::theme::Tone::Warn,
-                egui::Color32::from_rgb(230, 150, 90),
-            ),
-            format!(
-                "{} {}:{} {}",
-                issue.code,
-                issue.file.as_deref().unwrap_or("?"),
-                issue.line.unwrap_or(0),
-                issue.message
+                format!(
+                    "{} {}:{} {}",
+                    issue.code,
+                    issue.file.as_deref().unwrap_or("?"),
+                    issue.line.unwrap_or(0),
+                    issue.message
+                ),
             ),
         );
     }
@@ -876,17 +890,21 @@ fn draw_table(ui: &mut egui::Ui, panel: &mut LocPanel, table: &LocTable, action:
             }
         });
         for (code, message) in &panel.warnings {
+            let kib_status_color_2 = crate::theme::tone(
+                ui.ctx(),
+                crate::theme::Tone::Warn,
+                egui::Color32::from_rgb(230, 190, 90),
+            );
             ui.colored_label(
-                crate::theme::tone(
-                    ui.ctx(),
+                kib_status_color_2,
+                crate::controls::status_line(
                     crate::theme::Tone::Warn,
-                    egui::Color32::from_rgb(230, 190, 90),
+                    if code.ends_with("no_project") {
+                        tr!("ed-loc-panel-no-project", "No project is open; open one first.")
+                    } else {
+                        crate::data_panels::sentence(message)
+                    },
                 ),
-                if code.ends_with("no_project") {
-                    tr!("ed-loc-panel-no-project", "No project is open; open one first.")
-                } else {
-                    crate::data_panels::sentence(message)
-                },
             )
             .on_hover_text(tr!(
                 "ed-loc-panel-agent-error-code",
@@ -1089,7 +1107,7 @@ fn exchange_row(ui: &mut egui::Ui, panel: &mut LocPanel, action: &mut Option<Act
                 }
             });
         let r = ui.add(
-            egui::TextEdit::singleline(&mut panel.export_path)
+            crate::controls::floor_singleline(ui, &mut panel.export_path)
                 // A short hint that fits the field; the default path on hover (ADR-8586).
                 .hint_text(tr!("ed-loc-panel-export-file", "Export file"))
                 .desired_width(200.0),
@@ -1126,7 +1144,7 @@ fn exchange_row(ui: &mut egui::Ui, panel: &mut LocPanel, action: &mut Option<Act
             });
         }
         let r = ui.add(
-            egui::TextEdit::singleline(&mut panel.import_path)
+            crate::controls::floor_singleline(ui, &mut panel.import_path)
                 .hint_text(tr!("ed-loc-panel-returned-file-to-import", "returned file to import"))
                 .desired_width(200.0),
         );
@@ -1179,13 +1197,17 @@ fn exchange_row(ui: &mut egui::Ui, panel: &mut LocPanel, action: &mut Option<Act
                 locale = p.locale
             ));
             if let Some((code, message)) = &p.refused {
+                let kib_status_color_3 = crate::theme::tone(
+                    ui.ctx(),
+                    crate::theme::Tone::Error,
+                    egui::Color32::from_rgb(230, 110, 90),
+                );
                 ui.colored_label(
-                    crate::theme::tone(
-                        ui.ctx(),
+                    kib_status_color_3,
+                    crate::controls::status_line(
                         crate::theme::Tone::Error,
-                        egui::Color32::from_rgb(230, 110, 90),
+                        tr!("ed-loc-panel-refused", "Refused: { $message }", message = message),
                     ),
-                    tr!("ed-loc-panel-refused", "Refused: { $message }", message = message),
                 )
                 .on_hover_text(tr!(
                     "ed-loc-panel-agent-error-code",
@@ -1219,13 +1241,14 @@ fn exchange_row(ui: &mut egui::Ui, panel: &mut LocPanel, action: &mut Option<Act
                 n = list(&p.missing)
             ));
             for (code, key, message) in p.skipped.iter().chain(&p.warnings) {
+                let kib_status_color_4 = crate::theme::tone(
+                    ui.ctx(),
+                    crate::theme::Tone::Warn,
+                    egui::Color32::from_rgb(230, 190, 90),
+                );
                 ui.colored_label(
-                    crate::theme::tone(
-                        ui.ctx(),
-                        crate::theme::Tone::Warn,
-                        egui::Color32::from_rgb(230, 190, 90),
-                    ),
-                    format!("{key}: {message}"),
+                    kib_status_color_4,
+                    crate::controls::status_line(crate::theme::Tone::Warn, format!("{key}: {message}")),
                 )
                 .on_hover_text(tr!(
                     "ed-loc-panel-agent-error-code",
@@ -1286,7 +1309,7 @@ fn variants_section(ui: &mut egui::Ui, panel: &mut LocPanel, action: &mut Option
                     *action = Some(Action::ScanVariants);
                 }
                 let label = ui.label(tr!("ed-loc-panel-filter", "Filter"));
-                ui.text_edit_singleline(&mut panel.variants_search).labelled_by(label.id);
+                ui.add(crate::controls::floor_text_line(ui, &mut panel.variants_search)).labelled_by(label.id);
             });
             let Some(report) = &panel.variants else {
                 ui.weak(tr!("ed-loc-panel-variants-not-scanned", "Not scanned yet."));
@@ -1350,11 +1373,11 @@ fn variants_section(ui: &mut egui::Ui, panel: &mut LocPanel, action: &mut Option
                             if row.base_exists {
                                 for locale in &row.missing {
                                     let make = ui
-                                        .small_button(tr!(
+                                        .add(crate::controls::floor_button(ui, tr!(
                                             "ed-loc-panel-make-variant-for",
                                             "Make { $locale }",
                                             locale = locale.as_str()
-                                        ))
+                                        )))
                                         .on_hover_text(tr!(
                                             "ed-loc-panel-make-variant-hint",
                                             "Copy the asset to assets/localized/{ $locale }/ as its { $locale } variant",

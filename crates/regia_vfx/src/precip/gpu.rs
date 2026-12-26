@@ -681,7 +681,7 @@ impl PrecipitationGpu {
         };
         let (_, _, view_proj) = rebased.matrices(aspect);
         let forward = (camera.target - camera.eye).normalize_or_zero();
-        let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+        let right = forward.cross(camera.up).normalize_or(Vec3::X);
         let up = right.cross(forward).normalize_or(Vec3::Y);
         let (fov_y, near, far) =
             regia_render::view_math::usable_projection(camera.fov_y, camera.near, camera.far);
@@ -983,6 +983,7 @@ mod warm_off_lock_tests {
             camera: VfxCamera {
                 eye: Vec3::new(0.0, 2.0, -10.0),
                 target: Vec3::ZERO,
+                up: Vec3::Y,
                 fov_y: 1.0,
                 near: 0.1,
                 far: 500.0,

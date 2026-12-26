@@ -8,7 +8,7 @@
 //! lavapipe-like) and decided once per device. The device logs its tier at creation and the
 //! agent reports it (`render.get_capabilities`).
 //!
-//! On tier [`BindlessTier::MaterialSsbo`] and up, a standard material's 352-byte constant block
+//! On tier [`BindlessTier::MaterialSsbo`] and up, a standard material's 368-byte constant block
 //! lives in a slot of the arena instead of a uniform buffer of its own. Slots come from a free
 //! list with generation keys (the allocator pattern of the mesh arenas, ADR-218), so creating
 //! and dropping materials creates no buffer once the arena has grown to the live count. A freed
@@ -389,7 +389,7 @@ pub struct MaterialArenaStats {
     pub live: u64,
     /// Slots the buffer has room for.
     pub capacity: u32,
-    /// Bytes between two slots (the 352-byte record at the device's storage offset alignment).
+    /// Bytes between two slots (the material record at the device's storage offset alignment).
     pub stride: u64,
     /// Buffers the arena created (the first one included); flat after warm-up.
     pub buffer_creates: u64,

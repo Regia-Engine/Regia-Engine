@@ -1153,7 +1153,7 @@ pub fn panel(ctx: &egui::Context, world: &mut World) {
     }
     let mut edits = Vec::new();
     let mut focused = false;
-    egui::Window::new("Playtest")
+    egui::Window::new(tr!("ed-playtest-checklist-title", "Playtest"))
         .id(egui::Id::new("playtest-panel"))
         .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 36.0))
         .order(egui::Order::Foreground)
@@ -1162,7 +1162,10 @@ pub fn panel(ctx: &egui::Context, world: &mut World) {
         .default_width(340.0)
         .show(ctx, |ui| {
             if offers {
-                ui.label("The scene or the running code changed.");
+                ui.label(tr!(
+                    "ed-playtest-checklist-changed",
+                    "The scene or the running code changed."
+                ));
                 ui.horizontal(|ui| {
                     if crate::agent_parity::action_button(ui, &crate::agent_parity::PLAYTEST_CHOICE_CHECKLIST)
                         .clicked()
@@ -1206,7 +1209,7 @@ pub fn panel(ctx: &egui::Context, world: &mut World) {
                     }
                 });
                 let mut note = row.note.clone();
-                let response = ui.text_edit_singleline(&mut note);
+                let response = ui.add(crate::controls::floor_text_line(ui, &mut note));
                 if focus_note == Some(row.index) {
                     response.request_focus();
                 }

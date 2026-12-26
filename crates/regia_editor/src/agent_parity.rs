@@ -171,6 +171,10 @@ actions! {
     VIEW_LAYOUT_SAVE_DEFAULT = ("view.layout_save_default", "Save layout as my default", "shell.view", Command("layout.save_default"));
     /// View → Reset layout.
     VIEW_LAYOUT_RESET = ("view.layout_reset", "Reset layout", "shell.view", Command("layout.reset"));
+    /// View → 2D layout: the 2D scene view (ADR-15329).
+    VIEW_LAYOUT_2D = ("view.layout_2d", "2D layout", "shell.view", Method("editor.set_viewport"));
+    /// View → 3D layout: back to the 3D viewport layout (ADR-15329).
+    VIEW_LAYOUT_3D = ("view.layout_3d", "3D layout", "shell.view", Method("editor.set_viewport"));
     /// Play toolbar → repeat the Play button's mode (`editor.play_mode { play: true }`).
     PLAY_PLAY = ("play.play", "▶ Play", "shell.play", Method("editor.play_mode"));
     /// Play toolbar → Pause.
@@ -1028,6 +1032,12 @@ actions! {
     NOTE_FRAME = ("notes.frame", "Frame note", "notes", Method("editor.focus"));
     /// Activity → Select entity.
     ACTIVITY_SELECT = ("activity.select", "Select entity", "activity", Method("editor.select"));
+    /// Activity → Session archives → Refresh archives (`editor.collab_archive { action: "list" }`).
+    ACTIVITY_ARCHIVE_REFRESH = ("activity.archive_refresh", "Refresh archives", "activity", Method("editor.collab_archive"));
+    /// Activity → Session archives → Open archive (`editor.collab_archive { action: "open", epoch }`).
+    ACTIVITY_ARCHIVE_OPEN = ("activity.archive_open", "Open archive", "activity", Method("editor.collab_archive"));
+    /// Activity → Session archives → Close archive (`editor.collab_archive { action: "close" }`).
+    ACTIVITY_ARCHIVE_CLOSE = ("activity.archive_close", "Close archive", "activity", Method("editor.collab_archive"));
     /// File → New level variant… (pick a base level, then the new `.levelvariant.ron`; ADR-7823).
     FILE_NEW_LEVEL_VARIANT = ("file.new_level_variant", "New level variant…", "shell.file", OsDialog("editor.new_level_variant"));
     /// Inspector → an entity of an open level variant → Revert entity to base.
@@ -1100,6 +1110,12 @@ actions! {
     COLLAB_REJECT = ("collab.reject", "Reject", "collaboration", Method("editor.collab_host"));
     /// Collaboration → Jump to a remote participant.
     COLLAB_JUMP = ("collab.jump", "Jump to", "collaboration", Method("editor.collab_jump"));
+    /// Collaboration → Export session log (host toggle).
+    COLLAB_EXPORT_LOG = ("collab.export_log", "Export session log", "collaboration", Method("editor.collab_export_log"));
+    /// Collaboration → session log author filter (agents filter `editor.collab_log` rows by `author`).
+    COLLAB_LOG_AUTHOR = ("collab.log_author", "Log author", "collaboration", ActionPath::ViewOnly);
+    /// Collaboration → one peer capability (Edit, Read assets, or Write assets). Observe stays granted.
+    COLLAB_SCOPE = ("collab.scope", "Scope", "collaboration", Method("editor.collab_edit_scope"));
 
     /// Hosted Agent panel: Start.
     AGENT_START = ("agent.start", "Start", "agent", Method("editor.agent_sessions"));
@@ -1204,6 +1220,8 @@ actions! {
     EXTENSIONS_SAMPLE_OPEN = ("extensions.sample_open", "Open sample", "extensions", Method("editor.samples"));
     /// Window → Utility Panels → a panel (ADR-8189).
     WINDOW_UTILITY_PANEL = ("window.utility_panel", "Utility panel", "shell.window", Method("editor.utility_panels"));
+    /// Window → Tools → a tool's own dock tab (ADR-15350).
+    WINDOW_TOOL_VIEW = ("window.tool_view", "Tool view", "shell.window", Method("editor.tool_view_open"));
     /// Workspace area menu: join a neighboring area.
     WORKSPACE_JOIN = ("workspace.join", "Join with neighbor", "shell.workspace", Method("editor.layout_join"));
     /// Workspace area menu: exchange two tab stacks.
@@ -1293,6 +1311,8 @@ actions! {
     NAV_BAKE_TILES = ("nav_bake.tiles", "Bake dirty tiles", "nav_bake", Method("nav.bake"));
     /// Navigation bake → hull class.
     NAV_BAKE_HULL = ("nav_bake.hull", "Hull", "nav_bake", Method("nav.bake"));
+    /// Tools → Write IDE debug files.
+    TOOLS_IDE_FILES = ("tools.ide_files", "Write IDE debug files", "shell.tools", Method("editor.ide_files"));
     /// Viewport pane context menu → Play from here (ADR-13225): `editor.play { start: "point" }`.
     VIEW_PLAY_FROM_HERE = ("viewport.play_from_here", "Play from here", "viewport.context", Method("editor.play"));
     /// Status bar → Notifications: N: opens or closes the notification history
@@ -1772,6 +1792,32 @@ actions! {
     SEQ_SHOT_THUMBS_PIN_FRAME = ("seq.shot_thumbs_pin_frame", "Pin playhead frame", "seq_timeline", Method("editor.seq_shot_thumbs"));
     /// Sequence timeline cut menu → Reset shot thumbnail to first frame (`editor.seq_shot_thumbs { op: "pin_frame", shot, frame: null }`, ADR-14895).
     SEQ_SHOT_THUMBS_RESET_FRAME = ("seq.shot_thumbs_reset_frame", "Reset thumbnail frame", "seq_timeline", Method("editor.seq_shot_thumbs"));
+    /// Sequence timeline → Add a synthesis path track (`editor.seq_track_edit { op: "add", kind: "path" }`, ADR-15747).
+    SEQ_PATH_ADD_TRACK = ("seq.path_add_track", "Add path track", "seq_timeline", Method("editor.seq_track_edit"));
+    /// Sequence timeline → Add a speed profile knot (`editor.seq_track_edit { op: "path", action: "add_speed_point" }`, ADR-15747).
+    SEQ_PATH_SPEED_ADD = ("seq.path_speed_add", "Add knot", "seq_timeline", Method("editor.seq_track_edit"));
+    /// Sequence timeline → Remove the last speed profile knot (`editor.seq_track_edit { op: "path", action: "remove_speed_point" }`, ADR-15747).
+    SEQ_PATH_SPEED_REMOVE = ("seq.path_speed_remove", "Remove knot", "seq_timeline", Method("editor.seq_track_edit"));
+    /// Sequence timeline → Clear speed profile (`editor.seq_track_edit { op: "path", action: "set_speed_profile", value: [] }`, ADR-15747).
+    SEQ_PATH_SPEED_CLEAR = ("seq.path_speed_clear", "Clear speed", "seq_timeline", Method("editor.seq_track_edit"));
+    /// Sequence timeline → Set or add a typed verb entry (`editor.seq_track_edit { op: "path", action: "set_verb" }`, ADR-15747).
+    SEQ_PATH_VERB_SET = ("seq.path_verb_set", "Set verb", "seq_timeline", Method("editor.seq_track_edit"));
+    /// Sequence timeline → Remove a typed verb entry (`editor.seq_track_edit { op: "path", action: "remove_verb" }`, ADR-15747).
+    SEQ_PATH_VERB_REMOVE = ("seq.path_verb_remove", "Remove verb", "seq_timeline", Method("editor.seq_track_edit"));
+    /// Sequence timeline → Reset verb table to defaults (`editor.seq_track_edit { op: "path", action: "reset_verbs" }`, ADR-15747).
+    SEQ_PATH_VERB_RESET = ("seq.path_verb_reset", "Reset verbs", "seq_timeline", Method("editor.seq_track_edit"));
+    /// Sequence timeline → Add a timed verb cue at the playhead (`editor.seq_track_edit { op: "path", action: "add_verb_cue" }`, ADR-15747).
+    SEQ_PATH_CUE_ADD = ("seq.path_cue_add", "Add cue", "seq_timeline", Method("editor.seq_track_edit"));
+    /// Sequence timeline → Remove the last verb cue (`editor.seq_track_edit { op: "path", action: "remove_verb_cue" }`, ADR-15747).
+    SEQ_PATH_CUE_REMOVE = ("seq.path_cue_remove", "Remove cue", "seq_timeline", Method("editor.seq_track_edit"));
+    /// Sequence timeline → Save path constraints to `.synth.ron` (`editor.seq_track_edit { op: "path", action: "save_constraint" }`, ADR-15747).
+    SEQ_PATH_SAVE_CONSTRAINT = ("seq.path_save_constraint", "Save constraints", "seq_timeline", Method("editor.seq_track_edit"));
+    /// Sequence timeline → Load path constraints from `.synth.ron` (`editor.seq_track_edit { op: "path", action: "load_constraint" }`, ADR-15747).
+    SEQ_PATH_LOAD_CONSTRAINT = ("seq.path_load_constraint", "Load constraints", "seq_timeline", Method("editor.seq_track_edit"));
+    /// Sequence timeline → Preview motion synthesis without writing (`editor.seq_track_edit { op: "path", action: "preview" }`, ADR-15747).
+    SEQ_PATH_PREVIEW = ("seq.path_preview", "Preview synth", "seq_timeline", Method("editor.seq_track_edit"));
+    /// Sequence timeline → Synthesize clip from path track (`editor.seq_track_edit { op: "path", action: "synthesize" }`, ADR-15747).
+    SEQ_PATH_SYNTHESIZE = ("seq.path_synthesize", "Synthesize clip", "seq_timeline", Method("editor.seq_track_edit"));
     /// Viewport pane → axis orientation widget: an axis end, the center, a drag
     /// (`editor.pane_view`, ADR-12769).
     VIEWPORT_AXIS_WIDGET = ("viewport.axis_widget", "Axis orientation widget", "viewport.pane", Method("editor.pane_view"));
@@ -1941,6 +1987,28 @@ actions! {
     VIEW_FOLLOW = ("view.follow", "Follow", "view.show", Method("editor.collab_follow"));
     /// Stop copying a collaborator's camera or framing the agent focus (`editor.collab_follow { stop: true }`).
     VIEW_STOP_FOLLOWING = ("view.stop_following", "Stop following", "view.show", Method("editor.collab_follow"));
+    /// Mesh viewer → Add static attachment point (`editor.mesh_attach_points { action: "add" }`, ADR-16599).
+    VIEWER_ATTACH_ADD = ("asset_viewer.attach_add", "Add attach point", "asset_viewer", Method("editor.mesh_attach_points"));
+    /// Mesh viewer → Rename static attachment point (`editor.mesh_attach_points { action: "rename" }`, ADR-16599).
+    VIEWER_ATTACH_RENAME = ("asset_viewer.attach_rename", "Rename", "asset_viewer", Method("editor.mesh_attach_points"));
+    /// Mesh viewer → Remove static attachment point (`editor.mesh_attach_points { action: "remove" }`, ADR-16599).
+    VIEWER_ATTACH_REMOVE = ("asset_viewer.attach_remove", "Remove", "asset_viewer", Method("editor.mesh_attach_points"));
+    /// Inspector → a component that raises entity events → + Rule: give the entity logic and a rule on the component's first event (`editor.logic_attach { entity, event }`).
+    INSPECTOR_ADD_RULE = ("inspector.add_rule", "+ Rule", "inspector", Method("editor.logic_attach"));
+    /// Project Settings ▸ Agent selects the maker's ceiling.
+    PROJECT_SEAT = ("project.seat", "Agent seat", "project_settings", Method("project.seat_set"));
+    /// Status bar ▸ Driving ▸ Stop lowers the ceiling to assist.
+    SEAT_STOP = ("agent.seat_stop", "Stop", "shell.status", Method("project.seat_set"));
+    /// Off-seat connection notification ▸ Disconnect.
+    SEAT_DISCONNECT = ("agent.seat_disconnect", "Disconnect", "notifications", Method("editor.seat_client"));
+    /// Off-seat connection notification ▸ Allow for this session.
+    SEAT_ALLOW = ("agent.seat_allow", "Allow for this session", "notifications", Method("editor.seat_client"));
+    /// Agent Changes ▸ Accept an editor proposal.
+    SEAT_PROPOSAL_ACCEPT = ("agent_changes.session_accept", "Accept", "agent_changes", Confirm("editor.agent_sessions"));
+    /// Agent Changes ▸ Reject an editor proposal.
+    SEAT_PROPOSAL_REJECT = ("agent_changes.session_reject", "Reject", "agent_changes", Confirm("editor.agent_sessions"));
+    /// Agent Changes ▸ Save level writes the reviewed scene through the save handler.
+    SEAT_SAVE_LEVEL = ("agent_changes.save_level", "Save level", "agent_changes", Method("editor.save"));
 }
 
 /// The registered action called `id`.
@@ -2443,6 +2511,8 @@ const PATTERNS: &[(&str, &str, bool)] = &[
     ("Button::new(", "Button::new", true),
     ("toggle_value(", "toggle_value", true),
     (".small_button(", "small_button", false),
+    // `controls::floor_button` is the 24-point replacement for `Ui::small_button`.
+    ("floor_button(", "small_button", true),
     ("radio_value(", "radio_value", true),
     // A bare radio button and a built checkbox widget.
     (".radio(", "radio", false),
@@ -2465,8 +2535,12 @@ const PATTERNS: &[(&str, &str, bool)] = &[
     ("selectable_value(", "selectable_value", true),
     ("Slider::new(", "Slider::new", true),
     ("TextEdit::singleline(", "TextEdit::singleline", true),
+    // `controls::floor_singleline` is that editor with the target-size floor.
+    ("floor_singleline(", "TextEdit::singleline", true),
     ("TextEdit::multiline(", "TextEdit::multiline", true),
     ("text_edit_singleline(", "text_edit_singleline", true),
+    // `controls::floor_text_line` is that editor with the target-size floor.
+    ("floor_text_line(", "text_edit_singleline", true),
     ("text_edit_multiline(", "text_edit_multiline", true),
     ("controls::text_field(", "controls::text_field", true),
     ("drag_angle(", "drag_angle", true),
@@ -3102,7 +3176,7 @@ fn action_error(code: &'static str, message: String) -> RpcError {
 }
 
 /// `editor.actions { panel?, class? }`: the action registry and the classified allowlist.
-fn editor_actions(_world: &mut World, params: &Value) -> Result<Value, RpcError> {
+fn editor_actions(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let panel = match params.get("panel") {
         None | Some(Value::Null) => None,
         Some(Value::String(panel)) => Some(panel.as_str()),
@@ -3129,8 +3203,15 @@ fn editor_actions(_world: &mut World, params: &Value) -> Result<Value, RpcError>
             name == want || name.starts_with(&format!("{want}.")) || name.starts_with(&format!("{want}/"))
         })
     };
+    let seat_off = regia_agent::seat::current(world) == regia_agent::seat::Seat::Off;
     let actions: Vec<Value> = ACTIONS
         .iter()
+        .filter(|action| {
+            !seat_off
+                || !((action.id.starts_with("agent.")
+                    && !matches!(action.id, "agent.seat_allow" | "agent.seat_disconnect"))
+                    || action.id == "window.agent")
+        })
         .filter(|action| panel_matches(action.panel))
         .filter(|action| class.is_none_or(|want| want == action.path.class()))
         .map(|action| {
@@ -3153,6 +3234,7 @@ fn editor_actions(_world: &mut World, params: &Value) -> Result<Value, RpcError>
     let mut counts: BTreeMap<&str, usize> = CLASSES.iter().map(|c| (*c, 0)).collect();
     let sites: Vec<Value> = allow
         .iter()
+        .filter(|entry| !seat_off || entry.file != "agent_panel.rs")
         .filter(|entry| panel_matches(entry.file.trim_end_matches(".rs")))
         .filter(|entry| class.is_none_or(|want| want == entry.class.name()))
         .map(|entry| {

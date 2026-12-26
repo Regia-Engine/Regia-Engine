@@ -3,21 +3,40 @@
 //! without sound hardware retires finished voices instead of filling the mixer and refusing every
 //! later one-shot. A headless output stays caller-driven.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use regia_app::{App, TimeUpdateStrategy};
+use regia_app::{App, ScheduleExecutor, TimeUpdateStrategy};
 
 use super::Audio;
 use crate::backend::TEST_NO_DEVICE;
 use crate::clip::SoundClip;
 use crate::{AudioPlugin, AudioSettings};
 
-/// Counts WARN and ERROR events on the thread it is the default subscriber of.
-struct WarnCounter(Arc<AtomicUsize>);
+/// The WARN and ERROR events one [`WarnLog`] saw, each as its target and fields.
+#[derive(Clone, Default)]
+struct Warns(Arc<Mutex<Vec<String>>>);
 
-impl tracing::Subscriber for WarnCounter {
+impl Warns {
+    fn list(&self) -> Vec<String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// Records WARN and ERROR events on the thread it is the default subscriber of.
+struct WarnLog(Warns);
+
+/// Appends every field of an event to its text.
+struct FieldText(String);
+
+impl tracing::field::Visit for FieldText {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, " {field}={value:?}");
+    }
+}
+
+impl tracing::Subscriber for WarnLog {
     fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
         // Other test threads run without this subscriber: never cache a callsite verdict.
         tracing::subscriber::Interest::sometimes()
@@ -35,8 +54,11 @@ impl tracing::Subscriber for WarnCounter {
 
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
 
-    fn event(&self, _: &tracing::Event<'_>) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut text = FieldText(event.metadata().target().to_owned());
+        event.record(&mut text);
+        let mut warns = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
+        warns.push(text.0);
     }
 
     fn enter(&self, _: &tracing::span::Id) {}
@@ -53,11 +75,14 @@ fn short_clip() -> SoundClip {
 fn a_running_app_without_a_device_keeps_voices_bounded_over_ten_thousand_one_shots() {
     const PER_FRAME: usize = 4;
     const FRAMES: usize = 2_500;
-    let warns = Arc::new(AtomicUsize::new(0));
-    let subscriber = WarnCounter(Arc::clone(&warns));
+    let warns = Warns::default();
+    let subscriber = WarnLog(warns.clone());
     let (most_voices, played, rejected) = tracing::subscriber::with_default(subscriber, || {
         TEST_NO_DEVICE.with(|flag| flag.set(true));
         let mut app = App::new();
+        // The deterministic parallel executor reports each system pair it cannot order at ERROR
+        // when it refuses a schedule, and this test counts every event at WARN and above.
+        app.set_schedule_executor(ScheduleExecutor::SingleThreaded);
         app.insert_resource(AudioSettings {
             headless: false,
             ..AudioSettings::default()
@@ -88,17 +113,14 @@ fn a_running_app_without_a_device_keeps_voices_bounded_over_ten_thousand_one_sho
     assert_eq!(played, (PER_FRAME * FRAMES) as u64, "every one-shot starts");
     assert_eq!(rejected, 0, "no one-shot is refused");
     // The one WARN allowed is the fallback notice itself.
-    assert!(
-        warns.load(Ordering::Relaxed) <= 1,
-        "{} WARNs",
-        warns.load(Ordering::Relaxed)
-    );
+    let warns = warns.list();
+    assert!(warns.len() <= 1, "{} WARNs: {warns:#?}", warns.len());
 }
 
 #[test]
 fn a_refusal_streak_logs_one_warn() {
-    let warns = Arc::new(AtomicUsize::new(0));
-    let subscriber = WarnCounter(Arc::clone(&warns));
+    let warns = Warns::default();
+    let subscriber = WarnLog(warns.clone());
     let rejected = tracing::subscriber::with_default(subscriber, || {
         let mut audio = Audio::new(&AudioSettings {
             headless: true,
@@ -118,7 +140,8 @@ fn a_refusal_streak_logs_one_warn() {
         audio.rejected_count()
     });
     assert_eq!(rejected, 150);
-    assert_eq!(warns.load(Ordering::Relaxed), 1);
+    let warns = warns.list();
+    assert_eq!(warns.len(), 1, "{warns:#?}");
 }
 
 #[test]

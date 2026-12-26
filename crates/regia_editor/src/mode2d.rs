@@ -59,6 +59,7 @@ pub mod layers;
 pub mod object_drag;
 pub mod panel;
 pub mod patterns;
+pub mod scene_view;
 pub mod tilemap_new;
 pub mod tiles;
 pub mod tileset_edit;

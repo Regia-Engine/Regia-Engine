@@ -399,7 +399,7 @@ fn draw_header(ui: &mut egui::Ui, world: &mut World, state: &mut SharedValuesUiS
     }
     ui.label(tr!("ed-matgraph-editor-shared-values-name", "Set name"));
     let name_edit = ui.add(
-        egui::TextEdit::singleline(&mut state.header_name)
+        crate::controls::floor_singleline(ui, &mut state.header_name)
             .id(name_id)
             .desired_width(220.0),
     );
@@ -412,7 +412,7 @@ fn draw_header(ui: &mut egui::Ui, world: &mut World, state: &mut SharedValuesUiS
     );
     ui.label(tr!("ed-matgraph-editor-shared-values-description", "Description"));
     let desc_edit = ui.add(
-        egui::TextEdit::singleline(&mut state.header_desc)
+        crate::controls::floor_singleline(ui, &mut state.header_desc)
             .id(desc_id)
             .desired_width(280.0),
     );
@@ -636,7 +636,7 @@ fn draw_rename(ui: &mut egui::Ui, world: &mut World, state: &mut SharedValuesUiS
     // egui reports `lost_focus` on the frame after the field gives up the keyboard.
     // Copying the document name before that frame would drop the typed text.
     let response = ui.add(
-        egui::TextEdit::singleline(&mut state.rename_draft[index])
+        crate::controls::floor_singleline(ui, &mut state.rename_draft[index])
             .id(id)
             .desired_width(120.0),
     );
@@ -769,7 +769,7 @@ fn draw_metadata(ui: &mut egui::Ui, world: &mut World, state: &mut SharedValuesU
     }
     ui.label(tr!("ed-matgraph-editor-shared-values-category", "Category"));
     let category_edit = ui.add(
-        egui::TextEdit::singleline(&mut state.category_draft[index])
+        crate::controls::floor_singleline(ui, &mut state.category_draft[index])
             .id(category_id)
             .desired_width(100.0),
     );
@@ -799,7 +799,7 @@ fn draw_metadata(ui: &mut egui::Ui, world: &mut World, state: &mut SharedValuesU
     }
     ui.label(tr!("ed-matgraph-editor-shared-values-tooltip", "Tooltip"));
     let tooltip_edit = ui.add(
-        egui::TextEdit::singleline(&mut state.tooltip_draft[index])
+        crate::controls::floor_singleline(ui, &mut state.tooltip_draft[index])
             .id(tooltip_id)
             .desired_width(180.0),
     );
@@ -1190,7 +1190,7 @@ fn pick_label(ui: &mut egui::Ui, salt: &str, current: &str, options: &[String]) 
 }
 
 fn typed_path(ui: &mut egui::Ui, text: &mut String) -> bool {
-    let response = ui.add(egui::TextEdit::singleline(text).desired_width(160.0));
+    let response = ui.add(crate::controls::floor_singleline(ui, text).desired_width(160.0));
     let lost = response.lost_focus();
     let _ = crate::a11y_audit::name(
         response,

@@ -113,10 +113,6 @@ The self-hosted lobby hub (`regia-lobby-hub`, ADR-8559) is a different piece and
 records it as built. The in-process lobby directory is built too. Steam lobbies stay partial.
 [Self-hosting a lobby hub](../user-guide/networking.md#self-hosting-a-lobby-hub).
 
-`regia steam upload` has no `--retries` field. `regia release upload --retries` is a different
-command. The inventory row `regia steam upload --retries` is a note for a later uploader, not a
-flag of the current command.
-
 QUIC: `regia_net::quic` exists. A shipped session uses raw UDP. QUIC is not a supported session
 transport in this version.
 
@@ -149,7 +145,9 @@ signature of spec 122 § 18 resolved: V-01 is built, V-02 through V-08 are not.
 [Volume meshes](../user-guide/volume-mesh.md).
 
 Outline-shaped lakes are not built. Swell does not refract over the bed and does not run up the
-beach. Floaters do not leave wakes. Water GPU time is a second draw into a private target.
+beach. Floaters do not leave wakes. Frame water GPU time runs in dedicated `"water"` render passes
+summing every water run into `GpuTimings::water_ms` (ADR-11579, ADR-16620); the opt-in diagnostic
+`WaterGpu::time_draw` remains a second draw into a private target.
 Water extras (underwater view, ring culling, the sea-state table, water GPU time) stay off until
 the project turns them on.
 [Author a terrain](../how-to/world/terrain.md).
@@ -208,6 +206,11 @@ not both (`ambiguous_level_form`). There is no single call that spawns a glTF as
 `load_cooked_model` loads LOD 0 draws. The game spawns the entities.
 [Content chunks](../user-guide/content-chunks.md).
 
+A skeleton-only plant preview and a biome cell over a terrain hole are not open limits. The preview
+builds a lit bark mesh from the skeleton when the node has no mesh triangles, and a sample inside an
+open terrain hole stays off that cut surface (the area height when nothing else shows through).
+KI-ED-018. Pane cameras kept per level are a separate, already closed clause.
+
 ## Parked ladder
 
 <!-- index: Version ladder -->
@@ -240,6 +243,87 @@ through `lava_surface_at`, `lava_raycast_all`, `WaterQuery::lava_surface`,
 `WaterQuery::lava_raycast` and `WaterBody::lava_probe`, with no floater wake. On the composite
 path the crust takes the same sun visibility as water, and extra directional lights light it
 (KIF-2282). `LavaLook::cast_on` is the irradiance of a 1 m² melt patch and `LavaLook::heat_haze`
-is the weight a distortion pass reads (KIF-2284). The surface is still not drawn when the camera
-is below it, and it writes no depth. The distortion pass is not run from this crate. See
-[Water](../agents/water.md).
+is the melt weight a distortion pass reads (KIF-2284). The surface is drawn from both sides, and
+a depth pass after the colour pass writes single-sample `Depth32Float` so fog and the heat-haze
+mask see it (ADR-16606). The colour pass stays read-only and samples a stand-in depth. Ribbon
+fringe whose opacity would be under about 0.02 does not write depth. The haze strength is
+`RenderProfile::lava_heat_haze`, not a `LavaLook` field. Screen-space reflections are recorded
+before translucent draws, so they still miss lava in the same frame. A multisampled depth target
+is not written, and the haze pass then leaves the colour alone. See
+[Water](../agents/water.md) and [Lava heat haze](../agents/lava-haze.md).
+
+## Mesh-particle overlap (KIF-0400)
+
+Closed. Registered mesh particles still do not write the scene depth. Each instance draws its
+back face before its front face, and instances stay in back-to-front order, so a nearer instance
+covers a farther one. Opaque fragments (alpha at least 0.999) also hide each other through a
+private depth target, including where two opaque meshes cross. That target is not the scene
+depth. A lower alpha stays in painter's order. The built-in cube is not part of that depth
+resolve. The note in `docs/releases/v0.1.28-post05w4-vfx-mesh-shading.md` describes the old
+two-pass order.
+
+## Closed text and preview limits
+
+KIF-0432 is closed. An unwrapped ellipsized right-to-left label keeps every paragraph, including
+a paragraph that opens with a number, and measured-row preview stacks every direct template root
+(ADR-9340, ADR-14829). KI-AU-004's multiline ellipsis clause is the same fix. Backspace and
+Delete with a real input method, and on Android, are still an owed device check, not an open
+layout defect. Older release fragments that describe the one-paragraph cut are history.
+
+## Graph canvases
+
+<!-- index: Graph canvases -->
+
+These are not limits. The [graph canvas interaction](../agents/kib-editor-graph-interaction.md)
+page is the one to follow.
+
+- A logic wire under the pointer is the curve the canvas draws, including a wire that folds away
+  from the straight run between its pins.
+- Dragging a procedural note carries the nodes and folded points inside that note. A shift-drag
+  that covers a note body or a folded point selects them.
+- Alt-drag across empty canvas cuts the wires it crosses, as one undo step, on the logic,
+  procedural, material and animation blend canvases. The DSP mixer does the same for modulation
+  wires. The snarl stays disabled, so its pins stay out of the tab order. Signal and send wires
+  are mixer topology and are not cut.
+- Dropping a file on an open logic graph accepts a sequence or a cue and refuses anything else
+  with `drop_asset_filter`. A hidden entity is `drop_entity_not_found`.
+- Placing a node on a wire splices that node into the wire, as one undo step, on the logic,
+  procedural, material and animation blend canvases. Releasing a Command-drag on a different pin
+  relinks the wire, as one undo step, on those same canvases.
+- A content drop is one undo step on the material canvas (a texture, or a `.matfunc.ron`), the
+  procedural canvas (a mesh), the DSP mixer (an `.audiopatch.ron`) and the animation blend-tree
+  graph (a `.cooked` clip). The blend-space grid's clip drop is unchanged.
+- Dragging a behavior-tree node on the canvas reorders a sibling or connects the node under the
+  target. A cycle is refused.
+- Alt-click on an animation state-machine transition deletes it. Command-drag of one end relinks
+  that end, or refuses a missing state, the same state, or a duplicate pair.
+
+Still limits:
+
+- The DSP canvas does not splice a modulator into a wire: a modulator has an output and no input.
+  It also does not relink a wire from the pointer, because the snarl stays disabled.
+- Rig Graph posing in the level viewport has no node wires. The posing document stores controls,
+  chains, constraints, poses and a mirror map. It has no pins and no wires, and a control has no
+  asset field. Adding either would change a frozen format. Camera transition arcs stay a list.
+- A content drop is not accepted on the Rig Graph canvas, for the same reason: a control has no
+  asset field to store.
+
+## Utility authoring
+
+<!-- index: Utility authoring -->
+
+These editor limits are closed. The records stay named here so the alpha page can find them:
+
+- KIB-301. A `Piecewise` curve in the utility editor has x/y fields and Add point, Up, Down and
+  Delete. An edit that leaves fewer than two points, a non-finite coordinate, or x values that are
+  not strictly increasing is refused. Preview and undo use the same document edit as the panel.
+- KIB-078. New editor projects, and `editor.utility_panels` op `install_starter`, install
+  `assets/starter/utility_panels/` (the compiled "Rename selection with prefix" sample). An existing
+  file is never overwritten. `regia new` does not install these files. The rest of spec 61 is unchanged.
+- KIF-0156. The GOAP editor's Live section and `editor.goap_state` `live` list running agents
+  (path, current action, plan steps) while the game plays, including a frame that did not just save.
+- KIF-0158. A `.detutility.ron` Live decision section shows `UtilityCatalogue::explain` for the typed
+  inputs (`editor.utility_state` `catalogue_live`). That is not the lockstep sim's explain call.
+- KIF-0149. `UtilityCatalogue::to_ron` writes `\n` line endings, and the editor saves that text
+  unchanged. CRLF input and LF input canonicalize to the same bytes. Unknown fields are refused at
+  parse.

@@ -625,6 +625,7 @@ pub fn import_ldtk(bytes: &[u8], dir: &Path) -> Result<ImportedLdtk, LdtkError> 
                 spacing: u32::try_from(ts.spacing).unwrap_or(u32::MAX),
                 margin: u32::try_from(ts.padding).unwrap_or(u32::MAX),
                 tiles: Vec::new(),
+                properties: std::collections::BTreeMap::new(),
             },
             grid_size: ts.tile_grid_size,
             columns: ts.c_wid,

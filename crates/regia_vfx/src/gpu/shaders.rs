@@ -55,11 +55,10 @@ fn child_unit(seed: u32, channel: u32) -> f32 {
 
 // How many events one pool slot can fire in one update: a spawn (age 0), then a death or a
 // collision, or a collision plus its kill death. Event ranks are `slot_ordinal * 3 + n`, so the
-// staged set is a pure function of the slot order, never of thread scheduling (the vfx1
-// determinism audit, finding 1). `frame.events.z` counts kept *events*, not ranks:
-// `event_prepare` compacts the first `frame.events.z` fired events in slot order, so a frame
-// keeps however many events actually fired, up to the budget, wherever their slots sit in the
-// window (fixrev-22-k, review of fix-vfx1-determinism finding 1).
+// staged set is a pure function of the slot order, never of thread scheduling. `frame.events.z`
+// counts kept *events*, not ranks: `event_prepare` compacts the first `frame.events.z` fired
+// events in slot order, so a frame keeps however many events actually fired, up to the budget,
+// wherever their slots sit in the window.
 const EVENTS_PER_SLOT: u32 = 3u;
 // `layout::STATS_EVENT_HIGHEST`: one past the highest slot ordinal that staged an event this
 // frame (`fire_event` tracks it with an order-independent atomicMax; `event_prepare` scans the
@@ -219,6 +218,7 @@ struct SpawnJob {
     vel_size: vec4<f32>,
     rot_spin: vec4<f32>,
     color: vec4<f32>,
+    age_pad: vec4<f32>,
 };
 
 // A fired event: where the parent was, what it was doing, the seed of its children.
@@ -333,7 +333,9 @@ fn emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let slot = (u32(frame.window.z) + job) % capacity;
     if (pos_age[slot].w < vel_life[slot].w) { atomicAdd(&stats[1u], 1u); }
     let j = spawn_jobs[job];
-    pos_age[slot] = vec4<f32>(j.pos_life.xyz, 0.0);
+    // Negative sign marks a freshly emitted sub-frame particle so `update` still fires
+    // `TRIGGER_SPAWN` on its first step (`pa.w <= 0.0`) before taking `abs(pa.w) + dt`.
+    pos_age[slot] = vec4<f32>(j.pos_life.xyz, -max(j.age_pad.x, 0.0));
     vel_life[slot] = vec4<f32>(j.vel_size.xyz, j.pos_life.w);
     // Slot in the integer part, flipbook phase in the fraction (phase is written in 0..1).
     attrib[slot] = vec4<f32>(j.vel_size.w, j.rot_spin.x, j.rot_spin.y, j.rot_spin.z + clamp(j.rot_spin.w, 0.0, 0.999));
@@ -395,7 +397,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
     if ((triggers & TRIGGER_SPAWN) != 0u && pa.w <= 0.0) {
         event_n = fire_event(TRIGGER_SPAWN, slot, i, k, event_n, vl.w, pa.xyz, vl.xyz);
     }
-    pa.w = pa.w + dt;
+    pa.w = abs(pa.w) + dt;
     if (pa.w >= vl.w) {
         if ((triggers & TRIGGER_DEATH) != 0u) {
             event_n = fire_event(TRIGGER_DEATH, slot, i, k, event_n, vl.w, pa.xyz, vl.xyz);
@@ -721,13 +723,12 @@ fn event_prepare() {
     // clamped to the mask's capacity (main ring + child ring) — never to this frame's
     // `pool_slots()`: the ordinals were taken against the window of the frame that fired them,
     // and a window that has shrunk since (its old spawns past `life + 0.25 s`) must not hide
-    // the child-ring events staged at `old window + ring index` (review finding 2). Both
-    // parity buffers are scanned (this step's — a held re-render staged ahead of this prepare
-    // — and the previous step's). Each scanned word is cleared in both parities once its bits
-    // are consumed: every staged rank of those slots has been compacted or counted lost by
-    // then, so the next scan visits only the slots that fire after this prepare, never the
-    // whole window prefix again (review finding 1). The epoch check on each rank still
-    // keeps exactly one generation live.
+    // the child-ring events staged at `old window + ring index`. Both parity buffers are
+    // scanned (this step's — a held re-render staged ahead of this prepare — and the previous
+    // step's). Each scanned word is cleared in both parities once its bits are consumed: every
+    // staged rank of those slots has been compacted or counted lost by then, so the next scan
+    // visits only the slots that fire after this prepare, never the whole window prefix again.
+    // The epoch check on each rank still keeps exactly one generation live.
     let words = event_mask_words();
     let highest = min(atomicLoad(&stats[STATS_EVENT_HIGHEST]), u32(frame.sim.x) + frame.events.w);
     atomicStore(&stats[STATS_EVENT_HIGHEST], 0u);
@@ -1260,6 +1261,7 @@ const ART_NO_MIPS: u32 = 32u;
 const ART_LIT: u32 = 64u;
 const ART_NORMAL_MAP: u32 = 128u;
 const ART_RECTS: u32 = 256u;
+const ART_SHOCK_FRONT: u32 = 1024u;
 // Side of an art layer in texels (`art::ART_SIZE`).
 const ART_SIZE: f32 = 256.0;
 
@@ -1509,7 +1511,7 @@ struct VsOut {
     @location(4) tile_b: vec4<f32>,     // second flipbook frame
     @location(5) shade: vec4<f32>,      // blend, lit, emissive (haze px on a haze card), self-shadow
     @location(6) world: vec3<f32>,
-    @location(7) @interpolate(flat) sheet: u32, // 1: the fireball sheet, 0: the 64 px atlas, 2: host art
+    @location(7) @interpolate(flat) sheet: u32, // 1: the fireball sheet, 0: the 64 px atlas, 2: host art, 3: shock-front haze
     // Host art (sheet 2): x frame-a layer, y frame-b layer, z `art::flags`, w normal-map layer.
     @location(8) @interpolate(flat) art: vec4<u32>,
 };
@@ -1739,6 +1741,26 @@ fn vs_billboard(
         rect_a = vec4<f32>(t, f32(frame_i), blend, 0.0);
         builtin_lit = 0.0;
     }
+    if (haze_pass == 1u && (e.art.x & ART_SHOCK_FRONT) != 0u) {
+        // Shock-front radial distortion mode: project the outward radial vector from the ring
+        // centre into screen space so `haze()` bends background pixels across the shock edge.
+        sheet = 3u;
+        let radial_w = pa.xyz - e.origin.xyz;
+        let radial_len = length(radial_w);
+        if (radial_len > 0.05) {
+            let p0 = frame.view_proj * vec4<f32>(pa.xyz, 1.0);
+            let step_w = max(size * 0.25, 0.1);
+            let p1 = frame.view_proj * vec4<f32>(pa.xyz + (radial_w / radial_len) * step_w, 1.0);
+            let ndc0 = p0.xy / max(abs(p0.w), 1e-4);
+            let ndc1 = p1.xy / max(abs(p1.w), 1e-4);
+            let dir_scr = vec2<f32>(ndc1.x - ndc0.x, ndc0.y - ndc1.y);
+            let dlen = length(dir_scr);
+            let dn = select(vec2<f32>(0.0, -1.0), dir_scr / max(dlen, 1e-5), dlen > 1e-5);
+            rect_b = vec4<f32>(dn.x, dn.y, t, 1.0);
+        } else {
+            rect_b = vec4<f32>(0.0, 0.0, t, 0.0);
+        }
+    }
     return VsOut(
         position,
         vec4<f32>(rgb, alpha),
@@ -1755,13 +1777,36 @@ fn vs_billboard(
     );
 }
 
-// Refraction card (heat haze): bends the scene copy behind the card by rising value noise.
-// The copy holds the frame after decals and before particles, so fire and smoke drawn
+// Refraction card (heat haze or radial shock-front distortion): bends the scene copy behind
+// the card. The copy holds the frame after decals and before particles, so fire and smoke drawn
 // next stay on top. A screen-space offset of the background, not a physical refraction
 // (the usual real-time approximation; see `docs/provenance.md`).
 fn haze(in: VsOut, mask: f32) -> vec4<f32> {
     let px = in.position.xy;
     let t = frame.cam_up_time.w;
+    if (in.sheet == 3u) {
+        let p = in.local_uv * 2.0 - vec2<f32>(1.0);
+        let r = length(p);
+        let edge_fade = 1.0 - smoothstep(0.6, 1.0, r);
+        var dir: vec2<f32>;
+        var wave: f32;
+        if (in.tile_b.w > 0.5) {
+            dir = in.tile_b.xy;
+            let s = dot(vec2<f32>(p.x, -p.y), dir);
+            wave = (0.75 + 0.5 * s) * exp(-2.2 * r * r);
+        } else {
+            dir = select(vec2<f32>(1.0, 0.0), vec2<f32>(p.x, -p.y) / max(r, 1e-4), r > 1e-4);
+            wave = exp(-18.0 * (r - 0.72) * (r - 0.72));
+        }
+        let q = vec3<f32>(in.local_uv * 5.0 + vec2<f32>(17.0, 29.0), t * 2.2);
+        let turb = (value_noise(q, 9u) - 0.5) * 0.35;
+        let strength = in.shade.z * frame.decal.w * mask * edge_fade;
+        let offset = (dir * (wave + turb)) * strength;
+        let uv = clamp((px + offset) * frame.viewport.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+        let bent = textureSampleLevel(scene_tex, atlas_sampler, uv, 0.0).rgb;
+        let alpha = clamp(mask * edge_fade, 0.0, 1.0);
+        return vec4<f32>(bent * alpha, alpha);
+    }
     let q = vec3<f32>(in.local_uv * 3.0 + vec2<f32>(37.0, 11.0 + t * 1.7), t * 0.6 + 5.0);
     let n = vec2<f32>(value_noise(q, 7u), value_noise(q + vec3<f32>(19.0, 7.0, 3.0), 8u)) - vec2<f32>(0.5);
     let offset = n * 2.0 * in.shade.z * frame.decal.w * mask;
@@ -2030,6 +2075,11 @@ fn fs_billboard(in: VsOut) -> @location(0) vec4<f32> {
     // Floor matches `quality::EXPOSURE_FLOOR`. 1e-4 is about EV 13 and disagrees with
     // the post multiply at daylight EV 15.
     rgb = rgb / max(frame.sim.w, 1e-8);
+    // Keep pre-exposed HDR particles well below finite Rgba16Float max (65504) so post exposure
+    // (~1.41x), white-balance gains and additive overlap never produce +inf (which tonemaps black).
+    if (frame.decal.y > 1.5) {
+        rgb = min(rgb, vec3<f32>(16384.0));
+    }
     // Atlas rgb is white on every identity tile. Flame tiles darken the fringe and
     // leave the tongue at 1, on all three channels, so the particle tint keeps its hue.
     if (on_sheet && frame.decal.y > 1.5) {
@@ -2214,7 +2264,14 @@ struct VsOut {
     @location(6) tangent: vec4<f32>,
     // World position for water-surface depth testing (ADR-15783).
     @location(7) world: vec3<f32>,
+    // 1: this instance is the back face of the particle (normal already flipped).
+    @location(8) @interpolate(flat) face_back: u32,
 };
+
+// Opaque-mesh depth from the prepass (not the scene depth). Cleared to 1. The colour face
+// shader discards fragments behind a nearer opaque surface. The prepass itself does not
+// sample this view: it renders into the texture.
+@group(3) @binding(0) var mesh_occ: texture_depth_2d;
 
 fn rotate(v: vec3<f32>, axis: vec3<f32>, angle: f32) -> vec3<f32> {
     let c = cos(angle);
@@ -2245,7 +2302,7 @@ fn mesh_particle_vertex(index: u32, local: vec3<f32>, normal: vec3<f32>, tangent
     let c0 = color0[p];
     let e = emitters[u32(at.w)];
     if (e.events.y != want) {
-        return VsOut(MESH_CULLED, vec4<f32>(0.0), vec3<f32>(0.0), 0u, vec2<f32>(0.0), vec4<u32>(0u), vec4<f32>(0.0), vec4<f32>(0.0), vec3<f32>(0.0));
+        return VsOut(MESH_CULLED, vec4<f32>(0.0), vec3<f32>(0.0), 0u, vec2<f32>(0.0), vec4<u32>(0u), vec4<f32>(0.0), vec4<f32>(0.0), vec3<f32>(0.0), 0u);
     }
     let t = clamp(pa.w / max(vl.w, 1e-5), 0.0, 1.0);
     let size = at.x * lut_scalar(e.curve_ids.x, t);
@@ -2274,6 +2331,7 @@ fn mesh_particle_vertex(index: u32, local: vec3<f32>, normal: vec3<f32>, tangent
         rect,
         t_world,
         world,
+        0u,
     );
 }
 
@@ -2352,11 +2410,13 @@ fn vs_mesh_asset(
     return mesh_particle_vertex(MESH_BUCKET_HEAD + lists[slot].x + ii, local.xyz, normal.xyz, tangent, tint, uv, slot, true);
 }
 
-// The back-face pass of a mesh asset (ADR-7285; the pipeline culls front faces; never the cube):
-// lit instances only, an unlit instance is clipped whole (the front pass draws both of its faces
-// flat).
+// One draw per registered mesh, two instances per particle. Even `ii` is that particle's back
+// face (normal flipped); odd `ii` is its front. The bucket is already back-to-front, so particle
+// 0 is the farthest: a far particle's front is blended before a near particle's back, and the
+// nearer visible face covers it. The cube stays on `vs_mesh_asset` (slot 0 is clipped here).
+// An unlit back instance is clipped; the unlit front instance draws both faces with the flat tint.
 @vertex
-fn vs_mesh_asset_back(
+fn vs_mesh_asset_faces(
     @location(0) local: vec4<f32>,
     @location(1) normal: vec4<f32>,
     @location(2) tangent: vec4<f32>,
@@ -2365,10 +2425,26 @@ fn vs_mesh_asset_back(
     @builtin(instance_index) ii: u32,
 ) -> VsOut {
     let slot = u32(local.w);
-    var out = mesh_particle_vertex(MESH_BUCKET_HEAD + lists[slot].x + ii, local.xyz, normal.xyz, tangent, tint, uv, slot, true);
-    if (out.lit == 0u) {
+    let back = (ii & 1u) == 0u;
+    let particle = ii >> 1u;
+    var n = normal.xyz;
+    if (back) {
+        n = -n;
+    }
+    var out = mesh_particle_vertex(
+        MESH_BUCKET_HEAD + lists[slot].x + particle,
+        local.xyz,
+        n,
+        tangent,
+        tint,
+        uv,
+        slot,
+        true,
+    );
+    if (slot == 0u || (back && out.lit == 0u)) {
         out.position = MESH_CULLED;
     }
+    out.face_back = select(0u, 1u, back);
     return out;
 }
 
@@ -2381,8 +2457,7 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
     let len = length(in.normal);
     let surface = mesh_surface(in, select(vec3<f32>(0.0, 0.0, 1.0), normalize(in.normal), len > 1e-8), gx, gy);
     if (in.lit == 1u) {
-        // A lit mesh's back faces were drawn by the back-face pass before this one (mesh
-        // particles blend without depth writes, so the sunlit front lands over them).
+        // The built-in cube is never lit. A lit mesh asset goes through `fs_mesh_faces`.
         if (!front) {
             discard;
         }
@@ -2391,14 +2466,59 @@ fn fs_mesh(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
     return mesh_output(in, rgb, surface.tex);
 }
 
-// A lit mesh's back face (the pipeline culls front faces): shaded with the flipped normal, so
-// an open mesh seen from behind is lit by the sun on its side.
+// Lit: the back instance keeps back-facing fragments and the front instance keeps front-facing
+// ones (the normal was flipped on the back instance). Unlit: both faces, flat tint. A fragment
+// behind a nearer opaque mesh surface is dropped; the scene depth is not written.
 @fragment
-fn fs_mesh_back(in: VsOut) -> @location(0) vec4<f32> {
+fn fs_mesh_faces(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    // Gradients of the sheet coordinate before any branch or discard.
     let gx = dpdx(in.rect.xy + in.uv * in.rect.zw);
     let gy = dpdy(in.rect.xy + in.uv * in.rect.zw);
-    let surface = mesh_surface(in, -normalize(in.normal), gx, gy);
-    return mesh_output(in, in.color.rgb * particle_light(surface.normal), surface.tex);
+    if (in.lit == 1u) {
+        let want_back = in.face_back == 1u;
+        if (want_back == front) {
+            discard;
+        }
+    }
+    let occ = textureLoad(mesh_occ, vec2<i32>(in.position.xy), 0);
+    if (occ < 0.999 && in.position.z > occ + 0.001) {
+        discard;
+    }
+    let len = length(in.normal);
+    let surface = mesh_surface(in, select(vec3<f32>(0.0, 0.0, 1.0), normalize(in.normal), len > 1e-8), gx, gy);
+    var rgb = in.color.rgb;
+    if (in.lit == 1u) {
+        rgb = rgb * particle_light(surface.normal);
+    }
+    return mesh_output(in, rgb, surface.tex);
+}
+
+// Depth-only prepass of the same faces. Translucent fragments are omitted so stacked
+// see-through stays painter's order. Fragments behind the scene depth are omitted too.
+@fragment
+fn fs_mesh_occ(in: VsOut, @builtin(front_facing) front: bool) {
+    let gx = dpdx(in.rect.xy + in.uv * in.rect.zw);
+    let gy = dpdy(in.rect.xy + in.uv * in.rect.zw);
+    if (in.color.a < 0.999) {
+        discard;
+    }
+    // A textured face covers only where its texture does.
+    if ((in.art.z & ART_TEXTURED) != 0u) {
+        let uv = in.rect.xy + art_address(in.uv, in.art.z) * in.rect.zw;
+        if (art_sample(uv, in.art.x, in.art.z, gx, gy).a < 0.999) {
+            discard;
+        }
+    }
+    if (in.lit == 1u) {
+        let want_back = in.face_back == 1u;
+        if (want_back == front) {
+            discard;
+        }
+    }
+    let scene_z = textureLoad(depth_tex, vec2<i32>(in.position.xy), 0);
+    if (in.position.z > scene_z) {
+        discard;
+    }
 }
 "#;
 

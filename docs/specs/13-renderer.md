@@ -760,8 +760,8 @@ The ownership and resize/cache audit is recorded in ADR-8065.
   units), each a list of chunk buffers that never move (2 MiB doubling to 64 MiB; Android 1 → 16 MiB;
   clamped to the device's `max_buffer_size`). A mesh takes a best-fit range from a coalescing free
   list; a mesh over half a chunk gets its own buffers, and so does the vertex stream of a mesh drawn
-  with a second UV stream (that stream is a per-mesh buffer from vertex 0, and `base_vertex` offsets
-  every vertex slot). Draws (direct, instanced, and the GPU-driven
+  with a second UV stream or a curvature stream (each is a per-mesh buffer from vertex 0, and
+  `base_vertex` offsets every vertex slot). Draws (direct, instanced, and the GPU-driven
   indirect commands) use `first_index`/`base_vertex`. A range is owned by a reference-counted lease:
   dropping the cache entry (idle/budget eviction, memory pressure, a size change, `release_meshes`)
   returns it, so a later mesh reuses it without creating a buffer; a LOD cross-fade twin shares its
@@ -894,6 +894,11 @@ The ownership and resize/cache audit is recorded in ADR-8065.
   (`regia_render::DebugLabelGlyphs`; atlas-page quads in the gizmo pass, the stroke font without a source);
   the Mobile forward draws the ten shader views; `mip_level` reads each texture's size from the texture table. Screenshots are `ScreenshotRequests::request(window, callback)` (a callback per window, no
   camera target).
+- Built (ADR-15975): **matcap** (`DebugViewMode::Matcap`, forward shader code 16) shades surfaces from a
+  material-capture texture indexed by view-space shading normal (normal maps applied) on both the full and
+  Mobile forward shaders, bypassing direct/indirect lighting, shadows, fog, sky, exposure and the post stack,
+  with five built-in procedural presets (`clay`, `grey_clay`, `ceramic`, `chrome`, `normal`) and custom
+  session images (`MatcapImage`, `MatcapSource`, `MatcapSettings`, `FrameRenderer::set_matcap`).
 
 ## 12. Headless and testing
 - `RenderPlugin { headless: true }` renders to offscreen targets with no window — used by golden-image

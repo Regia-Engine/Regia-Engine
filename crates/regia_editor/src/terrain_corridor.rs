@@ -465,7 +465,7 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
     // Road asset link (.road.ron) driving centerline and bed width (ADR-16096).
     ui.horizontal(|ui| {
         ui.label(tr!("ed-terrain-corridor-road-asset", "Road asset"));
-        ui.text_edit_singleline(&mut state.road_asset_path);
+        ui.add(crate::controls::floor_text_line(ui, &mut state.road_asset_path));
     });
     ui.checkbox(
         &mut state.include_connected_roads,
@@ -484,7 +484,7 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
     let mut want_save = false;
     ui.horizontal(|ui| {
         ui.label(tr!("ed-terrain-corridor-profile", "Profile"));
-        ui.text_edit_singleline(&mut state.profile_path);
+        ui.add(crate::controls::floor_text_line(ui, &mut state.profile_path));
         if ui.button(tr!("ed-terrain-corridor-load", "Load")).clicked() {
             want_load = true;
         }
@@ -591,7 +591,7 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
     });
     ui.horizontal(|ui| {
         ui.label(tr!("ed-terrain-corridor-layer", "Layer"));
-        ui.text_edit_singleline(&mut state.layer_name);
+        ui.add(crate::controls::floor_text_line(ui, &mut state.layer_name));
     });
     ui.checkbox(
         &mut state.show_preview,
@@ -683,12 +683,16 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World) {
             ));
         }
         if !preview.clamped_stations.is_empty() {
+            let color = crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::YELLOW);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::YELLOW),
-                tr!(
-                    "ed-terrain-corridor-clamped-warning",
-                    "{ $count } clamped stations (max cut/fill reached)",
-                    count = preview.clamped_stations.len()
+                color,
+                crate::controls::status_line(
+                    crate::theme::Tone::Warn,
+                    tr!(
+                        "ed-terrain-corridor-clamped-warning",
+                        "{ $count } clamped stations (max cut/fill reached)",
+                        count = preview.clamped_stations.len()
+                    ),
                 ),
             );
         }

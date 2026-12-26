@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The starter content pack (`docs/specs/61` § 4-7): the v1 pack, provenance and license formats,
 //! opening and verifying a pack, the rendered attribution, and the generators that build the
-//! engine's own `core` pack.
+//! engine's own `core` and `core_2d` packs.
 //!
 //! A pack is a folder `<engine>/starter-content/<id>/` holding `pack.ron` (the manifest),
 //! `licenses.ron` (every provenance record, the license texts and a count by license id),
@@ -11,17 +11,27 @@
 //!
 //! Nothing here runs per frame; the pack is read by the editor, the CLI and tools only.
 
+mod audiogen;
+mod core2d_pack;
 mod core_pack;
 mod credits;
+mod fontgen;
 mod meshgen;
+mod pixelgen;
+mod template_assets;
 mod texgen;
 
 pub use core_pack::{CORE_PACK_ID, CorePackSummary, TEXTURE_SIZE, build_core_pack};
+pub use core2d_pack::{CORE_2D_PACK_ID, CORE_2D_TILE_SIZE, build_core_2d_pack};
 pub use credits::{
     CREDIT_MISMATCH, CREDIT_MISSING, CREDIT_STALE, CREDITS_PAGE, CreditCheck, CreditLine, CreditReport,
     LICENSE_TEXT, PACK_RECORD_LICENSE, TEMPLATE_ASSET_LICENSE, TEMPLATE_CODE_LICENSE, TEMPLATES_DIR,
     check_credits_page, check_engine_credits, engine_credits, pack_credits, render_credits_page,
     template_credits,
+};
+pub use template_assets::{
+    SHARED_TEMPLATE_DIR, TEMPLATE_AUDIO_3D, TEMPLATE_MESHES_3D, TEMPLATE_UI_ASSETS, THUMBNAIL_FILE,
+    THUMBNAIL_HEIGHT, THUMBNAIL_TEMPLATES, THUMBNAIL_WIDTH, build_template_assets, check_template_licenses,
 };
 pub use texgen::{decode_png, encode_png};
 
@@ -50,6 +60,24 @@ pub const PROVENANCE_SUFFIX: &str = ".provenance.ron";
 /// The license ids a pack asset may carry (`docs/specs/61` § 4.3): CC0-1.0 for assets, MIT-0 for
 /// code, OFL-1.1 for fonts. SPDX identifiers; anything else is rejected.
 pub const LICENSE_ALLOW_LIST: [&str; 3] = ["CC0-1.0", "MIT-0", "OFL-1.1"];
+
+/// The packs held to the CC0-only rule (`docs/specs/143` § 7.2): every asset is CC0-1.0, the font
+/// included, so a game ships them with no notice at all. Other packs keep [`LICENSE_ALLOW_LIST`].
+pub const CC0_ONLY_PACKS: [&str; 1] = ["core_2d"];
+
+/// The one license an asset of a [`CC0_ONLY_PACKS`] pack or a template's `assets/` folder may carry.
+pub const CC0_LICENSE: &str = "CC0-1.0";
+
+/// The licenses pack `id` accepts: [`CC0_LICENSE`] alone for a [`CC0_ONLY_PACKS`] pack, the whole
+/// [`LICENSE_ALLOW_LIST`] otherwise.
+#[must_use]
+pub fn pack_license_allowed(id: &str, license: &str) -> bool {
+    if CC0_ONLY_PACKS.contains(&id) {
+        license == CC0_LICENSE
+    } else {
+        LICENSE_ALLOW_LIST.contains(&license)
+    }
+}
 
 /// The copyright holder named in the provenance and credits of assets the engine generates or
 /// authors.
@@ -113,6 +141,26 @@ pub enum Origin {
         /// Its author.
         author: String,
     },
+    /// Made with a tool's help, then reviewed and cleaned up by a person (`docs/specs/143` § 7.2).
+    /// Rendered like [`Origin::Authored`].
+    Assisted {
+        /// Who reviewed and finished it.
+        author: String,
+        /// How it was made, in a few words (a process, not a product name).
+        process: String,
+    },
+}
+
+impl Origin {
+    /// The credited maker: the generator id, the author, or the source URL of an import.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        match self {
+            Origin::Generated { generator, .. } => generator,
+            Origin::Authored { author } | Origin::Assisted { author, .. } => author,
+            Origin::Imported { source_url, .. } => source_url,
+        }
+    }
 }
 
 /// `<asset>.provenance.ron`: where one asset came from and under which license it ships.
@@ -550,6 +598,16 @@ pub fn verify(pack: &StarterPack) -> VerifyReport {
                     "starter_license_rejected",
                     format!("license {:?} is not on the allow list", record.license),
                 );
+            } else if !pack_license_allowed(&pack.manifest.id, &record.license) {
+                problem(
+                    &mut problems,
+                    asset,
+                    "starter_license_rejected",
+                    format!(
+                        "license {:?} is not {CC0_LICENSE}; pack {:?} accepts {CC0_LICENSE} only",
+                        record.license, pack.manifest.id
+                    ),
+                );
             }
             if record.attribution_required
                 && record
@@ -715,11 +773,7 @@ pub fn render_attribution(manifest: &LicenseManifest) -> String {
     let mut holders: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for entry in &manifest.entries {
         let holder = entry.copyright_holder.as_deref().unwrap_or("No copyright holder");
-        let source = match &entry.origin {
-            Origin::Generated { generator, .. } => generator.as_str(),
-            Origin::Authored { author } => author.as_str(),
-            Origin::Imported { source_url, .. } => source_url.as_str(),
-        };
+        let source = entry.origin.source();
         holders.entry(holder).or_default().insert(source);
     }
     if holders.is_empty() {

@@ -60,9 +60,11 @@ Rename and Remove from list. The selected project gets an action column on the r
 - **Scan folder** looks for projects in the chosen folder and in folders up to two levels below it (hidden folders and
   build output are skipped, and a project's own subfolders are not searched) and adds every one not already listed
   to the end of the list.
-- **New project** opens a dialog: a name, a parent folder with **Browse…**, a template card (Blank, First Person,
-  Third Person, Top Down) and the revision-control switch. A name that cannot make a project, or a folder that is
-  taken, shows a banner under the fields and keeps **Create project** disabled.
+- **New project** opens a dialog of three pages: a template card (Blank, First Person, Third Person; **More** adds Top
+  Down and Net Game), the options (gameplay, starter content, platforms, agent seat), then the name, the parent folder
+  with **Browse…** and the revision-control switch. A name that cannot make a project, or a folder that is taken, shows
+  a banner under the fields and keeps **Create project** disabled. [Project creation](project-creation.md) describes
+  each choice.
 
 With no recent projects the list shows a short sentence and **New project** and **Import** buttons.
 

@@ -641,6 +641,40 @@ impl PlantBreaks {
         Some(self.break_subtree(model, b, tick, overload))
     }
 
+    /// Checks every joint on tick `tick` using explicit per-bone bending angle magnitudes
+    /// (radians) and an optional per-instance `strength_scale` multiplier (external force
+    /// blowdown path, ADR-15928); breaks the most overloaded joint past `MOR * flaw *
+    /// strength_scale` (at most one per tick) and returns it.
+    pub fn check_with_angles(
+        &mut self,
+        model: &PlantDynamics,
+        angles: &[f32],
+        strength_scale: f32,
+        tick: u64,
+    ) -> Option<BreakDebris> {
+        if !model.params.breakable {
+            return None;
+        }
+        let scale = if strength_scale.is_finite() && strength_scale > 0.0 {
+            strength_scale
+        } else {
+            1.0
+        };
+        let limit = self.flaw.clamp(FLAW_RANGE[0], FLAW_RANGE[1]) * scale;
+        let mut worst: Option<(usize, f32)> = None;
+        for (b, &angle) in angles.iter().enumerate().take(model.bones.len()) {
+            if self.hidden[b] {
+                continue;
+            }
+            let ratio = stress_ratio(model, b, angle) / limit;
+            if ratio >= 1.0 && worst.is_none_or(|(_, r)| ratio > r) {
+                worst = Some((b, ratio));
+            }
+        }
+        let (b, overload) = worst?;
+        Some(self.break_subtree(model, b, tick, overload))
+    }
+
     /// Hides bone `b`'s remaining (still-attached) subtree and records the break.
     fn break_subtree(&mut self, model: &PlantDynamics, b: usize, tick: u64, overload: f32) -> BreakDebris {
         let bones: Vec<usize> = subtree(model, b)

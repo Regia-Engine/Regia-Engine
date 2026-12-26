@@ -386,6 +386,7 @@ fn lens_off_leaves_frames_unchanged() {
         Some(MotionBlur {
             shutter_angle: 0.0,
             samples: 4,
+            ..MotionBlur::default()
         }),
         None,
     );

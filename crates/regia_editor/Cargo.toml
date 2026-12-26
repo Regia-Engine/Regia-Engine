@@ -83,7 +83,8 @@ regia_2d = { workspace = true }
 regia_pick = { workspace = true }
 regia_framework = { workspace = true, features = ["functional-tests", "media", "visual-log"] }
 # The physics layer matrix editor writes config/physics.ron (ADR-7233).
-regia_physics = { workspace = true }
+# `physics2d` exposes `Collider2d`, which the 2D scene view outlines (spec 86 § 17.2).
+regia_physics = { workspace = true, features = ["physics2d"] }
 # The Vehicle Tuning panel's proving ground steps an open .hoverhull.ron (ADR-8630).
 regia_detsim = { workspace = true, features = ["serde"] }
 # Show ▸ Navigation draws the baked nav mesh (ADR-7468; already in the graph via regia_framework).
@@ -145,6 +146,9 @@ regex = { workspace = true }
 serde_json = { workspace = true }
 ron = { workspace = true }
 toml = { workspace = true }
+# Version ranges of out-of-process add-ons (ADR-15350) and of format-2 tool manifests (`[requires] regia`,
+# ADR-15361); workspace pin, MIT OR Apache-2.0.
+semver = { workspace = true }
 # Allowance definition digests (ADR-8399). The workspace already depends on blake3
 # (CC0 OR Apache-2.0). This is not a new crates.io crate, and the editor does not
 # depend on regia_cli.

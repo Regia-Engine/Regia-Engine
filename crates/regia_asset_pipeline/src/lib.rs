@@ -124,6 +124,8 @@ pub mod svg_import;
 pub mod mesh_convert;
 pub mod ply_import;
 pub mod psd_import;
+// Gaussian-splat captures from glTF and SPZ (ADR-16762).
+pub mod splat_import;
 pub mod stl_import;
 // Android texture cook policy and the cook size report (ADR-2063).
 pub mod fuzz_entry;
@@ -222,6 +224,7 @@ pub use gltf_settings::{
 };
 pub use ktx2_write::{
     AstcBlock, BcnFormat, Ktx2Layout, write_ktx2_astc, write_ktx2_bcn, write_ktx2_etc2, write_ktx2_layered,
+    write_ktx2_r16_unorm,
 };
 pub use live::{
     LiveCooker, LiveCookerConfig, SourceCook, affected_sources, cook_sources, record_terrain_cook,
@@ -256,7 +259,8 @@ pub use texture_compress::{
     format_android_report,
 };
 pub use texture_compress::{
-    TextureCookError, TextureCookQuality, cook_texture_rgba8, transcode_bcn_ktx2_to_astc,
+    TextureCookError, TextureCookQuality, cook_texture_height16, cook_texture_rgba8, generate_mips_r16,
+    transcode_bcn_ktx2_to_astc,
 };
 pub use texture_policy::{AstcProfile, TexturePolicy, active_texture_policy, with_texture_policy};
 pub use texture_settings::{
@@ -376,6 +380,11 @@ pub enum ImportError {
     #[error("STL import error: {0}")]
     Stl(#[from] crate::stl_import::StlError),
 
+    /// Reading a glTF or SPZ splat capture failed (ADR-16762); `SplatSourceError::code` is the agent
+    /// error code.
+    #[error("splat import error: {0}")]
+    Splat(#[from] crate::splat_import::SplatSourceError),
+
     /// PSD reading failed (ADR-3244); `PsdError::code` is the agent error code.
     #[error("PSD import error: {0}")]
     Psd(#[from] crate::psd_import::PsdError),
@@ -384,6 +393,12 @@ pub enum ImportError {
     /// error code.
     #[error("USD import error: {0}")]
     Usd(#[from] crate::usd_import::UsdError),
+
+    /// A `_DEFORM` vertex attribute (the per-vertex "deform allowed" weight, ADR-15400) is
+    /// unreadable: not SCALAR, an unnormalized integer or another component type, a count other
+    /// than the vertex count, or a NaN. Agent code `deform_weight_invalid`.
+    #[error("deform_weight_invalid: {0}")]
+    DeformWeightInvalid(String),
 
     /// The importer of this format was compiled out: the host built the crate without the feature
     /// that carries it (ADR-7972, `default-features = false`). Agent code `importer_disabled`.
@@ -400,6 +415,9 @@ pub enum ImportError {
 
 /// The agent error code of [`ImportError::ImporterDisabled`].
 pub const IMPORTER_DISABLED_CODE: &str = "importer_disabled";
+
+/// The agent error code of [`ImportError::DeformWeightInvalid`].
+pub const DEFORM_WEIGHT_INVALID_CODE: &str = "deform_weight_invalid";
 
 /// The optional features this build of the crate carries (ADR-7972), in `Cargo.toml` order. The
 /// default build lists all five; a host built with `default-features = false` lists the ones it
@@ -452,8 +470,10 @@ impl ImportError {
             Self::Ply(error) => Some(error.code()),
             Self::Stl(error) => Some(error.code()),
             Self::Psd(error) => Some(error.code()),
+            Self::Splat(error) => Some(error.code),
             Self::Usd(error) => Some(error.code()),
             Self::ImporterDisabled { .. } => Some(IMPORTER_DISABLED_CODE),
+            Self::DeformWeightInvalid(_) => Some(DEFORM_WEIGHT_INVALID_CODE),
             _ => None,
         }
     }
@@ -580,6 +600,67 @@ pub fn import_png_height(bytes: &[u8]) -> Result<Heightfield, ImportError> {
     hf.validate().map_err(|e| ImportError::Image(e.to_string()))?;
 
     Ok(hf)
+}
+
+/// Import a 16-bit height source (16-bit grayscale PNG via [`import_png_height`], or any other
+/// 16-bit-per-channel image decoded by `image`, reading channel 0) into a [`Heightfield`]
+/// (ADR-15974).
+///
+/// # Errors
+///
+/// Returns [`ImportError::HeightfieldNot16Bit`] if the decoded image is not 16-bit per channel,
+/// or [`ImportError::Image`] on decode or validation failure.
+pub fn import_height16_source(bytes: &[u8]) -> Result<Heightfield, ImportError> {
+    if let Ok(hf) = import_png_height(bytes) {
+        return Ok(hf);
+    }
+    let dyn_img = image::load_from_memory(bytes).map_err(|e| ImportError::Image(e.to_string()))?;
+    let (width, height, samples) = match dyn_img {
+        image::DynamicImage::ImageLuma16(buf) => {
+            let (w, h) = buf.dimensions();
+            (w, h, buf.into_raw())
+        }
+        image::DynamicImage::ImageLumaA16(buf) => {
+            let (w, h) = buf.dimensions();
+            let raw: Vec<u16> = buf.pixels().map(|p| p.0[0]).collect();
+            (w, h, raw)
+        }
+        image::DynamicImage::ImageRgb16(buf) => {
+            let (w, h) = buf.dimensions();
+            let raw: Vec<u16> = buf.pixels().map(|p| p.0[0]).collect();
+            (w, h, raw)
+        }
+        image::DynamicImage::ImageRgba16(buf) => {
+            let (w, h) = buf.dimensions();
+            let raw: Vec<u16> = buf.pixels().map(|p| p.0[0]).collect();
+            (w, h, raw)
+        }
+        other => {
+            let color = other.color();
+            let bits = u8::try_from(color.bits_per_pixel() / u16::from(color.channel_count().max(1)))
+                .unwrap_or(u8::MAX);
+            return Err(ImportError::HeightfieldNot16Bit(bits, color));
+        }
+    };
+    let hf = Heightfield {
+        width,
+        height,
+        samples,
+    };
+    hf.validate().map_err(|e| ImportError::Image(e.to_string()))?;
+    Ok(hf)
+}
+
+/// Import a 16-bit height image (reusing [`import_height16_source`] / [`import_png_height`]) and
+/// cook it into a lossless 16-bit single-channel `VK_FORMAT_R16_UNORM` [`regia_asset::CookedTexture`]
+/// with a full 16-bit mip chain (ADR-15974).
+///
+/// # Errors
+///
+/// Returns [`ImportError`] when the input is not a valid 16-bit image or KTX2 encoding fails.
+pub fn cook_png_height16_texture(bytes: &[u8]) -> Result<regia_asset::CookedTexture, ImportError> {
+    let hf = import_height16_source(bytes)?;
+    cook_texture_height16(hf.width, hf.height, &hf.samples).map_err(|e| ImportError::Image(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1147,3 +1228,13 @@ pub mod web_cook;
 pub mod content_key;
 
 pub mod card_maps;
+
+/// Offline deformation-cache fitting to rigid bones and sparse weights.
+pub mod skin_decompose;
+
+// Mesh-map baker: tangent-space normals and the related maps. Editor and asset pipeline
+// only; the runtime does not link it (ADR-15356).
+pub mod mesh_map_bake;
+
+// Shared glTF guide-curve reader for hair grooms and feather cards (ADR-15803).
+pub mod guide_curves;

@@ -9,12 +9,13 @@
 //! the agent method builds every variant at once; the panel builds at most one per editor tick, so
 //! opening a heavy graph never stalls a frame for all six. Nothing is published to the level.
 //!
-//! When the editor has a render device and the shown node makes a mesh, each variant also gets a
-//! lit thumbnail ([`render_lit`], ADR-7275): the mesh drawn by the batch thumbnail
-//! renderer on the asset viewer's stage (key light, sky, editor exposure), bark and leaves in flat
-//! colors, at most one per editor tick. Without a device, or for a skeleton, the viewport is drawn
-//! with the egui painter from the skeleton (one stroke per branch segment, width from the branch
-//! radius, side view on the X/Y plane, fitted to the plant's bounds), as before (ADR-7215).
+//! When the editor has a render device, each variant also gets a lit thumbnail ([`render_lit`],
+//! ADR-7275): the plant mesh, or a bark stand-in built from the skeleton when that node has no
+//! mesh triangles, drawn by the batch thumbnail renderer on the asset viewer's stage (key light,
+//! sky, editor exposure), bark and leaves in flat colors, at most one per editor tick. Without a
+//! device the viewport is drawn with the egui painter from the skeleton (one stroke per branch
+//! segment, width from the branch radius, side view on the X/Y plane, fitted to the plant's
+//! bounds), as before (ADR-7215).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -290,15 +291,263 @@ pub fn plant_model(mesh: &PlantMesh) -> Option<LoadedModel> {
     })
 }
 
+/// Sides of the bark prism a skeleton segment becomes. Six is enough for a solid thumbnail
+/// and stays a closed tube under back-face culling.
+const PRISM_SIDES: usize = 6;
+/// Thinnest branch the stand-in still draws, meters.
+const MIN_PRISM_RADIUS: f32 = 1.0e-4;
+
+/// The lit thumbnail mesh: the plant mesh when it has triangles, otherwise a bark prism along
+/// the skeleton. `None` when neither has anything to draw.
+fn lit_model(skeleton: &PlantSkeleton, mesh: Option<&PlantMesh>) -> Option<LoadedModel> {
+    mesh.and_then(plant_model).or_else(|| skeleton_model(skeleton))
+}
+
+/// A closed bark prism along each subsampled parent-child segment (the same subsample the stroke
+/// preview keeps). A sampled root with no segment becomes a short prism along its growth
+/// direction, so a one-node skeleton still has a solid. `None` when nothing finite remains.
+fn skeleton_model(skeleton: &PlantSkeleton) -> Option<LoadedModel> {
+    let total = skeleton.node_count();
+    if total == 0 {
+        return None;
+    }
+    let step = total.div_ceil(MAX_SEGMENTS).max(1);
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    let mut k = 0usize;
+    for plant in &skeleton.plants {
+        for node in &plant.nodes {
+            k += 1;
+            if !k.is_multiple_of(step) {
+                continue;
+            }
+            let Some(parent_i) = node.parent else {
+                continue;
+            };
+            let Some(parent) = plant.nodes.get(parent_i as usize) else {
+                continue;
+            };
+            push_segment_prism(&mut vertices, &mut indices, &mut lo, &mut hi, parent, node);
+        }
+    }
+    if indices.is_empty() {
+        k = 0;
+        for plant in &skeleton.plants {
+            for node in &plant.nodes {
+                k += 1;
+                if !k.is_multiple_of(step) || node.parent.is_some() {
+                    continue;
+                }
+                push_root_stub(&mut vertices, &mut indices, &mut lo, &mut hi, node);
+            }
+        }
+    }
+    if indices.is_empty() || !lo.iter().chain(&hi).all(|v| v.is_finite()) {
+        return None;
+    }
+    let material = regia_render::LabMaterial {
+        base_color: BARK_COLOR,
+        roughness: 0.85,
+        metallic: 0.0,
+        ..regia_render::LabMaterial::default()
+    };
+    Some(LoadedModel {
+        parts: vec![ModelPart {
+            mesh: Arc::new(regia_render::CpuMesh { vertices, indices }),
+            material: Arc::new(material),
+            material_name: "bark".to_string(),
+        }],
+        collision_parts: Vec::new(),
+        aabb_min: regia_core::math::Vec3::from_array(lo),
+        aabb_max: regia_core::math::Vec3::from_array(hi),
+    })
+}
+
+fn push_segment_prism(
+    vertices: &mut Vec<regia_render::LabVertex>,
+    indices: &mut Vec<u32>,
+    lo: &mut [f32; 3],
+    hi: &mut [f32; 3],
+    parent: &regia_procgen::plant::PlantNode,
+    node: &regia_procgen::plant::PlantNode,
+) {
+    let a = f32_pos(parent.position);
+    let b = f32_pos(node.position);
+    let Some(radius) = finite_radius(node.radius) else {
+        return;
+    };
+    push_prism(vertices, indices, lo, hi, a, b, radius);
+}
+
+fn push_root_stub(
+    vertices: &mut Vec<regia_render::LabVertex>,
+    indices: &mut Vec<u32>,
+    lo: &mut [f32; 3],
+    hi: &mut [f32; 3],
+    node: &regia_procgen::plant::PlantNode,
+) {
+    let center = f32_pos(node.position);
+    let Some(radius) = finite_radius(node.radius) else {
+        return;
+    };
+    let dir = unit(f32_pos(node.dir)).unwrap_or([0.0, 1.0, 0.0]);
+    let half = mul(dir, radius.max(1.0e-3));
+    push_prism(
+        vertices,
+        indices,
+        lo,
+        hi,
+        sub(center, half),
+        add(center, half),
+        radius,
+    );
+}
+
+fn finite_radius(radius: f64) -> Option<f32> {
+    let radius = radius as f32;
+    radius.is_finite().then(|| radius.max(MIN_PRISM_RADIUS))
+}
+
+fn f32_pos(p: [f64; 3]) -> [f32; 3] {
+    [p[0] as f32, p[1] as f32, p[2] as f32]
+}
+
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn mul(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn unit(v: [f32; 3]) -> Option<[f32; 3]> {
+    if !v.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let len = dot(v, v).sqrt();
+    (len.is_finite() && len > 1.0e-8).then(|| mul(v, 1.0 / len))
+}
+
+/// A closed tube from `a` to `b`. Faces point outward. A non-finite or zero-length segment is skipped.
+fn push_prism(
+    vertices: &mut Vec<regia_render::LabVertex>,
+    indices: &mut Vec<u32>,
+    lo: &mut [f32; 3],
+    hi: &mut [f32; 3],
+    a: [f32; 3],
+    b: [f32; 3],
+    radius: f32,
+) {
+    if !a.iter().chain(&b).all(|c| c.is_finite()) || !radius.is_finite() {
+        return;
+    }
+    let Some(dir) = unit(sub(b, a)) else {
+        return;
+    };
+    let helper = if dir[1].abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let Some(side) = unit(cross(dir, helper)) else {
+        return;
+    };
+    let binormal = cross(dir, side);
+    let mut ring_a = [0u32; PRISM_SIDES];
+    let mut ring_b = [0u32; PRISM_SIDES];
+    for i in 0..PRISM_SIDES {
+        let ang = (i as f32) * std::f32::consts::TAU / PRISM_SIDES as f32;
+        let (s, c) = ang.sin_cos();
+        let radial = add(mul(side, c), mul(binormal, s));
+        let off = mul(radial, radius);
+        let u = i as f32 / PRISM_SIDES as f32;
+        ring_a[i] = push_vert(vertices, lo, hi, add(a, off), radial, [u, 0.0]);
+        ring_b[i] = push_vert(vertices, lo, hi, add(b, off), radial, [u, 1.0]);
+    }
+    for i in 0..PRISM_SIDES {
+        let j = (i + 1) % PRISM_SIDES;
+        let hint = vertices[ring_a[i] as usize].normal;
+        push_outward(vertices, indices, ring_a[i], ring_a[j], ring_b[j], hint);
+        push_outward(vertices, indices, ring_a[i], ring_b[j], ring_b[i], hint);
+    }
+    let cap_a = push_vert(vertices, lo, hi, a, mul(dir, -1.0), [0.5, 0.0]);
+    let cap_b = push_vert(vertices, lo, hi, b, dir, [0.5, 1.0]);
+    let down = mul(dir, -1.0);
+    for i in 0..PRISM_SIDES {
+        let j = (i + 1) % PRISM_SIDES;
+        push_outward(vertices, indices, cap_a, ring_a[j], ring_a[i], down);
+        push_outward(vertices, indices, cap_b, ring_b[i], ring_b[j], dir);
+    }
+}
+
+fn push_vert(
+    vertices: &mut Vec<regia_render::LabVertex>,
+    lo: &mut [f32; 3],
+    hi: &mut [f32; 3],
+    position: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+) -> u32 {
+    for (axis, component) in position.into_iter().enumerate() {
+        lo[axis] = lo[axis].min(component);
+        hi[axis] = hi[axis].max(component);
+    }
+    let index = vertices.len() as u32;
+    vertices.push(regia_render::LabVertex::from_pos_normal_uv(position, normal, uv));
+    index
+}
+
+fn push_outward(
+    vertices: &[regia_render::LabVertex],
+    indices: &mut Vec<u32>,
+    i0: u32,
+    i1: u32,
+    i2: u32,
+    hint: [f32; 3],
+) {
+    let p = |i: u32| vertices.get(i as usize).map(|v| v.position);
+    let (Some(a), Some(b), Some(c)) = (p(i0), p(i1), p(i2)) else {
+        return;
+    };
+    let n = cross(sub(b, a), sub(c, a));
+    if !n.iter().all(|c| c.is_finite()) || dot(n, n) <= 1.0e-20 {
+        return;
+    }
+    if dot(n, hint) < 0.0 {
+        indices.extend([i0, i2, i1]);
+    } else {
+        indices.extend([i0, i1, i2]);
+    }
+}
+
 /// Evaluates a Plant `.pgraph.ron` file at `root.join(rel)` for `seed` and builds its preview
 /// [`LoadedModel`] for offscreen thumbnail rendering (KI-ED-101, ADR-10212 § 3, ADR-13707).
 ///
-/// Uses the same compile, evaluate, and [`plant_model`] pipeline as `editor.plant_preview`.
+/// Uses the same compile and evaluate path as `editor.plant_preview`, then [`plant_model`]
+/// when the plant mesh has triangles, or a bark stand-in built from the skeleton.
 ///
 /// # Errors
 ///
 /// Returns a message when the file cannot be read or parsed, is not a Plant graph, fails
-/// compilation or evaluation, or produces no plant mesh triangles.
+/// compilation or evaluation, or produces no plant mesh or skeleton to draw. The message
+/// still contains `no plant mesh` when that is why it failed.
 pub fn plant_thumbnail_model(
     root: &std::path::Path,
     rel: &str,
@@ -342,16 +591,20 @@ pub fn plant_thumbnail_model(
         .run(&compiled, &inputs, &CancelToken::new())
         .map_err(|e| format!("{}: {e}", e.code()))?;
     let debug = r.debug.unwrap_or_default();
-    let plant_mesh = compiled.nodes.iter().rev().find_map(|n| {
+    let plant = compiled.nodes.iter().rev().find_map(|n| {
         debug.get(&n.id).and_then(|outs| {
             outs.iter().flat_map(|b| &b.0).find_map(|i| match &i.payload {
-                Payload::PlantMesh(m) => Some(m.as_ref()),
+                Payload::PlantMesh(m) => Some((Some(m.as_ref()), m.skeleton.as_ref())),
+                Payload::PlantSkeleton(s) => Some((None, s.as_ref())),
                 _ => None,
             })
         })
     });
-    let mesh = plant_mesh.ok_or_else(|| format!("`{rel}` produced no plant mesh"))?;
-    let model = plant_model(mesh).ok_or_else(|| format!("`{rel}` plant mesh has no triangles"))?;
+    let Some((mesh, skeleton)) = plant else {
+        return Err(format!("`{rel}` produced no plant mesh"));
+    };
+    let model = lit_model(skeleton, mesh)
+        .ok_or_else(|| format!("`{rel}` produced no plant mesh or skeleton to draw"))?;
     Ok(Arc::new(model))
 }
 
@@ -499,7 +752,7 @@ fn run_variant(
         Payload::PlantMesh(m) => (m.skeleton.as_ref(), Some(m.as_ref())),
         _ => return (out, None),
     };
-    let model = mesh.and_then(plant_model);
+    let model = lit_model(skeleton, mesh);
     let stats = regia_procgen::plant::plant_stats(skeleton, mesh);
     out.plants = stats.len();
     out.nodes = skeleton.node_count();
@@ -742,6 +995,11 @@ pub(crate) fn plant_ui(ui: &mut egui::Ui, world: &World, clicked: &mut Option<u3
 
 #[cfg(test)]
 mod tests {
+    use regia_ecs::prelude::World;
+    use regia_procgen::nodes::Domain;
+    use regia_procgen::{Edge, NodeEntry, ProcGraph};
+
+    use super::ProcGraphDoc;
     use super::*;
 
     #[test]
@@ -751,5 +1009,112 @@ mod tests {
             ..PlantPreview::default()
         };
         assert_eq!(p.strip_seeds(), vec![u32::MAX - 1, u32::MAX, 0, 1, 2, 3]);
+    }
+
+    /// KI-ED-018: a Plant graph that stops at the skeleton (no `plant.mesh`) still keeps a
+    /// triangle mesh the lit thumbnail renderer can draw. The variant's mesh-triangle count
+    /// stays 0; that count is the plant mesh, not the preview stand-in.
+    #[test]
+    fn kib_plant_preview_holes_skeleton_only_keeps_a_lit_model() {
+        let mut graph = ProcGraph::default();
+        graph.flags.domain = Domain::Plant;
+        graph
+            .nodes
+            .insert(1, NodeEntry::new("plant.seed").with_ron("start_radius_m", "0.04"));
+        graph.nodes.insert(
+            2,
+            NodeEntry::new("plant.grow")
+                .with_ron("growth_steps", "2")
+                .with_ron("internode_m", "0.4"),
+        );
+        graph.edges.push(Edge::new(1, "out", 2, "in"));
+        let mut world = World::new();
+        let doc = ProcGraphDoc {
+            path: Some("mem/skeleton.pgraph.ron".to_string()),
+            graph,
+            ..ProcGraphDoc::default()
+        };
+        world.insert_resource(doc);
+        set_asset(&mut world, "mem/skeleton.pgraph.ron", Some(1), None).expect("plant graph");
+        assert_eq!(build(&mut world, Some(1)), 1, "one skeleton variant");
+        let preview = world.resource::<PlantPreview>();
+        let variant = preview.variants.get(&1).expect("seed 1 was built");
+        assert!(
+            variant.error.is_none(),
+            "the skeleton run failed: {:?}",
+            variant.error
+        );
+        assert_eq!(variant.triangles, 0, "a skeleton node has no plant mesh");
+        assert!(
+            !variant.segments.is_empty(),
+            "growth produced branch segments to light"
+        );
+        let model = preview
+            .models
+            .get(&1)
+            .expect("a skeleton-only plant stores a lit thumbnail mesh (strokes are only the fallback)");
+        let triangles: usize = model.parts.iter().map(|part| part.mesh.indices.len() / 3).sum();
+        assert!(triangles > 0, "the stand-in has triangles");
+        assert!(
+            model
+                .parts
+                .iter()
+                .any(|part| part.material.base_color == BARK_COLOR),
+            "the stand-in is bark colored"
+        );
+    }
+
+    /// A plant mesh that has triangles is the thumbnail. An empty mesh falls back to the
+    /// skeleton prism. A skeleton of one root still has a solid; an empty skeleton does not.
+    #[test]
+    fn kib_plant_preview_holes_mesh_triangles_win_and_a_root_still_draws() {
+        use regia_procgen::plant::{Plant, PlantMesh, PlantMeshSlot, PlantNode, PlantSkeleton, SlotKind};
+
+        let root = PlantNode::root([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.05, 0.0);
+        let mut child = PlantNode::root([0.0, 0.4, 0.0], [0.0, 1.0, 0.0], 0.04, 0.0);
+        child.parent = Some(0);
+        let skeleton = PlantSkeleton {
+            plants: vec![Plant {
+                nodes: vec![root.clone(), child],
+                ..Plant::default()
+            }],
+        };
+        let lone = PlantSkeleton {
+            plants: vec![Plant {
+                nodes: vec![root],
+                ..Plant::default()
+            }],
+        };
+        let prism = skeleton_model(&skeleton).expect("a segment has a bark prism");
+        let prism_tris = prism.triangles();
+        assert!(prism_tris > 1, "the prism is a closed tube, got {prism_tris}");
+        assert!(
+            prism
+                .parts
+                .iter()
+                .any(|part| part.material.base_color == BARK_COLOR),
+            "the prism is bark"
+        );
+        let stub = skeleton_model(&lone).expect("a lone root still draws");
+        assert!(stub.triangles() > 0, "the root stub has triangles");
+        assert!(skeleton_model(&PlantSkeleton::default()).is_none());
+
+        let mut slot = PlantMeshSlot::new("bark", SlotKind::Bark);
+        slot.positions = vec![[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.2, 0.0]];
+        slot.normals = vec![[0.0, 0.0, 1.0]; 3];
+        slot.indices = vec![0, 1, 2];
+        let mesh = PlantMesh {
+            slots: vec![slot],
+            skeleton: Arc::new(skeleton.clone()),
+            ..PlantMesh::default()
+        };
+        let chosen = lit_model(&skeleton, Some(&mesh)).expect("the mesh draws");
+        assert_eq!(chosen.triangles(), 1, "mesh triangles win over the prism");
+        let empty = PlantMesh {
+            skeleton: Arc::new(skeleton.clone()),
+            ..PlantMesh::default()
+        };
+        let fallback = lit_model(&skeleton, Some(&empty)).expect("an empty mesh uses the prism");
+        assert_eq!(fallback.triangles(), prism_tris);
     }
 }

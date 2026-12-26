@@ -5,14 +5,19 @@
 //! Read-only: it places the set on the CPU exactly as the drawn field would with the same
 //! origin, the instances painted by hand on the terrain (its [`TerrainScatterPaint`]) included,
 //! and reports the colliders, their digest and whether the anchor sits on the map's sample
-//! lattice (the condition for rocks that do not move when the map grows).
+//! lattice (the condition for rocks that do not move when the map grows). A mesh whose cooked glTF
+//! carries `collision_*` proxies answers with those, in `authored`, and with no sphere (ADR-17161).
 
 use std::collections::BTreeMap;
 
 use regia_app::prelude::*;
+use regia_asset::AssetServer;
+use regia_physics::authored_collision::load_authored_collision;
+use regia_physics::mesh_collider::load_mesh_collider;
 use regia_terrain::{
-    MeshExtent, PlacementInputs, PlacementOrigin, ScatterError, SceneryCollider, SceneryColliderSettings,
-    Terrain, TerrainScatterPaint, WorldAnchor, bake_scenery_colliders, bake_scenery_colliders_with_painted,
+    MeshExtent, MeshSeat, PlacementInputs, PlacementOrigin, ScatterError, ScatterSet, SceneryBake,
+    SceneryCollider, SceneryColliderSettings, SceneryProxy, Terrain, TerrainScatterPaint, WorldAnchor,
+    bake_scenery,
 };
 use serde_json::{Value, json};
 
@@ -75,18 +80,105 @@ fn extent(v: &Value, what: &str) -> Result<MeshExtent, RpcError> {
     Ok(MeshExtent { footprint, height })
 }
 
+/// FNV-1a 64 over `bytes`, continued from `h`.
+fn fnv(h: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(h, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+
 /// FNV-1a 64 over every collider's four millimetre values, little-endian.
 fn digest(colliders: &[SceneryCollider]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for c in colliders {
-        for v in [c.x_mm, c.z_mm, c.y_mm, c.r_mm] {
-            for b in v.to_le_bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            }
+    colliders
+        .iter()
+        .flat_map(|c| [c.x_mm, c.z_mm, c.y_mm, c.r_mm])
+        .fold(FNV_START, |h, v| fnv(h, &v.to_le_bytes()))
+}
+
+/// The authored collision of every mesh of `set` that has any, by mesh path. A path that is no
+/// cooked asset (a mesh the host builds itself) has none.
+fn authored_proxies(
+    server: &mut AssetServer,
+    set: &ScatterSet,
+) -> Result<BTreeMap<String, SceneryProxy>, RpcError> {
+    let mut proxies = BTreeMap::new();
+    for mesh in set.classes.iter().flat_map(|c| &c.meshes).map(|m| &m.mesh) {
+        if proxies.contains_key(mesh) {
+            continue;
         }
+        let failed = |(code, message): (&'static str, String)| {
+            coded(
+                protocol::INVALID_PARAMS,
+                "scatter_colliders_authored",
+                format!("{mesh}: {code}: {message}; cook it again or pass `authored: false`"),
+            )
+        };
+        let proxies_of_mesh = match load_authored_collision(server, mesh) {
+            Ok(Some(proxies_of_mesh)) if !proxies_of_mesh.shapes.is_empty() => proxies_of_mesh,
+            Ok(_) | Err(("unknown_mesh", _)) => continue,
+            Err(e) => return Err(failed(e)),
+        };
+        let drawn = load_mesh_collider(server, mesh).map_err(failed)?;
+        let points: Vec<[f32; 3]> = drawn.vertices.iter().map(|v| v.to_array()).collect();
+        let seat = MeshSeat::from_points(&points)
+            .ok_or_else(|| failed(("mesh_no_triangles", "nothing is drawn".into())))?;
+        proxies.insert(
+            mesh.clone(),
+            SceneryProxy {
+                seat,
+                set: proxies_of_mesh,
+            },
+        );
     }
-    h
+    Ok(proxies)
+}
+
+/// The `authored` result: the instances that collide as their mesh's own proxies.
+fn authored_json(baked: &SceneryBake, limit: usize) -> Value {
+    let hash = baked.meshes.iter().fold(FNV_START, |h, m| {
+        // A set that came out of a cook always serializes.
+        fnv(
+            fnv(h, m.mesh.as_bytes()),
+            &m.set.to_postcard().unwrap_or_default(),
+        )
+    });
+    let hash = baked.instances.iter().fold(hash, |h, i| {
+        let [x, y, z] = i.translation;
+        let [a, b, c, d] = i.rotation;
+        [x, y, z, a, b, c, d, i.scale]
+            .iter()
+            .fold(fnv(h, &i.mesh.to_le_bytes()), |h, v| {
+                fnv(h, &v.to_bits().to_le_bytes())
+            })
+    });
+    let meshes: Vec<Value> = baked
+        .meshes
+        .iter()
+        .map(|m| json!({ "mesh": m.mesh, "shapes": m.set.shapes.len() }))
+        .collect();
+    let listed: Vec<Value> = baked
+        .instances
+        .iter()
+        .take(limit)
+        .map(|i| {
+            json!({
+                "mesh": i.mesh,
+                "translation": i.translation,
+                "rotation": i.rotation,
+                "scale": i.scale,
+            })
+        })
+        .collect();
+    json!({
+        "count": baked.instances.len(),
+        "shapes": baked.shape_count(),
+        "digest": format!("{hash:#018x}"),
+        "meshes": meshes,
+        "truncated": baked.instances.len() > listed.len(),
+        "instances": listed,
+    })
 }
 
 /// `terrain.scatter_colliders`.
@@ -144,6 +236,12 @@ pub fn scatter_colliders(world: &mut World, params: &Value) -> Result<Value, Rpc
             .as_bool()
             .ok_or_else(|| RpcError::invalid_params("`painted` must be a boolean"))?,
     };
+    let with_authored = match params.get("authored") {
+        None => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| RpcError::invalid_params("`authored` must be a boolean"))?,
+    };
     let limit = match params.get("limit") {
         None => DEFAULT_LISTED,
         Some(v) => v.as_u64().filter(|n| *n <= MAX_LISTED).ok_or_else(|| {
@@ -152,6 +250,10 @@ pub fn scatter_colliders(world: &mut World, params: &Value) -> Result<Value, Rpc
     };
     let set = crate::terrain_level::read_scatter(world, path)?;
     let entity = target_terrain(world, params)?;
+    let proxies = match world.get_resource_mut::<AssetServer>() {
+        Some(mut server) if with_authored => authored_proxies(&mut server, &set)?,
+        _ => BTreeMap::new(),
+    };
     let terrain = world
         .get::<Terrain>(entity)
         .ok_or_else(|| RpcError::internal("terrain vanished"))?;
@@ -192,13 +294,9 @@ pub fn scatter_colliders(world: &mut World, params: &Value) -> Result<Value, Rpc
             .sum()
     });
     let extent_of = |mesh: &str| extents.get(mesh).copied().or(default_extent);
-    let baked = match painted {
-        Some(store) => {
-            bake_scenery_colliders_with_painted(&set, inputs, &origin, store, extent_of, &settings)
-        }
-        None => bake_scenery_colliders(&set, inputs, &origin, extent_of, &settings),
-    };
-    let colliders = baked.map_err(|e| match e {
+    let proxy_of = |mesh: &str| proxies.get(mesh).cloned();
+    let baked = bake_scenery(&set, inputs, &origin, painted, extent_of, proxy_of, &settings);
+    let baked = baked.map_err(|e| match e {
         ScatterError::Asset { path: mesh, reason } if reason.starts_with("no mesh extent") => coded(
             protocol::INVALID_PARAMS,
             "scatter_colliders_extent",
@@ -219,6 +317,7 @@ pub fn scatter_colliders(world: &mut World, params: &Value) -> Result<Value, Rpc
             a.altitude_range.map_or(Value::Null, |r| json!(r)),
         ),
     };
+    let colliders = &baked.spheres;
     let listed: Vec<[i64; 4]> = colliders
         .iter()
         .take(limit as usize)
@@ -235,11 +334,17 @@ pub fn scatter_colliders(world: &mut World, params: &Value) -> Result<Value, Rpc
         "threshold_m": settings.threshold_m,
         "painted": painted_instances,
         "count": colliders.len(),
-        "digest": format!("{:#018x}", digest(&colliders)),
+        "digest": format!("{:#018x}", digest(colliders)),
         "colliders": listed,
         "truncated": colliders.len() > listed.len(),
+        "authored": authored_json(&baked, limit as usize),
     }))
 }
+
+#[cfg(test)]
+#[path = "../../regia_asset_pipeline/tests/support/plant_glb.rs"]
+#[allow(dead_code)]
+mod plant_glb;
 
 #[cfg(test)]
 mod tests {
@@ -522,6 +627,96 @@ mod tests {
         assert_eq!(after_swap["count"].as_u64(), Some(0), "{after_swap}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ADR-17161: a cooked glTF tree with ten branch capsules answers with those and no sphere;
+    /// `authored: false` answers the fitted spheres, and the pebbles beside it keep theirs.
+    #[test]
+    fn a_cooked_trees_capsules_replace_its_spheres() {
+        const TREE: &str = "assets/plants/tree.glb";
+        let root = regia_test_utils::unique_temp_dir("scatter_colliders_authored");
+        std::fs::create_dir_all(root.join("assets/plants")).expect("dirs");
+        std::fs::write(root.join(TREE), plant_glb::plant_glb(&plant_glb::plant())).expect("tree");
+        let report =
+            regia_asset_pipeline::cook_project(regia_asset_pipeline::CookOptions::for_host(root.clone()))
+                .expect("cook");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let set = SET.replace("rocks/pebble.glb", TREE);
+        let mut world = world_with_set(&root, &set, 65, 64.0, 0);
+        world.insert_resource(
+            AssetServer::open(regia_asset::AssetServerSettings {
+                project_root: root.clone(),
+                platform: regia_asset_pipeline::host_platform().to_string(),
+                content_dir: None,
+            })
+            .expect("asset server"),
+        );
+        let mut p = params(json!({ "anchor": [0.0, 0.0] }));
+        p["extents"][TREE] = json!({ "footprint": [3.0, 3.0], "height": 5.0 });
+        let with = |extra: (&str, Value)| {
+            let mut p = p.clone();
+            p[extra.0] = extra.1;
+            p
+        };
+        let a = scatter_colliders(&mut world, &p).expect("bake");
+        let trees = a["authored"]["count"].as_u64().unwrap_or(0);
+        assert!(trees > 20, "{a}");
+        assert_eq!(a["authored"]["shapes"].as_u64(), Some(trees * 10));
+        assert_eq!(a["authored"]["meshes"], json!([{ "mesh": TREE, "shapes": 10 }]));
+        let first = &a["authored"]["instances"][0];
+        assert_eq!(first["mesh"], 0);
+        assert!(
+            first["scale"].as_f64().is_some_and(|s| (0.2..=0.5).contains(&s)),
+            "{first}"
+        );
+
+        // The spheres left are the boulders'; without the proxies the trees add theirs.
+        let b = scatter_colliders(&mut world, &with(("authored", json!(false)))).expect("bake");
+        assert_eq!(b["authored"]["count"], 0);
+        assert_eq!(b["authored"]["meshes"], json!([]));
+        let spheres = |v: &Value| v["count"].as_u64().unwrap_or(0);
+        assert_eq!(spheres(&b), spheres(&a) + trees);
+
+        let few = scatter_colliders(&mut world, &with(("limit", json!(2)))).expect("bake");
+        assert_eq!(few["authored"]["instances"].as_array().map(Vec::len), Some(2));
+        assert_eq!(few["authored"]["truncated"], true);
+        assert_eq!(few["authored"]["count"], a["authored"]["count"]);
+        assert_eq!(few["authored"]["digest"], a["authored"]["digest"]);
+
+        let e = scatter_colliders(&mut world, &with(("authored", json!(1)))).expect_err("refused");
+        assert_eq!(e.code, protocol::INVALID_PARAMS, "{e:?}");
+
+        // A set that no longer reads is an error, not a quiet return to spheres.
+        let id = {
+            let server = world.resource::<AssetServer>();
+            let gltf = server.id_for_path(TREE).expect("cooked tree");
+            regia_asset::AssetId::sub_asset(gltf, regia_asset::COLLISION_SET_SUB_PATH)
+        };
+        let cooked = find_cooked(&root, &id.to_string()).expect("cooked collision file");
+        std::fs::write(&cooked, b"not an asset").expect("corrupt");
+        world.insert_resource(
+            AssetServer::open(regia_asset::AssetServerSettings {
+                project_root: root.clone(),
+                platform: regia_asset_pipeline::host_platform().to_string(),
+                content_dir: None,
+            })
+            .expect("asset server"),
+        );
+        let e = scatter_colliders(&mut world, &p).expect_err("corrupt set");
+        assert_eq!(reason(&e), Some("scatter_colliders_authored"), "{e:?}");
+        assert!(scatter_colliders(&mut world, &with(("authored", json!(false)))).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The cooked file under `dir` named after asset `id`.
+    fn find_cooked(dir: &Path, id: &str) -> Option<std::path::PathBuf> {
+        std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                return find_cooked(&path, id);
+            }
+            (path.file_stem()?.to_str()? == id).then_some(path)
+        })
     }
 
     #[test]

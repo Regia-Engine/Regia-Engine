@@ -110,9 +110,10 @@ checked-in model score.
 
 Nine of the ten failures did the work but used more calls than the task allows. What cost the calls:
 
-- An error about a script or sequence names a book page (`see book/agents/sequence-player.md`), which
-  an MCP client cannot read: `vfs.read` takes `mount://` paths only, and the `guide` topic for the same
-  text (`sequence_player`) is not named. The model guessed topics and probed the parser field by field.
+- That run's script and sequence errors named a book page (`see book/agents/sequence-player.md`), which
+  an MCP client cannot read: `vfs.read` takes `mount://` paths only. Those parse errors now name the
+  `guide` topic `sequence_player` (MCP tool `guide`). The model guessed topics and probed the parser
+  field by field.
 - Where the oracle makes one batched `scene.apply_edits` call (the rocks, the lamps), the model makes
   one call per object.
 - Several runs start with `hello` and the `guide` index, which the oracles do not.

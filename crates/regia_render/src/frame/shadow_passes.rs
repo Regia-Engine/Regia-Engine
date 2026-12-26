@@ -16,18 +16,23 @@ use crate::TrackedDevice;
 /// The shared draw's (terrain) last shadow stamp per cascade: view-projection and content key.
 pub(super) type SharedShadowKeys = [Option<([[f32; 4]; 4], u64)>; 4];
 
+/// The shared draw's last shadow stamp per extra directional cascade (ADR-16567).
+pub(super) type SharedExtraShadowKeys =
+    [Option<([[f32; 4]; 4], u64)>; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES];
+
 /// The frame's material-graph pipeline sets, keyed by `(code key, cull-none)`.
 pub(super) type GraphSets = HashMap<(u64, bool), std::sync::Arc<crate::graph_pipelines::GraphPipelineSet>>;
 
 /// The GPU-driven instanced passes of the frame: the instance bind group, shadow batches per
-/// job, depth batches, and the `[culled, cull-none]` shadow, `[cull][mask]` depth and
-/// `[culled, cull-none]` alpha-tested shadow pipelines.
+/// job, depth batches, and the `[culled, cull-none]` shadow, `[pom][cull][mask]` depth and
+/// `[culled, cull-none]` alpha-tested shadow pipelines. The pom axis is geometric (`0`), flat
+/// silhouette POM (`1`), and curved silhouette POM (`2`, ADR-16822); unused slots clone `0`.
 pub(super) type InstancedPasses = (
     wgpu::BindGroup,
     Vec<Vec<crate::gpu_driven::InstanceBatch>>,
     Vec<crate::gpu_driven::InstanceBatch>,
     Option<[wgpu::RenderPipeline; 2]>,
-    Option<[[wgpu::RenderPipeline; 2]; 2]>,
+    Option<[[[wgpu::RenderPipeline; 2]; 2]; 3]>,
     Option<[wgpu::RenderPipeline; 2]>,
 );
 
@@ -37,6 +42,7 @@ pub(super) struct ShadowFields<'a> {
     pub(super) shadow_report: &'a mut ShadowCacheReport,
     pub(super) tile_vp_bytes: &'a mut Vec<Vec<u8>>,
     pub(super) shared_shadow_keys: &'a mut SharedShadowKeys,
+    pub(super) shared_extra_shadow_keys: &'a mut SharedExtraShadowKeys,
     pub(super) visbuffer: &'a mut crate::visbuffer::VisBufferPass,
     pub(super) tile_vp_bgs: &'a mut Vec<wgpu::BindGroup>,
     pub(super) shared_draw: &'a mut Option<Box<dyn crate::SharedPassDraw + Send + Sync>>,
@@ -108,6 +114,7 @@ pub(super) fn record_shadow_passes(
         shadow_report,
         tile_vp_bytes,
         shared_shadow_keys,
+        shared_extra_shadow_keys,
         visbuffer,
         tile_vp_bgs,
         shared_draw,
@@ -354,6 +361,66 @@ pub(super) fn record_shadow_passes(
                 shadow_report.shadow_passes += 1;
             }
         }
+        // The shared draw's part of the atlas: each extra directional cascade with a job this
+        // frame, and the local-light tiles its casters reach (ADR-16567).
+        let mut shared_extra = Vec::new();
+        let mut shared_local = false;
+        if kind == 4
+            && samples == 1
+            && static_pass
+            && let Some(draw) = shared_draw.as_ref()
+        {
+            shared_local = draw.has_local_shadow_casters();
+            for (k, &(tile_index, _, _)) in plan
+                .extra_tile_meta
+                .iter()
+                .enumerate()
+                .take(crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES)
+            {
+                let extra_jobs: Vec<&ShadowJob> = batch
+                    .iter()
+                    .filter_map(|&(_, job)| (job.extra_cascade == Some(k as u8)).then_some(job))
+                    .collect();
+                if extra_jobs.is_empty() {
+                    continue;
+                }
+                let tile = &plan.tiles[tile_index];
+                let stamp = draw
+                    .extra_cascade_shadow_key(k as u32)
+                    .map(|key| (tile.gpu.view_proj, key));
+                // Page jobs only over an unchanged stamp: the cleared pages need the shared
+                // geometry back, the rest of the tile already holds it.
+                let region = extra_jobs.iter().all(|job| job.page.is_some())
+                    && stamp.is_some()
+                    && shared_extra_shadow_keys[k] == stamp;
+                let tile_rect = [tile.x, tile.y, tile.size, tile.size];
+                let scissor = if region {
+                    let (mut x0, mut y0, mut x1, mut y1) =
+                        (tile.x + tile.size, tile.y + tile.size, tile.x, tile.y);
+                    for job in &extra_jobs {
+                        x0 = x0.min(job.rect[0]);
+                        y0 = y0.min(job.rect[1]);
+                        x1 = x1.max(job.rect[0] + job.rect[2]);
+                        y1 = y1.max(job.rect[1] + job.rect[3]);
+                    }
+                    let (x1, y1) = (x1.min(tile.x + tile.size), y1.min(tile.y + tile.size));
+                    *shared_shadow_region_draws += 1;
+                    shadow_report.shared_per_extra_cascade[k] = 2;
+                    [x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1)]
+                } else {
+                    *shared_shadow_draws += 1;
+                    shadow_report.shared_per_extra_cascade[k] = 1;
+                    tile_rect
+                };
+                shared_extra_shadow_keys[k] = stamp;
+                shared_extra.push(SharedExtraDraw {
+                    index: k as u32,
+                    tile_rect,
+                    scissor,
+                    region,
+                });
+            }
+        }
         plans.push(KindPlan {
             kind,
             batch,
@@ -361,6 +428,8 @@ pub(super) fn record_shadow_passes(
             retain_cached,
             terrain_cascade,
             pages_only,
+            shared_extra,
+            shared_local,
             overlay_jobs,
         });
     }
@@ -489,6 +558,18 @@ impl<'a> ShadowFanOut<'a> {
     }
 }
 
+/// The shared draw into one extra directional cascade's atlas tile.
+struct SharedExtraDraw {
+    /// Flat index of the extra cascade.
+    index: u32,
+    /// The cascade's whole tile (x, y, width, height): the viewport.
+    tile_rect: [u32; 4],
+    /// The part of the tile that redraws.
+    scissor: [u32; 4],
+    /// Only the region of the cleared pages redraws.
+    region: bool,
+}
+
 /// One shadow kind's passes (a sun cascade, or the local-light atlas at kind 4), decided before
 /// any kind records.
 struct KindPlan<'b> {
@@ -503,6 +584,10 @@ struct KindPlan<'b> {
     terrain_cascade: bool,
     /// The terrain redraws only the region of the cleared pages.
     pages_only: bool,
+    /// The shared draw's extra directional cascades (the atlas kind only).
+    shared_extra: Vec<SharedExtraDraw>,
+    /// The shared draw casts into the local-light tiles (the atlas kind only).
+    shared_local: bool,
     /// The kind's overlay jobs with their job index (ADR-10118).
     overlay_jobs: Vec<(usize, &'b ShadowJob)>,
 }
@@ -605,6 +690,8 @@ fn record_kind(
         retain_cached,
         terrain_cascade,
         pages_only,
+        ref shared_extra,
+        shared_local,
         ref overlay_jobs,
     } = *kind_plan;
     let mut out = KindTally {
@@ -724,10 +811,10 @@ fn record_kind(
                 tally.set_bind_group(&mut pass, 0, &tile_vp_bgs[job.slot], &[]);
                 if kind == 4 {
                     pass.set_viewport(
-                        job.rect[0] as f32,
-                        job.rect[1] as f32,
-                        job.rect[2] as f32,
-                        job.rect[3] as f32,
+                        job.tile_rect[0] as f32,
+                        job.tile_rect[1] as f32,
+                        job.tile_rect[2] as f32,
+                        job.tile_rect[3] as f32,
                         0.0,
                         1.0,
                     );
@@ -765,6 +852,38 @@ fn record_kind(
             pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
             pass.set_scissor_rect(x, y, w, h);
             draw.draw_precip_occlusion(&mut pass);
+        }
+        // Extra directional cascades and local-light casters of the shared draw in the atlas
+        // (ADR-16567).
+        if let Some(draw) = shared_draw {
+            for extra in shared_extra {
+                let [x, y, w, h] = extra.tile_rect;
+                pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+                let [x, y, w, h] = extra.scissor;
+                pass.set_scissor_rect(x, y, w, h);
+                if extra.region {
+                    draw.draw_extra_shadow_region(&mut pass, extra.index);
+                } else {
+                    draw.draw_extra_shadow(&mut pass, extra.index);
+                }
+            }
+            if shared_local {
+                for &(_, job) in batch {
+                    let Some(tile_index) = job.slot.checked_sub(cascade_count) else {
+                        continue;
+                    };
+                    if job.extra_cascade.is_some()
+                        || Some(tile_index) == plan.near_tile
+                        || Some(tile_index) == plan.precip_tile
+                    {
+                        continue;
+                    }
+                    let [x, y, w, h] = job.tile_rect;
+                    pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
+                    pass.set_scissor_rect(job.rect[0], job.rect[1], job.rect[2], job.rect[3]);
+                    draw.draw_local_shadow(&mut pass, tile_index as u32);
+                }
+            }
         }
         if terrain_cascade && let Some(draw) = shared_draw {
             pass.set_viewport(0.0, 0.0, csm_size as f32, csm_size as f32, 0.0, 1.0);
@@ -1112,9 +1231,24 @@ pub(super) fn record_vis_shadow_cull(
                     }
                 } else {
                     let tile = &plan.tiles[job.slot - cascade_count];
+                    let ndc_rect = if job.page.is_some() {
+                        let t_res = job.tile_rect[2].max(1) as f32;
+                        let px0 = job.rect[0].saturating_sub(job.tile_rect[0]) as f32;
+                        let py0 = job.rect[1].saturating_sub(job.tile_rect[1]) as f32;
+                        let pw = job.rect[2] as f32;
+                        let ph = job.rect[3] as f32;
+                        [
+                            2.0 * px0 / t_res - 1.0,
+                            1.0 - 2.0 * (py0 + ph) / t_res,
+                            2.0 * (px0 + pw) / t_res - 1.0,
+                            1.0 - 2.0 * py0 / t_res,
+                        ]
+                    } else {
+                        [-1.0, -1.0, 1.0, 1.0]
+                    };
                     crate::visbuffer::VisShadowJob {
                         view_proj: tile.gpu.view_proj,
-                        ndc_rect: [-1.0, -1.0, 1.0, 1.0],
+                        ndc_rect,
                         resolution: tile.size as f32,
                         cascade: None,
                     }
@@ -1481,10 +1615,10 @@ fn draw_instanced_jobs(
         tally.set_bind_group(pass, 1, obj_bg, &[]);
         if kind == 4 {
             pass.set_viewport(
-                job.rect[0] as f32,
-                job.rect[1] as f32,
-                job.rect[2] as f32,
-                job.rect[3] as f32,
+                job.tile_rect[0] as f32,
+                job.tile_rect[1] as f32,
+                job.tile_rect[2] as f32,
+                job.tile_rect[3] as f32,
                 0.0,
                 1.0,
             );

@@ -400,6 +400,44 @@ mod tests {
         assert!(!cache.slot_matches(0, &moved, 0, blend_flags, ShadowCast::All));
     }
 
+    /// A material that may take the silhouette-POM pipelines never reuses last frame's draw, and a
+    /// height scale or an opt-in edited under one material key is a different slot.
+    #[test]
+    fn silhouette_pom_materials_are_prepared_every_frame() {
+        use super::super::settled::may_draw_silhouette;
+
+        let flat = LabMaterial::default();
+        let mut relief = LabMaterial::default();
+        relief.hard_surface.pom_scale = 0.05;
+        let mut opted_in = relief.clone();
+        opted_in.hard_surface.pom_opt_in = true;
+        let mut flat_opted_in = LabMaterial::default();
+        flat_opted_in.hard_surface.pom_opt_in = true;
+
+        let flags = |material: &LabMaterial| material_plain_flags(material, false);
+        for (material, profile_off, profile_on) in [
+            (&flat, false, false),
+            (&relief, false, true),
+            (&opted_in, true, true),
+            (&flat_opted_in, false, false),
+        ] {
+            assert_ne!(flags(material) & MAT_PLAIN_OPAQUE, 0);
+            assert_eq!(may_draw_silhouette(flags(material), false), profile_off);
+            assert_eq!(may_draw_silhouette(flags(material), true), profile_on);
+        }
+
+        let mesh = sample_mesh(&flat, &[], &[]);
+        let mut cache = PersistCache::default();
+        cache.begin(1, false, true, 0);
+        cache.store_slot(0, &mesh, 0, flags(&flat), true);
+        cache.finish_build(1, true, false, true);
+        cache.mark_frame_completed(false);
+        assert_eq!(cache.begin(1, false, true, 1), (true, true));
+        assert!(cache.slot_matches(0, &mesh, 0, flags(&flat), ShadowCast::All));
+        assert!(!cache.slot_matches(0, &mesh, 0, flags(&relief), ShadowCast::All));
+        assert!(!cache.slot_matches(0, &mesh, 0, flags(&opted_in), ShadowCast::All));
+    }
+
     #[test]
     fn view_pass_and_incomplete_frame_disable_in_place_reuse() {
         let material = LabMaterial::default();

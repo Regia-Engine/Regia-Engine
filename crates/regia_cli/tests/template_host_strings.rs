@@ -18,6 +18,7 @@ fn quick_template_release_binary_has_no_host_strings() {
         name: "Remap Check".into(),
         template: "quick".into(),
         parent: parent.clone(),
+        ..Default::default()
     })
     .expect("regia new");
     let engine = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");

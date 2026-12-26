@@ -594,9 +594,11 @@ pub fn settings_panel(ui: &mut egui::Ui, world: &mut World) {
                 "Per-instance settings, saved for you in this project. Changes apply at the next start."
             ));
             if let Some(e) = &state.error {
+                let kib_status_color_1 =
+                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
                 ui.colored_label(
-                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-                    e.as_str(),
+                    kib_status_color_1,
+                    crate::controls::status_line(crate::theme::Tone::Error, e.as_str()),
                 );
             }
             let rows = roles(mode, clients);
@@ -625,7 +627,7 @@ pub fn settings_panel(ui: &mut egui::Ui, world: &mut World) {
 /// Enter) and whether it has focus.
 fn text_field(ui: &mut egui::Ui, label: String, hint: String, text: &mut String) -> (bool, bool) {
     let label = ui.label(label);
-    let edit = ui.add(egui::TextEdit::singleline(text).hint_text(hint));
+    let edit = ui.add(crate::controls::floor_singleline(ui, text).hint_text(hint));
     let edit = edit.labelled_by(label.id);
     ui.end_row();
     (edit.lost_focus(), edit.has_focus())
@@ -876,10 +878,12 @@ fn output_ui(ui: &mut egui::Ui, procs: &PieProcesses, view: &mut OutputUi) -> Op
             ui.horizontal(|ui| {
                 let label = ui.label(tr!("ed-pie-instances-console", "Console (all instances)"));
                 let edit = ui
-                    .add(egui::TextEdit::singleline(&mut view.console).hint_text(tr!(
-                        "ed-pie-instances-console-hint",
-                        "a command for every instance"
-                    )))
+                    .add(
+                        crate::controls::floor_singleline(ui, &mut view.console).hint_text(tr!(
+                            "ed-pie-instances-console-hint",
+                            "a command for every instance"
+                        )),
+                    )
                     .labelled_by(label.id);
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let button = ui.button(tr!("ed-pie-instances-send-to-all", "Send to all"));

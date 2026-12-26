@@ -760,7 +760,7 @@ mod tests {
 
     impl TurnHarness {
         fn new() -> Self {
-            let root = regia_test_utils::unique_temp_dir("agent-turns");
+            let root = regia_test_utils::unique_drive_project("agent-turns");
             std::fs::create_dir_all(&root).expect("project dir");
             let mut app = App::new();
             app.add_plugins(MinimalPlugins);

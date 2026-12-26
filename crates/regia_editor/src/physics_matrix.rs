@@ -720,7 +720,7 @@ pub fn matrix_json(file: &LayerFile, exists: bool) -> Value {
 #[derive(Clone, Debug, Default)]
 struct MatrixDraft {
     new_layer: String,
-    toast: String,
+    last_load_error: Option<String>,
 }
 
 /// Draws the physics layer matrix (`config/physics.ron`) in the Project Settings panel: the
@@ -729,13 +729,32 @@ struct MatrixDraft {
 /// [`push_matrix_undo`] rolls a removal back when the open level names it). Each change writes the
 /// file at once and leaves its undo entry in `undo` for the shell to push.
 pub fn matrix_section(ui: &mut egui::Ui, root: &Path, undo: &mut Vec<PhysicsMatrixEdit>) {
+    let mut ignored = Vec::new();
+    matrix_section_with_notifications(ui, root, undo, &mut ignored);
+}
+
+/// [`matrix_section`], routing load and form errors into `notifications` for the shared
+/// notification center instead of drawing inline error labels.
+pub fn matrix_section_with_notifications(
+    ui: &mut egui::Ui,
+    root: &Path,
+    undo: &mut Vec<PhysicsMatrixEdit>,
+    notifications: &mut Vec<(crate::notifications::NotificationLevel, String)>,
+) {
     let id = ui.make_persistent_id("physics_matrix_draft");
     let mut draft: MatrixDraft = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
-    let tokens = crate::theme::ui_tokens(ui.ctx());
     let (file, exists) = match load_matrix(root) {
-        Ok(loaded) => loaded,
+        Ok(loaded) => {
+            draft.last_load_error = None;
+            loaded
+        }
         Err(err) => {
-            ui.colored_label(tokens.error, err.to_string());
+            let msg = err.to_string();
+            if draft.last_load_error.as_deref() != Some(msg.as_str()) {
+                draft.last_load_error = Some(msg.clone());
+                notifications.push((crate::notifications::NotificationLevel::Error, msg));
+            }
+            ui.data_mut(|d| d.insert_temp(id, draft));
             return;
         }
     };
@@ -837,11 +856,11 @@ pub fn matrix_section(ui: &mut egui::Ui, root: &Path, undo: &mut Vec<PhysicsMatr
         ui.horizontal(|ui| {
             ui.label(format!("{}: {}", layer.id, layer.name));
             if ui
-                .small_button(tr!(
+                .add(crate::controls::floor_button(ui, tr!(
                     "ed-physics-matrix-remove",
                     "Remove { $last }",
                     last = layer.name.as_str()
-                ))
+                )))
                 .on_hover_text(tr!(
                     "ed-physics-matrix-remove-this-layer-the-others",
                     "Remove this layer; the others keep their ids. Refused while a collider in the project names it"
@@ -855,7 +874,7 @@ pub fn matrix_section(ui: &mut egui::Ui, root: &Path, undo: &mut Vec<PhysicsMatr
         });
     }
     ui.horizontal(|ui| {
-        ui.text_edit_singleline(&mut draft.new_layer);
+        ui.add(crate::controls::floor_text_line(ui, &mut draft.new_layer));
         if ui
             .button(tr!("ed-physics-matrix-add-layer", "Add layer"))
             .clicked()
@@ -868,17 +887,15 @@ pub fn matrix_section(ui: &mut egui::Ui, root: &Path, undo: &mut Vec<PhysicsMatr
     if !edits.is_empty() {
         match edit_matrix(root, &edits) {
             Ok((_, command)) => {
-                draft.toast.clear();
                 if edits.iter().any(|e| matches!(e, MatrixEdit::AddLayer { .. })) {
                     draft.new_layer.clear();
                 }
                 undo.extend(command);
             }
-            Err(err) => draft.toast = err.to_string(),
+            Err(err) => {
+                notifications.push((crate::notifications::NotificationLevel::Error, err.to_string()));
+            }
         }
-    }
-    if !draft.toast.is_empty() {
-        ui.colored_label(tokens.error, &draft.toast);
     }
     ui.data_mut(|d| d.insert_temp(id, draft));
 }

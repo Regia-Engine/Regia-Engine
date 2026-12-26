@@ -6,6 +6,9 @@
 //! true }`, no editor and no window), using [`regia_agent::render_queue::resolve_entry_job`] and
 //! `regia_agent::render_out_host::out_job` so frames and frame hashes match the editor's Render
 //! Queue panel and `render.out_job`.
+//!
+//! Internal: this app has no `MeshSource` resolver, so it does not draw a level's authored meshes.
+//! The supported path-shot host is `regia editor --headless --render-job` (ADR-16650).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

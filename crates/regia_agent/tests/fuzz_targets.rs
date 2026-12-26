@@ -147,8 +147,13 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "crates/regia_pt/tests/fuzz.rs",
         "lightmap_cells_index_never_panics",
     ),
-    // The editor's own files (ADR-7902): the editor crate is desktop-only, so its `baseline_fuzz` targets
-    // run there.
+    // The editor's own files (ADR-7902) and the co-editing session-log export (ADR-15621): the
+    // editor crate is desktop-only, so its `baseline_fuzz` targets run there.
+    (
+        "collab-session-log",
+        "crates/regia_editor/src/baseline_fuzz.rs",
+        "the_baseline_targets_run_clean",
+    ),
     (
         "editor-keymap",
         "crates/regia_editor/src/baseline_fuzz.rs",
@@ -296,6 +301,30 @@ const COVERED_ELSEWHERE: &[(&str, &str, &str)] = &[
         "crates/regia_handoff/src/tests.rs",
         "regiabundle_reader_never_panics",
     ),
+    // The mesh-map sidecar and MBK1 image live in the editor-side pipeline crate (ADR-15461).
+    (
+        "meshbake",
+        "crates/regia_asset_pipeline/tests/fuzz.rs",
+        "meshbake_ron_never_panics",
+    ),
+    (
+        "mbk1",
+        "crates/regia_asset_pipeline/tests/fuzz.rs",
+        "mbk1_never_panics",
+    ),
+    // The mesh-map batch manifest is JSON of the same crate (ADR-16813).
+    (
+        "meshbakebatch",
+        "crates/regia_asset_pipeline/tests/fuzz.rs",
+        "meshbakebatch_json_never_panics",
+    ),
+    // Template descriptors (`template.ron`) live in `regia_templates`, not a dependency here; the parser's unit
+    // test runs truncations, byte flips, deep nesting and oversized input.
+    (
+        "template-descriptor",
+        "crates/regia_templates/src/descriptor.rs",
+        "template_ron_never_panics",
+    ),
 ];
 
 /// Byte targets whose data starts with a free field, not a magic or length word, so a hostile leading word is
@@ -387,6 +416,7 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("ability-ron", Doc::Target("ability")),
     // `.cloth.ron`, `.soft.ron` and their cooked payloads (spec 55 § 4): each has its own target.
     ("cloth-ron", Doc::Target("cloth")),
+    ("garment", Doc::Target("garment-ron")),
     ("glossary-locglossary-ron", Doc::Target("glossary")),
     ("permutations", Doc::Target("render.permutations")),
     ("animedit-ron", Doc::Target("animedit")),
@@ -400,6 +430,7 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("audio-patch-v1", Doc::Target("audiopatch")),
     ("audio-patch-v2", Doc::Target("audiopatch")),
     ("audio-patch-v3", Doc::Target("audiopatch")),
+    ("audio-patch-v4", Doc::Target("audiopatch")),
     ("autotile-ron", Doc::Target("autotile")),
     (
         "bake-ron",
@@ -436,6 +467,7 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("data-table-ron", Doc::Target("data-table")),
     ("assetids-ron", Doc::Target("asset-ids")),
     ("opaque-blob", Doc::Target("opaque-blob")),
+    ("groom", Doc::Target("groom")),
     (
         "dcc-feed-protocol-v1",
         Doc::Test(
@@ -452,6 +484,8 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("riggraph-ron", Doc::Target("riggraph")),
     // Foliage dynamics (`.plantdyn.ron` and `.plantdyn.bin` v1, spec 141 § 11.2, ADR-10974).
     ("plantdyn", Doc::Target("plantdyn-ron")),
+    // The five crowd formats share one page (spec 146, ADR-15606, ADR-16641).
+    ("crowds", Doc::Target("crowd-brain")),
     // Foliage dynamics settings (`config/foliage.ron` v1, spec 141 § 11.2, ADR-10994).
     ("foliage-config", Doc::Target("foliage-config")),
     ("effect-ron", Doc::Target("effect")),
@@ -750,6 +784,42 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
             "texpack_ron_never_panics",
         ),
     ),
+    // Pages of the editor, the framework, the 2D toolkit and the templates, each fuzzed beside its parser.
+    (
+        "editor-tool-manifest",
+        Doc::Test(
+            "crates/regia_editor/src/state_fuzz.rs",
+            "the_editor_state_targets_run_clean",
+        ),
+    ),
+    (
+        "installed-addons",
+        Doc::Test(
+            "crates/regia_framework/src/extension/addons.rs",
+            "mutated_records_never_panic",
+        ),
+    ),
+    (
+        "regia-toml-game2d",
+        Doc::Test(
+            "crates/regia_2d/src/game2d_config.rs",
+            "game2d_mutated_manifests_never_panic",
+        ),
+    ),
+    (
+        "template-ron",
+        Doc::Test(
+            "crates/regia_templates/src/descriptor.rs",
+            "template_ron_never_panics",
+        ),
+    ),
+    (
+        "editor-tool-view",
+        Doc::Test(
+            "crates/regia_editor/src/tools/view.rs",
+            "mutated_view_items_never_panic",
+        ),
+    ),
     // The button-prompt glyph table and the `[runtime]` table of `Regia.toml` (ADR-7070).
     ("input-glyphs-ron", Doc::Target("glyphs")),
     (
@@ -769,7 +839,14 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ),
     // ADR-7750: the baked procedural output page.
     ("pgout", Doc::Target("pgout")),
-    // ADR-7902: the editor's own files.
+    // ADR-7902 and ADR-15621: the editor's own files.
+    (
+        "collab-session-log",
+        Doc::Test(
+            "crates/regia_editor/src/baseline_fuzz.rs",
+            "the_baseline_targets_run_clean",
+        ),
+    ),
     (
         "editor-keymap-ron",
         Doc::Test(
@@ -984,6 +1061,13 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
     ("feel-tolerance-v1", Doc::Target("feel_tolerance_parse")),
     // Physics capture files (`.physrec` v1, ADR-15324).
     ("physrec", Doc::Target("physrec")),
+    // Vertex curvature contract (`CURVATURE` / `_CURVATURE`, ADR-16822).
+    (
+        "mesh-curvature",
+        Doc::NotParsed(
+            "vertex attribute contract on top of glTF and CookedMesh; the binary parsers are fuzzed through gltf-extensions and cooked-mesh",
+        ),
+    ),
     // Live dial overlay (`.tune.ron` v1, ADR-16389).
     ("live-tuning-v1", Doc::Target("tune_parse")),
     // Host hand-off route payloads (`handoff-route` v2, ADR-16153).
@@ -994,6 +1078,26 @@ const FORMAT_DOCS: &[(&str, Doc)] = &[
         Doc::Test(
             "crates/regia_handoff/src/tests.rs",
             "regiabundle_reader_never_panics",
+        ),
+    ),
+    ("geometry-graph", Doc::Target("geometry-graph")),
+    ("gaussian-splat", Doc::Target("gaussian_splat_parse")),
+    (
+        "meshbake",
+        Doc::Test(
+            "crates/regia_asset_pipeline/tests/fuzz.rs",
+            "meshbake_ron_never_panics",
+        ),
+    ),
+    (
+        "mbk1",
+        Doc::Test("crates/regia_asset_pipeline/tests/fuzz.rs", "mbk1_never_panics"),
+    ),
+    (
+        "meshbakebatch",
+        Doc::Test(
+            "crates/regia_asset_pipeline/tests/fuzz.rs",
+            "meshbakebatch_json_never_panics",
         ),
     ),
 ];
@@ -1190,6 +1294,28 @@ fn every_target_survives_mutation() {
 }
 
 #[test]
+fn handoff_route_mutations_round_trip_when_accepted() {
+    use regia_net::handoff::migrate_handoff_route_payload;
+
+    const FIXTURES: [&[u8]; 4] = [
+        include_bytes!("fixtures/format-corpus/handoff-route/v1.bin"),
+        include_bytes!("fixtures/format-corpus/handoff-route/v2.bin"),
+        include_bytes!("fixtures/format-corpus/handoff-route/v1-roster.bin"),
+        include_bytes!("fixtures/format-corpus/handoff-route/v2-roster.bin"),
+    ];
+    for (i, fixture) in FIXTURES.into_iter().enumerate() {
+        let initial = migrate_handoff_route_payload(fixture).expect("route fixture");
+        assert_eq!(initial, fixture);
+        fuzz_loader(fixture, 0x4841_4E44 + i as u64, HARNESS_ITERATIONS, |bytes| {
+            migrate_handoff_route_payload(bytes).inspect(|canonical| {
+                let again = migrate_handoff_route_payload(canonical).expect("reload canonical route");
+                assert_eq!(&again, canonical);
+            })
+        });
+    }
+}
+
+#[test]
 fn every_text_target_survives_value_mutation() {
     for_every_target(|i, t| {
         if let FuzzInput::Text { fixture, load } = t.input {
@@ -1277,6 +1403,7 @@ const COPIED_FIXTURES: &[(&str, &str)] = &[
         "opaque-blob.example.blob.ron",
         "docs/formats/opaque-blob.example.blob.ron",
     ),
+    ("groom.example.groom.ron", "docs/formats/groom.example.groom.ron"),
     (
         "data-table.example.table.ron",
         "docs/formats/data-table.example.table.ron",
@@ -1566,6 +1693,7 @@ fn newer_foreign_bodies_name_their_version() {
         "delivery-contract",
         "asset-ids",
         "opaque-blob",
+        "groom",
         "ruleset_ron",
         "dsp_graph_ron",
         "notify_map_ron",

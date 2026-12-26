@@ -487,6 +487,8 @@ pub(crate) struct PendingTakes {
     shots: Option<regia_framework::shots::ShotSequence>,
     /// The sequence player the job's binding table creates (ADR-1880).
     player: Option<takes::JobPlayer>,
+    /// The camera and the exposure the job holds for its run (ADR-17263).
+    view: takes::JobView,
     /// The product the job renders instead of the world, and its player (ADR-2757).
     product: Option<(product::ProductRun, product::ProductRig)>,
 }
@@ -700,19 +702,21 @@ fn start_request(
     saved.effects_start = Some(effects_start);
     camera_state::restart_idle_seeds(world);
     // The take outputs live under the confined `out`; the shot player plays the job's list.
-    let (mut take_run, job_player, product) = match pending {
+    let (mut take_run, job_player, job_view, product) = match pending {
         Some(pending) => (
             Some(takes::TakeRun::new(pending.plan, &request, pending.shots)),
             pending.player,
+            pending.view,
             pending.product,
         ),
-        None => (None, None, None),
+        None => (None, None, takes::JobView::default(), None),
     };
     let product = product.map(|(run, rig)| {
         world.insert_non_send(rig);
         run
     });
     if let Some(run) = take_run.as_mut() {
+        takes::begin_view(world, run, job_view);
         takes::begin_shots(world, run);
         takes::spawn_job_player(world, run, job_player);
         // A product job leaves the world's sequence players alone.
@@ -1105,7 +1109,10 @@ fn publish_step(world: &World, job: &Job) -> board::BusyGuard {
         .map_or_else(
             || crate::safety::AgentPermissions::default().allows(read),
             |p| p.allows(read),
-        );
+        )
+        && world
+            .get_resource::<crate::seat::ProjectSeat>()
+            .is_none_or(|project| project.seat != crate::seat::Seat::Off);
     board.enter(job.id, running_answer(world, job), &job.hashes, read_allowed);
     board::BusyGuard(Some(board))
 }
@@ -1761,6 +1768,7 @@ fn begin_close(world: &mut World, mut job: Job, status: Status) {
     let mut take_run = job.takes.take();
     if let Some(run) = take_run.as_mut() {
         takes::end_shots(world, run);
+        takes::end_view(world, run);
         takes::end_job_player(world, run);
         takes::release_sequence_audio(world);
     }

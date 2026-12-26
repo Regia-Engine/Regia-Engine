@@ -628,7 +628,7 @@ fn build_oracle_terrain(seed: u64) -> HeightGrid {
         origin: [-160.0, -160.0],
         spacing: 5.0,
         mirror_x: true,
-        height_scale: 1.0,
+        height_scale: regia_phys_core::geom::height::Scale::IDENTITY,
         ..GridFrame::default()
     };
     HeightGrid::new(frame, HeightInterp::Bilinear, cols, rows, samples).expect("oracle terrain")

@@ -17,6 +17,7 @@
 //! | [`server`] / [`client`] | The endpoints a game drives, generic over its [`NetGame`] |
 //! | [`session`] | Peer registry, health flags, silence timeout, IP bans; the session lifecycle of spec 77 (`NetSession`) |
 //! | [`tick`] | Authoritative tick driver, per-peer input buffers, redundant input bundles |
+//! | [`due`] | The input ticks a client hands to the game, marked when handed out before (ADR-20133) |
 //! | [`congestion`] / [`rate_limit`] / [`send_clock`] | Loss-driven send budget, reliable cap, send cadence |
 //! | [`conditioner`] | Seeded loss / delay / jitter / reorder / burst for tests and `net.conditioner_set` |
 //! | [`relay`] / [`join_code`] / [`port_map`] / [`upnp`] / [`discovery`] | Rendezvous and forwarding, join codes, PCP / NAT-PMP / UPnP IGD, LAN announce |
@@ -80,6 +81,7 @@ pub mod crypto;
 #[cfg(feature = "ecs")]
 mod dense;
 pub mod discovery;
+pub mod due;
 pub mod entropy;
 // Replication for a sim outside the ECS (spec 120 § 8.6, ADR-8186).
 pub mod external_replication;
@@ -350,6 +352,7 @@ pub mod quic;
 // Path validation of address changes, both endpoints (ADR-8299; RFC 9000 §§ 8-9).
 pub mod path;
 
+pub use due::{DueTick, DueTicks};
 pub use feedback::{ClockRateState, InputTiming, LinkFeedback};
 #[cfg(feature = "net-quic")]
 pub use quic::{QuicDatagramSocket, QuicListener, QuicSocketControl};

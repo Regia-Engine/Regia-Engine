@@ -18,18 +18,17 @@ IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo build --target aarch64-apple-ios-sim -p he
 mkdir -p hello_window.app
 cp target/aarch64-apple-ios-sim/debug/hello_window hello_window.app/
 cp samples/hello_window/ios/Info.plist hello_window.app/
-# Test-only stopgap until UIScene support (ADR-10753): stamp the linked SDK as 26.0.
-xcrun vtool -set-build-version iossim 16.0 26.0 -replace \
-    -output hello_window.app/hello_window.stamped hello_window.app/hello_window
-mv hello_window.app/hello_window.stamped hello_window.app/hello_window
 codesign --force --sign - hello_window.app
 xcrun simctl boot <udid>; xcrun simctl bootstatus <udid> -b
 xcrun simctl install <udid> hello_window.app
+export REGIA_AUTOMATION_TOKEN=$(openssl rand -hex 32)   # the run's grant (agent-seat.md)
+export SIMCTL_CHILD_REGIA_AUTOMATION_TOKEN=$REGIA_AUTOMATION_TOKEN SIMCTL_CHILD_REGIA_AUTOMATION_METHODS='*'
 xcrun simctl launch --stdout=out.log --stderr=err.log <udid> dev.regia.hello
 ```
 
-Without the stamp, an app linked against the iOS 27 SDK exits at launch with "UIScene life cycle is required for
-apps built with this SDK". winit 0.30 has no UIScene support yet.
+`Info.plist` must declare `UIApplicationSceneManifest` with the delegate class `RegiaWindowSceneDelegate`, as
+`regia package` writes it. Without it an app linked against the iOS 27 SDK exits at launch with "UIScene life cycle
+is required for apps built with this SDK" ([UIKit scenes](kib-ios-lifecycle-platform.md#uikit-scenes)).
 
 ## Finding the endpoint
 
@@ -39,7 +38,7 @@ container. `REGIA_AGENT_DIR` is not applied in that case.
 ```sh
 data=$(xcrun simctl get_app_container <udid> dev.regia.hello data)
 export REGIA_AGENT_DIR="$data/Library/Application Support/RegiaEngine/hello_window/agent"
-cargo run -p regia_agent --example smoke -- .      # the v0 smoke, unchanged
+cargo run -p regia_agent --example smoke -- .      # the v0 smoke, with the same grant
 ```
 
 ## The Simulator rows

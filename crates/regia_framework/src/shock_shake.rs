@@ -204,16 +204,52 @@ pub struct PendingGround {
     pub shock: MountShock,
 }
 
+/// Which wave of a shock shake arrived on a fixed step (ADR-15931).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShockWaveKind {
+    /// Standard camera blast shock (`PendingShock`).
+    Blast,
+    /// Ground-borne seismic wave (`WaveKind::Seismic`).
+    Seismic,
+    /// Airborne blast pressure wave (`WaveKind::Airblast`).
+    Airblast,
+}
+
+/// Written on the exact fixed step a scheduled shock wave arrives at the camera, so downstream
+/// systems such as simulation-event audio and creature startle hooks fire in lockstep with the
+/// camera shake (ADR-15931).
+#[derive(Message, Clone, Copy, Debug, PartialEq)]
+pub struct ShockArrived {
+    /// Which wave arrived.
+    pub kind: ShockWaveKind,
+    /// Fixed step on which the blast went off.
+    pub blast_frame: u64,
+    /// Fixed step on which the wave arrived.
+    pub arrival_frame: u64,
+    /// Distance from the blast to the camera, metres.
+    pub distance_m: f32,
+    /// Shake amplitude (metres for `Blast`, peak displacement/angle magnitude for ground waves).
+    pub amplitude: f32,
+    /// Duration of the shake, seconds.
+    pub duration_s: f32,
+    /// World position of the blast source, when known (`BlastShock` messages supply it).
+    pub position: Option<Vec3>,
+}
+
 /// Shocks scheduled on the fixed step, and the step counter they run against.
 #[derive(Resource, Debug, Clone)]
 pub struct ShockShakeSchedule {
     frame: u64,
     fixed_hz: f32,
     pending: Vec<PendingShock>,
+    pending_positions: Vec<Option<Vec3>>,
     fired: u64,
     ground_pending: Vec<PendingGround>,
     ground_fired: u64,
     next_seed: u64,
+    /// When true, scheduled shocks still fire and emit [`ShockArrived`] without a
+    /// [`CameraDirector`] (enabled by audio/event listeners in headless worlds).
+    fire_without_director: bool,
 }
 
 impl Default for ShockShakeSchedule {
@@ -222,10 +258,12 @@ impl Default for ShockShakeSchedule {
             frame: 0,
             fixed_hz: 60.0,
             pending: Vec::new(),
+            pending_positions: Vec::new(),
             fired: 0,
             ground_pending: Vec::new(),
             ground_fired: 0,
             next_seed: 1,
+            fire_without_director: false,
         }
     }
 }
@@ -259,6 +297,18 @@ impl ShockShakeSchedule {
     /// Schedules the shake of a blast at `blast_frame`, `distance_m` from the camera. Returns
     /// the arrival frame, or `None` when the shock is negligible (see [`ShockShake::to_shake`]).
     pub fn schedule(&mut self, blast: &ShockShake, distance_m: f32, blast_frame: u64) -> Option<u64> {
+        self.schedule_at(blast, distance_m, blast_frame, None)
+    }
+
+    /// Like [`Self::schedule`], also recording the blast's world `position` for [`ShockArrived`]
+    /// listeners (for example spatial audio and startle hooks).
+    pub fn schedule_at(
+        &mut self,
+        blast: &ShockShake,
+        distance_m: f32,
+        blast_frame: u64,
+        position: Option<Vec3>,
+    ) -> Option<u64> {
         let (_, shake) = blast.to_shake(distance_m)?;
         let arrival_frame = blast.arrival_frame(distance_m, self.fixed_hz, blast_frame);
         self.pending.push(PendingShock {
@@ -267,6 +317,7 @@ impl ShockShakeSchedule {
             arrival_frame,
             shake,
         });
+        self.pending_positions.push(position);
         Some(arrival_frame)
     }
 
@@ -319,27 +370,78 @@ impl ShockShakeSchedule {
     /// Removes every pending shock.
     pub fn clear(&mut self) {
         self.pending.clear();
+        self.pending_positions.clear();
         self.ground_pending.clear();
     }
 
+    /// Enables or disables firing due shocks (and emitting [`ShockArrived`]) when no
+    /// [`CameraDirector`] resource is present in the world.
+    pub fn set_fire_without_director(&mut self, enabled: bool) {
+        self.fire_without_director = enabled;
+    }
+
     /// Fires the shocks due at the current step into `director`, then advances the step.
+    #[cfg(test)]
     fn step(&mut self, director: &mut CameraDirector) {
+        let mut arrived = Vec::new();
+        self.step_with_events(Some(director), &mut arrived);
+    }
+
+    /// Fires due shocks into `director` (if present), appends every arrived wave to `arrived`,
+    /// and advances the fixed step.
+    pub(crate) fn step_with_events(
+        &mut self,
+        mut director: Option<&mut CameraDirector>,
+        arrived: &mut Vec<ShockArrived>,
+    ) {
         let frame = self.frame;
         let mut fired = 0u64;
-        self.pending.retain(|shock| {
+        let mut kept_pending = Vec::with_capacity(self.pending.len());
+        let mut kept_positions = Vec::with_capacity(self.pending.len());
+        for (i, shock) in self.pending.drain(..).enumerate() {
+            let position = self.pending_positions.get(i).copied().flatten();
             if shock.arrival_frame <= frame {
-                director.shake(shock.shake);
+                if let Some(dir) = director.as_deref_mut() {
+                    dir.shake(shock.shake);
+                }
+                arrived.push(ShockArrived {
+                    kind: ShockWaveKind::Blast,
+                    blast_frame: shock.blast_frame,
+                    arrival_frame: frame,
+                    distance_m: shock.distance_m,
+                    amplitude: shock.shake.amplitude,
+                    duration_s: shock.shake.duration_secs,
+                    position,
+                });
                 fired += 1;
-                false
             } else {
-                true
+                kept_pending.push(shock);
+                kept_positions.push(position);
             }
-        });
+        }
+        self.pending = kept_pending;
+        self.pending_positions = kept_positions;
         self.fired += fired;
+
         let mut ground = 0u64;
         self.ground_pending.retain(|wave| {
             if wave.arrival_frame <= frame {
-                director.mount_shock(wave.shock);
+                if let Some(dir) = director.as_deref_mut() {
+                    dir.mount_shock(wave.shock);
+                }
+                let kind = match wave.kind {
+                    WaveKind::Seismic => ShockWaveKind::Seismic,
+                    WaveKind::Airblast => ShockWaveKind::Airblast,
+                };
+                arrived.push(ShockArrived {
+                    kind,
+                    blast_frame: wave.blast_frame,
+                    arrival_frame: frame,
+                    distance_m: wave.distance_m,
+                    amplitude: wave.shock.translation_m.max(wave.shock.angle_rad),
+                    duration_s: wave.shock.duration_s(),
+                    position: None,
+                });
                 ground += 1;
                 false
             } else {
@@ -379,23 +481,34 @@ fn schedule_blast_shocks(
     for blast in blasts.read() {
         let distance = (camera.translation - blast.position).length();
         let now = schedule.frame;
-        schedule.schedule(&blast.shock, distance, now);
+        schedule.schedule_at(&blast.shock, distance, now, Some(blast.position));
     }
 }
 
-/// Fires due shocks on every fixed step.
+/// System set for [`ShockShakePlugin`]'s fixed-step shock evaluation; order readers of
+/// [`ShockArrived`] `.after(ShockShakeSet)`.
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShockShakeSet;
+
+/// Fires due shocks on every fixed step and writes [`ShockArrived`] messages.
 fn fire_shock_shakes(
     fixed: Res<FixedTime>,
     mut schedule: ResMut<ShockShakeSchedule>,
-    director: Option<ResMut<CameraDirector>>,
+    mut director: Option<ResMut<CameraDirector>>,
+    mut arrived_writer: MessageWriter<ShockArrived>,
 ) {
     let step = fixed.step().as_secs_f64();
     if step > 0.0 {
         schedule.fixed_hz = (1.0 / step) as f32;
     }
-    match director {
-        Some(mut director) => schedule.step(&mut director),
-        None => schedule.frame = schedule.frame.saturating_add(1),
+    let mut arrived = Vec::new();
+    if director.is_some() || schedule.fire_without_director {
+        schedule.step_with_events(director.as_deref_mut(), &mut arrived);
+    } else {
+        schedule.frame = schedule.frame.saturating_add(1);
+    }
+    for event in arrived {
+        arrived_writer.write(event);
     }
 }
 
@@ -409,7 +522,13 @@ impl Plugin for ShockShakePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ShockShakeSchedule>()
             .add_message::<BlastShock>()
-            .add_systems(FixedUpdate, (schedule_blast_shocks, fire_shock_shakes).chain());
+            .add_message::<ShockArrived>()
+            .add_systems(
+                FixedUpdate,
+                (schedule_blast_shocks, fire_shock_shakes)
+                    .chain()
+                    .in_set(ShockShakeSet),
+            );
         // The blast's gust bends the grass on the clock the shake uses (ADR-1497).
         if !app.has_plugin(std::any::type_name::<crate::blast_gust::BlastGustGrassPlugin>()) {
             app.add_plugins(crate::blast_gust::BlastGustGrassPlugin);

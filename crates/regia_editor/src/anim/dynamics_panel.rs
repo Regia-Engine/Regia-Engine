@@ -443,7 +443,7 @@ pub fn show(
                     ui.horizontal(|ui| {
                         ui.label(tr!("ed-anim-dyn-fk-chain", "FK Chain:"));
                         ui.add(
-                            egui::TextEdit::singleline(&mut chain_input)
+                            crate::controls::floor_singleline(ui, &mut chain_input)
                                 .hint_text(tr!("ed-anim-dyn-fk-hint", "joint_a, joint_b, joint_c"))
                                 .desired_width(180.0),
                         );

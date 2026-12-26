@@ -332,27 +332,37 @@ fn timeline_tab(ui: &mut egui::Ui, world: &mut World, frame_nr: u64) {
             .and_then(|v| v.timeline_frame);
         let shown = data.frame.as_ref().map(|f| f.number);
         // View-only controls; `editor.profiler_timeline` reads the same layout.
-        if ui.small_button("◀").clicked()
+        if ui.add(crate::controls::floor_button(ui, "◀")).clicked()
             && let Some(n) = held.or(shown)
         {
             world
                 .get_resource_or_insert_with(ProfilerView::default)
                 .timeline_frame = Some(n.saturating_sub(1));
         }
-        if ui.small_button("▶").clicked()
+        if ui.add(crate::controls::floor_button(ui, "▶")).clicked()
             && let Some(n) = held.or(shown)
         {
             world
                 .get_resource_or_insert_with(ProfilerView::default)
                 .timeline_frame = Some(n + 1);
         }
-        if held.is_some() && ui.small_button(tr!("ed-profiler-panel-live", "Live")).clicked() {
+        if held.is_some()
+            && ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-profiler-panel-live", "Live"),
+                ))
+                .clicked()
+        {
             world
                 .get_resource_or_insert_with(ProfilerView::default)
                 .timeline_frame = None;
         }
         if ui
-            .small_button(tr!("ed-profiler-panel-reset-view", "Reset view"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-profiler-panel-reset-view", "Reset view"),
+            ))
             .clicked()
         {
             let mut view = world.get_resource_or_insert_with(ProfilerView::default);
@@ -819,12 +829,12 @@ fn source_picker(ui: &mut egui::Ui, world: &mut World) {
         let mut view = world.get_resource_or_insert_with(ProfilerView::default);
         let (mut address, mut token) = (view.remote_address.clone(), view.remote_token.clone());
         ui.add(
-            egui::TextEdit::singleline(&mut address)
+            crate::controls::floor_singleline(ui, &mut address)
                 .hint_text(tr!("ed-profiler-panel-ws-127-0-0-1", "ws://127.0.0.1:<port>"))
                 .desired_width(170.0),
         );
         ui.add(
-            egui::TextEdit::singleline(&mut token)
+            crate::controls::floor_singleline(ui, &mut token)
                 .hint_text(tr!("ed-profiler-panel-token", "token"))
                 .password(true)
                 .desired_width(120.0),
@@ -855,7 +865,7 @@ fn capture_row(ui: &mut egui::Ui, world: &mut World) {
     let mut view = world.get_resource_or_insert_with(ProfilerView::default);
     let mut path = view.path_field.clone();
     ui.add(
-        egui::TextEdit::singleline(&mut path)
+        crate::controls::floor_singleline(ui, &mut path)
             .hint_text(tr!(
                 "ed-profiler-panel-captures-rprof-json",
                 "captures/….rprof.json"
@@ -1048,10 +1058,8 @@ fn history_tab(ui: &mut egui::Ui, world: &mut World, data: &SourceData) {
                 ms = format!("{:.3}", samples[i].ms)
             ));
             // UI site: agent twin `editor.profiler_freeze {}` (unfreeze resumes the history).
-            if ui
-                .small_button(tr!("ed-profiler-panel-unfreeze", "Unfreeze"))
-                .clicked()
-            {
+            let unfreeze = tr!("ed-profiler-panel-unfreeze", "Unfreeze");
+            if ui.add(crate::controls::floor_button(ui, unfreeze)).clicked() {
                 crate::profiler_source::freeze_history(world, None, samples);
             }
         });
@@ -1272,13 +1280,14 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                 ui.weak(&panel.status);
             }
             if let Some(error) = world.get_resource::<ProfilerView>().and_then(|v| v.error.clone()) {
+                let kib_status_color_1 = crate::theme::tone(
+                    ui.ctx(),
+                    crate::theme::Tone::Error,
+                    egui::Color32::from_rgb(230, 90, 70),
+                );
                 ui.colored_label(
-                    crate::theme::tone(
-                        ui.ctx(),
-                        crate::theme::Tone::Error,
-                        egui::Color32::from_rgb(230, 90, 70),
-                    ),
-                    error,
+                    kib_status_color_1,
+                    crate::controls::status_line(crate::theme::Tone::Error, error),
                 );
             }
             let tab = world
@@ -1380,9 +1389,11 @@ fn lockstep_row_ui(ui: &mut egui::Ui, row: &crate::profiler_model::LockstepRow) 
             row.system, row.p50_ms, row.p99_ms, row.max_ms
         );
         if row.over_budget {
+            let kib_status_color_2 = crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, LOCKSTEP_OVER);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, LOCKSTEP_OVER),
-                egui::RichText::new(text).monospace(),
+                kib_status_color_2,
+                egui::RichText::new(crate::controls::status_line(crate::theme::Tone::Error, &text))
+                    .monospace(),
             );
         } else {
             ui.label(egui::RichText::new(text).monospace());
@@ -1429,15 +1440,20 @@ fn lockstep_tab(ui: &mut egui::Ui, world: &mut World) {
                     .max_height(140.0)
                     .show(ui, |ui| {
                         for tick in &view.over_budget {
+                            let kib_status_color_3 =
+                                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, LOCKSTEP_OVER);
                             ui.colored_label(
-                                crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, LOCKSTEP_OVER),
-                                tr!(
-                                    "ed-profiler-panel-tick-ms-slowest-ms",
-                                    "tick { $tick }: { $total_ms } ms, slowest { $n } { $n2 } ms",
-                                    tick = tick.tick,
-                                    total_ms = format!("{:.3}", tick.total_ms),
-                                    n = tick.worst.0,
-                                    n2 = format!("{:.3}", tick.worst.1)
+                                kib_status_color_3,
+                                crate::controls::status_line(
+                                    crate::theme::Tone::Error,
+                                    tr!(
+                                        "ed-profiler-panel-tick-ms-slowest-ms",
+                                        "tick { $tick }: { $total_ms } ms, slowest { $n } { $n2 } ms",
+                                        tick = tick.tick,
+                                        total_ms = format!("{:.3}", tick.total_ms),
+                                        n = tick.worst.0,
+                                        n2 = format!("{:.3}", tick.worst.1)
+                                    ),
                                 ),
                             );
                         }

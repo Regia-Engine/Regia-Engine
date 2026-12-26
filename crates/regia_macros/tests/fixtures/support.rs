@@ -21,8 +21,8 @@ pub mod script {
     /// accessor needs the script type to implement it, as the real one does.
     pub trait PartialReflect {}
     /// Stand-in for `regia_framework::script::ReflectScript`, including its
-    /// `Send + Sync + 'static` supertraits and the defaulted reflect accessors.
-    pub trait ReflectScript: Send + Sync + 'static {
+    /// `Script + PartialReflect` supertraits and the defaulted reflect accessors.
+    pub trait ReflectScript: Script + PartialReflect {
         fn construct() -> Box<dyn Script>
         where
             Self: Sized;
@@ -32,17 +32,17 @@ pub mod script {
         fn script_type_path() -> &'static str
         where
             Self: Sized;
-        fn reflect_script(_script: &dyn Script) -> Option<&dyn PartialReflect>
+        fn reflect_script(script: &dyn Script) -> Option<&dyn PartialReflect>
         where
             Self: Sized,
         {
-            None
+            downcast_reflect::<Self>(script)
         }
-        fn reflect_script_mut(_script: &mut dyn Script) -> Option<&mut dyn PartialReflect>
+        fn reflect_script_mut(script: &mut dyn Script) -> Option<&mut dyn PartialReflect>
         where
             Self: Sized,
         {
-            None
+            downcast_reflect_mut::<Self>(script)
         }
     }
     /// Stand-in for `regia_framework::script::downcast_reflect`, with the real bounds.

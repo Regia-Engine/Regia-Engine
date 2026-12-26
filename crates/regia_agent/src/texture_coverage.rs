@@ -4,7 +4,8 @@
 //! `assets.texture_coverage` decodes a cooked texture's mip chain (the runtime's CPU decoders: BCn,
 //! ASTC, ETC2 / EAC) and reports, per level, the fraction of texels at or above an alpha-test
 //! cutoff: the number that shows whether a far canopy keeps its leaves. The cutoff is the request's,
-//! else the source `.meta`'s `alpha_cutoff`, else 0.5.
+//! else the source `.meta`'s `alpha_cutoff`, else the lowest cutoff of the `MASK` materials that read
+//! the texture as their base color (the one a glTF cook derives, ADR-17182), else 0.5.
 //!
 //! `assets.texpack_dry_run` checks a `.texpack.ron` channel-pack recipe without cooking it: the
 //! parse, the channels, every source (image headers only, nested recipes followed, cycles found)
@@ -16,7 +17,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use regia_app::prelude::*;
-use regia_asset::{AssetServer, TextureCookUsage};
+use regia_asset::{AlphaMode, AssetId, AssetServer, CookedStandardMaterial, TextureCookUsage, TextureSlot};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -71,6 +72,34 @@ fn meta_cutoff(root: &Path, rel_path: &str) -> Option<f64> {
         .alpha_cutoff
         .map(f64::from)
         .filter(|c| c.is_finite() && *c > 0.0 && *c <= 1.0)
+}
+
+/// The lowest alpha cutoff of the cooked `MASK` materials whose base color map is this texture, if
+/// any: the cutoff the glTF cook derives when the image's `.meta` sets none (ADR-17182).
+fn material_cutoff(server: &mut AssetServer, path: &str, id: AssetId) -> Option<f64> {
+    let materials: Vec<AssetId> = server
+        .manifest_snapshot()
+        .entries
+        .iter()
+        .filter(|row| row.type_path == "regia_asset::CookedStandardMaterial")
+        .map(|row| row.id)
+        .collect();
+    materials
+        .into_iter()
+        .filter_map(|material| {
+            let (bytes, _) = server.read_cooked(material).ok()?;
+            let (_, payload) = regia_asset::decode_cooked_file(&bytes).ok()?;
+            let cooked = CookedStandardMaterial::from_postcard(payload).ok()?.authored;
+            let reads = match cooked.base.base_color_map.as_ref()? {
+                TextureSlot::Asset(slot) => *slot == id,
+                TextureSlot::Path(slot) => slot == path,
+            };
+            let state = cooked.render_state;
+            (reads && state.alpha_mode == AlphaMode::Mask).then_some(state.alpha_cutoff)
+        })
+        .filter(|c| c.is_finite() && *c > 0.0 && *c <= 1.0)
+        .reduce(f32::min)
+        .map(f64::from)
 }
 
 /// `assets.texture_coverage { asset, cutoff?, channel? }`.
@@ -167,7 +196,10 @@ pub fn texture_coverage(world: &mut World, params: &Value) -> Result<Value, RpcE
         Some(c) => (c, "param"),
         None => match meta_cutoff(&root, &path) {
             Some(c) => (c, "meta"),
-            None => (0.5, "default"),
+            None => match material_cutoff(&mut server, &path, id) {
+                Some(c) => (c, "material"),
+                None => (0.5, "default"),
+            },
         },
     };
     let t = cutoff_byte(cutoff);

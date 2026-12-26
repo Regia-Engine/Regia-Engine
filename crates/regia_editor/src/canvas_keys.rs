@@ -608,7 +608,7 @@ fn palette_ui(
         n = (rows.name)(row)
     ));
     let field = ui
-        .add(egui::TextEdit::singleline(filter).hint_text(tr!(
+        .add(crate::controls::floor_singleline(ui, filter).hint_text(tr!(
             "ed-canvas-keys-filter-node-kinds-enter-adds",
             "filter node kinds, Enter adds the first"
         )))
@@ -650,7 +650,7 @@ fn connect_ui(
             let label = ui.label(text);
             let response = ui
                 .add(
-                    egui::TextEdit::singleline(value)
+                    crate::controls::floor_singleline(ui, value)
                         .hint_text(hint)
                         .desired_width(140.0),
                 )

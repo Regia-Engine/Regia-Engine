@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
-fn error(code: &str, message: &str) -> RpcError {
+pub(super) fn error(code: &str, message: &str) -> RpcError {
     RpcError::new(
         INVALID_PARAMS,
         code,
@@ -17,7 +17,7 @@ fn error(code: &str, message: &str) -> RpcError {
     )
 }
 
-fn fields(params: &Value, allowed: &[&str]) -> Result<(), RpcError> {
+pub(super) fn fields(params: &Value, allowed: &[&str]) -> Result<(), RpcError> {
     let Some(object) = params.as_object() else {
         return Err(error("collab_bad_params", "Expected an object."));
     };
@@ -140,6 +140,7 @@ pub(super) fn host(world: &mut World, params: &Value) -> Result<Value, RpcError>
                 None => Session::host(transport, name),
             };
             world.insert_resource(session);
+            coedit::session::open_host_if_reserved(world);
         }
         "accept" | "reject" => {
             if params.get("name").is_some() || params.get("address").is_some() {
@@ -242,6 +243,12 @@ pub(super) fn status(world: &World) -> Value {
         .map_or_else(coedit::CoeditSession::off_status, |c| c.status(&accepted));
     if let (Some(out), Value::Object(edit)) = (out.as_object_mut(), edit) {
         out.extend(edit);
+        let (fingerprint, pin) = world
+            .get_resource::<coedit::session::Pump>()
+            .map(coedit::session::Pump::trust_status)
+            .unwrap_or_default();
+        out.insert("host_fingerprint".into(), json!(fingerprint));
+        out.insert("pin_state".into(), json!(pin));
         // Local edits made outside the edit channel and caught by the session hook (host: pushed
         // as a snapshot; participant: put back by a snapshot resync).
         let caught = world
@@ -379,7 +386,7 @@ fn schema(
     let result = if name == "editor.collab_jump" {
         "{ applied: false, participant, camera }"
     } else {
-        "{ applied: false, state, address, self_id, participants, pending, error, sent, received, invalid, edit_channel, epoch, sequence, syncing, observers, unreplicated_edits }"
+        "{ applied: false, state, address, self_id, participants, pending, error, sent, received, invalid, edit_channel, epoch, sequence, manifest_counter, counters, syncing, observers, host_fingerprint, pin_state, unreplicated_edits }"
     };
     MethodSchema {
         name,
@@ -447,5 +454,5 @@ pub fn methods() -> Vec<(MethodSchema, AgentHandler)> {
             jump,
         ),
     ];
-    entries.into()
+    entries.into_iter().chain(coedit::agent::methods()).collect()
 }

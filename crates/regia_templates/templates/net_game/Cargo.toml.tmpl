@@ -7,6 +7,8 @@ members = ["game", "server", "client"]
 # server and the client are never built in one cargo invocation. `cargo build` / `cargo run` here build
 # the client; build the server with `cargo build -p {{crate_name}}_server`. Avoid `--workspace`.
 default-members = ["game", "client"]
+# Extensions (`regia plugin new`) are workspaces of their own.
+exclude = ["extensions"]
 
 [workspace.package]
 version = "0.1.0"

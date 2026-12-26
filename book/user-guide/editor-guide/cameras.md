@@ -56,9 +56,12 @@ container's descendants without removing them. Reset layout restores the
 automatic arrangement.
 
 **Preview** is a separate fixed-step camera evaluator. Reset captures the selected
-scene target and scene inputs; Step advances without changing the asset or scene.
-Run advances while the graph is visible. A missing physics snapshot or unresolved
-Hook is reported explicitly. Live driver mode reads a running camera for this
+scene target from its physics body pose when it has one, otherwise from its
+transform, and copies solid colliders for preview collision. A collider is
+captured on the entity that holds it, not by walking up to a parent body. Step advances
+without changing the asset or scene. Run advances while the graph is visible.
+A scene with neither a physics world nor a solid collider, or an unresolved
+Hook, is reported explicitly. Live driver mode reads a running camera for this
 asset. See [Camera rig canvas](../../agents/camera-rig-canvas.md) for automation.
 
 Expand **Preview overrides** to set local parameter, variable, and input values.

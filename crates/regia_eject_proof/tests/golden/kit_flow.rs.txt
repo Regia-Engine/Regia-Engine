@@ -1,0 +1,170 @@
+//! Regia logic eject generator version 1.
+//!
+//! The logic graph kit-flow ejected to Rust.
+//!
+//! `graph` builds the same graph with the functions of this module as its rule bodies. Events, timers,
+//! watches, cooldowns and action chains keep running in the engine's logic tick, so the module behaves
+//! as the graph did, step for step.
+//!
+//! One action still runs through its registered task (the `tasks.add` line of `Program::new`); the
+//! others are direct calls.
+//! Rewrite candidate: rule 0, action 1: kit::Wait
+#![allow(clippy::approx_constant)]
+
+use regia_ai::logic::ejected::*;
+
+/// Builds the graph: the declarations and events of the source graph, with the rule bodies of this
+/// module as its program. The result goes where the entity's `LogicGraph` component goes; `registry`
+/// must hold every task the module still runs by path.
+pub fn graph(registry: &BtTaskRegistry) -> Result<LogicGraph, LogicGraphError> {
+    let mut def = LogicProgramDef::new(0u64);
+    def.reads_event();
+    def.on_start("go");
+    def.action("kit::StartCountdown");
+    def.action("kit::Wait");
+    def.action("logic::SetBlackboard");
+    def.on_event("done", "timer_done");
+    def.action("logic::SetBlackboard");
+    def.action("kit::Win");
+    def.on_event("won", "game_won");
+    def.action("logic::SetBlackboard");
+    let program = Program::new(registry)?;
+    def.build(registry, Box::new(program))
+}
+
+/// The rule bodies of the graph, by rule and action index.
+struct Program {
+    tasks: LogicTasks,
+}
+
+impl Program {
+    fn new(registry: &BtTaskRegistry) -> Result<Self, LogicGraphError> {
+        let mut tasks = LogicTasks::new();
+        tasks.add(registry, 0, "go", 1, "kit::Wait")?;
+        Ok(Self { tasks })
+    }
+}
+
+impl LogicProgram for Program {
+    fn condition(&self, rule: usize, s: &LogicScopes<'_>) -> bool {
+        match rule {
+            0 => go_when(s),
+            1 => rule_done_when(s),
+            2 => won_when(s),
+            _ => false,
+        }
+    }
+
+    fn step(&mut self, rule: usize, action: usize, step: &mut LogicStep<'_>) -> StepResult {
+        match rule {
+            0 => go(&mut self.tasks, action, step),
+            1 => rule_done(action, step),
+            2 => won(action, step),
+            _ => Ok(BtStatus::Failure),
+        }
+    }
+
+    fn reset(&mut self, rule: usize, action: usize, ctx: &mut BtContext<'_>) {
+        self.tasks.reset(rule, action, ctx);
+    }
+
+    fn task_instance(&mut self, rule: usize, action: usize) -> Option<&mut Box<dyn BtTask>> {
+        self.tasks.get_mut(rule, action)
+    }
+}
+
+/// Rule 0: go
+///
+/// When the graph starts, then Start countdown round 0.5, then Wait 0.25, then Set variable waited true
+fn go_when(_s: &LogicScopes<'_>) -> bool {
+    true
+}
+
+/// Runs one action of rule 0, by its index in the rule.
+fn go(tasks: &mut LogicTasks, action: usize, step: &mut LogicStep<'_>) -> StepResult {
+    match action {
+        0 => go_0(step),
+        1 => go_1(tasks, step),
+        2 => go_2(step),
+        _ => Ok(BtStatus::Failure),
+    }
+}
+
+/// Rule 0, action 0: kit::StartCountdown
+fn go_0(step: &mut LogicStep<'_>) -> StepResult {
+    step.param_text("key", "round");
+    step.param_float("seconds", 0.5f32);
+    step.publish();
+    let a0 = regia_kit::eject::target(step);
+    let a1 = match regia_kit::eject::key_named(step) {
+        Some(v) => v,
+        None => return Ok(BtStatus::Failure),
+    };
+    let a2 = regia_kit::eject::seconds(step);
+    regia_kit::api::start_countdown(step.world_mut(), a0, &a1, a2);
+    Ok(BtStatus::Success)
+}
+
+/// Rule 0, action 1: kit::Wait
+fn go_1(tasks: &mut LogicTasks, step: &mut LogicStep<'_>) -> StepResult {
+    step.param_float("seconds", 0.25f32);
+    step.run_task(tasks, 0, 1)
+}
+
+/// Rule 0, action 2: logic::SetBlackboard
+fn go_2(step: &mut LogicStep<'_>) -> StepResult {
+    let key = LogicKey::new(LogicScope::Entity, "waited", "waited");
+    let value = BbValue::Bool(true);
+    step.set(&key, LogicSetOp::Set, Some(&value))
+}
+
+/// Rule 1: done
+///
+/// When timer_done, then Set variable timer event/value, then Win
+fn rule_done_when(_s: &LogicScopes<'_>) -> bool {
+    true
+}
+
+/// Runs one action of rule 1, by its index in the rule.
+fn rule_done(action: usize, step: &mut LogicStep<'_>) -> StepResult {
+    match action {
+        0 => rule_done_0(step),
+        1 => rule_done_1(step),
+        _ => Ok(BtStatus::Failure),
+    }
+}
+
+/// Rule 1, action 0: logic::SetBlackboard
+fn rule_done_0(step: &mut LogicStep<'_>) -> StepResult {
+    let key = LogicKey::new(LogicScope::Entity, "timer", "timer");
+    let value = step.read(LogicScope::Event, "value")?;
+    step.set(&key, LogicSetOp::Set, Some(&value))
+}
+
+/// Rule 1, action 1: kit::Win
+fn rule_done_1(step: &mut LogicStep<'_>) -> StepResult {
+    let ok = regia_kit::api::win(step.world_mut());
+    Ok(status(ok))
+}
+
+/// Rule 2: won
+///
+/// When game_won, then Set variable won true
+fn won_when(_s: &LogicScopes<'_>) -> bool {
+    true
+}
+
+/// Runs one action of rule 2, by its index in the rule.
+fn won(action: usize, step: &mut LogicStep<'_>) -> StepResult {
+    match action {
+        0 => won_0(step),
+        _ => Ok(BtStatus::Failure),
+    }
+}
+
+/// Rule 2, action 0: logic::SetBlackboard
+fn won_0(step: &mut LogicStep<'_>) -> StepResult {
+    let key = LogicKey::new(LogicScope::Entity, "won", "won");
+    let value = BbValue::Bool(true);
+    step.set(&key, LogicSetOp::Set, Some(&value))
+}

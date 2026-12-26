@@ -121,6 +121,8 @@ struct Dto {
     load_capabilities: Vec<String>,
     content: Vec<String>,
     tools: Vec<ToolDto>,
+    #[serde(default)]
+    editor_tools: Vec<String>,
     warnings: Vec<String>,
 }
 
@@ -181,6 +183,7 @@ impl Dto {
                     timeout_seconds: t.timeout_seconds,
                 })
                 .collect(),
+            editor_tools: m.editor_tools.clone(),
             warnings: m.warnings.clone(),
         }
     }
@@ -243,6 +246,7 @@ impl Dto {
                     timeout_seconds: t.timeout_seconds,
                 })
                 .collect(),
+            editor_tools: self.editor_tools,
             warnings: self.warnings,
         })
     }

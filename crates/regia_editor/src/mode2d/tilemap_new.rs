@@ -217,6 +217,7 @@ pub fn resolve_source(map_path: &Path, source: &TilesetSource) -> Result<Tileset
                 spacing: 0,
                 margin: 0,
                 tiles: Vec::new(),
+                properties: std::collections::BTreeMap::new(),
             })
         }
         TilesetSource::Map { map, tileset } => {
@@ -1168,7 +1169,7 @@ pub fn section_ui(ui: &mut egui::Ui, world: &mut World) {
             }
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-mode2d-file", "File"));
-                ui.text_edit_singleline(&mut panel.form.path);
+                ui.add(crate::controls::floor_text_line(ui, &mut panel.form.path));
             });
             size_row(ui, "Grid (cells)", &mut panel.form.size, MAX_NEW_MAP_SIDE);
             size_row(ui, "Cell (px)", &mut panel.form.tile_size, MAX_NEW_TILE_SIDE);
@@ -1233,10 +1234,22 @@ pub fn section_ui(ui: &mut egui::Ui, world: &mut World) {
                         {
                             actions.push(BindAction::Op(BindingOp::MoveTileset { from: i, to: i + 1 }));
                         }
-                        if ui.small_button(tr!("ed-mode2d-replace", "Replace")).clicked() {
+                        if ui
+                            .add(crate::controls::floor_button(
+                                ui,
+                                tr!("ed-mode2d-replace", "Replace"),
+                            ))
+                            .clicked()
+                        {
                             actions.push(BindAction::ReplacePicked(i));
                         }
-                        if ui.small_button(tr!("ed-mode2d-remove", "Remove")).clicked() {
+                        if ui
+                            .add(crate::controls::floor_button(
+                                ui,
+                                tr!("ed-mode2d-remove", "Remove"),
+                            ))
+                            .clicked()
+                        {
                             actions.push(BindAction::Op(BindingOp::RemoveTileset(i)));
                         }
                     });
@@ -1408,6 +1421,7 @@ mod tests {
             spacing: 0,
             margin: 0,
             tiles: Vec::new(),
+            properties: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1434,6 +1448,7 @@ mod tests {
                 spacing: 0,
                 margin: 0,
                 tiles: Vec::new(),
+                properties: std::collections::BTreeMap::new(),
             }],
             layers: vec![MapLayer::Tiles(TileLayer {
                 name: "ground".into(),

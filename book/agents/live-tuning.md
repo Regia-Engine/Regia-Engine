@@ -187,6 +187,18 @@ The Live Tuning dock (`editor.tune_*`, ADR-16404) calls the running game. A laun
 
 `editor.tune_preset_save` takes `name`, optional `note`, optional `only_changed`, and optional `runtime`. It forwards those to `tune.preset_save`. `editor.tune_journal` takes optional `limit` and `runtime` and returns the game's journal rows.
 
+```text
+editor.tune_attach { "dir": "/path/to/game/.regia/agent" }
+editor.tune_list { "open": true }
+editor.tune_set { "id": "hover.lift", "value": 1.2 }
+editor.tune_reset { "id": "hover.lift" }
+editor.tune_diff
+editor.tune_export { "path": "tuning/hover.tune.ron" }
+editor.tune_save { "path": "config/hover.tune.ron" }
+editor.tune_preset_save { "name": "floaty" }
+editor.tune_journal { "limit": 20 }
+```
+
 | Code | When |
 |---|---|
 | `tune_no_game` | No remote source has an agent directory, or the chosen `runtime` is gone. |
@@ -206,6 +218,14 @@ The Live Tuning dock (`editor.tune_*`, ADR-16404) calls the running game. A laun
 `editor.tune_pin_keep` takes an optional file. That file is the session patch path, not the pin file. The call queues a copy and returns `{ queued: true }` while play is running. When play is stopped it returns `tune_not_playing`. `tune_nothing_to_keep` names a keep that finds no difference. The dock toast in that case is "nothing to keep", and play stays running.
 
 The first Stop while pins or a tuned game differ from the edit world leaves play running and opens the dock. Keep copies those differences onto the edit world as one undo step. A second Stop discards them. Starting play again, or a panic stop, also discards unsaved play-pin changes. The default keeps nothing.
+
+```text
+editor.tune_pin { "id": "sun.lux", "label": "Sun", "target": "setting", "widget": "slider", "path": "light.sun_lux", "min": 0.0, "max": 120000.0, "step": 100.0 }
+editor.tune_pins
+editor.tune_pin_set { "id": "sun.lux", "value": 80000.0 }
+editor.tune_pin_keep
+editor.tune_unpin { "id": "sun.lux" }
+```
 
 | Code | When |
 |---|---|

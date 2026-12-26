@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["game", "editor", "launcher", "android"]
+# Extensions (`regia plugin new`) are workspaces of their own.
+exclude = ["extensions"]
 
 [workspace.package]
 version = "0.1.0"

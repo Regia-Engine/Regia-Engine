@@ -1625,6 +1625,166 @@ mod tests {
         Ok(())
     }
 
+    /// `java` with comments, string literals and character literals blanked, so that braces and
+    /// parentheses left in the text are syntax.
+    fn java_code_only(java: &str) -> String {
+        let mut out = String::with_capacity(java.len());
+        let mut chars = java.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '/' if chars.peek() == Some(&'/') => {
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                    out.push('\n');
+                }
+                '/' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    let mut last = ' ';
+                    for c in chars.by_ref() {
+                        if last == '*' && c == '/' {
+                            break;
+                        }
+                        last = c;
+                    }
+                    out.push(' ');
+                }
+                '"' | '\'' => {
+                    while let Some(inner) = chars.next() {
+                        if inner == '\\' {
+                            chars.next();
+                        } else if inner == c {
+                            break;
+                        }
+                    }
+                    out.push(' ');
+                }
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// `name(Type,Type)` of a method or constructor header, with type arguments erased the way
+    /// Java erases them when it compares signatures; `None` for a field initializer or a block
+    /// without a parameter list.
+    fn java_signature(header: &str) -> Option<String> {
+        let mut erased = String::new();
+        let mut angle = 0_usize;
+        for c in header.chars() {
+            match c {
+                '<' => angle += 1,
+                '>' => angle = angle.saturating_sub(1),
+                _ if angle == 0 => erased.push(c),
+                _ => {}
+            }
+        }
+        if erased.contains('=') {
+            return None;
+        }
+        let (before, rest) = erased.rsplit_once('(')?;
+        let (params, _) = rest.split_once(')')?;
+        let name = before.split_whitespace().last()?;
+        let types: Vec<String> = params
+            .split(',')
+            .filter_map(|param| {
+                let mut words: Vec<&str> = param
+                    .split_whitespace()
+                    .filter(|word| *word != "final" && !word.starts_with('@'))
+                    .collect();
+                words.pop()?;
+                Some(words.concat())
+            })
+            .collect();
+        Some(format!("{name}({})", types.join(",")))
+    }
+
+    /// Signatures of the methods with a body declared directly in the top-level class of `java`.
+    fn java_class_methods(java: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut depth = 0_usize;
+        let mut header = String::new();
+        for c in java_code_only(java).chars() {
+            match c {
+                '{' => {
+                    if depth == 1 {
+                        found.extend(java_signature(&header));
+                    }
+                    depth += 1;
+                    header.clear();
+                }
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    header.clear();
+                }
+                ';' => header.clear(),
+                _ => header.push(c),
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn the_java_method_scan_separates_overloads_from_duplicates() {
+        let java = r#"
+            class A extends B {
+                private static final int[] T = { 1, 2 };
+                private final L l = new L() { public void on(int a) {} };
+                /* void c(int x) { */
+                // void d() {
+                @Override
+                protected void a(final Bundle b) { if (x) { log("} void e() {"); } }
+                void a(Map<String, Integer> m, int[] n) { }
+                void a(Map<Long, Long> other, int[] k) throws E { char c = '{'; }
+                abstract void f(int a);
+                int g() { return 0; }
+            }"#;
+        assert_eq!(
+            java_class_methods(java),
+            ["a(Bundle)", "a(Map,int[])", "a(Map,int[])", "g()"]
+        );
+    }
+
+    /// Java rejects a class that defines one signature twice. The activity template is shared by
+    /// several features that hook the same lifecycle callbacks, so each callback must have one body
+    /// that runs every feature's step, with and without the asset-pack helpers.
+    #[test]
+    fn the_generated_activity_defines_each_method_once() -> Result<()> {
+        let packs = asset_pack_modules(&chunk_manifest(&[("level", Delivery::OnDemand)]))?;
+        for packs in [&[][..], &packs[..]] {
+            let files = render_project(&manifest("")?, &toolchain(), packs)?;
+            let java = file(&files, "app/src/main/java/com/example/hello/RegiaActivity.java");
+            let methods = java_class_methods(java);
+            for expected in ["onCreate(Bundle)", "onNewIntent(Intent)", "onDestroy()"] {
+                assert_eq!(
+                    methods.iter().filter(|m| *m == expected).count(),
+                    1,
+                    "`{expected}` must be defined exactly once: {methods:?}"
+                );
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let twice: Vec<&String> = methods.iter().filter(|m| !seen.insert(*m)).collect();
+            assert!(twice.is_empty(), "defined more than once: {twice:?}");
+
+            let create = java_method(java, "protected void onCreate(Bundle savedInstanceState)");
+            let mut cursor = 0;
+            for step in [
+                "super.onCreate(savedInstanceState);",
+                "regiaDisableFocusHighlight(getWindow().getDecorView());",
+                "input.registerInputDeviceListener(regiaPadListener, null);",
+                "regiaHandleImportIntent(getIntent());",
+            ] {
+                let at = create[cursor..]
+                    .find(step)
+                    .unwrap_or_else(|| panic!("onCreate lacks `{step}` in order:\n{create}"));
+                cursor += at + step.len();
+            }
+        }
+        Ok(())
+    }
+
     /// A key or D-pad press before launch must not leave Android's default focus highlight over
     /// the game's surface: the theme and the activity both turn it off, and the activity keeps
     /// focus (it never makes a view unfocusable).

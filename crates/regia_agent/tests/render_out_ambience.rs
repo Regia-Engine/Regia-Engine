@@ -201,7 +201,7 @@ fn run(
     host: impl FnOnce(&mut App),
     script: impl FnOnce(&mut Client, &Path) + Send + 'static,
 ) -> Vec<Seen> {
-    let project = regia_test_utils::unique_temp_dir(&format!("render-out-ambience-{tag}"));
+    let project = regia_test_utils::unique_drive_project(&format!("render-out-ambience-{tag}"));
     let out = project.join("out");
 
     let mut app = App::new();

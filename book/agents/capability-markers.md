@@ -11,7 +11,7 @@ Ask for a marker instead of probing parameter names; a build that lacks a featur
 | `render_out_aov_depth` | always | `aovs` accepts `"depth"` (channel `Z`). |
 | `render_out_aov_motion` | always | `aovs` accepts `"motion"` (channels `motion.u`, `motion.v`). |
 | `render_out_aov_material` | always | `aovs` accepts the material AOVs `"normal"`, `"normal_view"`, `"roughness"`, `"metalness"`, `"base_color"` and `"material_id"`; `aov_format` accepts `"png"` and `"png16"` for the 0..1 ones. |
-| `shot_rotation_keys` | always | `camera.set_path` accepts `rotation` keys and `.shots.ron` stores them. `agent.hello` also reports `shots_ron_version: 3` (v3 lets path and look-at keys pass a shot's end, ADR-8640). |
+| `shot_rotation_keys` | always | `camera.set_path` accepts `rotation` keys and `.shots.ron` stores them. `agent.hello` also reports `shots_ron_version: 4`, the version the engine writes (v3 lets path and look-at keys pass a shot's end, ADR-8640; v4 adds scalar and rotation tail keys and shot takes, ADR-14432); versions 1 to 3 still load. |
 | `render_out_audio` | the world has an `Audio` resource | `render.out_start` `audio` writes a WAV mixdown. Without an `Audio` resource the call answers `F0013`. |
 | `render_out_audio_stems` | the world has an `Audio` resource | `audio.stems` writes one WAV per bus. |
 | `editor_tools` | the editor hosts the agent | `editor.tool_*` methods and `<id>.tool.toml` manifests; see [editor tools](editor-tools.md). |

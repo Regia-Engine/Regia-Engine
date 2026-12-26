@@ -291,7 +291,7 @@ mod tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(raw, |ui| {
-                let response = ui.add(egui::TextEdit::singleline(&mut text).id(id));
+                let response = ui.add(crate::controls::floor_singleline(ui, &mut text).id(id));
                 if focus {
                     response.request_focus();
                 }

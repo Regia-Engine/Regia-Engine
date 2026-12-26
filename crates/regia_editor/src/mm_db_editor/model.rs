@@ -99,6 +99,7 @@ pub fn error_code(error: &MotionMatchError) -> &'static str {
         MotionMatchError::BadSpan { .. } => "bad_span",
         MotionMatchError::SampleWeightCount { .. } => "sample_weight_count",
         MotionMatchError::BadContacts(_) => "bad_contacts",
+        MotionMatchError::BadCustomFeature(_) => "bad_custom_feature",
         MotionMatchError::QueryShape { .. }
         | MotionMatchError::NonFiniteQuery
         | MotionMatchError::FrameOutOfRange { .. }

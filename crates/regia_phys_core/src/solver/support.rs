@@ -10,7 +10,11 @@ use crate::det_math::DetMath;
 use crate::float::{det_max, det_max_f64, det_min, det_min_f64};
 use crate::island::{AWAKE_SET, Island};
 use crate::joint::{JointBody, JointContext, JointSet};
-use crate::linalg::{Quaternion, Vec3};
+use crate::linalg::{Mat3, Quaternion, Vec3};
+use crate::solver::wide::lanes::{
+    HoldBlockPointsW4, HoldBlockW4, HoldVel, hold_blocks_fail_w4, hold_vn_leaving_w4, is_avx2_available,
+    prefetch_offset, prefetch_read,
+};
 use crate::world::World;
 
 type Motion = [f64; 6];
@@ -87,6 +91,16 @@ const HOLD_SPEED_SQ: f32 = 2.5e-5;
 const REST_CAPTURE_SPEED: f32 = 0.05;
 const REST_CAPTURE_SPEED_SQ: f32 = REST_CAPTURE_SPEED * REST_CAPTURE_SPEED;
 
+/// Exact `f32` incoming-speed threshold equivalent to `f64::from(-vn) > INCOMING_THRESH` (`3.0e-4`).
+/// Because `3.0e-4_f32` rounds upward in `f64` while its predecessor rounds downward, `-vn >= 3.0e-4_f32`
+/// agrees with the `f64` test for every `f32` bit pattern including `NaN`.
+const INCOMING_THRESH_F32: f32 = 3.0e-4;
+
+/// Safe separation floor (m) above which a loaded point's rest-position excess
+/// `-separation - TOI_RIGID_SEPARATION` is at most `3.4e-5`, strictly below the `3.5355336e-5`
+/// cutoff where `excess + margin * (excess / (margin + excess)) > REST_THRESH`.
+const HOLD_REST_SEPARATION_SAFE: f32 = -8.4e-5;
+
 #[inline(always)]
 fn v3(v: Vec3) -> V3 {
     [f64::from(v.x), f64::from(v.y), f64::from(v.z)]
@@ -113,13 +127,23 @@ fn add_scaled(to: &mut V3, scale: f64, v: V3) {
     to[2] += scale * v[2];
 }
 
-/// `m * v` for the columns of `m`.
+/// `m * v` for a world-space `Mat3` in `f64`, avoiding an intermediate `[V3; 3]` copy.
 #[inline(always)]
-fn mul3(m: &[V3; 3], v: V3) -> V3 {
+fn mul3_mat3(m: &Mat3, v: V3) -> V3 {
     [
-        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
-        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
-        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
+        f64::from(m.cx.x) * v[0] + f64::from(m.cy.x) * v[1] + f64::from(m.cz.x) * v[2],
+        f64::from(m.cx.y) * v[0] + f64::from(m.cy.y) * v[1] + f64::from(m.cz.y) * v[2],
+        f64::from(m.cx.z) * v[0] + f64::from(m.cy.z) * v[1] + f64::from(m.cz.z) * v[2],
+    ]
+}
+
+/// `|m| * v` component-wise in `f64`, for the rounding bound of an unbalanced held island.
+#[inline(always)]
+fn mul3_mat3_abs(m: &Mat3, v: V3) -> V3 {
+    [
+        f64::from(m.cx.x).abs() * v[0] + f64::from(m.cy.x).abs() * v[1] + f64::from(m.cz.x).abs() * v[2],
+        f64::from(m.cx.y).abs() * v[0] + f64::from(m.cy.y).abs() * v[1] + f64::from(m.cz.y).abs() * v[2],
+        f64::from(m.cx.z).abs() * v[0] + f64::from(m.cy.z).abs() * v[1] + f64::from(m.cz.z).abs() * v[2],
     ]
 }
 
@@ -169,40 +193,15 @@ pub(crate) struct PointRow {
     incoming: f64,
 }
 
-/// Wrenches on one body about its center of mass, and the motion per substep they leave it with.
+/// Accumulated support and friction wrenches on one body during `try_hold_support`.
 #[derive(Clone, Copy, Default)]
-struct HeldBody {
-    free: V3,
-    inv_mass: f64,
-    inertia: [V3; 3],
+struct HeldAccum {
     force: V3,
     torque: V3,
-    /// Component-wise magnitudes summed into `force` and `torque`, for the rounding bound.
-    force_mag: V3,
-    torque_mag: V3,
     drag: V3,
     drag_torque: V3,
-    linear: V3,
-    angular: V3,
-}
-
-/// One manifold of a held island; its rows follow in `IslandScratch::held_rows`.
-#[derive(Clone, Copy)]
-struct HeldBlock {
-    normal: V3,
-    idx_a: u32,
-    idx_b: u32,
-    row_count: u32,
-}
-
-/// One supporting or possibly supporting point of a held island.
-#[derive(Clone, Copy)]
-struct HeldRow {
-    ra: V3,
-    rb: V3,
-    /// Separating speed the support must not cancel.
-    leaving: f64,
-    loaded: bool,
+    /// True when at least one loaded manifold with non-zero normal contributed support.
+    has_support: bool,
 }
 
 /// Per-block gathered rows for an intra-island parallel giant-island support solve.
@@ -276,9 +275,9 @@ impl SupportTarget for SerialTarget<'_> {
 /// Per-worker reusable scratch for solving one island's compressive support problem.
 #[derive(Default)]
 pub(crate) struct IslandScratch {
-    held_bodies: Vec<HeldBody>,
-    held_blocks: Vec<HeldBlock>,
-    held_rows: Vec<HeldRow>,
+    held_accum: Vec<HeldAccum>,
+    held_vels: Vec<HoldVel>,
+    held_blocks: Vec<HoldBlockW4>,
     blocks: Vec<ManifoldBlock>,
     rows: Vec<PointRow>,
     vel_lin: Vec<V3>,
@@ -1525,9 +1524,11 @@ impl IslandScratch {
     /// The three projections of a stack accept a residual of [`APPLY_KKT_TOL`] (in balance
     /// [`BALANCE_TOL`]), [`INCOMING_THRESH`] and [`REST_THRESH`]. This pass evaluates the same row
     /// residuals for the stored reactions without assembling the rows: forces and moments are summed
-    /// per manifold, one inertia product per body turns them into motion, and each point is checked
-    /// against it. If all points pass, the reactions stay and only `external` is written. Only
-    /// serialized contact and body state is read, so a restored world takes the same branch.
+    /// per manifold, body inertia is read directly without copying into scratch, and up to four
+    /// manifold points are packed in four-wide SoA form for vectorized `vn` and `f64` residual
+    /// checks. Rounding bounds (`force_mag`/`torque_mag`) are skipped on the common balanced path
+    /// and computed in a cold fallback only when an island passes out of balance. Only serialized
+    /// contact and body state is read, so a restored world takes the exact same branch.
     fn try_hold_support(
         &mut self,
         island: &Island,
@@ -1535,9 +1536,16 @@ impl IslandScratch {
         target: &mut impl SupportTarget,
         ctx: &StepContext,
     ) -> bool {
-        self.held_bodies.clear();
-        self.held_bodies.push(HeldBody::default());
-        for &id in &island.bodies {
+        let use_avx2 = is_avx2_available();
+        // Pre-filter speeds before touching scratch buffers or reading contact manifolds.
+        let ibodies = &island.bodies;
+        for (bi, &id) in ibodies.iter().enumerate() {
+            if bi + 2 < ibodies.len() {
+                let next_b = &bodies[ibodies[bi + 2] as usize];
+                prefetch_read(next_b);
+                prefetch_offset(next_b, 64);
+                prefetch_offset(next_b, 128);
+            }
             let b = &bodies[id as usize];
             let spin = b.angular_velocity.length_squared() * b.max_extent.length_squared();
             let speed_sq = b.linear_velocity.length_squared() + spin;
@@ -1548,27 +1556,39 @@ impl IslandScratch {
             {
                 return false;
             }
-            let free = free_motion(b, ctx);
-            let i = &b.inv_inertia_world;
-            self.held_bodies.push(HeldBody {
-                free: [free[0], free[1], free[2]],
-                inv_mass: f64::from(b.inv_mass),
-                inertia: [v3(i.cx), v3(i.cy), v3(i.cz)],
-                ..HeldBody::default()
-            });
         }
 
+        let links = &island.contacts;
+        for link in links.iter().take(2) {
+            let c = target.contact(link.contact_id as usize);
+            prefetch_read(c);
+            prefetch_offset(c, 64);
+            prefetch_offset(c, 128);
+            prefetch_offset(c, 192);
+            prefetch_offset(c, 256);
+        }
+
+        let nb = ibodies.len() + 1;
+        self.held_accum.clear();
+        self.held_accum.resize(nb, HeldAccum::default());
         self.held_blocks.clear();
-        self.held_rows.clear();
         let margin = 0.5 * TOI_RIGID_SEPARATION;
         let mut raise_total = false;
-        for link in &island.contacts {
+        for (ci, link) in links.iter().enumerate() {
+            if ci + 2 < links.len() {
+                let next_c = target.contact(links[ci + 2].contact_id as usize);
+                prefetch_read(next_c);
+                prefetch_offset(next_c, 64);
+                prefetch_offset(next_c, 128);
+                prefetch_offset(next_c, 192);
+                prefetch_offset(next_c, 256);
+            }
             let a = &bodies[link.body_a as usize];
             let b = &bodies[link.body_b as usize];
-            let (mass_a, _) = super::contact::contact_inverse_mass(a, b, a.set_index == AWAKE_SET);
-            let (mass_b, _) = super::contact::contact_inverse_mass(b, a, b.set_index == AWAKE_SET);
+            let imm_a = super::contact::contact_is_immovable(a, b, a.set_index == AWAKE_SET);
+            let imm_b = super::contact::contact_is_immovable(b, a, b.set_index == AWAKE_SET);
             // A side that this contact cannot move must not be part of the balance at all.
-            if (mass_a == 0.0) != (a.island_index == NULL) || (mass_b == 0.0) != (b.island_index == NULL) {
+            if imm_a != (a.island_index == NULL) || imm_b != (b.island_index == NULL) {
                 return false;
             }
             let ia = (a.island_index + 1) as usize;
@@ -1576,181 +1596,284 @@ impl IslandScratch {
             let dv = b.linear_velocity - a.linear_velocity;
             let sim = &target.contact(link.contact_id as usize).sim;
             for m in sim.manifolds() {
+                let count = m.point_count;
                 let n = m.normal;
+                if count == 0 {
+                    let drag = m.friction_impulse - n.scale(m.friction_impulse.dot(n));
+                    let mut spin = n.scale(m.twist_impulse);
+                    if sim.rolling_resistance > 0.0 {
+                        spin += m.rolling_impulse;
+                    }
+                    let drag64 = v3(drag);
+                    let spin64 = v3(spin);
+                    if ia != 0 {
+                        let body = &mut self.held_accum[ia];
+                        add_scaled(&mut body.drag, -1.0, drag64);
+                        add_scaled(&mut body.drag_torque, -1.0, spin64);
+                    }
+                    if ib != 0 {
+                        let body = &mut self.held_accum[ib];
+                        add_scaled(&mut body.drag, 1.0, drag64);
+                        add_scaled(&mut body.drag_torque, 1.0, spin64);
+                    }
+                    continue;
+                }
+
                 let vn_lin = dv.dot(n);
                 let n_wa = n.cross(a.angular_velocity);
                 let n_wb = n.cross(b.angular_velocity);
-                let first_row = self.held_rows.len();
+                let (mut pts, all_convex) = if count == 4 {
+                    let [p0, p1, p2, p3] = &m.points;
+                    (
+                        HoldBlockPointsW4 {
+                            ra_x: [p0.anchor_a.x, p1.anchor_a.x, p2.anchor_a.x, p3.anchor_a.x],
+                            ra_y: [p0.anchor_a.y, p1.anchor_a.y, p2.anchor_a.y, p3.anchor_a.y],
+                            ra_z: [p0.anchor_a.z, p1.anchor_a.z, p2.anchor_a.z, p3.anchor_a.z],
+                            rb_x: [p0.anchor_b.x, p1.anchor_b.x, p2.anchor_b.x, p3.anchor_b.x],
+                            rb_y: [p0.anchor_b.y, p1.anchor_b.y, p2.anchor_b.y, p3.anchor_b.y],
+                            rb_z: [p0.anchor_b.z, p1.anchor_b.z, p2.anchor_b.z, p3.anchor_b.z],
+                            leaving: [0.0; 4],
+                            active_mask: 0,
+                            loaded_mask: 0,
+                        },
+                        (p0.triangle_index & p1.triangle_index & p2.triangle_index & p3.triangle_index)
+                            == NULL,
+                    )
+                } else {
+                    let mut pts = HoldBlockPointsW4 {
+                        ra_x: [0.0; 4],
+                        ra_y: [0.0; 4],
+                        ra_z: [0.0; 4],
+                        rb_x: [0.0; 4],
+                        rb_y: [0.0; 4],
+                        rb_z: [0.0; 4],
+                        leaving: [0.0; 4],
+                        active_mask: 0,
+                        loaded_mask: 0,
+                    };
+                    let mut convex = true;
+                    for (k, p) in m.points[..count].iter().enumerate() {
+                        pts.ra_x[k] = p.anchor_a.x;
+                        pts.ra_y[k] = p.anchor_a.y;
+                        pts.ra_z[k] = p.anchor_a.z;
+                        pts.rb_x[k] = p.anchor_b.x;
+                        pts.rb_y[k] = p.anchor_b.y;
+                        pts.rb_z[k] = p.anchor_b.z;
+                        convex &= p.triangle_index == NULL;
+                    }
+                    (pts, convex)
+                };
+                let vn_arr = hold_vn_leaving_w4(vn_lin, n_wa, n_wb, &mut pts);
+
+                // When all four points lie inside SPECULATIVE_DISTANCE, `friction_weight` is
+                // identically 1.0 and `inv = 1.0 / 4.0 = 0.25`, avoiding four clamps and a divide.
+                let (centroid_a, centroid_b, inv) = if count == 4
+                    && m.points[0].separation <= crate::constants::SPECULATIVE_DISTANCE
+                    && m.points[1].separation <= crate::constants::SPECULATIVE_DISTANCE
+                    && m.points[2].separation <= crate::constants::SPECULATIVE_DISTANCE
+                    && m.points[3].separation <= crate::constants::SPECULATIVE_DISTANCE
+                {
+                    let ca = if ia != 0 {
+                        (((Vec3::ZERO + m.points[0].anchor_a) + m.points[1].anchor_a) + m.points[2].anchor_a)
+                            + m.points[3].anchor_a
+                    } else {
+                        Vec3::ZERO
+                    };
+                    let cb = if ib != 0 {
+                        (((Vec3::ZERO + m.points[0].anchor_b) + m.points[1].anchor_b) + m.points[2].anchor_b)
+                            + m.points[3].anchor_b
+                    } else {
+                        Vec3::ZERO
+                    };
+                    (ca, cb, 0.25_f32)
+                } else {
+                    let mut ca = Vec3::ZERO;
+                    let mut cb = Vec3::ZERO;
+                    let mut cw = 0.0_f32;
+                    for p in &m.points[..count] {
+                        let fw = friction_weight(p.separation);
+                        if ia != 0 {
+                            ca += p.anchor_a.scale(fw);
+                        }
+                        if ib != 0 {
+                            cb += p.anchor_b.scale(fw);
+                        }
+                        cw += fw;
+                    }
+                    let inv = if cw > 0.0 { 1.0 / cw } else { 0.0 };
+                    (ca, cb, inv)
+                };
+
                 let mut load = 0.0_f64;
                 let mut arm_a = [0.0_f64; 3];
                 let mut arm_b = [0.0_f64; 3];
-                let mut mag_a = [0.0_f64; 3];
-                let mut mag_b = [0.0_f64; 3];
-                let mut centroid_a = Vec3::ZERO;
-                let mut centroid_b = Vec3::ZERO;
-                let mut centroid_weight = 0.0_f32;
-                for p in m.points() {
-                    let friction_weight = friction_weight(p.separation);
-                    centroid_a += p.anchor_a.scale(friction_weight);
-                    centroid_b += p.anchor_b.scale(friction_weight);
-                    centroid_weight += friction_weight;
+                let mut active_mask = 0u8;
+                let mut loaded_mask = 0u8;
+                let mut gap_cache: Option<(Vec3, Vec3)> = None;
 
+                for (k, p) in m.points[..count].iter().enumerate() {
                     let support = p.support_impulse;
-                    let separation = rest_separation(p.separation, p.triangle_index);
-                    let loaded = support > 0.0;
-                    if loaded {
+                    let separation = if all_convex {
+                        p.separation
+                    } else {
+                        rest_separation(p.separation, p.triangle_index)
+                    };
+                    if support > 0.0 {
                         // Beyond half the floor the reaction starts to fade out with the gap.
                         if separation > 0.5 * LOADED_GAP_FLOOR {
                             return false;
                         }
-                        let excess = -separation - TOI_RIGID_SEPARATION;
-                        if excess > 0.0
-                            && f64::from(excess + margin * (excess / (margin + excess))) > REST_THRESH
-                        {
+                        if separation < HOLD_REST_SEPARATION_SAFE {
+                            let excess = -separation - TOI_RIGID_SEPARATION;
+                            if excess > 0.0
+                                && f64::from(excess + margin * (excess / (margin + excess))) > REST_THRESH
+                            {
+                                return false;
+                            }
+                        }
+                        if -vn_arr[k] >= INCOMING_THRESH_F32 {
                             return false;
                         }
-                    } else if separation > 0.0 {
-                        let floor = if p.normal_impulse > 0.0 {
-                            LOADED_GAP_FLOOR
-                        } else {
-                            gap_rounding(a, b, p, n.abs())
-                        };
-                        if separation >= floor {
-                            continue;
-                        }
-                    }
-                    let vn = vn_lin + p.anchor_b.dot(n_wb) - p.anchor_a.dot(n_wa);
-                    if loaded && f64::from(-vn) > INCOMING_THRESH {
-                        return false;
-                    }
-                    raise_total |= p.normal_impulse < support;
-                    let ra = v3(p.anchor_a);
-                    let rb = v3(p.anchor_b);
-                    if loaded {
+                        raise_total |= p.normal_impulse < support;
                         let s = f64::from(support);
                         load += s;
-                        add_scaled(&mut arm_a, s, ra);
-                        add_scaled(&mut arm_b, s, rb);
-                        add_scaled(&mut mag_a, s, ra.map(f64::abs));
-                        add_scaled(&mut mag_b, s, rb.map(f64::abs));
+                        if ia != 0 {
+                            add_scaled(
+                                &mut arm_a,
+                                s,
+                                [
+                                    f64::from(pts.ra_x[k]),
+                                    f64::from(pts.ra_y[k]),
+                                    f64::from(pts.ra_z[k]),
+                                ],
+                            );
+                        }
+                        if ib != 0 {
+                            add_scaled(
+                                &mut arm_b,
+                                s,
+                                [
+                                    f64::from(pts.rb_x[k]),
+                                    f64::from(pts.rb_y[k]),
+                                    f64::from(pts.rb_z[k]),
+                                ],
+                            );
+                        }
+                        let bit = 1u8 << k;
+                        active_mask |= bit;
+                        loaded_mask |= bit;
+                    } else {
+                        if separation > 0.0 {
+                            let floor = if p.normal_impulse > 0.0 {
+                                LOADED_GAP_FLOOR
+                            } else {
+                                let (n_abs, center_abs) = *gap_cache
+                                    .get_or_insert_with(|| (n.abs(), a.center.abs() + b.center.abs()));
+                                let magnitude = (center_abs + p.anchor_a.abs() + p.anchor_b.abs()).dot(n_abs);
+                                det_min(TOI_RIGID_SEPARATION, 2.0 * f32::EPSILON * magnitude)
+                            };
+                            if separation >= floor {
+                                continue;
+                            }
+                        }
+                        raise_total |= p.normal_impulse < support;
+                        active_mask |= 1u8 << k;
                     }
-                    self.held_rows.push(HeldRow {
-                        ra,
-                        rb,
-                        leaving: f64::from(det_max(0.0, vn)),
-                        loaded,
-                    });
                 }
+
                 let normal = v3(n);
-                let row_count = (self.held_rows.len() - first_row) as u32;
-                if row_count > 0 {
-                    self.held_blocks.push(HeldBlock {
+                if active_mask != 0 {
+                    pts.active_mask = active_mask;
+                    pts.loaded_mask = loaded_mask;
+                    self.held_blocks.push(HoldBlockW4 {
                         normal,
                         idx_a: ia as u32,
                         idx_b: ib as u32,
-                        row_count,
+                        points: pts,
                     });
                 }
+
                 let drag = m.friction_impulse - n.scale(m.friction_impulse.dot(n));
                 let mut spin = n.scale(m.twist_impulse);
                 if sim.rolling_resistance > 0.0 {
                     spin += m.rolling_impulse;
                 }
-                let inv = if centroid_weight > 0.0 {
-                    1.0 / centroid_weight
-                } else {
-                    0.0
-                };
-                let n_abs = normal.map(f64::abs);
-                for (index, sign, arm, mag, centroid) in [
-                    (ia, -1.0, arm_a, mag_a, centroid_a),
-                    (ib, 1.0, arm_b, mag_b, centroid_b),
-                ] {
-                    if index == 0 {
-                        continue;
-                    }
-                    let body = &mut self.held_bodies[index];
-                    add_scaled(&mut body.force, sign * load, normal);
-                    add_scaled(&mut body.torque, sign, cross3(arm, normal));
-                    add_scaled(&mut body.force_mag, load, n_abs);
-                    body.torque_mag[0] += mag[1] * n_abs[2] + mag[2] * n_abs[1];
-                    body.torque_mag[1] += mag[2] * n_abs[0] + mag[0] * n_abs[2];
-                    body.torque_mag[2] += mag[0] * n_abs[1] + mag[1] * n_abs[0];
-                    add_scaled(&mut body.drag, sign, v3(drag));
+                let drag64 = v3(drag);
+                let has_load = load > 0.0 && !(n.x == 0.0 && n.y == 0.0 && n.z == 0.0);
+                if ia != 0 {
+                    let body = &mut self.held_accum[ia];
+                    body.has_support |= has_load;
+                    add_scaled(&mut body.force, -load, normal);
+                    add_scaled(&mut body.torque, -1.0, cross3(arm_a, normal));
+                    add_scaled(&mut body.drag, -1.0, drag64);
                     add_scaled(
                         &mut body.drag_torque,
-                        sign,
-                        v3(centroid.scale(inv).cross(drag) + spin),
+                        -1.0,
+                        v3(centroid_a.scale(inv).cross(drag) + spin),
+                    );
+                }
+                if ib != 0 {
+                    let body = &mut self.held_accum[ib];
+                    body.has_support |= has_load;
+                    add_scaled(&mut body.force, load, normal);
+                    add_scaled(&mut body.torque, 1.0, cross3(arm_b, normal));
+                    add_scaled(&mut body.drag, 1.0, drag64);
+                    add_scaled(
+                        &mut body.drag_torque,
+                        1.0,
+                        v3(centroid_b.scale(inv).cross(drag) + spin),
                     );
                 }
             }
         }
 
-        for body in &mut self.held_bodies[1..] {
-            let mut force = body.force;
-            add_scaled(&mut force, 1.0, body.drag);
-            let mut torque = body.torque;
-            add_scaled(&mut torque, 1.0, body.drag_torque);
-            body.linear = body.free;
-            add_scaled(&mut body.linear, body.inv_mass, force);
-            body.angular = mul3(&body.inertia, torque);
-        }
-        let balanced = island
-            .bodies
-            .iter()
-            .zip(&self.held_bodies[1..])
-            .all(|(&id, body)| in_balance(body.linear, body.angular, largest_extent(&bodies[id as usize])));
-        let tol = if balanced { BALANCE_TOL } else { APPLY_KKT_TOL };
-        let mut rows = self.held_rows.iter();
-        for block in &self.held_blocks {
-            let a = &self.held_bodies[block.idx_a as usize];
-            let b = &self.held_bodies[block.idx_b as usize];
-            let n = block.normal;
-            let vn_lin = dot3(
-                n,
-                [
-                    b.linear[0] - a.linear[0],
-                    b.linear[1] - a.linear[1],
-                    b.linear[2] - a.linear[2],
-                ],
-            );
-            let n_wa = cross3(n, a.angular);
-            let n_wb = cross3(n, b.angular);
-            for row in rows.by_ref().take(block.row_count as usize) {
-                let residual = -(vn_lin + dot3(row.rb, n_wb) - dot3(row.ra, n_wa)) - row.leaving;
-                if residual > tol || (row.loaded && residual < -tol) {
-                    return false;
-                }
+        self.held_vels.resize(nb, HoldVel::default());
+        self.held_vels[0] = HoldVel::default();
+        let g_h = v3(ctx.gravity.scale(ctx.h));
+        let mut balanced = true;
+        for (vel_slot, (&id, acc)) in self.held_vels[1..nb]
+            .iter_mut()
+            .zip(ibodies.iter().zip(&self.held_accum[1..nb]))
+        {
+            let b = &bodies[id as usize];
+            let free = if b.gravity_scale == 1.0 {
+                g_h
+            } else {
+                v3(ctx.gravity.scale(ctx.h * b.gravity_scale))
+            };
+            let inv_mass = f64::from(b.inv_mass);
+            let mut force = acc.force;
+            add_scaled(&mut force, 1.0, acc.drag);
+            let mut torque = acc.torque;
+            add_scaled(&mut torque, 1.0, acc.drag_torque);
+            let mut linear = free;
+            add_scaled(&mut linear, inv_mass, force);
+            let angular = mul3_mat3(&b.inv_inertia_world, torque);
+            *vel_slot = HoldVel { linear, angular };
+            if balanced && !in_balance(linear, angular, largest_extent(b)) {
+                balanced = false;
             }
         }
 
-        for (&id, body) in island.bodies.iter().zip(&self.held_bodies[1..]) {
-            if body.force_mag == [0.0; 3] && body.torque_mag == [0.0; 3] {
-                continue;
+        let tol = if balanced { BALANCE_TOL } else { APPLY_KKT_TOL };
+        if hold_blocks_fail_w4(&self.held_blocks, &self.held_vels[..nb], tol, use_avx2) {
+            return false;
+        }
+
+        if balanced {
+            for (slot, &id) in island.bodies.iter().enumerate() {
+                let acc = &self.held_accum[slot + 1];
+                if !acc.has_support {
+                    continue;
+                }
+                let b = &bodies[id as usize];
+                let inv_mass = f64::from(b.inv_mass);
+                let l = acc.drag.map(|f| -(inv_mass * f));
+                let w = mul3_mat3(&b.inv_inertia_world, acc.drag_torque).map(|t| -t);
+                target.set_external(b.local_index as usize, (to_vec3(l), to_vec3(w)));
             }
-            if balanced {
-                let l = body.drag.map(|f| -(body.inv_mass * f));
-                let w = mul3(&body.inertia, body.drag_torque).map(|t| -t);
-                target.set_external(bodies[id as usize].local_index as usize, (to_vec3(l), to_vec3(w)));
-                continue;
-            }
-            let spin = mul3(&body.inertia, body.torque);
-            let spin_mag = mul3(&body.inertia.map(|c| c.map(f64::abs)), body.torque_mag);
-            let linear = |k: usize| {
-                cancel(
-                    body.free[k],
-                    body.inv_mass * body.force[k],
-                    body.inv_mass * body.force_mag[k],
-                )
-            };
-            let angular = |k: usize| cancel(0.0, spin[k], spin_mag[k]);
-            target.set_external(
-                bodies[id as usize].local_index as usize,
-                (
-                    Vec3::new(linear(0), linear(1), linear(2)),
-                    Vec3::new(angular(0), angular(1), angular(2)),
-                ),
-            );
+        } else {
+            self.write_unbalanced_held_external(island, bodies, target, ctx);
         }
         if raise_total {
             for link in &island.contacts {
@@ -1762,6 +1885,89 @@ impl IslandScratch {
             }
         }
         true
+    }
+
+    /// Cold fallback for a held island that passed `APPLY_KKT_TOL` outside static balance:
+    /// computes `force_mag` and `torque_mag` rounding bounds and writes cancelled external motion.
+    #[cold]
+    fn write_unbalanced_held_external(
+        &mut self,
+        island: &Island,
+        bodies: &[Body],
+        target: &mut impl SupportTarget,
+        ctx: &StepContext,
+    ) {
+        let nb = island.bodies.len() + 1;
+        self.mag_lin.clear();
+        self.mag_lin.resize(nb, [0.0; 3]);
+        self.mag_ang.clear();
+        self.mag_ang.resize(nb, [0.0; 3]);
+        for link in &island.contacts {
+            let a = &bodies[link.body_a as usize];
+            let b = &bodies[link.body_b as usize];
+            let ia = (a.island_index + 1) as usize;
+            let ib = (b.island_index + 1) as usize;
+            let sim = &target.contact(link.contact_id as usize).sim;
+            for m in sim.manifolds() {
+                let n = m.normal;
+                let mut load = 0.0_f64;
+                let mut mag_a = [0.0_f64; 3];
+                let mut mag_b = [0.0_f64; 3];
+                for p in m.points() {
+                    if p.support_impulse > 0.0 {
+                        let s = f64::from(p.support_impulse);
+                        load += s;
+                        if ia != 0 {
+                            add_scaled(&mut mag_a, s, v3(p.anchor_a).map(f64::abs));
+                        }
+                        if ib != 0 {
+                            add_scaled(&mut mag_b, s, v3(p.anchor_b).map(f64::abs));
+                        }
+                    }
+                }
+                let n_abs = v3(n).map(f64::abs);
+                if ia != 0 {
+                    add_scaled(&mut self.mag_lin[ia], load, n_abs);
+                    self.mag_ang[ia][0] += mag_a[1] * n_abs[2] + mag_a[2] * n_abs[1];
+                    self.mag_ang[ia][1] += mag_a[2] * n_abs[0] + mag_a[0] * n_abs[2];
+                    self.mag_ang[ia][2] += mag_a[0] * n_abs[1] + mag_a[1] * n_abs[0];
+                }
+                if ib != 0 {
+                    add_scaled(&mut self.mag_lin[ib], load, n_abs);
+                    self.mag_ang[ib][0] += mag_b[1] * n_abs[2] + mag_b[2] * n_abs[1];
+                    self.mag_ang[ib][1] += mag_b[2] * n_abs[0] + mag_b[0] * n_abs[2];
+                    self.mag_ang[ib][2] += mag_b[0] * n_abs[1] + mag_b[1] * n_abs[0];
+                }
+            }
+        }
+        let g_h = v3(ctx.gravity.scale(ctx.h));
+        for (slot, &id) in island.bodies.iter().enumerate() {
+            let idx = slot + 1;
+            let force_mag = self.mag_lin[idx];
+            let torque_mag = self.mag_ang[idx];
+            if force_mag == [0.0; 3] && torque_mag == [0.0; 3] {
+                continue;
+            }
+            let b = &bodies[id as usize];
+            let acc = &self.held_accum[idx];
+            let inv_mass = f64::from(b.inv_mass);
+            let free = if b.gravity_scale == 1.0 {
+                g_h
+            } else {
+                v3(ctx.gravity.scale(ctx.h * b.gravity_scale))
+            };
+            let spin = mul3_mat3(&b.inv_inertia_world, acc.torque);
+            let spin_mag = mul3_mat3_abs(&b.inv_inertia_world, torque_mag);
+            let linear = |k: usize| cancel(free[k], inv_mass * acc.force[k], inv_mass * force_mag[k]);
+            let angular = |k: usize| cancel(0.0, spin[k], spin_mag[k]);
+            target.set_external(
+                b.local_index as usize,
+                (
+                    Vec3::new(linear(0), linear(1), linear(2)),
+                    Vec3::new(angular(0), angular(1), angular(2)),
+                ),
+            );
+        }
     }
 
     fn gather_free_motion(
@@ -2235,6 +2441,7 @@ impl IslandScratch {
     }
 
     /// Solve one complete awake island's support reactions; returns `true` when served by hold.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn solve_island(
         &mut self,
         island: &Island,
@@ -2243,8 +2450,9 @@ impl IslandScratch {
         target: &mut impl SupportTarget,
         ctx: &StepContext,
         math: &dyn DetMath,
+        no_applied_force: bool,
     ) -> bool {
-        self.stack = island_is_stack(island, bodies);
+        self.stack = island_is_stack(island, bodies, no_applied_force);
         if self.stack && self.try_hold_support(island, bodies, target, ctx) {
             return true;
         }
@@ -2266,8 +2474,9 @@ impl IslandScratch {
         bodies: &[Body],
         target: &mut impl SupportTarget,
         ctx: &StepContext,
+        no_applied_force: bool,
     ) -> bool {
-        self.stack = island_is_stack(island, bodies);
+        self.stack = island_is_stack(island, bodies, no_applied_force);
         self.stack && self.try_hold_support(island, bodies, target, ctx)
     }
 
@@ -2407,14 +2616,21 @@ impl IslandScratch {
     }
 }
 
+/// Whether the compressive stack solve applies. `no_applied_force` says that no awake body holds a
+/// force or torque, which skips the scan.
 #[inline]
-fn island_is_stack(island: &Island, bodies: &[Body]) -> bool {
-    island.bodies.len() >= STACK_MIN_BODIES
-        && island.joints.is_empty()
-        && island.bodies.iter().all(|&id| {
+fn island_is_stack(island: &Island, bodies: &[Body], no_applied_force: bool) -> bool {
+    if island.bodies.len() < STACK_MIN_BODIES || !island.joints.is_empty() {
+        return false;
+    }
+    let force_free = || {
+        island.bodies.iter().all(|&id| {
             let b = &bodies[id as usize];
             b.force == Vec3::ZERO && b.torque == Vec3::ZERO
         })
+    };
+    debug_assert!(!no_applied_force || force_free());
+    no_applied_force || force_free()
 }
 
 #[inline]
@@ -2761,6 +2977,7 @@ pub(crate) fn prepare(
     }
     let _span = tracing::trace_span!("phys_core.support").entered();
     let mut scratch = core::mem::take(&mut world.solver_scratch.support);
+    let no_applied_force = world.solver_scratch.no_applied_force;
     scratch
         .external
         .resize(world.sets[AWAKE_SET as usize].bodies.len(), None);
@@ -2768,7 +2985,18 @@ pub(crate) fn prepare(
     if !world.schedule.is_default() && !hooked {
         world.fill_island_multipliers(&mut multipliers);
     }
-    for &island_id in &world.sets[AWAKE_SET as usize].islands {
+    let awake_islands = &world.sets[AWAKE_SET as usize].islands;
+    for (ii, &island_id) in awake_islands.iter().enumerate() {
+        if ii + 1 < awake_islands.len() {
+            let next_island = &world.islands[awake_islands[ii + 1] as usize];
+            prefetch_read(next_island);
+            for &bid in next_island.bodies.iter().take(2) {
+                let nb = &world.bodies[bid as usize];
+                prefetch_read(nb);
+                prefetch_offset(nb, 64);
+                prefetch_offset(nb, 128);
+            }
+        }
         let island = &world.islands[island_id as usize];
         if island.contacts.is_empty() {
             continue;
@@ -2802,10 +3030,15 @@ pub(crate) fn prepare(
             initial_dirty: &mut scratch.initial_dirty,
             corrections_dirty: &mut scratch.corrections_dirty,
         };
-        if scratch
-            .island
-            .solve_island(island, &world.bodies, &world.joints, &mut target, &ctx, math)
-        {
+        if scratch.island.solve_island(
+            island,
+            &world.bodies,
+            &world.joints,
+            &mut target,
+            &ctx,
+            math,
+            no_applied_force,
+        ) {
             scratch.held_islands += 1;
         }
     }
@@ -3307,5 +3540,127 @@ mod tests {
             !world.solver_scratch.support.island.captured,
             "bouncing contact must block rest capture"
         );
+    }
+
+    /// Stepping a world uninterrupted vs restoring a fresh snapshot on every single step must
+    /// produce bit-identical state hashes across landing, rest capture, and sustained hold steps.
+    #[test]
+    fn snapshot_restore_every_step_matches_uninterrupted_run_bit_exact() {
+        for height in [5, 8] {
+            let mut continuous = build_staggered_column(Mode::Strict, height);
+            let mut restored = build_staggered_column(Mode::Strict, height);
+            let mut held_steps = 0usize;
+            for step in 0..320 {
+                let snap = restored.save_snapshot().expect("save");
+                let mut fresh = World::new(WorldDef {
+                    mode: Mode::Strict,
+                    ..WorldDef::default()
+                });
+                fresh.restore_snapshot(&snap).expect("restore");
+                restored = fresh;
+
+                continuous.step(1.0 / 60.0);
+                restored.step(1.0 / 60.0);
+
+                assert_eq!(
+                    continuous.state_hash(),
+                    restored.state_hash(),
+                    "height={height} step={step}: snapshot-every-step diverged from uninterrupted run"
+                );
+                assert_eq!(
+                    continuous.last_solve_stats().held_islands,
+                    restored.last_solve_stats().held_islands,
+                    "height={height} step={step}: held_islands mismatch after restore"
+                );
+                if continuous.last_solve_stats().held_islands > 0 {
+                    held_steps += 1;
+                }
+            }
+            assert!(
+                held_steps >= 60,
+                "height={height}: expected >= 60 held steps during snapshot-every-step test, got {held_steps}"
+            );
+        }
+    }
+
+    /// Applying a force or torque between held steps must invalidate `no_applied_force` so the
+    /// island exits the stack hold path immediately and stays bit-identical across snapshot restore.
+    #[test]
+    fn applied_force_and_torque_invalidate_no_applied_force_hint() {
+        let mut continuous = build_staggered_column(Mode::Strict, 5);
+        let mut restored = build_staggered_column(Mode::Strict, 5);
+        for _ in 0..240 {
+            continuous.step(1.0 / 60.0);
+            restored.step(1.0 / 60.0);
+        }
+        assert_eq!(continuous.last_solve_stats().held_islands, 1);
+        assert!(continuous.solver_scratch.no_applied_force);
+
+        let top = crate::BodyId::from_index(5);
+        continuous.apply_force(top, Vec3::new(10.0, 0.0, 0.0), continuous.position(top), true);
+        assert!(!continuous.solver_scratch.no_applied_force);
+        let snap = continuous.save_snapshot().expect("save");
+        restored.restore_snapshot(&snap).expect("restore");
+        continuous.step(1.0 / 60.0);
+        restored.step(1.0 / 60.0);
+        assert_eq!(continuous.state_hash(), restored.state_hash());
+        assert_eq!(continuous.last_solve_stats().held_islands, 0);
+
+        // Apply torque on the following step after `finalize_body` re-armed `no_applied_force`.
+        assert!(continuous.solver_scratch.no_applied_force);
+        continuous.apply_torque(top, Vec3::new(0.0, 8.0, 0.0), true);
+        assert!(!continuous.solver_scratch.no_applied_force);
+        let snap2 = continuous.save_snapshot().expect("save2");
+        restored.restore_snapshot(&snap2).expect("restore2");
+        continuous.step(1.0 / 60.0);
+        restored.step(1.0 / 60.0);
+        assert_eq!(continuous.state_hash(), restored.state_hash());
+        assert_eq!(continuous.last_solve_stats().held_islands, 0);
+    }
+
+    /// Exact equivalence of the division-free cutoffs in `try_hold_support`:
+    /// `INCOMING_THRESH_F32`, `HOLD_REST_SEPARATION_SAFE`, and `SPECULATIVE_DISTANCE` unit weight.
+    #[test]
+    fn hold_cutoffs_match_exact_formulas() {
+        let inc_bits = super::INCOMING_THRESH_F32.to_bits();
+        for delta in -1024i32..=1024 {
+            let v = f32::from_bits(inc_bits.wrapping_add_signed(delta));
+            assert_eq!(
+                v >= super::INCOMING_THRESH_F32,
+                f64::from(v) > super::INCOMING_THRESH,
+                "incoming cutoff mismatch at {v:?} ({:#x})",
+                v.to_bits()
+            );
+        }
+        let nan = core::hint::black_box(f32::NAN);
+        let nan_rejects_f32 = (-nan) >= super::INCOMING_THRESH_F32;
+        let nan_rejects_f64 = f64::from(-nan) > super::INCOMING_THRESH;
+        assert_eq!(nan_rejects_f32, nan_rejects_f64);
+        assert!(!nan_rejects_f32);
+
+        let margin = 0.5 * super::TOI_RIGID_SEPARATION;
+        let safe_bits = super::HOLD_REST_SEPARATION_SAFE.to_bits();
+        for delta in 0u32..4096 {
+            // Walk negative separations from HOLD_REST_SEPARATION_SAFE toward 0.0 (smaller magnitude bits).
+            let sep = f32::from_bits(safe_bits - delta);
+            let excess = -sep - super::TOI_RIGID_SEPARATION;
+            let fails = excess > 0.0
+                && f64::from(excess + margin * (excess / (margin + excess))) > super::REST_THRESH;
+            assert!(
+                !fails,
+                "HOLD_REST_SEPARATION_SAFE violated at sep={sep:?} ({:#x})",
+                sep.to_bits()
+            );
+        }
+
+        let spec_bits = crate::constants::SPECULATIVE_DISTANCE.to_bits();
+        for delta in 0u32..2048 {
+            let sep = f32::from_bits(spec_bits - delta);
+            assert_eq!(
+                super::friction_weight(sep).to_bits(),
+                1.0_f32.to_bits(),
+                "friction_weight != 1.0 at sep={sep:?}"
+            );
+        }
     }
 }

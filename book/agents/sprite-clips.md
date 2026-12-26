@@ -22,6 +22,7 @@ Registered by `regia_editor::sprite_clip_editor` (editor only). The runtime side
 | `spacing` | `[x, y]` gap in pixels between cells. |
 | `frames` | In play order. Each frame is a cell (`column`, `row`) and a `duration_ms` (1 to 3 600 000). |
 | `looping` | `true` repeats the clip; `false` plays it once and holds the last frame. |
+| `fps` | Authored frames per second. `0` (the default, including a file that omits the field) means playback uses each frame's `duration_ms`. |
 
 A cell's rectangle is `[offset.x + column * (cell.w + spacing.x), offset.y + row * (cell.h + spacing.y),
 cell.w, cell.h]`. A clip holds at most 4096 frames.
@@ -54,7 +55,7 @@ across clips: undoing an edit to a clip that is no longer active changes that cl
 {
   "open": true, "path": "anim/hero_walk.data.ron", "dirty": false, "saved": true,
   "sheet": "sprites/hero.atlas.ron", "cell_size": [32, 32], "offset": [0, 0], "spacing": [0, 0],
-  "looping": true, "frame_count": 4, "cycle_ms": 600,
+  "looping": true, "fps": 0, "frame_count": 4, "cycle_ms": 600,
   "frames": [{ "column": 0, "row": 1, "duration_ms": 100, "rect": [0, 32, 32, 32], "start_ms": 0 }],
   "preview": { "time_ms": 250, "playing": false, "frame": 2, "rect": [64, 32, 32, 32], "finished": false },
   "open_clips": ["anim/hero_walk.data.ron"],

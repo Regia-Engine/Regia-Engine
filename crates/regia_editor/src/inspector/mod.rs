@@ -599,7 +599,7 @@ fn search_controls(ui: &mut egui::Ui, world: &mut World) {
     ui.horizontal_wrapped(|ui| {
         let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
         let response = ui.add(
-            egui::TextEdit::singleline(&mut search.query)
+            crate::controls::floor_singleline(ui, &mut search.query)
                 .id(search_id)
                 .hint_text(tr!(
                     "ed-inspector-search-properties-ctrl-f",
@@ -683,6 +683,13 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
         ui.separator();
         ui.disable();
     }
+    // Another participant's co-editing lease makes the fields read-only until it ends
+    // (specs/127 § 10); the notice names the holder for screen readers too.
+    if let Some(notice) = crate::collab::inspector_lock_notice(world, entity) {
+        ui.label(notice);
+        ui.separator();
+        ui.disable();
+    }
 
     // Shared, not copied: a project of 50 000 assets would otherwise copy the list every frame.
     let assets = world
@@ -709,7 +716,7 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
     let shown_count = components.iter().filter(|(_, full)| !is_structural(full)).count();
     if !window && shown_count > COMPONENT_FILTER_MIN {
         let response = ui.add(
-            egui::TextEdit::singleline(&mut search.component_filter)
+            crate::controls::floor_singleline(ui, &mut search.component_filter)
                 .hint_text(tr!("ed-inspector-filter-components", "Filter components"))
                 .desired_width(f32::INFINITY),
         );
@@ -794,6 +801,12 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
                 if removable && remove_component_button(ui, short) {
                     remove = Some(full.clone());
                 }
+                // Components that raise entity events offer a rule on them (spec 143 § 4.3).
+                if let Some((text, error)) =
+                    crate::logic_graph_editor::attach::rule_button(ui, world, entity, full)
+                {
+                    clipboard::notify(world, text, error);
+                }
             });
             // Overrides whose field row drew a marker (with its menu) get no second row
             // below; every other override keeps one (ADR-7744).
@@ -822,6 +835,13 @@ pub(crate) fn draw_entity(ui: &mut egui::Ui, world: &mut World, entity: Entity, 
                 ui.separator();
                 crate::anim::locomotion_panel::foot_placement_section(ui, world, entity);
             }
+            if *full == <regia_render::MeshSource as regia_ecs::reflect::TypePath>::type_path() {
+                crate::mesh_attach_points::mesh_source_inspector_section(ui, world, entity);
+            }
+            if *full == <regia_scene::prelude::Transform as regia_ecs::reflect::TypePath>::type_path() {
+                crate::mesh_attach_points::attach_target_inspector_section(ui, world, entity);
+            }
+            crate::mesh_attach_points::component_attach_target_inspector_section(ui, world, entity, full);
         });
         crate::section_chrome::paint_header_band(ui, band, &shown.header_response);
         crate::section_chrome::paint_header_icon(
@@ -1040,6 +1060,11 @@ fn inspector_panel_multi(ui: &mut egui::Ui, world: &mut World, selection: &Selec
         .map(|(full, (short, count))| (short.clone(), full.clone(), *count))
         .collect();
     rows.sort();
+    // Type-level @EditorStatus, read once per draw for the listed components.
+    let statuses: std::collections::HashMap<String, regia_ecs::attrs::EditorStatus> = rows
+        .iter()
+        .filter_map(|(_, full, _)| status::component_status(&registry, full).map(|s| (full.clone(), s)))
+        .collect();
     drop(registry);
 
     let mut drawn = 0usize;
@@ -1071,6 +1096,9 @@ fn inspector_panel_multi(ui: &mut egui::Ui, world: &mut World, selection: &Selec
         };
         let band = crate::section_chrome::reserve_header_band(ui);
         let shown = header.show(ui, |ui| {
+            if let Some(status) = statuses.get(full) {
+                status::status_banner(ui, *status, short);
+            }
             multi::component_ui_multi_filtered(
                 ui,
                 world,

@@ -1,4 +1,4 @@
-# .logic.ron: logic graph (v2)
+# .logic.ron: logic graph (v3)
 
 Spec: `docs/specs/102-logic-graph.md` § 3 (ADR-3355, phase 1 as built: ADR-7201), `docs/specs/12-assets.md`
 § 4a (versioning). Code: `regia_ai::logic` (`LogicGraphDef`, `LogicGraph`). Example:
@@ -13,6 +13,11 @@ compile. Version **2** (v0.7, format batch 2, ADR-8900, P-177) adds the optional
 or a version newer than this build reads is rejected before the body is parsed. The shape is hashed by
 `cargo xtask check-formats`; `regia upgrade-project` rewrites a v1 file's `format_version` number and keeps
 every other byte. `//` comments are read and dropped on save.
+
+Version **3** adds the editor's optional comment frames and wire reroute points (ignored at run time).
+Version 3 also gives the `event/` key scope a meaning (ADR-15292, spec 143 § 4.3). It is read-only, and
+the file shape does not change. Version 3 has not shipped in a release yet, and a release moves a format by
+at most one version step (ADR-7724), so the scope belongs to v3 and not to a v4.
 
 A v0.6 build (which reads only v1) refuses a v2 file with `unsupported_version`: "logic graph format_version 2
 is not supported (this build reads version 1)".
@@ -63,8 +68,10 @@ Condition = Always | Key(String) | Has(String) | Compare(key, op: Lt|Le|Eq|Ne|Ge
 ## Keys and scopes
 
 `local/x` names a graph local, `entity/x` or a bare `x` the entity's `Blackboard`, `world/<board>/x` the
-world blackboard `<board>`, which the graph must declare in `world:`. Any other `/` prefix, or an undeclared
-board, is `unknown_scope`. Condition keys, `BbRef`s, `BlackboardChanged` keys and
+world blackboard `<board>`, which the graph must declare in `world:`. `event/other`, `event/amount`,
+`event/name` and `event/value` (v3) read the payload of the event the rule fired on; they are read-only
+(`logic::SetBlackboard` on one, or a `BlackboardChanged` watch of one, is `bad_value`) and any other
+`event/` key is `unknown_scope`. Any other `/` prefix, or an undeclared board, is `unknown_scope`. Condition keys, `BbRef`s, `BlackboardChanged` keys and
 the literal `key` of `logic::SetBlackboard` are checked at compile time; a key read through a `BbRef` at
 run time is checked when the action runs (a bad one fails that action).
 

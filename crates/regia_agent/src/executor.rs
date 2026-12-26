@@ -51,7 +51,12 @@ fn deterministic_json(s: &ScheduleExecutorSetting) -> Value {
             json!({
                 "schedule": r.schedule,
                 "reason": r.reason,
-                "pairs": r.pairs.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
+                "pairs": r.pairs.iter().map(|pair| json!({
+                    "a": pair.a,
+                    "b": pair.b,
+                    "conflicts": pair.conflicts,
+                    "exclusive": pair.exclusive,
+                })).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -265,6 +270,17 @@ mod tests {
             .find(|s| s["schedule"] == "Update")
             .unwrap_or_else(|| panic!("Update is refused: {r}"));
         assert_eq!(update["reason"], "ambiguous");
-        assert_eq!(update["pairs"], json!([["bump_a", "bump_b"]]), "{r}");
+        let pairs = update["pairs"].as_array().expect("pairs");
+        assert_eq!(pairs.len(), 1, "{r}");
+        assert_eq!(pairs[0]["a"], "bump_a");
+        assert_eq!(pairs[0]["b"], "bump_b");
+        assert_eq!(pairs[0]["exclusive"], false);
+        let conflicts = pairs[0]["conflicts"].as_array().expect("conflicts");
+        assert!(
+            conflicts
+                .iter()
+                .any(|c| c.as_str().is_some_and(|s| s.contains("Shared"))),
+            "{r}"
+        );
     }
 }

@@ -43,6 +43,8 @@ const CALLED: &[&str] = &[
     "agent.schema",
     "agent.changes",
     "project.info",
+    "project.seat",
+    "project.seat_set",
     "types.list",
     "types.describe",
     "resources.list",
@@ -279,6 +281,7 @@ const CALLED: &[&str] = &[
     "anim.spring_reset",
     "anim.spring_limits_get",
     "anim.spring_limits_set",
+    "anim.spring_bake_report",
     "anim.rig_attach",
     "anim.rig_state",
     "anim.profile_check",
@@ -308,6 +311,7 @@ const CALLED: &[&str] = &[
     "physics.sleep_events",
     "physics.body_mass",
     "physics.convex_decompose",
+    "physics.decompose",
     "feel.compare",
     "feel.record",
     "physics.vehicles",
@@ -475,6 +479,8 @@ const CALLED: &[&str] = &[
     "render.set_subsurface",
     "material.rough_transmission",
     "material.set_rough_transmission",
+    "material.real_size",
+    "material.set_real_size",
     "render.oit",
     "render.set_oit",
     "terrain.scatter",
@@ -492,6 +498,8 @@ const CALLED: &[&str] = &[
     "render.get_debug_view",
     "render.set_debug_view",
     "render.view_mode",
+    "render.get_matcap",
+    "render.set_matcap",
     "render.lights",
     "render.place_local_capture",
     "render.bake_local_capture",
@@ -834,6 +842,9 @@ const CALLED: &[&str] = &[
     "plugin.disable",
     "plugin.reload",
     "plugin.tool_run",
+    "plugin.install",
+    "plugin.uninstall",
+    "plugin.update",
     "localization.status",
     "localization.set_locale",
     "localization.resolve",
@@ -1126,6 +1137,9 @@ const CALLED: &[&str] = &[
     "lagcomp.rewound_shapes",
     "anim.retarget_check",
     "anim.crowd_status",
+    "anim.retarget_live_start",
+    "anim.retarget_live_push",
+    "anim.retarget_live_stop",
     "video.codecs",
     "media.state",
     "media.play",
@@ -1598,6 +1612,7 @@ const CALLED: &[&str] = &[
     "crowd.promote",
     "crowd.demote",
     "crowd.promotion_status",
+    "crowd.validate",
     "wind.field",
     "wind.sample",
     "wind.set_field",
@@ -1657,6 +1672,10 @@ const CALLED: &[&str] = &[
     "render.shared_value_reset",
     "terrain.build_report",
     "terrain.estimate",
+    "mesh.bake_maps",
+    "mesh.bake_batch",
+    "mesh.bake_status",
+    "mesh.bake_cancel",
     "physics.debris_replay",
     "physics.capture_probe",
     "physics.det_debris_step",
@@ -1689,6 +1708,8 @@ const CALLED: &[&str] = &[
     "detsim.hover_tow_attach",
     "detsim.hover_tow_detach",
     "detsim.hover_tow_state",
+    "material.silhouette_pom",
+    "material.set_silhouette_pom",
     "physics.overlap_contacts",
     "physics.overlap_contacts_batch",
     "physics.sweep_contacts",
@@ -1793,6 +1814,75 @@ const CALLED: &[&str] = &[
     "net.play_feel",
     "net.seat_health",
     "net.rules_transfer",
+    "asset.decompose",
+    "sculpt.begin",
+    "sculpt.stroke",
+    "sculpt.end",
+    "sculpt.remesh",
+    "sculpt.set_level",
+    "sculpt.undo",
+    "sculpt.stats",
+    "gen.remesh_uniform",
+    "gen.remesh_adaptive",
+    "gen.fair",
+    "gen.fill_holes",
+    "gen.curvature",
+    "gen.geodesic",
+    "gen.decimate",
+    "splat.load",
+    "splat.inspect",
+    "splat.set",
+    "procgen.wfc_generate",
+    "fps_kit.state",
+    "fps_kit.set_params",
+    "fps_kit.action",
+    "render.lava_heat_haze",
+    "render.set_lava_heat_haze",
+    "gpu_physics.status",
+    "gpu_physics.set_mode",
+    "gpu_physics.tag_body",
+    "gpu_physics.untag_body",
+    "camera.zoom",
+    "camera.zoom_state",
+    "camera.gimbal",
+    "camera.set_gimbal",
+    "camera.shock_wave",
+    "drone.spawn",
+    "drone.command",
+    "drone.apply_impulse",
+    "drone.state",
+    "audio.sim_events",
+    "audio.sim_events_set",
+    "audio.fire_probe",
+    "audio.cooling_probe",
+    "audio.trigger_sim_event",
+    "foliage.add_force_source",
+    "foliage.remove_force_source",
+    "foliage.force_sources",
+    "foliage.blowdown_state",
+    "audio.rotor_audio",
+    "audio.rotor_audio_set",
+    "audio.rotor_audio_probe",
+    "audio.supersonic_state",
+    "audio.arrival_time",
+    "audio.set_supersonic",
+    "vfx.far_flash",
+    "vfx.attached_trail",
+    "vfx.shock_ring",
+    "vfx.impact_set",
+    "vfx.persistent_fire",
+    "vfx.impact_state",
+    "water.reflections",
+    "water.set_reflections",
+    "text.font_coverage",
+    "game2d.get",
+    "atlas.pack_report",
+    "light2d.list",
+    "light2d.get",
+    "light2d.occluders",
+    "hair.groom_import",
+    "hair.groom_get",
+    "mesh.boolean",
 ];
 
 /// Parameters that keep a call on the immediate path.
@@ -1900,6 +1990,9 @@ fn params_for(method: &str) -> Value {
         "tune.panel_open" | "tune.panel_close" | "tune.panel_state" => json!({}),
         // A full default bakes three grid-8 cards. This grid stays on one small shrub.
         "scatter.impostor_check" => json!({"tree": "shrub", "grid": 4, "cell": 8, "image": 16}),
+        "gpu_physics.status" => json!({}),
+        "gpu_physics.set_mode" => json!({ "mode": "cpu" }),
+        "gpu_physics.tag_body" | "gpu_physics.untag_body" => json!({ "body": 0, "generation": 0 }),
         "anim.gait_simulate" | "anim.foot_plant_simulate" => json!({ "steps": 10 }),
         "camera.blend_to" => json!({ "translation": [0.0, 0.0, 0.0], "duration": 0.0 }),
         // The manifest session is process-wide: a wrong-typed parameter is refused before the
@@ -1909,6 +2002,7 @@ fn params_for(method: &str) -> Value {
         "render.pipeline_manifest_replay" => json!({ "path": 0 }),
         "terrain.sand_relax" => json!({ "center": [0.0, 0.0], "radius_m": 2.0 }),
         "terrain.sand_wetness" => json!({ "moisture": 0.0 }),
+        "render.set_lava_heat_haze" => json!({ "strength": 1.0 }),
         _ => json!({}),
     }
 }
@@ -2961,5 +3055,109 @@ fn contact_batch_dispatch_is_read_only_and_ordered() {
         !crate::schema::method("physics.overlap_contacts_batch")
             .expect("registered batch schema")
             .mutating
+    );
+}
+
+#[test]
+fn skin_decomposition_dispatch_requires_a_backend_and_assets_permission() {
+    let mut app = app();
+    let response = call_nowait(&mut app, "asset.decompose", json!({})).expect("reply");
+    assert_eq!(
+        response.error.expect("unavailable").data.expect("data")["code"],
+        "decompose_unavailable"
+    );
+    let guide =
+        call_nowait(&mut app, "agent.guide", json!({ "topic": "skin-decomposition" })).expect("guide");
+    assert!(guide.result.is_some(), "{guide:?}");
+    let schema = crate::schema::METHODS
+        .iter()
+        .find(|m| m.name == "asset.decompose")
+        .expect("schema");
+    assert_eq!(schema.permission, crate::schema::Permission::Assets);
+    assert!(
+        crate::toolsets::memberships("asset.decompose")
+            .iter()
+            .any(|group| group == "animation")
+    );
+    assert!(!schema.mutating);
+    let shape = schema.to_json();
+    assert_eq!(
+        shape["params"]["properties"]["clip"]["properties"]["rest_positions"]["items"]["maxItems"],
+        3
+    );
+    assert_eq!(shape["params"]["properties"]["iterations"]["maximum"], 1000);
+    for code in [
+        "decompose_unavailable",
+        "decompose_invalid_input",
+        "decompose_limit",
+        "decompose_numerical",
+        "decompose_cancelled",
+        "decompose_busy",
+        "decompose_worker",
+    ] {
+        let response = call_nowait(&mut app, "errors.explain", json!({ "code": code })).expect("explanation");
+        assert!(response.result.is_some(), "{response:?}");
+    }
+    app.world_mut()
+        .resource_mut::<AgentPermissions>()
+        .config
+        .read_only = true;
+    let response = call_nowait(&mut app, "asset.decompose", json!({})).expect("reply");
+    assert_eq!(
+        response.error.expect("denied").data.expect("data")["code"],
+        "F0012"
+    );
+}
+
+#[test]
+fn impact_vfx_methods_dispatch_and_report_state() {
+    let mut app = app();
+    app.add_plugins((regia_vfx::VfxPlugin, regia_vfx::debris_mesh::DebrisPlugin));
+    app.update();
+
+    for (method, params) in [
+        (
+            "vfx.far_flash",
+            json!({ "position": [0.0, 2000.0, -8000.0], "peak_radiance": 2400.0 }),
+        ),
+        (
+            "vfx.attached_trail",
+            json!({ "position": [0.0, 20.0, 0.0], "velocity": [150.0, 0.0, 0.0] }),
+        ),
+        (
+            "vfx.shock_ring",
+            json!({ "center": [0.0, 0.0, 0.0], "speed_mps": 343.0, "max_radius_m": 150.0 }),
+        ),
+        (
+            "vfx.impact_set",
+            json!({ "center": [10.0, 0.0, 0.0], "debris_budget": 16, "persistent_fire": true }),
+        ),
+        (
+            "vfx.persistent_fire",
+            json!({ "center": [-10.0, 0.0, 0.0], "fire_count": 2, "particle_budget": 128 }),
+        ),
+    ] {
+        let resp = call_nowait(&mut app, method, params).expect("immediate reply");
+        assert!(resp.error.is_none(), "{method}: {:?}", resp.error);
+    }
+
+    let state = call_nowait(&mut app, "vfx.impact_state", json!({}))
+        .expect("state reply")
+        .result
+        .expect("state ok");
+    assert_eq!(
+        state["far_flashes"].as_array().expect("far_flashes array").len(),
+        1
+    );
+    assert_eq!(
+        state["shock_rings"].as_array().expect("shock_rings array").len(),
+        2
+    );
+    assert_eq!(
+        state["persistent_fires"]
+            .as_array()
+            .expect("persistent_fires array")
+            .len(),
+        2
     );
 }

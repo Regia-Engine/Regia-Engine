@@ -159,23 +159,46 @@ impl FrameRenderer {
                 let depth_pipe = if depth_batches.is_empty() {
                     None
                 } else {
-                    // `[cull mode][mask]`: `[culled, cull-none]` × `[opaque, mask]`.
-                    let mut pair = |double_sided: bool| -> Result<[wgpu::RenderPipeline; 2], RenderError> {
-                        let mut pipe = |mask: bool| {
-                            self.culler.instanced_depth_pipeline(
-                                d,
-                                &view_bgl_inst,
-                                &mat_bgl_inst,
-                                double_sided,
-                                samples_early,
-                                mask,
-                            )
-                        };
-                        Ok([pipe(false)?, pipe(true)?])
+                    // `[pom][cull mode][mask]`: 0 = geometric, 1 = flat silhouette POM, 2 = curved.
+                    // Unused slots clone the geometric pipelines so early-Z stays on and nothing compiles.
+                    let profile_on = scene.quality.silhouette_pom;
+                    let displaces = |batch: &crate::gpu_driven::InstanceBatch| {
+                        self.materials.get(&batch.material).is_some_and(|entry| {
+                            super::gpu_types::material_displaces_depth(&entry.params, profile_on)
+                        })
                     };
-                    let culled = pair(scene.double_sided)?;
-                    let cull_none = if depth_ds { pair(true)? } else { culled.clone() };
-                    Some([culled, cull_none])
+                    let want_flat = depth_batches
+                        .iter()
+                        .any(|b| displaces(b) && !self.curvature_buffers.contains_key(&b.mesh));
+                    let want_curved = depth_batches
+                        .iter()
+                        .any(|b| displaces(b) && self.curvature_buffers.contains_key(&b.mesh));
+                    let mut axis = |silhouette: u8| -> Result<[[wgpu::RenderPipeline; 2]; 2], RenderError> {
+                        let mut pair =
+                            |double_sided: bool| -> Result<[wgpu::RenderPipeline; 2], RenderError> {
+                                let mut pipe = |mask: bool| {
+                                    self.culler.instanced_depth_pipeline(
+                                        d,
+                                        &view_bgl_inst,
+                                        &mat_bgl_inst,
+                                        crate::gpu_driven::DepthPipeKey {
+                                            double_sided,
+                                            samples: samples_early,
+                                            alpha_test: mask,
+                                            silhouette,
+                                        },
+                                    )
+                                };
+                                Ok([pipe(false)?, pipe(true)?])
+                            };
+                        let culled = pair(scene.double_sided)?;
+                        let cull_none = if depth_ds { pair(true)? } else { culled.clone() };
+                        Ok([culled, cull_none])
+                    };
+                    let geometric = axis(0)?;
+                    let flat = if want_flat { axis(1)? } else { geometric.clone() };
+                    let curved = if want_curved { axis(2)? } else { geometric.clone() };
+                    Some([geometric, flat, curved])
                 };
                 Some((
                     bg,

@@ -9,6 +9,7 @@
 //! [`WindowOverlay::insert_shared`]. Layers draw in ascending order; the UI is order
 //! [`WindowOverlay::UI_ORDER`].
 
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 use regia_app::prelude::*;
@@ -96,6 +97,65 @@ pub trait OverlayDraw: Send {
         let _ = (is_primary, target);
         self.draw_for_window(window, device, encoder, view, format, width, height);
     }
+
+    /// When true, this layer always receives the window view. The default is false: if a virtual
+    /// target redirect is set, the layer draws into that target instead, at the redirect's size.
+    /// The sprite pass and its letterbox blit return true so the window blit is not redirected
+    /// into itself.
+    fn draws_on_window(&self) -> bool {
+        false
+    }
+}
+
+/// A color target later overlay layers should draw into, instead of the window.
+///
+/// The 2D pass sets this when UI is drawn into the virtual pixel target. The recorder clones it
+/// and drops the cell before `draw`, because that draw may replace the redirect.
+#[derive(Clone)]
+pub struct OverlayRedirect {
+    /// The virtual color view.
+    pub view: Arc<wgpu::TextureView>,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// The view's format. A mismatch with the window keeps the window view.
+    pub format: wgpu::TextureFormat,
+}
+
+thread_local! {
+    #[cfg_attr(
+        target_os = "android",
+        expect(
+            clippy::missing_const_for_thread_local,
+            reason = "ADR-12692: Clippy #13422 misreads Android's const TLS expansion"
+        )
+    )]
+    static OVERLAY_REDIRECT: RefCell<Option<OverlayRedirect>> = const { RefCell::new(None) };
+}
+
+/// Points later overlay layers at `redirect` until [`clear_overlay_redirect`].
+pub fn set_overlay_redirect(redirect: OverlayRedirect) {
+    OVERLAY_REDIRECT.with(|cell| *cell.borrow_mut() = Some(redirect));
+}
+
+/// Drops the virtual-target redirect. Later layers draw into the window.
+pub fn clear_overlay_redirect() {
+    OVERLAY_REDIRECT.with(|cell| *cell.borrow_mut() = None);
+}
+
+fn cloned_redirect() -> Option<OverlayRedirect> {
+    OVERLAY_REDIRECT.with(|cell| cell.borrow().clone())
+}
+
+/// Pixel size UI layout should use when the 2D pass draws UI into the virtual target.
+///
+/// `size` of `None` keeps the window size. Layout reads this in `PreUpdate`; the overlay redirect
+/// is only known later, at draw time.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct VirtualUiPixels {
+    /// Virtual width and height, or `None` to follow the window.
+    pub size: Option<[u32; 2]>,
 }
 
 /// A shared overlay pass.
@@ -267,6 +327,19 @@ fn record_overlay_filtered_for_window(
             tracing::warn!(target: "regia_render", "overlay {} lock poisoned; skipping it", layer.name);
             continue;
         };
+        // Clone the redirect and drop the cell before `draw`: the sprite pass sets the redirect
+        // from inside its own draw, and a borrowed cell would deadlock that write.
+        let redirected = if draw.draws_on_window() {
+            None
+        } else {
+            cloned_redirect().filter(|redirect| redirect.format == format)
+        };
+        let (width, height) = match redirected.as_ref() {
+            Some(redirect) => (redirect.width, redirect.height),
+            None => (width, height),
+        };
+        let redirected_view = redirected.as_ref().map(|redirect| redirect.view.as_ref());
+        let view = redirected_view.unwrap_or(view);
         match window {
             Some((window_id, is_primary)) => draw.draw_for_window_with_target(
                 window_id, is_primary, device, encoder, view, target, format, width, height,

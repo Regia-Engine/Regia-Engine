@@ -18,7 +18,7 @@
 use regia_detsim::float::{det_max, det_min};
 use regia_phys_core::geom::TerrainHeight;
 use regia_phys_core::geom::height::{
-    EdgeRule, GridConvention, GridFrame, HeightGrid as PhysHeightGrid, HeightInterp, PatchRule,
+    EdgeRule, GridConvention, GridFrame, HeightGrid as PhysHeightGrid, HeightInterp, PatchRule, Scale,
     sample_bilinear_diff_clamped,
 };
 use regia_phys_core::geom::tri_source::{SourceTriangle, TriangleSource, aabb_overlaps_triangle};
@@ -267,7 +267,7 @@ impl TerrainSampler {
             origin: [-self.half_x, -self.half_z],
             spacing: self.spacing,
             mirror_x: false,
-            height_scale: 1.0,
+            height_scale: Scale::IDENTITY,
             convention: GridConvention::SpanN,
         };
         let patches = self.patches.iter().map(|p| p.to_phys_patch()).collect();

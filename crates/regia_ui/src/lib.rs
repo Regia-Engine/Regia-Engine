@@ -195,6 +195,8 @@ pub mod design_tokens;
 pub mod tune_panel;
 // In-game settings panel: quality, graphics, light, water, sound, controls, moods (ADR-16502).
 pub mod settings_panel;
+// Optional CJK and Indic script font pack loader, coverage, and selective export staging (ADR-15348).
+pub mod script_pack;
 
 use regia_app::prelude::*;
 
@@ -647,6 +649,7 @@ impl Plugin for UiPlugin {
                     localization::load_localization,
                     authoring::load_ui_assets,
                     input_glyphs::load_input_glyphs,
+                    script_pack::load_startup_script_pack,
                 ),
             );
         }

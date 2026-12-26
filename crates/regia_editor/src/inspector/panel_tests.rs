@@ -727,3 +727,108 @@ fn ins09_component_header_opens_manual_and_status_banner_draws() {
         .map(|pending| pending.0.clone());
     assert_eq!(queued, Some(expected));
 }
+
+#[derive(Component, Reflect, Clone, Debug, Default, PartialEq)]
+#[reflect(Component, Default, @regia_ecs::attrs::EditorStatus::Deprecated)]
+struct LegacyAnchor {
+    #[reflect(@regia_ecs::attrs::VectorHandle)]
+    target: regia_core::math::Vec3,
+    #[reflect(@regia_ecs::attrs::EditorStatus::Experimental)]
+    bias: f32,
+}
+
+#[test]
+fn kib_editor_notification_services_lifecycle_badges_draw_in_multi_selection() {
+    let mut app = app();
+    app.register_type::<Trial>();
+    app.register_type::<LegacyAnchor>();
+    let a = app
+        .world_mut()
+        .spawn((
+            Name::new("RigA"),
+            Transform::default(),
+            Trial::default(),
+            LegacyAnchor {
+                target: regia_core::math::Vec3::new(1.0, 2.0, 0.0),
+                bias: 0.5,
+            },
+        ))
+        .id();
+    let b = app
+        .world_mut()
+        .spawn((
+            Name::new("RigB"),
+            Transform::default(),
+            Trial::default(),
+            LegacyAnchor::default(),
+        ))
+        .id();
+    let mut selection = Selection::default();
+    selection.select(a, crate::selection::SelectMode::Replace);
+    selection.select(b, crate::selection::SelectMode::Add);
+    app.world_mut().insert_resource(selection);
+
+    let ctx = egui::Context::default();
+    let world = app.world_mut();
+    let tree = frame(&ctx, world, Vec::new());
+    let header = find(&tree, "Trial").unwrap_or_else(|| panic!("{:?}", texts(&tree)));
+    click(&ctx, world, header, egui::PointerButton::Primary);
+    let tree = frame(&ctx, world, Vec::new());
+    assert!(
+        has(
+            &tree,
+            "Trial is experimental: its fields and behavior may change."
+        ),
+        "multi-selection inspector must draw @EditorStatus component banner: {:?}",
+        texts(&tree)
+    );
+    let legacy = find(&tree, "LegacyAnchor").unwrap_or_else(|| panic!("{:?}", texts(&tree)));
+    click(&ctx, world, legacy, egui::PointerButton::Primary);
+    let tree = frame(&ctx, world, Vec::new());
+    assert!(
+        has(
+            &tree,
+            "LegacyAnchor is deprecated: it will be removed; see its manual page for the replacement."
+        ),
+        "multi-selection inspector must draw deprecated banner: {:?}",
+        texts(&tree)
+    );
+
+    // Verify @VectorHandle consumer end to end (discovery, drag, single undo, feed-owned refusal).
+    let fields = crate::handles::vector_field::vector_handle_fields(world, a);
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].field, "target");
+    assert_eq!(fields[0].value, regia_core::math::Vec3::new(1.0, 2.0, 0.0));
+    assert!(crate::handles::vector_field::handles_show(world, a));
+
+    let depth_before = world.resource::<UndoStack>().undo_depth();
+    assert!(crate::handles::vector_field::begin_drag(
+        world,
+        a,
+        "LegacyAnchor",
+        "target"
+    ));
+    assert!(crate::handles::vector_field::update_drag(
+        world,
+        regia_core::math::Vec3::new(4.0, 5.0, 6.0)
+    ));
+    assert!(crate::handles::vector_field::end_drag(world));
+    assert_eq!(
+        world.get::<LegacyAnchor>(a).map(|c| c.target),
+        Some(regia_core::math::Vec3::new(4.0, 5.0, 6.0))
+    );
+    assert_eq!(world.resource::<UndoStack>().undo_depth(), depth_before + 1);
+    assert!(crate::command::undo_world(world));
+    assert_eq!(
+        world.get::<LegacyAnchor>(a).map(|c| c.target),
+        Some(regia_core::math::Vec3::new(1.0, 2.0, 0.0))
+    );
+
+    world.entity_mut(a).insert(regia_scene::prelude::FeedOwned {
+        key: "dcc-item".to_string(),
+    });
+    assert!(
+        !crate::handles::vector_field::handles_show(world, a),
+        "FeedOwned entities must not show editable vector handles"
+    );
+}

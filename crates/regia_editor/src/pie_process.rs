@@ -689,7 +689,9 @@ impl PieProcesses {
     fn spawn(&mut self, role: ProcessRole, mut cmd: std::process::Command) -> Result<(), ProcessError> {
         // Each child advertises its own agent endpoint, apart from the editor's (ADR-9740).
         if let Some(dir) = &self.server_dir {
-            cmd.env("REGIA_AGENT_DIR", agent_dir_in(dir, role));
+            let agent = agent_dir_in(dir, role);
+            cmd.env("REGIA_AGENT_DIR", &agent);
+            crate::launch_grant::issue(&mut cmd, &agent);
         }
         // Before `extra_env`, so a test or tool can still override the list.
         match &self.overlay_env {
@@ -1382,9 +1384,11 @@ pub fn processes_panel(ui: &mut egui::Ui, world: &mut World) {
             .map_or_else(|| "?".to_owned(), |n| n.to_string())
     ));
     if let Some(e) = &procs.error {
+        let kib_status_color_1 =
+            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-            format!("{}: {}", e.code, e.message),
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, format!("{}: {}", e.code, e.message)),
         );
     }
     egui::Grid::new("pie-processes").striped(true).show(ui, |ui| {
@@ -1415,16 +1419,21 @@ pub fn processes_panel(ui: &mut egui::Ui, world: &mut World) {
         .iter()
         .filter(|p| p.exit.is_some_and(|e| e.crashed()))
     {
+        let kib_status_color_2 =
+            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-            tr!(
-                "ed-pie-process-exited-with",
-                "{ $prefix } exited with { $n }",
-                prefix = p.role.prefix(),
-                n = p
-                    .exit
-                    .and_then(|e| e.code)
-                    .map_or_else(|| "a signal".to_owned(), |c| format!("code {c}"))
+            kib_status_color_2,
+            crate::controls::status_line(
+                crate::theme::Tone::Error,
+                tr!(
+                    "ed-pie-process-exited-with",
+                    "{ $prefix } exited with { $n }",
+                    prefix = p.role.prefix(),
+                    n = p
+                        .exit
+                        .and_then(|e| e.code)
+                        .map_or_else(|| "a signal".to_owned(), |c| format!("code {c}"))
+                ),
             ),
         );
         for line in p.tail.iter().rev().take(8).rev() {

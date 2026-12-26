@@ -8,6 +8,7 @@
 //! `p²` rate curve and the class split are Regia's own.
 
 use regia_core::math::{det_exp, det_ln, det_powf_nonnegative};
+use regia_ecs::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::{WeatherConfig, WeatherState};
@@ -31,7 +32,8 @@ const KOSCHMIEDER: f32 = 3.912;
 
 /// A game-defined particulate look: an index into
 /// [`crate::weather::ParticulateConfig::custom`] (`Custom(0)` in `weather.ron`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Reflect)]
+#[reflect(Default, Clone)]
 #[serde(transparent)]
 pub struct VfxHandle(
     /// The index.
@@ -44,7 +46,8 @@ pub struct VfxHandle(
 /// `Custom` are particulates: airborne motes drawn in the same camera box, hidden by the same
 /// occlusion view and thickening the fog through their own extinction
 /// ([`crate::weather::ParticulateLook`]); they leave surfaces dry.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Reflect)]
+#[reflect(Default, Clone)]
 pub enum PrecipitationKind {
     /// By the temperature ([`crate::weather::PrecipitationConfig::snow_all_below_c`] and
     /// [`crate::weather::PrecipitationConfig::rain_all_above_c`]).

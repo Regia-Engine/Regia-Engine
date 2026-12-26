@@ -465,6 +465,7 @@ impl PassFallback {
                 "web_low_forward.wgsl:vs_shadow_masked",
                 "web_low_forward.wgsl:fs_shadow_masked",
                 "web_low_forward.wgsl:vs_shadow_skinned",
+                "web_low_forward.wgsl:vs_shadow_skinned_masked",
             ],
             Self::EdgeAa => &["web_low_post.wgsl:vs_fullscreen", "web_low_post.wgsl:fs_edge_aa"],
             Self::CappedCpuParticles => &["web_low_forward.wgsl:fs_transparent"],

@@ -495,11 +495,13 @@ pub fn clustered_cpu_mesh(source: &regia_asset::CpuMesh, piece: &ClusteredPiece)
         positions: piece.positions.clone(),
         normals: piece.normals.clone(),
         uvs: pick(&source.uvs, sources),
+        uv1: pick(&source.uv1, sources),
         tangents: pick(&source.tangents, sources),
         indices: piece.indices.clone(),
         skin,
         colors: pick(&source.colors, sources),
         morph_targets: Vec::new(),
+        curvatures: pick(&source.curvatures, sources),
     }
 }
 

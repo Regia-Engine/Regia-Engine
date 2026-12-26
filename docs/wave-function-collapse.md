@@ -98,3 +98,64 @@ Algorithm" (2016), with support-count arc consistency (AC-4, Mohr &
 Henderson 1986) as the propagation mechanism; see the entry at the end of `docs/provenance.md`. The
 code in `crates/regia_procgen/src/wfc.rs` is original; do not add derivative
 code from any other WFC implementation (cleanroom rules, `docs/01-cleanroom.md`).
+
+## Tile set asset
+
+`regia_procgen::wfc_tileset` stores a socket tile set as `.wfctiles.ron` (`wfc-tileset` v1).
+Each tile is a name, a positive weight and a label on each side. `generate` compiles that
+table with `TiledModel::with_adjacency` and calls `solve_with_stats`. The grid, the per-cell
+names and the counters (`backtracks`, pinned cells, distinct tiles, `rules_ok`) come back
+together. `rules_ok` is `WfcGrid::validate`.
+
+A 2D set refuses a grid whose depth is not 1. Empty vertical labels leave that side
+unconstrained. `match_mode` `"same"` joins equal labels, unless `connections` is non-empty, in
+which case only listed pairs meet. `"edge"` joins a label to the reverse of the facing label
+and also joins listed pairs. The file does not rotate tiles: each orientation is its own record.
+
+`fixed` pins named cells before the search. `occupancy` pins cells already filled by level
+geometry to one solid tile, and a `fixed` pin on the same cell replaces it. A contradiction
+or a spent `max_backtracks` budget returns `WfcTilesetError` and no partial grid.
+
+Version 0 is a versionless file with `tiles[].edge: [east, south, west, north]`.
+`migrate_wfc_tileset` writes version 1. Agents call `procgen.wfc_generate` (at most 65 536
+cells). See `book/agents/wfc-tiles.md` and `docs/specs/wfc-tile-set.md`.
+
+```text
+generate(rules, size, seed) -> grid + names + stats
+```
+
+## Global constraints (`regia_procgen::wfc_constraints`, ADR-15977)
+
+`regia_procgen::wfc_constraints` adds three solve-request constraints on top of the AC-4 solver
+without changing `.wfctiles.ron` v1:
+
+- **Border (`BorderConstraint`):** restricts or bans a tile subset on selected outer faces
+  (`BorderSides::ALL_2D` in 2D, `BorderSides::ALL_3D` in 3D by default, with optional
+  `exclude_sides`, `invert_area` and `ban`). Applied during initialization, intersecting cleanly
+  with per-cell `CellConstraints`.
+- **Count (`CountConstraint`):** bounds the total occurrence count of a tile or tag set inside
+  `[min, max]` (with optional `eager` initialization). Tracks per-cell `Yes`/`Maybe`/`No`
+  quadstates incrementally on the solver undo trail, banning remaining candidates at `max` and
+  forcing them at `min`.
+- **Path (`PathConstraint`):** keeps chosen path tiles (by tile id, tag or socket label) forming a
+  connected region linking all `endpoints` (or a single connected component when `endpoints` is
+  empty or `single_component` is true). Supports cell adjacency (`PathConnectivity::AdjacentTiles`)
+  and directional socket-exit graphs (`PathConnectivity::TileExits`). Runs iterative Tarjan
+  articulation-point propagation, forcing cut-vertices onto the path and guiding collapse order
+  along the growing path frontier (`use_pick_heuristic`).
+
+`solve_constrained` / `solve_constrained_with_stats` / `solve_constrained_cancellable` and
+`wfc_tileset::generate_constrained` propagate global constraints in a fixed-point loop with AC-4,
+chronological backtracking, deterministic SplitMix64 restarts (`max_restarts`, default 16) and a
+bounded sub-block modification fallback (`regia_procgen::wfc_block_repair`, default 8 attempts).
+Failures return `WfcConstraintError::{InvalidModel, Unsatisfiable, GaveUp, Cancelled}` instead of
+hanging.
+
+The same constraints are available on `wfc.solve` (`tile_tags`, `border_constraints`,
+`count_constraints`, `path_constraints`, `max_restarts`, `block_repair_attempts`) and on
+`procgen.wfc_solve` and `procgen.wfc_generate` (`tile_tags`, `border`, `count`, `path`,
+`max_restarts`, `block_repair_attempts`); see `book/agents/wfc-constraints.md`.
+
+Ported constraint propagation from BorisTheBrave/DeBroglie (MIT) and sub-block modification from
+merrell42/model-synthesis (MIT, C++ files outside `third_party/`); see `docs/ported-sources.toml`
+and `docs/provenance.md`.

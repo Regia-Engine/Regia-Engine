@@ -847,7 +847,7 @@ pub fn panel(ui: &mut egui::Ui, world: &mut World, entity: Option<Entity>) {
             }
         });
         number(ui, &tr!("ed-terrain-cover-value-at-white", "Value at white"), &mut state.white);
-        let response = ui.text_edit_singleline(&mut state.path);
+        let response = ui.add(crate::controls::floor_text_line(ui, &mut state.path));
         crate::a11y_audit::name(response, egui::WidgetType::TextEdit, &tr!("ed-terrain-cover-png-path", "Cover PNG path"));
         ui.horizontal(|ui| {
             ui.label(tr!("ed-terrain-cover-paint-channel", "Paint channel"));

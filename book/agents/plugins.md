@@ -312,9 +312,21 @@ cooked, or a loader that refuses the bytes is an `AssetLoadError::Invalid` with 
 - `regia plugin sync` writes the committed `src/extensions_generated.rs` (`regia::register_extensions! { ... }`): the
   crates a game links, the `[extensions]` table and the manifests of the rest of the set. It names crates missing from
   `Cargo.toml`.
-- `regia plugin build <id> [--release] [--target-dir DIR]` writes `bin/<target-triple>/` inside the extension.
-- `regia plugin new <id> [--content]` scaffolds under `extensions/`.
+- `regia plugin build <id> [--release] [--target-dir DIR]` writes `bin/<target-triple>/` inside the extension. It first
+  builds the engine library the extension links (`regia_dylib`), then the extension against it.
+- `regia plugin new <id> [--content]` scaffolds under `extensions/`. A code extension is its own Cargo workspace: its
+  `Cargo.toml` has a `[workspace]` table, the `regia` line of the project's manifest and the engine's
+  [root patch table](../user-guide/project-structure.md#root-patch-table), both with paths written from the
+  extension's folder, and the project's `Cargo.lock` is copied beside it. The project's root `Cargo.toml` leaves
+  extensions out of its own workspace with `exclude = ["extensions"]` under `[workspace]`, which every `regia new`
+  template writes. In a project without that line the new `Cargo.toml` has no `[workspace]` table; a comment in it
+  names the line to add.
 - `regia plugin tool <id> <name> -- ARGS`.
+- `regia plugin install <dir|archive> [--user-dir DIR]`, `regia plugin uninstall <id> [--user-dir DIR]`
+  and `regia plugin update <id> <dir|archive> [--user-dir DIR]` install an out-of-process add-on.
+  They do not take `--project`. The agent methods `plugin.install`, `plugin.uninstall` and
+  `plugin.update` take a directory only; the CLI also accepts `.tar.gz`, `.tgz` and `.zip`.
+  See [Out-of-process add-on packages](addon-package.md).
 
 ## Editor
 
@@ -337,4 +349,7 @@ plugin.info {"id": "dialogue"}
 plugin.list {"state": "active"}
 plugin.reload {"id": "dialogue"}
 plugin.tool_run {"args": ["--all"], "id": "dialogue", "name": "dialogue-lint"}
+plugin.install {"path": "/tmp/sample_pack", "user_dir": "/tmp/user"}
+plugin.uninstall {"id": "sample_pack", "user_dir": "/tmp/user"}
+plugin.update {"id": "sample_pack", "path": "/tmp/sample_pack", "user_dir": "/tmp/user"}
 ```

@@ -255,7 +255,12 @@ impl FrameRenderer {
             && !view_pass
             && let Some(src) = shaded.clone()
         {
-            let matched = self.planar_reflections_for(scene.eye, scene.target, 2);
+            let matched = self.planar_reflections_for(
+                scene.eye,
+                scene.target,
+                super::camera_up_vector(self.view_up).to_array(),
+                2,
+            );
             if !matched.is_empty() {
                 let inv = view_proj.inverse();
                 if inv.to_cols_array().into_iter().all(f32::is_finite) {

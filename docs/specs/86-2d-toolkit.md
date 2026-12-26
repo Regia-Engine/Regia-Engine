@@ -372,7 +372,7 @@ touching a 3D tool. §§ 14–22 specify what that still needs.
 |---|---|---|
 | Sprites | `regia_2d::sprite::Sprite` (atlas region, tint, flips, size, 9-slice, anchor), instanced pass `regia_2d::render` + `batch` (WindowOverlay layer, one nearest sampler), `sprite.list` / `sprite.get` | sort layers and y-sort (§ 19.5); a filter choice per sprite (§ 19.3); normal maps (§ 16.2) |
 | Sprite animation | `regia_2d::animation` (`Animation`, `AnimatedSprite`), `regia_2d::frame_clip` (`.data.ron` `SpriteClip`), editor frame-animation editing | nothing blocking; clip drop from the content browser (§ 17.7) |
-| Atlases | `.atlas.ron` v1; cook packing in `regia_asset_pipeline::atlas_cook` (texture_packer, deterministic order, trim, extrude) | per-platform page cap and normal-map companion pages (§ 19.4, § 16.2) |
+| Atlases | `.atlas.ron` v2; cook packing in `regia_asset_pipeline::atlas_cook` (texture_packer, deterministic order, trim, extrude) | per-platform page cap and normal-map companion pages (§ 19.4, § 16.2) |
 | Tile layers, tilesets | `regia_2d::tilemap` (`.tilemap.ron` v2: orthogonal, isometric, staggered, hexagonal), Tiled import, per-tile data `regia_2d::tile_data` (`regia.collision_polygons`, `regia.navigation_polygons`, `regia.occlusion_polygons`, `regia.alternatives`), editor tileset editor | runtime consumers of the tile shapes: collision (§ 18.3) and occlusion (§ 16.3); per-layer sort layer and y-sort (§ 19.5) |
 | Auto-tiling, stamps | §§ 2–5 and 12 (`regia_2d::autotile`, `tilepatterns`, `.autotile.ron` v2, Edge16, Blob47, Rules, WangCorner), `tilemap.*` methods | nothing |
 | Ortho camera | `regia_2d::camera` (`OrthoCamera`, `Camera2dView`, `PixelPerfect`, `Letterbox`), `regia_framework::camera::ortho` (`Camera2d`, `Camera2dFollow`, screen↔world), `view2d.get` | project-level defaults (§ 15); smooth sub-pixel scrolling (§ 19.2) |
@@ -506,7 +506,7 @@ the sprite color; values above 1 are kept in the accumulation target and clamp a
 
 - **Sprites.** The cook packs a sprite sheet's companion normal images (`name_n.png` beside `name.png`, or an
   atlas source entry's `normal` image) into a second set of pages with the same rects as the color pages, and
-  writes them as a second cooked atlas `name.normal.atlas.ron` (the existing `.atlas.ron` v1 shape, no new
+  writes them as a second cooked atlas `name.normal.atlas.ron` (the existing cooked `SpriteAtlas` shape, no new
   fields). `SpriteNormalMap { atlas }` names it; the sprite pass looks up the same sprite name. A missing name
   logs `sprite_normal_missing` once and the sprite shades flat.
 - **Tiles.** A tileset property `regia.normal_image` (relative path, the same tile grid as the color image)

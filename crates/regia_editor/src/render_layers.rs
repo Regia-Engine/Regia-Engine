@@ -431,7 +431,7 @@ pub fn section(ui: &mut egui::Ui, root: &Path) {
             for (bit, text) in (0..RENDER_LAYER_COUNT).zip(draft.boxes.iter_mut()) {
                 ui.label(tr!("ed-render-layers-bit", "Bit { $bit }", bit = bit));
                 let response = ui.add(
-                    egui::TextEdit::singleline(text)
+                    crate::controls::floor_singleline(ui, text)
                         .hint_text(numbered(bit))
                         .desired_width(160.0),
                 );

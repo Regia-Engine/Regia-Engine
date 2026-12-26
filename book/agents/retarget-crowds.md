@@ -4,9 +4,11 @@ Spec: `docs/specs/85-retarget-crowds.md` (ADR-1857).
 
 - `anim.retarget_check` checks how well one rig's animation retargets onto another rig before
   anyone looks at it on screen.
+- `anim.retarget_live_start`, `anim.retarget_live_push` and `anim.retarget_live_stop` retarget poses
+  as they arrive, one pose in and one pose out.
 - `anim.crowd_status` reads a crowd's counters and one agent's playback state.
 
-Both methods are read-only.
+`anim.retarget_check` and `anim.crowd_status` are read-only.
 
 ## Check a retarget
 
@@ -106,6 +108,37 @@ in order:
 To compare, run the check once with the goals and once without (`ik_goals: []`). Without goals, a rig with longer or
 shorter legs than its hip height says shows the slide in `target_foot_skate`.
 
+### Compare the solvers
+
+A setup picks one of two solvers (`docs/formats/retarget-ron.md`):
+
+- `Transfer` (default) gives every bone the source's direction. On a body of other proportions the
+  hands and feet then land somewhere else.
+- `WholeBody` starts from that pose and solves the hips and every mapped humanoid joint together, so
+  that the hands and feet reach the source's scaled positions and no joint leaves its range.
+
+`foot_plant` holds each foot where it lands. Pass `solver` or `foot_plant` to try them without
+editing the setup; the result then compares both solvers on the clip. `compare: true` compares them
+with the setup's own choice, and `compare: false` leaves the comparison out.
+
+```json
+{"method": "anim.retarget_check",
+ "params": {"source": 4294967310, "target": 4294967311, "clip": "walk",
+            "solver": "WholeBody", "foot_plant": true}}
+→ { ..., "solver": "WholeBody", "foot_plant": true,
+    "comparison": { "transfer":   { "foot_slide": ..., "joint_limit_hits": ..., "hand_reach_error_max": ...,
+                                    "hand_reach_error_mean": ..., "planted_frames": ... },
+                    "whole_body": { ... } } }
+```
+
+- `foot_slide` is the farthest a planted foot moves along the ground from where it landed, in meters.
+- `joint_limit_hits` counts joint-frames more than half a degree past the joint's range.
+- `hand_reach_error_max` and `hand_reach_error_mean` are how far the hands are from the source's hand
+  positions relative to the hips, times the scale, in meters.
+- `planted_frames` counts foot-frames on the ground. It is the same for both solvers.
+
+`comparison` is `null` without a `clip`. The rest of the report describes the chosen solver.
+
 ### Issue codes
 
 `ok` is true when `issues` holds nothing but `facing_turned`.
@@ -123,6 +156,61 @@ shorter legs than its hip height says shows the slide in `target_foot_skate`.
 | `goal_not_a_chain` | An IK goal's target joints are not a parent → child chain (a twist joint in between). The bake skips the goal. |
 | `goal_unreached` | A full-weight IK goal's end stays more than 1 cm from its goal: the target chain cannot reach it. |
 | `goal_slide` | A `Contacts` goal's end moves more than 1 cm over a planted run. |
+
+## Retarget live poses
+
+A live session takes poses of one rig, frame by frame, and gives the pose of another. Use it for a
+tracker, a stream or a puppet. Both rigs are entities with a `SkinnedMesh`. Start one:
+
+```json
+{"method": "anim.retarget_live_start",
+ "params": {"source": 4294967310, "target": 4294967311, "solver": "WholeBody",
+            "foot_plant": true, "look_back": 2.0}}
+→ { "session": 1, "source_joints": ["Hips", ...], "target_joints": ["pelvis", ...],
+    "mapped_joints": 20, "solver": "WholeBody", "foot_plant": true, "latency_frames": 1 }
+```
+
+- `setup` takes `.retarget.ron` text as in `anim.retarget_check`. `solver` and `foot_plant` replace the
+  setup's.
+- `latency_frames` is 0 without foot planting and 1 with it: a foot's speed needs the frame after.
+- `look_back` is how many seconds of past frames say where the ground is (0 to 30, default 2). Give it
+  two strides.
+
+Push captured frames. `rotations` are local, `[x, y, z, w]`, in the order of `source_joints`; `null`
+marks a joint the tracker lost, which holds its last good value. `translations` and `dt` (seconds
+since the previous frame, default 1/60) are optional:
+
+```json
+{"method": "anim.retarget_live_push",
+ "params": {"session": 1, "poses": [{"dt": 0.0167, "rotations": [[0, 0, 0, 1], null, [0, 0.1, 0, 0.995]]}]}}
+→ { "session": 1, "pushed": 12, "frame": 10, "missing": 1, "latency_s": 0.0167, "applied": true,
+    "pose": { "rotations": [[x, y, z, w], ...], "translations": [[x, y, z], ...] } }
+```
+
+- `pushed` counts the frames so far. `frame` is the frame (from 0) that `pose` belongs to, `null` on
+  the first push of a session with foot planting.
+- `applied` is true when the pose was written to the target rig's joints. A target that plays its own
+  `Animator` is left alone.
+- To try a session without a tracker, push frames of a clip the source rig plays:
+
+```json
+{"method": "anim.retarget_live_push",
+ "params": {"session": 1, "clip": "walk", "time": 0.0, "frames": 60, "dt": 0.0167}}
+```
+
+One call takes at most 240 poses, and every pose is checked before the first one is pushed. Four
+sessions can be open. Close each one:
+
+```json
+{"method": "anim.retarget_live_stop", "params": {"session": 1}}
+→ { "session": 1, "pushed": 12, "frame": 11, "applied": true, "pose": { ... } }
+```
+
+With foot planting the stop gives the last frame, which was waiting for its successor. Without it,
+`pose` is `null`.
+
+`Contacts` IK goals need the whole clip and are not solved live; foot planting covers their legs.
+In code, use `regia_animation::LiveRetargeter`: after the first few frames it allocates nothing.
 
 ## Observe a crowd
 
@@ -188,4 +276,11 @@ The reason code is in `error.data.code`; the message repeats it as a `[code]` pr
 - `no_common_roles` (bad parameters): the two rigs share no role.
 - `bad_skeleton` (bad parameters): a rig's skeleton has a parent list that does not match its joints
   (a different length, or a parent index past the last joint).
+- `bad_solver` (bad parameters): `solver` is not `Transfer` or `WholeBody`.
+- `bad_foot_plant` (bad parameters): `foot_plant` is not a boolean.
+- `bad_look_back` (bad parameters): `look_back` is not a number from 0 to 30.
+- `too_many_live_sessions` (bad parameters): four live sessions are open. Stop one first.
+- `unknown_live_session` (not found, `F0003`): no open session has this id.
+- `bad_live_pose` (bad parameters): a pushed pose has the wrong shape or a non-finite number, `dt` is
+  outside 0 to 1 second, or a call has no pose or more than 240.
 - `bad_agent` (bad parameters): `agent` is not a non-negative integer.

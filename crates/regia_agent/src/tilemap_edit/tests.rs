@@ -46,6 +46,7 @@ fn app_sized(width: u32, height: u32) -> App {
             spacing: 0,
             margin: 0,
             tiles: Vec::new(),
+            properties: std::collections::BTreeMap::new(),
         }],
         layers: vec![
             MapLayer::Tiles(TileLayer {

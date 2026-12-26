@@ -97,6 +97,8 @@ fn terrain_json(t: Option<&LevelTerrain>) -> Value {
             "layers": t.layers,
             "map": t.map,
             "world_width_m": t.world_width_m,
+            "world_depth_m": t.world_depth_m,
+            "grid_origin_m": t.grid_origin_m,
             "height_scale_m": t.height_scale_m,
             "height_offset_m": t.height_offset_m,
             "sample_layout": t.sample_layout.as_str(),
@@ -206,6 +208,15 @@ pub fn load_level_terrain(world: &mut World, params: &Value) -> Result<Value, Rp
             .as_ref()
             .and_then(|s| s.source_mapping)
             .map(|m| crate::terrain_source::mapping_json(&m)),
+        "source_grid": source
+            .as_ref()
+            .and_then(|s| {
+                let m = s.source_mapping?;
+                Some(json!({
+                    "spacing_m": [m.cell_m, s.source_spacing_z_m.unwrap_or(m.cell_m)],
+                    "missing_samples": s.source_valid_mask.as_ref().map_or(0, |mask| mask.missing),
+                }))
+            }),
     }))
 }
 

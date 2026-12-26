@@ -30,8 +30,15 @@ use regia_core::version::{self, VersionStep};
 use serde::{Deserialize, Serialize};
 
 /// Current `.render_job.ron` version (v2: the `bindings` table, ADR-1880; v3: `output.encode`, the
-/// encoder settings of format `webm`, ADR-3369; v4: the `product` block, ADR-2757).
-pub const RENDER_JOB_FORMAT_VERSION: u32 = 4;
+/// encoder settings of format `webm`, ADR-3369; v4: the `product` block, ADR-2757; v5: `camera`,
+/// `exposure_ev` and `setup`, ADR-17263).
+pub const RENDER_JOB_FORMAT_VERSION: u32 = 5;
+
+/// Most calls a job's `setup` list may hold.
+pub const MAX_SETUP_CALLS: usize = 64;
+
+/// The fixed exposures `exposure_ev` accepts, EV100 (the range of `render.set_exposure_settings`).
+pub const EXPOSURE_EV_RANGE: std::ops::RangeInclusive<f32> = -20.0..=30.0;
 
 /// Most entries of a job's `bindings` table.
 pub const MAX_JOB_BINDINGS: usize = 1024;
@@ -253,6 +260,21 @@ pub enum JobBinding {
     Guid(String),
 }
 
+/// One agent-protocol call a job makes before it starts (v5, ADR-17263).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SetupCall {
+    /// The method, such as `"level.set_look"`. The `render.out_*` methods are refused: a job does not
+    /// start or stop jobs.
+    pub method: String,
+    /// Its parameters, the object the method takes on the wire (default: an empty one).
+    #[serde(default = "empty_params")]
+    pub params: serde_json::Value,
+}
+
+fn empty_params() -> serde_json::Value {
+    serde_json::Value::Object(serde_json::Map::new())
+}
+
 /// The value of a timed pick: a label, or the labels of a multi group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PickValue {
@@ -339,6 +361,19 @@ pub struct RenderJob {
     /// removes it at the end.
     #[serde(default)]
     pub bindings: std::collections::BTreeMap<String, JobBinding>,
+    /// The camera entity the job renders from and its `shots` drive (v5, ADR-17263). Absent: the game's
+    /// primary camera.
+    #[serde(default)]
+    pub camera: Option<JobBinding>,
+    /// A fixed exposure for the run, EV100 (v5, ADR-17263): what `render.set_exposure_settings` with
+    /// this `exposure_ev`, `auto_exposure: false` and `use_physical_camera: false` sets. The settings
+    /// come back at the end. A camera that pins its own `exposure_ev` keeps it.
+    #[serde(default)]
+    pub exposure_ev: Option<f32>,
+    /// Protocol calls made in order before the job starts (v5, ADR-17263), as if a client had made
+    /// them first: their effects stay after the job.
+    #[serde(default)]
+    pub setup: Vec<SetupCall>,
     /// Output directory of the job (confined like `render.out_start` `out`).
     pub out: String,
     /// Output path template under `out` (default [`DEFAULT_PATH`]).
@@ -476,16 +511,11 @@ impl RenderJob {
             if target.is_empty() {
                 return invalid("a binding has an empty target name".into());
             }
-            match binding {
-                JobBinding::Name(name) if name.is_empty() => {
-                    return invalid(format!("binding `{target}`: the entity name is empty"));
-                }
-                JobBinding::Guid(text) if text.parse::<regia_core::id::Guid>().is_err() => {
-                    return invalid(format!("binding `{target}`: `{text}` is not a guid"));
-                }
-                _ => {}
-            }
+            binding
+                .validate()
+                .map_err(|m| RenderJobError::Invalid(format!("binding `{target}`: {m}")))?;
         }
+        self.validate_view()?;
         let mut names = std::collections::BTreeSet::new();
         for take in &self.takes {
             if !is_valid_name(&take.name) {
@@ -518,6 +548,46 @@ impl RenderJob {
         Ok(())
     }
 
+    /// The checks of what the frames show: the camera reference, the exposure and the setup calls.
+    fn validate_view(&self) -> Result<(), RenderJobError> {
+        let invalid = |m: String| Err(RenderJobError::Invalid(m));
+        if let Some(camera) = &self.camera {
+            camera
+                .validate()
+                .map_err(|m| RenderJobError::Invalid(format!("`camera`: {m}")))?;
+        }
+        if let Some(ev) = self.exposure_ev
+            && !EXPOSURE_EV_RANGE.contains(&ev)
+        {
+            return invalid(format!(
+                "`exposure_ev` {ev} must be from {} to {}",
+                EXPOSURE_EV_RANGE.start(),
+                EXPOSURE_EV_RANGE.end()
+            ));
+        }
+        if self.setup.len() > MAX_SETUP_CALLS {
+            return invalid(format!(
+                "the job has {} setup calls; the limit is {MAX_SETUP_CALLS}",
+                self.setup.len()
+            ));
+        }
+        for (index, call) in self.setup.iter().enumerate() {
+            if call.method.is_empty() {
+                return invalid(format!("setup call {index} names no method"));
+            }
+            if call.method.starts_with("render.out_") {
+                return invalid(format!("setup call {index}: a job cannot call `{}`", call.method));
+            }
+            if !call.params.is_object() {
+                return invalid(format!(
+                    "setup call {index} (`{}`): `params` must be a map of named parameters",
+                    call.method
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The checks of a product job: its paths, its timed picks and view keys, and the settings a raster frame of
     /// the lean renderer has no meaning for.
     fn validate_product(&self, product: &ProductCapture) -> Result<(), RenderJobError> {
@@ -532,6 +602,17 @@ impl RenderJob {
             return invalid(
                 "`bindings` plays a sequence in the world, and a product job renders no world".into(),
             );
+        }
+        for (name, set) in [
+            ("camera", self.camera.is_some()),
+            ("exposure_ev", self.exposure_ev.is_some()),
+            ("setup", !self.setup.is_empty()),
+        ] {
+            if set {
+                return invalid(format!(
+                    "`{name}` is about the world, and a product job renders no world"
+                ));
+            }
         }
         if self.shots.is_some() && !product.view.is_empty() {
             return invalid("give the camera path as `shots` or as `product.view`, not both".into());
@@ -597,6 +678,19 @@ impl RenderJob {
     }
 }
 
+impl JobBinding {
+    /// Checks the reference on its own: a non-empty name, a well-formed guid.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Name(name) if name.is_empty() => Err("the entity name is empty".into()),
+            Self::Guid(text) if text.parse::<regia_core::id::Guid>().is_err() => {
+                Err(format!("`{text}` is not a guid"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 impl TakeRange {
     /// Checks the range on its own: frames and seconds non-empty and finite, names non-empty.
     pub fn validate(&self) -> Result<(), String> {
@@ -639,8 +733,9 @@ impl TakeRange {
 }
 
 /// The `.render_job.ron` migration chain. v1 → v2 (ADR-1880) only added the optional
-/// `bindings` table, v2 → v3 (ADR-3369) only the optional `output.encode` and v3 → v4 (ADR-2757)
-/// only the optional `product` block, so an older job parses as the current version unchanged and
+/// `bindings` table, v2 → v3 (ADR-3369) only the optional `output.encode`, v3 → v4 (ADR-2757) only the
+/// optional `product` block and v4 → v5 (ADR-17263) only the optional `camera`, `exposure_ev` and
+/// `setup`, so an older job parses as the current version unchanged and
 /// each step only bumps the version. (The product block was v3 on the jewelry line before it met
 /// ADR-3369's v3; both fields are optional, so a v3 file of either line loads and saves as v4.)
 fn render_job_migrations() -> &'static [VersionStep<RenderJob>] {
@@ -658,6 +753,11 @@ fn render_job_migrations() -> &'static [VersionStep<RenderJob>] {
         VersionStep {
             from: 3,
             to: 4,
+            migrate: |_| Ok(()),
+        },
+        VersionStep {
+            from: 4,
+            to: 5,
             migrate: |_| Ok(()),
         },
     ]
@@ -684,6 +784,7 @@ pub fn render_job_schema_fingerprint() -> String {
         serde_variant_names::<TakeRange>(),
         serde_variant_names::<CutAt>(),
         serde_variant_names::<JobBinding>(),
+        serde_field_names::<SetupCall>(),
         serde_field_names::<ProductCapture>(),
         serde_field_names::<OptionChange>(),
         serde_field_names::<ProductViewKey>(),
@@ -769,6 +870,18 @@ mod tests {
             shots: Some("cine/trailer.shots.ron".into()),
             sequence: Some("cine/trailer.seq.ron".into()),
             bindings: [("hero".to_string(), JobBinding::Name("Hero".into()))].into(),
+            camera: Some(JobBinding::Guid("00000000-0000-0000-0000-00000000002a".into())),
+            exposure_ev: Some(12.5),
+            setup: vec![
+                SetupCall {
+                    method: "level.set_look".into(),
+                    params: serde_json::json!({ "look": { "exposure_bias_ev": 0.5, "tags": ["a", null, true] } }),
+                },
+                SetupCall {
+                    method: "render.get_exposure_settings".into(),
+                    params: empty_params(),
+                },
+            ],
             out: "renders/trailer".into(),
             path: "{date}/{take}/{job}_{take}_{frame}".into(),
             output: OutputSettings {
@@ -860,15 +973,15 @@ mod tests {
 
     #[test]
     fn a_newer_version_is_refused_before_the_shape_is_read() {
-        // Version 5 with a field v4 does not know: the version check runs first.
+        // Version 6 with a field v5 does not know: the version check runs first.
         let error =
-            RenderJob::from_ron(r#"(version: 5, out: "r", takes: [], future_field: 1)"#).expect_err("newer");
+            RenderJob::from_ron(r#"(version: 6, out: "r", takes: [], future_field: 1)"#).expect_err("newer");
         assert!(
             matches!(
                 error,
                 RenderJobError::Version {
-                    found: 5,
-                    expected: 4
+                    found: 6,
+                    expected: 5
                 }
             ),
             "{error}"
@@ -920,6 +1033,38 @@ mod tests {
                 r#"(version: 1, name: ".hidden", out: "r", takes: [(name: "a", range: Whole)])"#,
                 "job name",
             ),
+            (
+                r#"(version: 5, out: "r", camera: Some(Name("")), takes: [(name: "a", range: Whole)])"#,
+                "`camera`: the entity name is empty",
+            ),
+            (
+                r#"(version: 5, out: "r", camera: Some(Guid("no")), takes: [(name: "a", range: Whole)])"#,
+                "`camera`: `no` is not a guid",
+            ),
+            (
+                r#"(version: 5, out: "r", exposure_ev: Some(30.5), takes: [(name: "a", range: Whole)])"#,
+                "`exposure_ev` 30.5 must be from -20 to 30",
+            ),
+            (
+                r#"(version: 5, out: "r", exposure_ev: Some(NaN), takes: [(name: "a", range: Whole)])"#,
+                "`exposure_ev`",
+            ),
+            (
+                r#"(version: 5, out: "r", setup: [(method: "")], takes: [(name: "a", range: Whole)])"#,
+                "setup call 0 names no method",
+            ),
+            (
+                r#"(version: 5, out: "r", setup: [(method: "a.b"), (method: "render.out_job")], takes: [(name: "a", range: Whole)])"#,
+                "setup call 1: a job cannot call `render.out_job`",
+            ),
+            (
+                r#"(version: 5, out: "r", setup: [(method: "a.b", params: [1])], takes: [(name: "a", range: Whole)])"#,
+                "`params` must be a map",
+            ),
+            (
+                r#"(version: 5, out: "r", exposure_ev: Some(3.0), product: Some((package: "p")), takes: [(name: "a", range: Whole)])"#,
+                "`exposure_ev` is about the world",
+            ),
         ];
         for (text, needle) in cases {
             let error = RenderJob::from_ron(text).expect_err(text);
@@ -952,6 +1097,28 @@ mod tests {
         );
         job.cuts = vec![CutAt::Seconds(f64::NAN)];
         assert!(job.validate().is_err());
+        job.cuts.clear();
+        job.setup = vec![
+            SetupCall {
+                method: "agent.hello".into(),
+                params: empty_params(),
+            };
+            MAX_SETUP_CALLS + 1
+        ];
+        assert!(
+            job.validate()
+                .is_err_and(|e| e.to_string().contains("limit is 64"))
+        );
+    }
+
+    #[test]
+    fn a_v4_job_loads_as_v5_without_a_camera_an_exposure_or_setup_calls() {
+        let job = RenderJob::from_ron(
+            r#"(version: 4, out: "r", takes: [(name: "a", range: Whole)], shots: Some("a.shots.ron"))"#,
+        )
+        .expect("a v4 job loads");
+        assert_eq!(job.version, 5);
+        assert_eq!((job.camera, job.exposure_ev, job.setup.len()), (None, None, 0));
     }
 
     #[test]
@@ -977,6 +1144,10 @@ mod tests {
             print.contains("bindings") && print.contains("Name,Guid"),
             "{print}"
         );
+        assert!(
+            print.contains("camera,exposure_ev,setup") && print.contains("method,params"),
+            "v5 camera, exposure and setup calls: {print}"
+        );
         assert!(print.contains("keyframe_interval"), "v3 encode settings: {print}");
         assert!(
             print.contains("package,build,options,view") && print.contains("One,Many"),
@@ -984,21 +1155,21 @@ mod tests {
         );
         assert_eq!(
             render_job_migration_sources(),
-            vec![1, 2, 3],
-            "v1 -> v2 -> v3 -> v4"
+            vec![1, 2, 3, 4],
+            "v1 -> v2 -> v3 -> v4 -> v5"
         );
     }
 
     #[test]
     fn a_v1_job_migrates_to_the_current_version_and_the_binding_table_is_checked() {
-        // v1 migrates through v2 and v3 to the current version (4 since ADR-2757: `product`).
+        // v1 migrates through v2 and v3 to the current version.
         let job = RenderJob::from_ron(minimal()).expect("a v1 job loads");
         assert_eq!(job.version, RENDER_JOB_FORMAT_VERSION);
-        assert_eq!(job.version, 4);
+        assert_eq!(job.version, RENDER_JOB_FORMAT_VERSION);
         assert!(job.bindings.is_empty() && job.output.encode.is_none());
         assert!(job.product.is_none());
         let saved = job.to_ron().expect("saves");
-        assert!(saved.contains("version: 4"), "{saved}");
+        assert!(saved.contains("version: 5"), "{saved}");
         assert_eq!(RenderJob::from_ron(&saved).expect("re-parses"), job);
 
         let bound = RenderJob::from_ron(
@@ -1083,12 +1254,12 @@ mod tests {
     }
 
     #[test]
-    fn a_v2_job_loads_at_v4_with_no_product() {
+    fn a_v2_job_loads_at_the_current_version_with_no_product() {
         let job = RenderJob::from_ron(
             r#"(version: 2, out: "r", takes: [(name: "a", range: Frames(start: 0, end: 2))])"#,
         )
         .expect("a v2 job loads");
-        assert_eq!(job.version, 4);
+        assert_eq!(job.version, RENDER_JOB_FORMAT_VERSION);
         assert_eq!(job.product, None);
     }
 

@@ -117,13 +117,54 @@ pub fn button(ui: &mut Ui, kind: ButtonKind, text: &str) -> Response {
     ))
 }
 
+/// A button at least [`crate::brand_motion::MIN_TARGET_POINTS`] tall (or the style's interact
+/// size, when that is taller). `Button::small` drops the interact-size floor, so callers add this
+/// instead of `Ui::small_button`.
+pub fn floor_button<'a>(ui: &Ui, atoms: impl egui::IntoAtoms<'a>) -> egui::Button<'a> {
+    let height = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(crate::brand_motion::MIN_TARGET_POINTS);
+    egui::Button::new(atoms).min_size(egui::vec2(0.0, height))
+}
+
+/// A single-line [`egui::TextEdit`] at least [`crate::brand_motion::MIN_TARGET_POINTS`] tall (or
+/// the style's interact size). `TextEdit::singleline` defaults its minimum size to zero and does
+/// not read the interact size, so the height is set here.
+pub fn floor_singleline<'t>(ui: &Ui, text: &'t mut dyn egui::TextBuffer) -> egui::TextEdit<'t> {
+    let height = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(crate::brand_motion::MIN_TARGET_POINTS);
+    egui::TextEdit::singleline(text).min_size(egui::vec2(0.0, height))
+}
+
+/// [`floor_singleline`] for a `text_edit_singleline` call site (`ui.add(floor_text_line(ui, text))`).
+pub fn floor_text_line<'t>(ui: &Ui, text: &'t mut dyn egui::TextBuffer) -> egui::TextEdit<'t> {
+    floor_singleline(ui, text)
+}
+
+/// Glyph plus `text` for a [`crate::theme::Tone`] status, keeping the theme color at the call
+/// site. The glyph is the same signal as [`crate::brand_motion::tone_text`].
+#[must_use]
+pub fn status_line(tone: crate::theme::Tone, text: impl AsRef<str>) -> String {
+    let brand = match tone {
+        crate::theme::Tone::Error => crate::brand_motion::Tone::Error,
+        crate::theme::Tone::Warn => crate::brand_motion::Tone::Warn,
+        crate::theme::Tone::Ok => crate::brand_motion::Tone::Ok,
+    };
+    crate::brand_motion::tone_text(brand, text.as_ref())
+}
+
 /// Adds a single-line text field editing `text` that shows `hint` while empty, sized to the
 /// available width. The focus ring is the theme's (`theme::paint_focus_ring`,
 /// `focus_visible::paint`).
 pub fn text_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {
     let tokens = crate::theme::ui_tokens(ui.ctx());
     ui.add(
-        egui::TextEdit::singleline(text)
+        floor_singleline(ui, text)
             .hint_text(RichText::new(hint).color(tokens.muted))
             .desired_width(f32::INFINITY),
     )

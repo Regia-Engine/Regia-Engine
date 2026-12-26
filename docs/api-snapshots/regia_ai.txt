@@ -444,11 +444,14 @@ BtTaskRegistry	pub struct BtTaskRegistry { .. }
 BtTaskRegistry impl Default	derive(Default)
 BtTaskRegistry impl Resource	derive(Resource)
 BtTaskRegistry::construct	pub fn construct(&self, _: &str) -> Option<Box<dyn BtTask>>
+BtTaskRegistry::doc	pub fn doc(&self, _: &str) -> Option<&crate::task::TaskDoc>
+BtTaskRegistry::documented_paths	pub fn documented_paths(&self) -> impl Iterator<Item = &str>
 BtTaskRegistry::is_empty	pub fn is_empty(&self) -> bool
 BtTaskRegistry::is_presentation	pub fn is_presentation(&self, _: &str) -> bool
 BtTaskRegistry::len	pub fn len(&self) -> usize
 BtTaskRegistry::mark_presentation	pub fn mark_presentation(&mut self, _: impl Into<String>)
 BtTaskRegistry::register	pub fn register<T: crate::task::BtTaskRegistration + 'static>(&mut self)
+BtTaskRegistry::register_doc	pub fn register_doc(&mut self, _: impl Into<String>, _: crate::task::TaskDoc)
 BtTaskRegistry::register_factory	pub fn register_factory(&mut self, _: impl Into<String>, _: impl Fn() -> Box<dyn BtTask> + Send + Sync + 'static)
 BtTaskRegistry::task_paths	pub fn task_paths(&self) -> impl Iterator<Item = &str>
 BtValueKind	pub enum BtValueKind { Bool, Int, Float, Tag, Entity }
@@ -574,6 +577,27 @@ DetectionSample impl Debug	derive(Debug)
 DetectionSample impl Default	impl Default for DetectionSample
 DetectionSample impl PartialEq	derive(PartialEq)
 DetectionSample impl Reflect	derive(Reflect)
+EjectArg	pub struct EjectArg { pub convert: String, pub required: bool, pub by_ref: bool }
+EjectArg impl Clone	derive(Clone)
+EjectArg impl Debug	derive(Debug)
+EjectArg impl Eq	derive(Eq)
+EjectArg impl PartialEq	derive(PartialEq)
+EjectCall	pub struct EjectCall { pub function: String, pub args: Vec<EjectArg>, pub result: EjectResult }
+EjectCall impl Clone	derive(Clone)
+EjectCall impl Debug	derive(Debug)
+EjectCall impl Eq	derive(Eq)
+EjectCall impl PartialEq	derive(PartialEq)
+EjectCall::arg	pub fn arg(self, _: impl Into<String>) -> Self
+EjectCall::arg_ref	pub fn arg_ref(self, _: impl Into<String>) -> Self
+EjectCall::new	pub fn new(_: impl Into<String>, _: EjectResult) -> Self
+EjectCall::required	pub fn required(self, _: impl Into<String>) -> Self
+EjectCall::required_ref	pub fn required_ref(self, _: impl Into<String>) -> Self
+EjectResult	pub enum EjectResult { Bool, Some, Done }
+EjectResult impl Clone	derive(Clone)
+EjectResult impl Copy	derive(Copy)
+EjectResult impl Debug	derive(Debug)
+EjectResult impl Eq	derive(Eq)
+EjectResult impl PartialEq	derive(PartialEq)
 FORMATION_FORMAT_VERSION	pub const FORMATION_FORMAT_VERSION: u32
 FORMATION_HUNGARIAN_LIMIT_MAX	pub const FORMATION_HUNGARIAN_LIMIT_MAX: usize
 FORMATION_HUNGARIAN_MAX	pub const FORMATION_HUNGARIAN_MAX: usize
@@ -731,10 +755,12 @@ LogicAuthority impl Resource	derive(Resource)
 LogicGraph	pub struct LogicGraph { .. }
 LogicGraph impl Component	derive(Component)
 LogicGraph::compile	pub fn compile(_: &LogicGraphDef, _: &BtTaskRegistry) -> Result<Self, LogicGraphError>
+LogicGraph::compiled_view	pub fn compiled_view(&self) -> Option<CompiledLogicGraph>
 LogicGraph::debug_lists	pub fn debug_lists(&self) -> (&[String], &[String], &[String])
 LogicGraph::def	pub fn def(&self) -> &LogicGraphDef
 LogicGraph::evaluations_last_tick	pub fn evaluations_last_tick(&self) -> u32
 LogicGraph::has_rule	pub fn has_rule(&self, _: &str) -> bool
+LogicGraph::is_ejected	pub fn is_ejected(&self) -> bool
 LogicGraph::is_paused	pub fn is_paused(&self) -> bool
 LogicGraph::is_started	pub fn is_started(&self) -> bool
 LogicGraph::is_stepping	pub fn is_stepping(&self) -> bool
@@ -747,6 +773,7 @@ LogicGraph::rule_order	pub fn rule_order(&self) -> impl Iterator<Item = &str>
 LogicGraph::rule_stats	pub fn rule_stats(&self) -> impl Iterator<Item = (&str, u64, u64, Option<u64>, u64, bool)>
 LogicGraph::scope_view	pub fn scope_view<'a>(&'a self, _: &'a World, _: Entity) -> LogicScopeView<'a>
 LogicGraph::send_event	pub fn send_event(&mut self, _: impl Into<String>)
+LogicGraph::send_event_with	pub fn send_event_with(&mut self, _: impl Into<String>, _: LogicEventPayload)
 LogicGraph::set_debug	pub fn set_debug(&mut self, _: &[String], _: &[String], _: &[String])
 LogicGraph::step	pub fn step(&mut self)
 LogicGraph::steps_until_timer	pub fn steps_until_timer(&self) -> Option<u64>
@@ -777,14 +804,16 @@ LogicGraphStatus impl PartialEq	derive(PartialEq)
 LogicGraphStatus impl Reflect	derive(Reflect)
 LogicGraphStatus::of	pub fn of(_: &LogicGraph) -> Self
 LogicGraphStatus::of_in	pub fn of_in(_: &LogicGraph, _: Option<&LogicWorldBlackboards>) -> Self
-LogicInbox	pub struct LogicInbox { pub events: Vec<String> }
+LogicInbox	pub struct LogicInbox { pub events: Vec<String>, pub payloads: Vec<(usize, LogicEventPayload)> }
 LogicInbox impl Clone	derive(Clone)
 LogicInbox impl Component	derive(Component)
 LogicInbox impl Debug	derive(Debug)
 LogicInbox impl Default	derive(Default)
 LogicInbox impl PartialEq	derive(PartialEq)
 LogicInbox impl Reflect	derive(Reflect)
+LogicInbox::payload	pub fn payload(&self, _: usize) -> Option<&LogicEventPayload>
 LogicInbox::push	pub fn push(&mut self, _: impl Into<String>)
+LogicInbox::push_with	pub fn push_with(&mut self, _: impl Into<String>, _: LogicEventPayload)
 LostReason	pub enum LostReason { Expired, Evicted, Despawned }
 LostReason impl Clone	derive(Clone)
 LostReason impl Copy	derive(Copy)
@@ -846,6 +875,25 @@ ParallelPolicy impl Eq	derive(Eq)
 ParallelPolicy impl PartialEq	derive(PartialEq)
 ParallelPolicy impl Reflect	derive(Reflect)
 ParallelPolicy impl Serialize	derive(Serialize)
+ParamDoc	pub struct ParamDoc { pub key: String, pub kind: ParamKind, pub default: Option<crate::state_tree::Literal>, pub help: String, pub asset_kind: Option<String> }
+ParamDoc impl Clone	derive(Clone)
+ParamDoc impl Debug	derive(Debug)
+ParamDoc impl Deserialize	derive(Deserialize)
+ParamDoc impl PartialEq	derive(PartialEq)
+ParamDoc impl Serialize	derive(Serialize)
+ParamDoc::new	pub fn new(_: impl Into<String>, _: ParamKind, _: impl Into<String>) -> Self
+ParamDoc::with_asset_kind	pub fn with_asset_kind(mut self, _: impl Into<String>) -> Self
+ParamDoc::with_default	pub fn with_default(mut self, _: crate::state_tree::Literal) -> Self
+ParamKind	pub enum ParamKind { Int, Number, Text, Bool, Entity, Asset, Key }
+ParamKind impl Clone	derive(Clone)
+ParamKind impl Copy	derive(Copy)
+ParamKind impl Debug	derive(Debug)
+ParamKind impl Deserialize	derive(Deserialize)
+ParamKind impl Eq	derive(Eq)
+ParamKind impl PartialEq	derive(PartialEq)
+ParamKind impl Serialize	derive(Serialize)
+ParamKind::accepts	pub fn accepts(self, _: &crate::state_tree::Literal) -> bool
+ParamKind::name	pub fn name(self) -> &'static str
 PathAgentSpec	pub struct PathAgentSpec { pub radius: f32, pub height: f32, pub step_up: f32, pub step_down: f32, pub profile: u8, pub extents: Vec3 }
 PathAgentSpec impl Clone	derive(Clone)
 PathAgentSpec impl Copy	derive(Copy)
@@ -1362,6 +1410,23 @@ Stimulus impl Debug	derive(Debug)
 Stimulus impl Default	impl Default for Stimulus
 Stimulus impl PartialEq	derive(PartialEq)
 Stimulus impl Reflect	derive(Reflect)
+TaskDoc	pub struct TaskDoc { pub category: String, pub label: String, pub summary: String, pub params: Vec<ParamDoc>, pub presentation: bool, pub eject: Option<TaskEject> }
+TaskDoc impl Clone	derive(Clone)
+TaskDoc impl Debug	derive(Debug)
+TaskDoc impl Deserialize	derive(Deserialize)
+TaskDoc impl PartialEq	derive(PartialEq)
+TaskDoc impl Serialize	derive(Serialize)
+TaskDoc::eject_by_path	pub fn eject_by_path(mut self) -> Self
+TaskDoc::eject_call	pub fn eject_call(mut self, _: EjectCall) -> Self
+TaskDoc::new	pub fn new(_: impl Into<String>, _: impl Into<String>, _: impl Into<String>) -> Self
+TaskDoc::param	pub fn param(mut self, _: ParamDoc) -> Self
+TaskDoc::param_doc	pub fn param_doc(&self, _: &str) -> Option<&ParamDoc>
+TaskDoc::presentation	pub fn presentation(mut self) -> Self
+TaskEject	pub enum TaskEject { ByPath, Call(EjectCall) }
+TaskEject impl Clone	derive(Clone)
+TaskEject impl Debug	derive(Debug)
+TaskEject impl Eq	derive(Eq)
+TaskEject impl PartialEq	derive(PartialEq)
 TeamKnowledge	pub struct TeamKnowledge { .. }
 TeamKnowledge impl Clone	derive(Clone)
 TeamKnowledge impl Debug	derive(Debug)
@@ -1563,6 +1628,115 @@ claim_slot	pub fn claim_slot(_: &mut World, _: Entity, _: Entity) -> Result<(), 
 claim_squad_role	pub fn claim_squad_role(_: &mut World, _: Entity, _: &str) -> Result<(), SquadError>
 claim_with	pub fn claim_with(_: &mut World, _: Entity, _: Entity, _: ClaimPriority) -> Result<ClaimHandle, SmartObjectError>
 compensate	pub fn compensate(_: usize, _: f32) -> f32
+crowd_brain	pub mod crowd_brain
+crowd_brain::BUILTIN_BRAIN_CHANNELS	pub const BUILTIN_BRAIN_CHANNELS: [&str; 24]
+crowd_brain::BrainInputDef	pub struct BrainInputDef { pub name: String, pub channel: String, pub terms: Vec<FuzzyTermDef> }
+crowd_brain::BrainInputDef impl Clone	derive(Clone)
+crowd_brain::BrainInputDef impl Debug	derive(Debug)
+crowd_brain::BrainInputDef impl Deserialize	derive(Deserialize)
+crowd_brain::BrainInputDef impl PartialEq	derive(PartialEq)
+crowd_brain::BrainInputDef impl Serialize	derive(Serialize)
+crowd_brain::BrainOutputDef	pub struct BrainOutputDef { pub name: String, pub target: BrainOutputTarget, pub defuzz: DefuzzMethod, pub min: f32, pub max: f32, pub default_value: f32, pub terms: Vec<FuzzyTermDef> }
+crowd_brain::BrainOutputDef impl Clone	derive(Clone)
+crowd_brain::BrainOutputDef impl Debug	derive(Debug)
+crowd_brain::BrainOutputDef impl Deserialize	derive(Deserialize)
+crowd_brain::BrainOutputDef impl PartialEq	derive(PartialEq)
+crowd_brain::BrainOutputDef impl Serialize	derive(Serialize)
+crowd_brain::BrainOutputTarget	pub enum BrainOutputTarget { Action, DesiredSpeed, HeadingDelta, GoalMode, AdditiveWeight(u8), VarAssign(String), VarRate(String) }
+crowd_brain::BrainOutputTarget impl Clone	derive(Clone)
+crowd_brain::BrainOutputTarget impl Debug	derive(Debug)
+crowd_brain::BrainOutputTarget impl Deserialize	derive(Deserialize)
+crowd_brain::BrainOutputTarget impl Eq	derive(Eq)
+crowd_brain::BrainOutputTarget impl PartialEq	derive(PartialEq)
+crowd_brain::BrainOutputTarget impl Serialize	derive(Serialize)
+crowd_brain::BrainOutputTarget::is_discrete	pub const fn is_discrete(&self) -> bool
+crowd_brain::BrainRuleDef	pub struct BrainRuleDef { pub name: String, pub weight: f32, pub when: FuzzyExpr, pub then: Vec<RuleConsequent> }
+crowd_brain::BrainRuleDef impl Clone	derive(Clone)
+crowd_brain::BrainRuleDef impl Debug	derive(Debug)
+crowd_brain::BrainRuleDef impl Deserialize	derive(Deserialize)
+crowd_brain::BrainRuleDef impl PartialEq	derive(PartialEq)
+crowd_brain::BrainRuleDef impl Serialize	derive(Serialize)
+crowd_brain::BrainVarDef	pub struct BrainVarDef { pub name: String, pub default: f32, pub min: f32, pub max: f32 }
+crowd_brain::BrainVarDef impl Clone	derive(Clone)
+crowd_brain::BrainVarDef impl Debug	derive(Debug)
+crowd_brain::BrainVarDef impl Deserialize	derive(Deserialize)
+crowd_brain::BrainVarDef impl PartialEq	derive(PartialEq)
+crowd_brain::BrainVarDef impl Serialize	derive(Serialize)
+crowd_brain::CROWD_BRAIN_FORMAT	pub const CROWD_BRAIN_FORMAT: &str
+crowd_brain::CROWD_BRAIN_FORMAT_VERSION	pub const CROWD_BRAIN_FORMAT_VERSION: u32
+crowd_brain::CROWD_BRAIN_SUFFIX	pub const CROWD_BRAIN_SUFFIX: &str
+crowd_brain::CrowdBrainDef	pub struct CrowdBrainDef { pub format_version: u32, pub name: String, pub description: String, pub seed: u64, pub commitment_bonus: f32, pub min_activation: f32, pub default_action: String, pub default_goal_mode: GoalModeDef, pub vars: Vec<BrainVarDef>, pub inputs: Vec<BrainInputDef>, pub outputs: Vec<BrainOutputDef>, pub rules: Vec<BrainRuleDef> }
+crowd_brain::CrowdBrainDef impl Clone	derive(Clone)
+crowd_brain::CrowdBrainDef impl Debug	derive(Debug)
+crowd_brain::CrowdBrainDef impl Deserialize	derive(Deserialize)
+crowd_brain::CrowdBrainDef impl PartialEq	derive(PartialEq)
+crowd_brain::CrowdBrainDef impl Serialize	derive(Serialize)
+crowd_brain::CrowdBrainDef::declared_actions	pub fn declared_actions(&self) -> BTreeSet<&str>
+crowd_brain::CrowdBrainDef::from_ron	pub fn from_ron(_: &str) -> Result<Self, AuthoredError>
+crowd_brain::CrowdBrainDef::to_ron_string	pub fn to_ron_string(&self) -> Result<String, AuthoredError>
+crowd_brain::CrowdBrainDef::validate	pub fn validate(&self) -> Result<(), AuthoredError>
+crowd_brain::DefuzzMethod	pub enum DefuzzMethod { SugenoWeightedAverage, MamdaniCentroid16, WinnerTakeAll }
+crowd_brain::DefuzzMethod impl Clone	derive(Clone)
+crowd_brain::DefuzzMethod impl Copy	derive(Copy)
+crowd_brain::DefuzzMethod impl Debug	derive(Debug)
+crowd_brain::DefuzzMethod impl Default	derive(Default)
+crowd_brain::DefuzzMethod impl Deserialize	derive(Deserialize)
+crowd_brain::DefuzzMethod impl Eq	derive(Eq)
+crowd_brain::DefuzzMethod impl PartialEq	derive(PartialEq)
+crowd_brain::DefuzzMethod impl Serialize	derive(Serialize)
+crowd_brain::FuzzyExpr	pub enum FuzzyExpr { Term(String, String), Not(Box<FuzzyExpr>), AndMin(Vec<FuzzyExpr>), AndProd(Vec<FuzzyExpr>), OrMax(Vec<FuzzyExpr>), OrProbSum(Vec<FuzzyExpr>) }
+crowd_brain::FuzzyExpr impl Clone	derive(Clone)
+crowd_brain::FuzzyExpr impl Debug	derive(Debug)
+crowd_brain::FuzzyExpr impl Deserialize	derive(Deserialize)
+crowd_brain::FuzzyExpr impl PartialEq	derive(PartialEq)
+crowd_brain::FuzzyExpr impl Serialize	derive(Serialize)
+crowd_brain::FuzzyTermDef	pub struct FuzzyTermDef { pub name: String, pub shape: MembershipShape }
+crowd_brain::FuzzyTermDef impl Clone	derive(Clone)
+crowd_brain::FuzzyTermDef impl Debug	derive(Debug)
+crowd_brain::FuzzyTermDef impl Deserialize	derive(Deserialize)
+crowd_brain::FuzzyTermDef impl PartialEq	derive(PartialEq)
+crowd_brain::FuzzyTermDef impl Serialize	derive(Serialize)
+crowd_brain::GoalModeDef	pub enum GoalModeDef { Hold, FollowTarget, FleeTarget, FollowFlowField, MoveToGoal, HoldFormation, SeekSmartObject }
+crowd_brain::GoalModeDef impl Clone	derive(Clone)
+crowd_brain::GoalModeDef impl Copy	derive(Copy)
+crowd_brain::GoalModeDef impl Debug	derive(Debug)
+crowd_brain::GoalModeDef impl Default	derive(Default)
+crowd_brain::GoalModeDef impl Deserialize	derive(Deserialize)
+crowd_brain::GoalModeDef impl Eq	derive(Eq)
+crowd_brain::GoalModeDef impl Hash	derive(Hash)
+crowd_brain::GoalModeDef impl PartialEq	derive(PartialEq)
+crowd_brain::GoalModeDef impl Serialize	derive(Serialize)
+crowd_brain::GoalModeDef::ALL	pub const ALL: [Self; 7]
+crowd_brain::GoalModeDef::from_name	pub fn from_name(_: &str) -> Option<Self>
+crowd_brain::GoalModeDef::name	pub const fn name(self) -> &'static str
+crowd_brain::LOCOMOTION_ACTION	pub const LOCOMOTION_ACTION: &str
+crowd_brain::MAX_BRAIN_ADDITIVES	pub const MAX_BRAIN_ADDITIVES: u8
+crowd_brain::MAX_BRAIN_INPUTS	pub const MAX_BRAIN_INPUTS: usize
+crowd_brain::MAX_BRAIN_OUTPUTS	pub const MAX_BRAIN_OUTPUTS: usize
+crowd_brain::MAX_BRAIN_RULES	pub const MAX_BRAIN_RULES: usize
+crowd_brain::MAX_BRAIN_TERMS	pub const MAX_BRAIN_TERMS: usize
+crowd_brain::MAX_BRAIN_VARS	pub const MAX_BRAIN_VARS: usize
+crowd_brain::MAX_EXPR_DEPTH	pub const MAX_EXPR_DEPTH: usize
+crowd_brain::MAX_EXPR_NODES	pub const MAX_EXPR_NODES: usize
+crowd_brain::MAX_RULE_CONSEQUENTS	pub const MAX_RULE_CONSEQUENTS: usize
+crowd_brain::MAX_TERMS_PER_SET	pub const MAX_TERMS_PER_SET: usize
+crowd_brain::MembershipShape	pub enum MembershipShape { Triangular(f32, f32, f32), Trapezoid(f32, f32, f32, f32), RampUp(f32, f32), RampDown(f32, f32), Gaussian(f32, f32), Constant(f32) }
+crowd_brain::MembershipShape impl Clone	derive(Clone)
+crowd_brain::MembershipShape impl Copy	derive(Copy)
+crowd_brain::MembershipShape impl Debug	derive(Debug)
+crowd_brain::MembershipShape impl Deserialize	derive(Deserialize)
+crowd_brain::MembershipShape impl PartialEq	derive(PartialEq)
+crowd_brain::MembershipShape impl Serialize	derive(Serialize)
+crowd_brain::RESERVED_BRAIN_VARS	pub const RESERVED_BRAIN_VARS: [&str; 4]
+crowd_brain::RuleConsequent	pub enum RuleConsequent { Scalar(String, f32), Term(String, String), Action(String), GoalMode(GoalModeDef) }
+crowd_brain::RuleConsequent impl Clone	derive(Clone)
+crowd_brain::RuleConsequent impl Debug	derive(Debug)
+crowd_brain::RuleConsequent impl Deserialize	derive(Deserialize)
+crowd_brain::RuleConsequent impl PartialEq	derive(PartialEq)
+crowd_brain::RuleConsequent impl Serialize	derive(Serialize)
+crowd_brain::crowd_brain_migration_sources	pub fn crowd_brain_migration_sources() -> Vec<u32>
+crowd_brain::crowd_brain_schema_fingerprint	pub fn crowd_brain_schema_fingerprint() -> String
+crowd_brain::migrate_crowd_brain_ron	pub fn migrate_crowd_brain_ron(_: &str) -> Result<String, AuthoredError>
 debug_gizmos	pub mod debug_gizmos
 debug_gizmos::AiDebugDraw	pub use AiDebugDraw
 debug_gizmos::AiDebugFilter	pub use AiDebugFilter
@@ -1981,6 +2155,7 @@ logic::Binding impl Deserialize	derive(Deserialize)
 logic::Binding impl PartialEq	derive(PartialEq)
 logic::Binding impl Serialize	derive(Serialize)
 logic::ENGINE_TASKS	pub const ENGINE_TASKS: [(&str, &[&str]); 10]
+logic::EVENT_KEYS	pub const EVENT_KEYS: [&str; 4]
 logic::EntityVarDef	pub struct EntityVarDef { pub name: String, pub default: Literal }
 logic::EntityVarDef impl Clone	derive(Clone)
 logic::EntityVarDef impl Debug	derive(Debug)
@@ -2018,6 +2193,13 @@ logic::LogicEvent impl Eq	derive(Eq)
 logic::LogicEvent impl PartialEq	derive(PartialEq)
 logic::LogicEvent impl Serialize	derive(Serialize)
 logic::LogicEvent::inbox_name	pub fn inbox_name(&self) -> Option<String>
+logic::LogicEventPayload	pub struct LogicEventPayload { pub other: Option<Entity>, pub amount: Option<BbValue>, pub value: Option<BbValue> }
+logic::LogicEventPayload impl Clone	derive(Clone)
+logic::LogicEventPayload impl Debug	derive(Debug)
+logic::LogicEventPayload impl Default	derive(Default)
+logic::LogicEventPayload impl PartialEq	derive(PartialEq)
+logic::LogicEventPayload impl Reflect	derive(Reflect)
+logic::LogicEventPayload::other	pub fn other(_: Entity) -> Self
 logic::LogicGraph	pub use LogicGraph
 logic::LogicGraphDebug	pub struct LogicGraphDebug { pub pause_on_rule: Vec<String>, pub pause_on_event: Vec<String>, pub disabled: Vec<String> }
 logic::LogicGraphDebug impl Clone	derive(Clone)
@@ -2072,6 +2254,8 @@ logic::LogicGraphRefRecord impl Debug	derive(Debug)
 logic::LogicGraphRefRecord impl PartialEq	derive(PartialEq)
 logic::LogicGraphStatus	pub use LogicGraphStatus
 logic::LogicInbox	pub use LogicInbox
+logic::LogicKey	pub struct LogicKey<'k> { .. }
+logic::LogicKey::new	impl<'k> LogicKey<'k>: pub fn new(_: LogicScope, _: &'k str, _: &'k str) -> Self
 logic::LogicLocalOverride	pub struct LogicLocalOverride { pub name: String, pub value: LogicOverrideValue }
 logic::LogicLocalOverride impl Clone	derive(Clone)
 logic::LogicLocalOverride impl Debug	derive(Debug)
@@ -2093,6 +2277,28 @@ logic::LogicOverrideValue impl Deserialize	derive(Deserialize)
 logic::LogicOverrideValue impl PartialEq	derive(PartialEq)
 logic::LogicOverrideValue impl Reflect	derive(Reflect)
 logic::LogicOverrideValue impl Serialize	derive(Serialize)
+logic::LogicProgram	pub trait LogicProgram: Send + Sync + 'static { fn condition(&self, _: usize, _: &LogicScopes<'_>) -> bool; fn step(&mut self, _: usize, _: usize, _: &mut LogicStep<'_>) -> StepResult; .. }
+logic::LogicProgram::reset	fn reset(&mut self, _: usize, _: usize, _: &mut BtContext<'_>) { .. }
+logic::LogicProgram::task_instance	fn task_instance(&mut self, _: usize, _: usize) -> Option<&mut Box<dyn BtTask>> { .. }
+logic::LogicProgramDef	pub struct LogicProgramDef { .. }
+logic::LogicProgramDef::action	pub fn action(&mut self, _: &str)
+logic::LogicProgramDef::build	pub fn build(self, _: &BtTaskRegistry, _: Box<dyn LogicProgram>) -> Result<LogicGraph, LogicGraphError>
+logic::LogicProgramDef::cooldown	pub fn cooldown(&mut self, _: u32)
+logic::LogicProgramDef::description	pub fn description(&mut self, _: &str)
+logic::LogicProgramDef::entity_var	pub fn entity_var(&mut self, _: &str, _: Literal)
+logic::LogicProgramDef::local	pub fn local(&mut self, _: &str, _: Literal)
+logic::LogicProgramDef::new	pub fn new(_: u64) -> Self
+logic::LogicProgramDef::on_changed	pub fn on_changed(&mut self, _: &str, _: &str)
+logic::LogicProgramDef::on_event	pub fn on_event(&mut self, _: &str, _: &str)
+logic::LogicProgramDef::on_input_action	pub fn on_input_action(&mut self, _: &str, _: &str)
+logic::LogicProgramDef::on_net_message	pub fn on_net_message(&mut self, _: &str, _: &str)
+logic::LogicProgramDef::on_sequence_marker	pub fn on_sequence_marker(&mut self, _: &str, _: &str, _: &str)
+logic::LogicProgramDef::on_start	pub fn on_start(&mut self, _: &str)
+logic::LogicProgramDef::on_timer	pub fn on_timer(&mut self, _: &str, _: u32, _: u32)
+logic::LogicProgramDef::priority	pub fn priority(&mut self, _: i32)
+logic::LogicProgramDef::reads_event	pub fn reads_event(&mut self)
+logic::LogicProgramDef::world_board	pub fn world_board(&mut self, _: &str)
+logic::LogicProgramDef::world_var	pub fn world_var(&mut self, _: &str, _: &str, _: Literal)
 logic::LogicReloadOutcome	pub enum LogicReloadOutcome { Kept, Restarted }
 logic::LogicReloadOutcome impl Clone	derive(Clone)
 logic::LogicReloadOutcome impl Copy	derive(Copy)
@@ -2126,11 +2332,58 @@ logic::LogicRuleStatus impl Debug	derive(Debug)
 logic::LogicRuleStatus impl Default	derive(Default)
 logic::LogicRuleStatus impl PartialEq	derive(PartialEq)
 logic::LogicRuleStatus impl Reflect	derive(Reflect)
+logic::LogicScope	pub enum LogicScope { Local, Entity, World(usize), Event }
+logic::LogicScope impl Clone	derive(Clone)
+logic::LogicScope impl Copy	derive(Copy)
+logic::LogicScope impl Debug	derive(Debug)
+logic::LogicScope impl Eq	derive(Eq)
+logic::LogicScope impl Ord	derive(Ord)
+logic::LogicScope impl PartialEq	derive(PartialEq)
+logic::LogicScope impl PartialOrd	derive(PartialOrd)
 logic::LogicScopeView	pub struct LogicScopeView<'a> { pub locals: &'a Blackboard, pub entity: &'a Blackboard, pub boards: Option<&'a LogicWorldBlackboards>, pub world: &'a[String] }
 logic::LogicScopeView impl Clone	derive(Clone)
 logic::LogicScopeView impl Copy	derive(Copy)
 logic::LogicScopeView::evaluate	impl<'a> LogicScopeView<'a>: pub fn evaluate(&self, _: &Condition) -> Result<bool, LogicGraphError>
 logic::LogicScopeView::read	impl<'a> LogicScopeView<'a>: pub fn read(&self, _: &str) -> Result<Option<&'a BbValue>, LogicGraphError>
+logic::LogicScopes	pub struct LogicScopes<'a>(_);
+logic::LogicScopes::entity	impl<'a> LogicScopes<'a>: pub fn entity(&self) -> &'a Blackboard
+logic::LogicScopes::event	impl<'a> LogicScopes<'a>: pub fn event(&self) -> &'a Blackboard
+logic::LogicScopes::local	impl<'a> LogicScopes<'a>: pub fn local(&self) -> &'a Blackboard
+logic::LogicScopes::world	impl<'a> LogicScopes<'a>: pub fn world(&self, _: usize) -> &'a Blackboard
+logic::LogicSetOp	pub enum LogicSetOp { Set, Increment, Append }
+logic::LogicSetOp impl Clone	derive(Clone)
+logic::LogicSetOp impl Copy	derive(Copy)
+logic::LogicSetOp impl Debug	derive(Debug)
+logic::LogicSetOp impl Eq	derive(Eq)
+logic::LogicSetOp impl PartialEq	derive(PartialEq)
+logic::LogicStep	pub struct LogicStep<'a> { .. }
+logic::LogicStep::ctx	pub fn ctx(&mut self) -> BtContext<'_>
+logic::LogicStep::dt	pub fn dt(&self) -> f32
+logic::LogicStep::emit	pub fn emit(&mut self, _: &str, _: Entity) -> StepResult
+logic::LogicStep::enable	pub fn enable(&mut self, _: Entity, _: bool) -> StepResult
+logic::LogicStep::entity	pub fn entity(&self) -> Entity
+logic::LogicStep::event_name	pub fn event_name(&self, _: LogicScope, _: &str) -> Result<String, String>
+logic::LogicStep::key_from	pub fn key_from(&self, _: LogicScope, _: &str) -> Result<LogicKey<'static>, String>
+logic::LogicStep::param	pub fn param(&self, _: &str) -> Option<&BbValue>
+logic::LogicStep::param_bool	pub fn param_bool(&mut self, _: &str, _: bool)
+logic::LogicStep::param_float	pub fn param_float(&mut self, _: &str, _: f32)
+logic::LogicStep::param_int	pub fn param_int(&mut self, _: &str, _: i64)
+logic::LogicStep::param_ref	pub fn param_ref(&mut self, _: &str, _: LogicScope, _: &str) -> Result<(), String>
+logic::LogicStep::param_text	pub fn param_text(&mut self, _: &str, _: &str)
+logic::LogicStep::params	pub fn params(&self) -> &[(String, BbValue)]
+logic::LogicStep::publish	pub fn publish(&mut self)
+logic::LogicStep::read	pub fn read(&self, _: LogicScope, _: &str) -> Result<BbValue, String>
+logic::LogicStep::run_task	pub fn run_task(&mut self, _: &mut LogicTasks, _: usize, _: usize) -> StepResult
+logic::LogicStep::set	pub fn set(&mut self, _: &LogicKey<'_>, _: LogicSetOp, _: Option<&BbValue>) -> StepResult
+logic::LogicStep::target	pub fn target(&self, _: LogicScope, _: &str) -> Result<Entity, String>
+logic::LogicStep::world	pub fn world(&self) -> &World
+logic::LogicStep::world_mut	pub fn world_mut(&mut self) -> &mut World
+logic::LogicTasks	pub struct LogicTasks { .. }
+logic::LogicTasks impl Default	derive(Default)
+logic::LogicTasks::add	pub fn add(&mut self, _: &BtTaskRegistry, _: usize, _: &str, _: usize, _: &str) -> Result<(), LogicGraphError>
+logic::LogicTasks::get_mut	pub fn get_mut(&mut self, _: usize, _: usize) -> Option<&mut Box<dyn BtTask>>
+logic::LogicTasks::new	pub fn new() -> Self
+logic::LogicTasks::reset	pub fn reset(&mut self, _: usize, _: usize, _: &mut BtContext<'_>)
 logic::LogicTraceMirror	pub struct LogicTraceMirror { .. }
 logic::LogicTraceMirror impl Clone	derive(Clone)
 logic::LogicTraceMirror impl Copy	derive(Copy)
@@ -2173,12 +2426,52 @@ logic::RuleDef impl Debug	derive(Debug)
 logic::RuleDef impl Deserialize	derive(Deserialize)
 logic::RuleDef impl PartialEq	derive(PartialEq)
 logic::RuleDef impl Serialize	derive(Serialize)
+logic::StepResult	pub type StepResult = Result<BtStatus, String>
+logic::UNDOCUMENTED_CATEGORY	pub const UNDOCUMENTED_CATEGORY: &str
 logic::WorldVarDef	pub struct WorldVarDef { pub board: String, pub name: String, pub default: Literal }
 logic::WorldVarDef impl Clone	derive(Clone)
 logic::WorldVarDef impl Debug	derive(Debug)
 logic::WorldVarDef impl Deserialize	derive(Deserialize)
 logic::WorldVarDef impl PartialEq	derive(PartialEq)
 logic::WorldVarDef impl Serialize	derive(Serialize)
+logic::check_param	pub fn check_param(_: &str, _: &TaskDoc, _: &str, _: &Literal) -> Result<(), (&'static str, String)>
+logic::compiled	#[cfg(feature = "logic-eject")] pub mod compiled
+logic::compiled::CompiledAction	#[cfg(feature = "logic-eject")] pub enum CompiledAction { Set { key: CompiledBinding, fixed: Option<(LogicScope, String)>, op: LogicSetOp, value: Option<CompiledBinding> }, Emit { event: CompiledBinding, target: Option<CompiledBinding> }, Toggle { enable: bool, target: Option<CompiledBinding> }, Task { set: Vec<(String, CompiledBinding)> } }
+logic::compiled::CompiledAction impl Clone	#[cfg(feature = "logic-eject")] derive(Clone)
+logic::compiled::CompiledActionSlot	#[cfg(feature = "logic-eject")] pub struct CompiledActionSlot { pub path: String, pub action: CompiledAction }
+logic::compiled::CompiledActionSlot impl Clone	#[cfg(feature = "logic-eject")] derive(Clone)
+logic::compiled::CompiledBinding	#[cfg(feature = "logic-eject")] pub enum CompiledBinding { Literal(BbValue), Ref(LogicScope, String, String) }
+logic::compiled::CompiledBinding impl Clone	#[cfg(feature = "logic-eject")] derive(Clone)
+logic::compiled::CompiledBinding impl From	#[cfg(feature = "logic-eject")] impl From<&CBinding> for CompiledBinding
+logic::compiled::CompiledCondition	#[cfg(feature = "logic-eject")] pub enum CompiledCondition { Leaf(LogicScope, Condition), Not(Box<Self>), All(Vec<Self>), Any(Vec<Self>) }
+logic::compiled::CompiledCondition impl Clone	#[cfg(feature = "logic-eject")] derive(Clone)
+logic::compiled::CompiledCondition impl From	#[cfg(feature = "logic-eject")] impl From<&CCond> for CompiledCondition
+logic::compiled::CompiledLogicGraph	#[cfg(feature = "logic-eject")] pub struct CompiledLogicGraph { pub def: LogicGraphDef, pub rules: Vec<CompiledRule>, pub uses_event: bool }
+logic::compiled::CompiledLogicGraph impl Clone	#[cfg(feature = "logic-eject")] derive(Clone)
+logic::compiled::CompiledRule	#[cfg(feature = "logic-eject")] pub struct CompiledRule { pub name: String, pub cond: CompiledCondition, pub actions: Vec<CompiledActionSlot> }
+logic::compiled::CompiledRule impl Clone	#[cfg(feature = "logic-eject")] derive(Clone)
+logic::ejected	pub mod ejected
+logic::ejected::BbValue	pub use BbValue
+logic::ejected::BtContext	pub use BtContext
+logic::ejected::BtStatus	pub use BtStatus
+logic::ejected::BtTask	pub use BtTask
+logic::ejected::BtTaskRegistry	pub use BtTaskRegistry
+logic::ejected::Literal	pub use state_tree::Literal
+logic::ejected::LogicGraph	pub use LogicGraph
+logic::ejected::LogicGraphError	pub use logic::LogicGraphError
+logic::ejected::LogicKey	pub use logic::LogicKey
+logic::ejected::LogicProgram	pub use logic::LogicProgram
+logic::ejected::LogicProgramDef	pub use logic::LogicProgramDef
+logic::ejected::LogicScope	pub use logic::LogicScope
+logic::ejected::LogicScopes	pub use logic::LogicScopes
+logic::ejected::LogicSetOp	pub use logic::LogicSetOp
+logic::ejected::LogicStep	pub use logic::LogicStep
+logic::ejected::LogicTasks	pub use logic::LogicTasks
+logic::ejected::StepResult	pub use logic::StepResult
+logic::ejected::status	pub fn status(_: bool) -> BtStatus
+logic::ejected::text_is	pub fn text_is(_: Option<&BbValue>, _: &str) -> bool
+logic::engine_task_doc	pub fn engine_task_doc(_: &str) -> Option<&'static TaskDoc>
+logic::engine_task_docs	pub fn engine_task_docs() -> impl Iterator<Item = (&'static str, &'static TaskDoc)>
 logic::entity_by_guid	pub fn entity_by_guid(_: &mut World, _: Guid) -> Option<Entity>
 logic::input_action_event	pub fn input_action_event(_: &str) -> String
 logic::integration_action	pub fn integration_action(_: &str) -> Option<&'static LogicActionTemplate>
@@ -2188,7 +2481,10 @@ logic::logic_migration_sources	pub fn logic_migration_sources() -> Vec<u32>
 logic::logic_schema_fingerprint	pub fn logic_schema_fingerprint() -> String
 logic::net_message_event	pub fn net_message_event(_: &str) -> String
 logic::register_resolve_entity	pub fn register_resolve_entity(_: &mut BtTaskRegistry)
+logic::rule_sentence	pub fn rule_sentence<'d>(_: &RuleDef, _: impl Fn(&str) -> Option<&'d TaskDoc>) -> String
 logic::sequence_marker_event	pub fn sequence_marker_event(_: &str, _: &str) -> String
+logic::task_category	pub fn task_category(_: Option<&TaskDoc>) -> &str
+logic::task_label	pub fn task_label<'a>(_: &'a str, _: Option<&'a TaskDoc>) -> &'a str
 logic_edit	pub mod logic_edit
 logic_edit::COLUMN_WIDTH	pub const COLUMN_WIDTH: f32
 logic_edit::CondMode	pub enum CondMode { All, Any, Not, Leaf }
@@ -2221,6 +2517,7 @@ logic_edit::LogicGraphDoc::from_def	pub fn from_def(_: &LogicGraphDef, _: &BTree
 logic_edit::LogicGraphDoc::from_ron	pub fn from_ron(_: &str, _: &BTreeMap<String, [f32; 2]>) -> Result<Self, LogicGraphError>
 logic_edit::LogicGraphDoc::layout	pub fn layout(&self) -> BTreeMap<String, [f32; 2]>
 logic_edit::LogicGraphDoc::new	pub fn new() -> Self
+logic_edit::LogicGraphDoc::rule_def	pub fn rule_def(&self, _: NodeId) -> Option<RuleDef>
 logic_edit::LogicGraphDoc::rule_name	pub fn rule_name(&self, _: NodeId) -> Option<&str>
 logic_edit::LogicGraphDoc::to_def	pub fn to_def(&self) -> LogicGraphDef
 logic_edit::LogicGraphDoc::to_ron	pub fn to_ron(&self) -> Result<String, LogicGraphError>
@@ -2252,7 +2549,7 @@ logic_edit::LogicNodeKind impl Deserialize	derive(Deserialize)
 logic_edit::LogicNodeKind impl PartialEq	derive(PartialEq)
 logic_edit::LogicNodeKind impl Serialize	derive(Serialize)
 logic_edit::LogicNodeKind::name	pub fn name(&self) -> &'static str
-logic_edit::LogicOp	pub enum LogicOp { AddEvent { rule: String, event: LogicEvent, priority: i32, cooldown_ticks: u32, id: Option<NodeId>, at: Option<[f32; 2]> }, AddCondition { condition: Condition, id: Option<NodeId>, at: Option<[f32; 2]> }, AddAction { task: String, set: BTreeMap<String, Binding>, id: Option<NodeId>, at: Option<[f32; 2]> }, RemoveNode { node: NodeId }, MoveNode { node: NodeId, at: [f32; 2] }, Connect { from: NodeId, to: NodeId }, Disconnect { from: NodeId, to: NodeId }, SetEvent { node: NodeId, rule: Option<String>, event: Option<LogicEvent>, priority: Option<i32>, cooldown_ticks: Option<u32> }, SetCondition { node: NodeId, condition: Condition }, SetConditionMode { node: NodeId, mode: CondMode }, SetTask { node: NodeId, task: String }, SetBinding { node: NodeId, key: String, value: Option<Binding> }, SetLocal { name: String, default: Option<Literal> }, SetEntityVar { name: String, default: Option<Literal> }, SetWorldVar { board: String, name: String, default: Option<Literal> }, SetGraph { description: Option<String>, seed: Option<u64>, world: Option<Vec<String>> }, MoveRule { node: NodeId, index: usize } }
+logic_edit::LogicOp	pub enum LogicOp { AddEvent { rule: String, event: LogicEvent, priority: i32, cooldown_ticks: u32, id: Option<NodeId>, at: Option<[f32; 2]> }, AddCondition { condition: Condition, id: Option<NodeId>, at: Option<[f32; 2]> }, AddAction { task: String, set: BTreeMap<String, Binding>, id: Option<NodeId>, at: Option<[f32; 2]> }, RemoveNode { node: NodeId }, MoveNode { node: NodeId, at: [f32; 2] }, Connect { from: NodeId, to: NodeId }, Disconnect { from: NodeId, to: NodeId }, SetEvent { node: NodeId, rule: Option<String>, event: Option<LogicEvent>, priority: Option<i32>, cooldown_ticks: Option<u32> }, SetCondition { node: NodeId, condition: Condition }, SetConditionMode { node: NodeId, mode: CondMode }, SetTask { node: NodeId, task: String }, SetBinding { node: NodeId, key: String, value: Option<Binding> }, SetLocal { name: String, default: Option<Literal> }, SetEntityVar { name: String, default: Option<Literal> }, SetWorldVar { board: String, name: String, default: Option<Literal> }, SetGraph { description: Option<String>, seed: Option<u64>, world: Option<Vec<String>> }, MoveRule { node: NodeId, index: usize }, SetActionParam { rule: String, action: usize, key: String, value: Literal } }
 logic_edit::LogicOp impl Clone	derive(Clone)
 logic_edit::LogicOp impl Debug	derive(Debug)
 logic_edit::LogicOp impl Deserialize	derive(Deserialize)
@@ -2278,8 +2575,10 @@ logic_edit::RuleChain impl Default	derive(Default)
 logic_edit::RuleChain impl Eq	derive(Eq)
 logic_edit::RuleChain impl PartialEq	derive(PartialEq)
 logic_edit::action_key	pub fn action_key(_: &str, _: usize) -> String
+logic_edit::action_node	pub fn action_node(_: &LogicGraphDoc, _: &str, _: usize) -> Result<NodeId, LogicOpError>
 logic_edit::apply_op	pub fn apply_op(_: &mut LogicGraphDoc, _: &LogicOp) -> Result<Option<NodeId>, LogicOpError>
 logic_edit::apply_ops	pub fn apply_ops(_: &mut LogicGraphDoc, _: &[LogicOp]) -> Result<Vec<NodeId>, LogicBatchError>
+logic_edit::check_action_param	pub fn check_action_param(_: &str, _: Option<&crate::TaskDoc>, _: &str, _: &Literal) -> Result<(), LogicOpError>
 logic_edit::check_wire	pub fn check_wire(_: &LogicGraphDoc, _: NodeId, _: NodeId) -> Result<(), LogicOpError>
 logic_edit::condition_key	pub fn condition_key(_: &str, _: usize) -> String
 logic_edit::event_key	pub fn event_key(_: &str) -> String
@@ -3204,6 +3503,13 @@ task::BtContext	pub use BtContext
 task::BtStatus	pub use BtStatus
 task::BtTask	pub use BtTask
 task::BtTaskRegistration	pub use BtTaskRegistration
+task::EjectArg	pub use EjectArg
+task::EjectCall	pub use EjectCall
+task::EjectResult	pub use EjectResult
+task::ParamDoc	pub use ParamDoc
+task::ParamKind	pub use ParamKind
+task::TaskDoc	pub use TaskDoc
+task::TaskEject	pub use TaskEject
 tick_abilities	pub fn tick_abilities(_: &mut World)
 tick_budget	pub mod tick_budget
 tick_budget::AiImportance	pub use AiImportance

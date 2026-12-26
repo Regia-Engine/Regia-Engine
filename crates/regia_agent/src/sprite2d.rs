@@ -56,6 +56,19 @@ fn sprite_json(world: &World, entity: Entity, sprite: &Sprite) -> Value {
             "nine_slice": null,
         })),
     });
+    let sort = world.get::<regia_2d::sprite::SortLayer2d>(entity);
+    let sort_layer = sort.map(|sort| sort.layer.clone());
+    let order = sort.map(|sort| sort.order).unwrap_or(0);
+    let filter = world
+        .get::<regia_2d::sprite::SpriteFilter>(entity)
+        .map(|filter| filter.mode.as_str().to_owned())
+        .unwrap_or_else(|| {
+            world
+                .get_resource::<regia_2d::Game2dConfig>()
+                .filter(|config| config.present)
+                .map(|config| config.filter().as_str().to_owned())
+                .unwrap_or_else(|| "nearest".to_owned())
+        });
     let animation = world.get::<AnimatedSprite>(entity).map(|a| {
         json!({
             "animation": a.animation().map(|x| x.name.clone()),
@@ -78,7 +91,63 @@ fn sprite_json(world: &World, entity: Entity, sprite: &Sprite) -> Value {
         "flip": [sprite.flip_x, sprite.flip_y],
         "visible": sprite.visible,
         "animation": animation,
+        "sort_layer": sort_layer,
+        "order": order,
+        "filter": filter,
     })
+}
+
+/// `atlas.pack_report`: page count, occupancy and the largest empty rectangle of a loaded atlas.
+pub fn atlas_pack_report(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let name = params.get("atlas").and_then(Value::as_str).ok_or_else(|| {
+        RpcError::new(
+            crate::protocol::INVALID_PARAMS,
+            "atlas_bad_params",
+            "`atlas` (a string name or path) is required",
+            "pass the atlas name registered with the 2D asset store",
+        )
+    })?;
+    if name.is_empty() {
+        return Err(RpcError::new(
+            crate::protocol::INVALID_PARAMS,
+            "atlas_bad_params",
+            "`atlas` must be a non-empty string",
+            "pass the atlas name registered with the 2D asset store",
+        ));
+    }
+    let Some(assets) = world.get_resource::<SpriteAssets>() else {
+        return Err(RpcError::new(
+            crate::protocol::NOT_FOUND,
+            "atlas_not_loaded",
+            "no 2D asset store is installed",
+            "add the 2D plugin and load the atlas",
+        ));
+    };
+    let Some(loaded) = assets.atlas(name) else {
+        return Err(RpcError::new(
+            crate::protocol::NOT_FOUND,
+            "atlas_not_loaded",
+            format!("atlas `{name}` is not loaded"),
+            "load the atlas, then call atlas.pack_report with its name",
+        ));
+    };
+    let page_sizes: Vec<[u32; 2]> = loaded
+        .pages
+        .iter()
+        .map(|page| [page.image.width, page.image.height])
+        .collect();
+    let rects: Vec<(u32, [u32; 4])> = loaded
+        .atlas
+        .sprites
+        .iter()
+        .map(|sprite| (sprite.page, sprite.rect))
+        .collect();
+    let report = regia_2d::atlas::pack_report(&page_sizes, &rects);
+    Ok(json!({
+        "pages": report.pages,
+        "occupancy": report.occupancy,
+        "largest_free_rect": report.largest_free_rect,
+    }))
 }
 
 /// `sprite.list`: every sprite (entity order), up to `limit` (default 500).
@@ -309,6 +378,33 @@ pub fn get_view(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
     }))
 }
 
+/// `game2d.get`: the project's 2D settings (spec 86 § 15.3) with every key resolved, and where
+/// they came from: `regia_toml` (the `[game2d]` table), `default` (no table) or `code` (the game
+/// replaced the resource). `grid` resolves to the active tile map's tile size when unset;
+/// `audio_range` measures half the virtual width, else half the primary window's width.
+pub fn get_game2d(world: &mut World, _params: &Value) -> Result<Value, RpcError> {
+    let Some(config) = world.get_resource::<regia_2d::Game2dConfig>().cloned() else {
+        return Err(RpcError::not_found(
+            "no 2D settings in this app",
+            "add regia_2d::Sprite2dPlugin, which reads the [game2d] table of Regia.toml",
+        ));
+    };
+    let tile = regia_2d::active_tile_size(world);
+    let mut windows = world.query_filtered::<&regia_platform::Window, With<regia_platform::PrimaryWindow>>();
+    let width = windows
+        .iter(world)
+        .next()
+        .map(|window| window.logical_size.0 as f32)
+        .filter(|width| width.is_finite() && *width >= 1.0)
+        .unwrap_or(regia_2d::DEFAULT_VIEW_WIDTH_PX);
+    let resolved = serde_json::to_value(config.resolved(tile, width))
+        .map_err(|error| RpcError::internal(format!("game2d config did not serialize: {error}")))?;
+    Ok(json!({
+        "config": resolved,
+        "source": config.source.as_str(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,7 +415,15 @@ mod tests {
     use regia_scene::Transform;
 
     fn app() -> App {
+        app_in(None)
+    }
+
+    /// The test app; with `root`, its `[game2d]` settings come from `root/Regia.toml`.
+    fn app_in(root: Option<&std::path::Path>) -> App {
         let mut app = App::new();
+        if let Some(root) = root {
+            app.insert_resource(regia_2d::Game2dProjectRoot(root.to_path_buf()));
+        }
         app.add_plugins((MinimalPlugins, regia_scene::ScenePlugin, regia_2d::Sprite2dPlugin));
         let mut assets = app.world_mut().resource_mut::<SpriteAssets>();
         assets.insert_atlas(
@@ -359,6 +463,7 @@ mod tests {
                     properties: [("kind".to_string(), PropertyValue::String("rock".into()))].into(),
                     ..TileDef::default()
                 }],
+                properties: std::collections::BTreeMap::new(),
             }],
             layers: vec![MapLayer::Tiles(TileLayer {
                 name: "ground".into(),
@@ -485,5 +590,140 @@ mod tests {
         assert_eq!(list_sprites(w, &json!({})).expect("ok")["total"], 0);
         assert!(get_view(w, &json!({})).is_err());
         assert!(get_tile(w, &json!({ "x": 0, "y": 0 })).is_err());
+    }
+
+    fn project(tag: &str, manifest: &str) -> std::path::PathBuf {
+        let dir = regia_test_utils::unique_temp_dir(tag);
+        std::fs::write(dir.join("Regia.toml"), manifest).expect("write the manifest");
+        dir
+    }
+
+    #[test]
+    fn game2d_get_reports_the_resolved_table_and_its_source() {
+        let root = project(
+            "game2d-get",
+            "[game]\nname = \"g\"\n\n[game2d]\nvirtual_resolution = [320, 180]\npixels_per_unit = 16\n",
+        );
+        let mut app = app_in(Some(&root));
+        app.update();
+        let got = get_game2d(app.world_mut(), &json!({})).expect("game2d.get");
+        assert_eq!(got["source"], "regia_toml");
+        let config = &got["config"];
+        assert_eq!(config["virtual_resolution"], json!([320, 180]));
+        assert_eq!(config["pixels_per_unit"], 16.0);
+        assert_eq!(config["pixel_art"], true);
+        assert_eq!(config["filter"], "nearest");
+        assert_eq!(config["snap_sprites"], true);
+        assert_eq!(
+            config["grid"],
+            json!([16.0, 16.0]),
+            "no tile map: the default grid"
+        );
+        // The config is f32: the expected value is the f32 product, widened as the JSON writer does.
+        assert_eq!(config["gravity"], json!([0.0, f64::from(-9.81_f32 * 16.0_f32)]));
+        assert_eq!(config["audio_range"], 10.0, "half of 320 px at 16 px per unit");
+        assert_eq!(config["scale_mode"], "integer");
+        assert_eq!(config["ui_resolution"], "window");
+
+        // The active tile map's tile size is the unset grid.
+        app.world_mut().spawn((TileMap::new("m"), Transform::IDENTITY));
+        app.update();
+        let got = get_game2d(app.world_mut(), &json!({})).expect("game2d.get");
+        assert_eq!(got["config"]["grid"], json!([8.0, 8.0]));
+
+        // A game that replaces the resource reports code.
+        app.insert_resource(regia_2d::Game2dConfig {
+            pixels_per_unit: 4.0,
+            ..regia_2d::Game2dConfig::default()
+        });
+        app.update();
+        let got = get_game2d(app.world_mut(), &json!({})).expect("game2d.get");
+        assert_eq!(got["source"], "code");
+        assert_eq!(got["config"]["pixels_per_unit"], 4.0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn game2d_get_without_a_table_is_the_default() {
+        let root = project("game2d-get-none", "[game]\nname = \"g\"\n");
+        let mut app = app_in(Some(&root));
+        app.update();
+        let got = get_game2d(app.world_mut(), &json!({})).expect("game2d.get");
+        assert_eq!(got["source"], "default");
+        assert_eq!(got["config"]["pixel_art"], false);
+        assert_eq!(got["config"]["filter"], "linear");
+        assert_eq!(got["config"]["sort_layers"], json!(["default"]));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mut bare = App::new();
+        bare.add_plugins(MinimalPlugins);
+        let error = get_game2d(bare.world_mut(), &json!({})).expect_err("no 2D plugin");
+        assert_eq!(
+            error.data.as_ref().and_then(|data| data["code"].as_str()),
+            Some("F0003")
+        );
+    }
+
+    fn regia_code(error: &crate::protocol::RpcError) -> Option<&str> {
+        error.data.as_ref().and_then(|data| data["code"].as_str())
+    }
+
+    #[test]
+    fn atlas_pack_report_returns_pages_occupancy_and_the_gap() {
+        let mut app = app();
+        let mut atlas = SpriteAtlas::single(
+            "sheet",
+            RgbaImage {
+                width: 8,
+                height: 4,
+                rgba8: vec![0; 8 * 4 * 4],
+            },
+        );
+        atlas.sprites[0].rect = [0, 0, 3, 4];
+        app.world_mut()
+            .resource_mut::<SpriteAssets>()
+            .insert_atlas("hero", atlas);
+        let hero = app
+            .world_mut()
+            .spawn((
+                Sprite::named("a", "hero"),
+                Transform::default(),
+                regia_2d::SortLayer2d {
+                    layer: "front".into(),
+                    order: 3,
+                },
+                regia_2d::SpriteFilter {
+                    mode: regia_2d::SpriteFilterMode::Linear,
+                },
+            ))
+            .id();
+        app.update();
+        let world = app.world_mut();
+        let report = atlas_pack_report(world, &json!({ "atlas": "hero" })).expect("report");
+        assert_eq!(report["pages"], 1);
+        assert_eq!(report["occupancy"], json!(0.375));
+        assert_eq!(report["largest_free_rect"], json!([3, 0, 5, 4]));
+        let one = get_sprite(world, &json!({ "entity": hero.to_bits() })).expect("sprite");
+        assert_eq!(one["sort_layer"], "front");
+        assert_eq!(one["order"], 3);
+        assert_eq!(one["filter"], "linear");
+
+        let plain = world
+            .spawn((Sprite::rect("a", [0, 0, 2, 2]), Transform::default()))
+            .id();
+        let one = get_sprite(world, &json!({ "entity": plain.to_bits() })).expect("plain");
+        assert!(one["sort_layer"].is_null());
+        assert_eq!(one["order"], 0);
+        assert_eq!(one["filter"], "nearest");
+
+        let missing = atlas_pack_report(world, &json!({})).expect_err("no name");
+        assert_eq!(regia_code(&missing), Some("atlas_bad_params"));
+        let unknown = atlas_pack_report(world, &json!({ "atlas": "nope" })).expect_err("missing");
+        assert_eq!(regia_code(&unknown), Some("atlas_not_loaded"));
+
+        let mut bare = App::new();
+        bare.add_plugins(MinimalPlugins);
+        let error = atlas_pack_report(bare.world_mut(), &json!({ "atlas": "hero" })).expect_err("no store");
+        assert_eq!(regia_code(&error), Some("atlas_not_loaded"));
     }
 }

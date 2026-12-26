@@ -18,7 +18,8 @@ use std::collections::BTreeMap;
 use regia_phys_core::arena::EntityId;
 use regia_phys_core::collide::{
     ColliderShape, ContactSolver, ContactStatics, GroundImpactKind, HullRegistry, HullSatBody, HullSatMeta,
-    HullSatParams, HullSatSolver, HullSatWorld, ImpactDamageKind, PairMaterial, ResponseRule,
+    HullSatParams, HullSatSolver, HullSatWorld, ImpactDamageKind, ImpactDamageMass, PairMaterial,
+    ResponseRule,
 };
 use regia_phys_core::det_math::Mode;
 use regia_phys_core::geom::{CollisionModel, DecodeError, HullParams, MAGIC};
@@ -633,6 +634,50 @@ fn parse_solver_params(preset: Option<&str>, overrides: Option<&Value>) -> Resul
         "params.score_floor_clamp",
         p.impact_damage.score_floor_clamp,
     )?;
+    if let Some(dm) = obj.get("damage_mass").filter(|v| !v.is_null()) {
+        let mass = req_f32(dm, "params.damage_mass")?;
+        if mass <= 0.0 {
+            return Err(bad_params(
+                "params.damage_mass",
+                "`params.damage_mass` must be positive and finite",
+            ));
+        }
+        p.impact_damage = p.impact_damage.with_nominal_mass(mass);
+    }
+    if let Some(mr) = obj.get("damage_mass_source").filter(|v| !v.is_null()) {
+        p.impact_damage.mass_source = if let Some(s) = mr.as_str() {
+            match s {
+                "nominal" => ImpactDamageMass::Nominal,
+                "self_mass" => ImpactDamageMass::SelfMass,
+                "striker" => ImpactDamageMass::Striker,
+                _ => {
+                    return Err(bad_params(
+                        "params.damage_mass_source",
+                        format!(
+                            "unknown damage_mass_source `{s}` (expected nominal, striker, self_mass, or {{\"fixed\": mass}})"
+                        ),
+                    ));
+                }
+            }
+        } else if let Some(map) = mr.as_object() {
+            let fixed = map
+                .get("fixed")
+                .ok_or_else(|| bad_params("params.damage_mass_source", "expected `{\"fixed\": mass}`"))?;
+            let mass = req_f32(fixed, "params.damage_mass_source.fixed")?;
+            if mass <= 0.0 {
+                return Err(bad_params(
+                    "params.damage_mass_source.fixed",
+                    "`params.damage_mass_source.fixed` must be positive and finite",
+                ));
+            }
+            ImpactDamageMass::Fixed(mass)
+        } else {
+            return Err(bad_params(
+                "params.damage_mass_source",
+                "`params.damage_mass_source` must be a string or `{\"fixed\": mass}`",
+            ));
+        };
+    }
     if let Some(rule) = obj.get("rule").filter(|v| !v.is_null()) {
         let s = rule.as_str().ok_or_else(|| {
             bad_params(
@@ -836,7 +881,7 @@ pub fn hull_sat_step(params: &Value) -> Result<Value, RpcError> {
         }
     }
 
-    let mut ground_impacts: Vec<(EntityId, GroundImpactKind, f32, f32)> = Vec::new();
+    let mut ground_impacts: Vec<(EntityId, GroundImpactKind, f32, f32, Option<f32>)> = Vec::new();
     if let Some(gv) = obj.get("ground_impacts").filter(|v| !v.is_null()) {
         let arr = gv
             .as_array()
@@ -878,7 +923,11 @@ pub fn hull_sat_step(params: &Value) -> Result<Value, RpcError> {
                 &format!("{gf}.speed"),
             )?;
             let min_unhurt = opt_f32(go, "min_unhurt_speed", &format!("{gf}.min_unhurt_speed"), 0.0)?;
-            ground_impacts.push((body_id, kind, speed, min_unhurt));
+            let impact_mass = match go.get("mass").filter(|v| !v.is_null()) {
+                Some(v) => Some(req_f32(v, &format!("{gf}.mass"))?),
+                None => None,
+            };
+            ground_impacts.push((body_id, kind, speed, min_unhurt, impact_mass));
         }
     }
 
@@ -902,8 +951,20 @@ pub fn hull_sat_step(params: &Value) -> Result<Value, RpcError> {
         let _ = solver.solve(world, &solver_params, &mut contacts);
     }
 
-    for (body_id, kind, speed, min_unhurt) in ground_impacts {
-        let _ = solver.record_ground_impact(body_id, kind, speed, min_unhurt, &solver_params.impact_damage);
+    for (body_id, kind, speed, min_unhurt, impact_mass) in ground_impacts {
+        let _ = match impact_mass {
+            Some(m) => solver.record_ground_impact_with_mass(
+                body_id,
+                kind,
+                speed,
+                min_unhurt,
+                m,
+                &solver_params.impact_damage,
+            ),
+            None => {
+                solver.record_ground_impact(body_id, kind, speed, min_unhurt, &solver_params.impact_damage)
+            }
+        };
     }
 
     let stats = solver.last_stats();
@@ -1135,5 +1196,44 @@ mod tests {
             assert!(crate::schema::method(name).is_some(), "schema for {name}");
             assert!(crate::contract::contract(name).is_some(), "contract for {name}");
         }
+    }
+
+    #[test]
+    fn hull_sat_step_parameterizes_damage_curve_mass() {
+        let make_req = |extra_params: Value| {
+            json!({
+                "preset": "hover_legacy",
+                "params": extra_params,
+                "bodies": [
+                    {
+                        "id": 1,
+                        "position": [0.0, 1.0, -1.0],
+                        "velocity": [0.0, 0.0, 20.0],
+                        "shape": { "kind": "sphere", "radius": 2.0 },
+                        "mass": 3000.0,
+                        "moving": true,
+                        "team": 1
+                    },
+                    {
+                        "id": 2,
+                        "position": [0.0, 1.0, 1.0],
+                        "velocity": [0.0, 0.0, -20.0],
+                        "shape": { "kind": "sphere", "radius": 2.0 },
+                        "mass": 3000.0,
+                        "moving": true,
+                        "team": 2
+                    }
+                ],
+                "steps": 1,
+                "integrate": false
+            })
+        };
+        let default_res = hull_sat_step(&make_req(json!({}))).expect("default");
+        let striker_res =
+            hull_sat_step(&make_req(json!({ "damage_mass_source": "striker" }))).expect("striker");
+        let fixed_mass_res = hull_sat_step(&make_req(json!({ "damage_mass": 3000.0 }))).expect("fixed");
+        assert_eq!(default_res["damages"][0]["damage"], json!(21.0));
+        assert_eq!(striker_res["damages"][0]["damage"], json!(43.0));
+        assert_eq!(fixed_mass_res["damages"][0]["damage"], json!(43.0));
     }
 }

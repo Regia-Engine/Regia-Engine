@@ -1733,8 +1733,8 @@ fn a11_backspace_and_delete_while_composing_leave_the_committed_text() {
     assert_eq!(field(&app, mid).text, "acd");
 }
 
-/// UID-10 (ADR-9340 follow-up): an ellipsized single-line RTL label with a line break keeps its
-/// leading number on the first line instead of dropping it through cosmic-text's no-wrap ellipsis.
+/// UID-10 (ADR-9340 follow-up): an ellipsized RTL label with a line break keeps every paragraph
+/// and the leading number of each, instead of dropping the number or every paragraph after the first.
 #[test]
 fn rtl_ellipsis_preserves_leading_number_with_line_break() {
     use regia_ui::text::{TextOverflow, WrapMode};
@@ -1749,21 +1749,31 @@ fn rtl_ellipsis_preserves_leading_number_with_line_break() {
         .with_overflow(TextOverflow::Ellipsis);
     let box_w = first_only.size[0] * 0.6;
     let cut = fonts.shape(&label, 1.0, Some(box_w), &loc);
-    assert_eq!(cut.lines.len(), 1, "one ellipsized line: {:?}", cut.lines);
-    assert!(cut.truncated && cut.lines[0].ellipsized, "{:?}", cut.lines);
-    assert!(cut.lines[0].rtl, "first paragraph is RTL: {:?}", cut.lines);
+    assert_eq!(
+        cut.lines.len(),
+        2,
+        "both paragraphs stay; only the wide line ellipsizes: {:?}",
+        cut.lines
+    );
+    assert!(cut.lines[0].ellipsized, "{:?}", cut.lines);
+    assert!(cut.lines[0].rtl && cut.lines[1].rtl, "{:?}", cut.lines);
     assert_eq!(
         cut.lines[0].range[0], 0,
         "leading number is preserved when a line break follows: {:?}",
         cut.lines
     );
+    assert_eq!(
+        cut.lines[1].range[0], 0,
+        "the next paragraph keeps its leading number: {:?}",
+        cut.lines
+    );
     assert!(cut.size[0] <= box_w + 0.5, "{} vs {box_w}", cut.size[0]);
 
-    // Case 2: first paragraph fits box_w, but a second paragraph exists -> ellipsizes to 1 line
-    // and keeps the leading number.
+    // Case 2: both paragraphs fit box_w. Neither collapses into a one-line ellipsis.
     let short_multi = "123 مرحبا\n456 سطر ثاني";
     let short_first = fonts.shape(&Text::new("123 مرحبا"), 1.0, None, &loc);
-    let wide_w = short_first.size[0] + 60.0;
+    let short_second = fonts.shape(&Text::new("456 سطر ثاني"), 1.0, None, &loc);
+    let wide_w = short_first.size[0].max(short_second.size[0]) + 8.0;
     let short_cut = fonts.shape(
         &Text::new(short_multi)
             .with_wrap(WrapMode::None)
@@ -1772,14 +1782,14 @@ fn rtl_ellipsis_preserves_leading_number_with_line_break() {
         Some(wide_w),
         &loc,
     );
-    assert_eq!(short_cut.lines.len(), 1, "{:?}", short_cut.lines);
+    assert_eq!(short_cut.lines.len(), 2, "{:?}", short_cut.lines);
     assert!(
-        short_cut.truncated && short_cut.lines[0].ellipsized,
-        "multi-paragraph no-wrap ellipsis truncates after line 0: {:?}",
+        short_cut.lines.iter().all(|line| !line.ellipsized && line.rtl),
+        "paragraphs that fit stay whole and RTL: {:?}",
         short_cut.lines
     );
-    assert!(short_cut.lines[0].rtl, "{:?}", short_cut.lines);
     assert_eq!(short_cut.lines[0].range[0], 0, "{:?}", short_cut.lines);
+    assert_eq!(short_cut.lines[1].range[0], 0, "{:?}", short_cut.lines);
 }
 
 /// UID-10 (ADR-9340 follow-up): when a narrow box truncates an RTL paragraph that opens with a

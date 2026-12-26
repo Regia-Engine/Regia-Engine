@@ -135,6 +135,13 @@ struct RawTool {
     timeout_seconds: Option<u32>,
 }
 
+/// One `[[editor_tool]]`: a `<id>.tool.toml` the editor discovers when this add-on is enabled.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEditorTool {
+    manifest: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct Raw {
     id: String,
@@ -164,9 +171,11 @@ struct Raw {
     content: Vec<RawContent>,
     #[serde(default)]
     tool: Vec<RawTool>,
+    #[serde(default)]
+    editor_tool: Vec<RawEditorTool>,
 }
 
-const KNOWN_TOP_LEVEL: [&str; 20] = [
+const KNOWN_TOP_LEVEL: [&str; 21] = [
     "format_version",
     "id",
     "name",
@@ -186,6 +195,7 @@ const KNOWN_TOP_LEVEL: [&str; 20] = [
     "code",
     "content",
     "tool",
+    "editor_tool",
     "package",
 ];
 
@@ -273,8 +283,10 @@ pub struct ExtensionManifest {
     pub load_capabilities: Vec<String>,
     /// Content roots relative to the extension directory.
     pub content: Vec<String>,
-    /// Out-of-process tools.
+    /// Out-of-process tools (`[[tool]]` helpers).
     pub tools: Vec<ToolEntry>,
+    /// `<id>.tool.toml` paths relative to the extension directory (`[[editor_tool]]`).
+    pub editor_tools: Vec<String>,
     /// Non-fatal findings (`unknown_field`).
     pub warnings: Vec<String>,
 }
@@ -313,7 +325,7 @@ impl ExtensionManifest {
     /// `manifest_too_new` for a higher `format_version` (checked before anything else is read),
     /// `path_escape` for a path leaving the directory, `manifest_invalid` for everything else:
     /// bad TOML, a bad id or version, unknown keys inside `[[code]]`, `[[dependency]]`, `[engine]`,
-    /// `[[content]]` or `[[tool]]`.
+    /// `[[content]]`, `[[tool]]` or `[[editor_tool]]`.
     pub fn parse(text: &str) -> Result<Self, ManifestError> {
         let mut table: toml::Table = text
             .parse()
@@ -443,6 +455,22 @@ impl ExtensionManifest {
                 timeout_seconds: t.timeout_seconds.unwrap_or(30),
             });
         }
+        let mut editor_tools = Vec::new();
+        for entry in &raw.editor_tool {
+            if !path_ok(&entry.manifest) {
+                return Err(ManifestError::PathEscape {
+                    field: "editor_tool.manifest".into(),
+                    path: entry.manifest.clone(),
+                });
+            }
+            if !entry.manifest.ends_with(".tool.toml") {
+                return Err(invalid(format!(
+                    "editor_tool.manifest `{}` must end with .tool.toml",
+                    entry.manifest
+                )));
+            }
+            editor_tools.push(entry.manifest.clone());
+        }
         Ok(Self {
             name: raw.name.unwrap_or_else(|| raw.id.clone()),
             id: raw.id,
@@ -464,6 +492,7 @@ impl ExtensionManifest {
             load_capabilities,
             content,
             tools,
+            editor_tools,
             warnings,
         })
     }

@@ -6,6 +6,13 @@ from about 50 m at the shoreline.
 
 Methods: `beach_lab.load`, `beach_lab.pebble_cost`, `beach_lab.crater_flood`, `beach_lab.driftwood`.
 
+```text
+beach_lab.load
+beach_lab.pebble_cost { "count": 100, "steps": 8 }
+beach_lab.crater_flood
+beach_lab.driftwood
+```
+
 Results land on the `BeachLab` resource. `play.expect` and `play.wait_until` read it with
 `{ "resource": "BeachLab", "path": "<field>", "op": "eq", "value": ... }`.
 

@@ -1440,6 +1440,7 @@ pub(crate) fn track_resizes(world: &mut World, mut cursor: Local<MessageCursor<W
 pub(crate) fn sync_window_frame(renderer: &mut FrameRenderer, extracted: &ExtractedFrame) {
     renderer.set_ambient_color(extracted.environment.ambient_color);
     renderer.set_sparse_volumes(&extracted.sparse_volumes, extracted.volume_quality);
+    renderer.set_gaussian_splats(extracted.splat_scene.clone());
     renderer.set_outdoor(extracted.outdoor.clone());
     renderer.set_outdoor_portals(Some(&extracted.outdoor_portals));
     renderer.set_valley_mist(extracted.valley_mist.clone());
@@ -1451,6 +1452,7 @@ pub(crate) fn sync_window_frame(renderer: &mut FrameRenderer, extracted: &Extrac
     renderer.set_morph_instances(&extracted.morphs);
     renderer.set_gi_proxy_disabled(extracted.gi_proxy_disabled_keys());
     renderer.set_unlit_fog(extracted.unlit_fog_keys.iter().copied());
+    renderer.sync_mesh_curvatures(&extracted.mesh_curvatures);
     renderer.set_dynamic_gi_tier(extracted.dynamic_gi_tier);
     renderer.set_resolution_reason(extracted.resolution_reason);
     renderer.set_probe_updates_per_frame(extracted.probe_updates_per_frame);
@@ -1463,6 +1465,7 @@ pub(crate) fn sync_window_frame(renderer: &mut FrameRenderer, extracted: &Extrac
     // The profile's ray-traced reflections request, applied on a change (ADR-10233).
     renderer.sync_profile_rt_reflections(extracted.rt_reflections);
     renderer.set_lights_views(&extracted.lights_views);
+    renderer.set_matcap_source_deferred(&extracted.matcap_source);
     // The daylit interior bake reads the enclosure shell (`None` drops a removed one).
     renderer.sync_interior_scene(extracted.enclosure.as_ref());
     renderer.release_meshes(&extracted.released_mesh_keys);
@@ -1577,6 +1580,7 @@ fn draw_views_offscreen_for_window(
         // (split-screen inside a cell, ADR-8843).
         renderer.set_occlusion_view(*view_index);
         renderer.set_outdoor_portals(extracted.outdoor_portals_for(*view_index));
+        renderer.set_next_view_up(extracted.view_up(*view_index));
         renderer
             .render_into(device, &scene, frame_target)
             .map_err(|e| e.to_string())?;
@@ -2348,6 +2352,7 @@ pub(crate) fn render_windows(
                     runtime
                         .0
                         .set_outdoor_portals(frame.outdoor_portals_for(*view_index));
+                    runtime.0.set_next_view_up(frame.view_up(*view_index));
                     if let Err(err) = runtime.0.render_into(&device, &scene, frame_target) {
                         tracing::error!(target: "regia_render", "ECS view {index} draw failed for window {entity}: {err}");
                         draw_error = Some(err.to_string());
@@ -3406,6 +3411,7 @@ mod tests {
             camera: ExtractedCamera {
                 eye: [0.0, 3.0, 4.0],
                 target: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
                 fov_y: 1.0,
                 near: 0.1,
                 far: 30.0,
@@ -3733,6 +3739,7 @@ mod tests {
         frame.views[0].camera = crate::runtime::ExtractedCamera {
             eye: [0.0, 20.0, 24.0],
             target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 100.0,
@@ -3741,6 +3748,7 @@ mod tests {
             camera: crate::runtime::ExtractedCamera {
                 eye: [0.0, 1.0, 3.0],
                 target: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
                 fov_y: 1.0,
                 near: 0.1,
                 far: 100.0,
@@ -3814,6 +3822,7 @@ mod tests {
         frame.views[0].camera = crate::runtime::ExtractedCamera {
             eye: [0.0, 20.0, 24.0],
             target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 100.0,
@@ -3822,6 +3831,7 @@ mod tests {
             camera: crate::runtime::ExtractedCamera {
                 eye: [0.0, 1.0, 3.0],
                 target: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
                 fov_y: 1.0,
                 near: 0.1,
                 far: 100.0,

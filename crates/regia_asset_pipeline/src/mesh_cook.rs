@@ -7,8 +7,8 @@ use meshopt::{
 };
 use regia_asset::{
     COOKED_MESH_FORMAT_VERSION, CookedIndexWidth, CookedMesh, CookedMeshLod, CookedSubmesh, CpuMesh,
-    CpuMorphTarget, CpuSkin, LOD_METRIC_ERROR, MeshValidationError, pack_colors_unorm16,
-    thresholds_from_errors,
+    CpuMorphTarget, CpuSkin, LOD_METRIC_ERROR, MeshValidationError, deform_weight_to_unorm8,
+    pack_colors_unorm16, thresholds_from_errors,
 };
 use tracing::instrument;
 
@@ -49,12 +49,14 @@ pub fn cook_mesh_with_remap(mesh: CpuMesh) -> (CpuMesh, Option<Vec<Option<u32>>>
     let positions = scatter(&mesh.positions, &old_to_new, unique);
     let normals = scatter(&mesh.normals, &old_to_new, unique);
     let uvs = scatter(&mesh.uvs, &old_to_new, unique);
+    let uv1 = scatter_attribute(&mesh.uv1, &old_to_new, unique);
     let tangents = scatter(&mesh.tangents, &old_to_new, unique);
 
     let cooked = CpuMesh {
         positions,
         normals,
         uvs,
+        uv1,
         tangents,
         indices,
         skin: mesh.skin.as_ref().map(|skin| CpuSkin {
@@ -71,6 +73,7 @@ pub fn cook_mesh_with_remap(mesh: CpuMesh) -> (CpuMesh, Option<Vec<Option<u32>>>
             .iter()
             .map(|target| remap_morph_target(target, &old_to_new))
             .collect(),
+        curvatures: scatter(&mesh.curvatures, &old_to_new, unique),
     };
     if let Err(e) = cooked.validate() {
         tracing::warn!(target: "regia_asset_pipeline", "mesh cook validation failed, using input: {e}");
@@ -172,7 +175,35 @@ pub fn pack_cooked_mesh(
     mesh: &CpuMesh,
     lod_settings: Option<&MeshLodSettings>,
 ) -> Result<CookedMesh, MeshValidationError> {
+    pack_cooked_mesh_with_deform(mesh, lod_settings, &[])
+}
+
+/// How much a `_DEFORM` difference of 1 costs the LOD simplifier, in bounding diameters: twenty
+/// times the normal weight, so a collapse across a weight gradient is among the last it takes.
+const DEFORM_SIMPLIFY_WEIGHT: f32 = 1.0;
+
+/// [`pack_cooked_mesh`] with the per-vertex `_DEFORM` weights (0..1, one per vertex of `mesh`,
+/// ADR-15400); an empty slice packs no `deform_weights` block.
+///
+/// The weights are stored as `unorm8` ([`regia_asset::deform_weight_to_unorm8`]). Generated LODs
+/// share the vertex buffer, so they carry the weights as they are; the simplifier sees the weight
+/// as a heavy extra attribute, and every vertex of a triangle that mixes a rigid (0) corner with a
+/// non-rigid one is locked, so no collapse moves the rigid/free boundary: a rigid vertex next to
+/// free area never merges into a free one (which would spread free area over rigid triangles).
+#[instrument(skip(mesh, lod_settings, deform))]
+pub fn pack_cooked_mesh_with_deform(
+    mesh: &CpuMesh,
+    lod_settings: Option<&MeshLodSettings>,
+    deform: &[f32],
+) -> Result<CookedMesh, MeshValidationError> {
     mesh.validate()?;
+    if !deform.is_empty() && deform.len() != mesh.positions.len() {
+        return Err(MeshValidationError::DeformWeightLength {
+            len: deform.len(),
+            vertices: mesh.positions.len(),
+        });
+    }
+    let deform_weights: Vec<u8> = deform.iter().map(|&w| deform_weight_to_unorm8(w)).collect();
     let (aabb_min, aabb_max, sphere) = compute_bounds(mesh);
     let mut lod_indices: Vec<Vec<u32>> = Vec::new();
     lod_indices.push(mesh.indices.clone());
@@ -205,18 +236,23 @@ pub fn pack_cooked_mesh(
             let normal_weight = weights.normal_weight * diameter;
             let uv_weight =
                 weights.uv_weight * crate::meshlet::world_per_uv(&mesh.positions, &mesh.uvs, &mesh.indices);
-            let mut packed = Vec::with_capacity(mesh.positions.len() * 5);
-            for (normal, uv) in mesh.normals.iter().zip(&mesh.uvs) {
+            let stride = if deform_weights.is_empty() { 5 } else { 6 };
+            let mut packed = Vec::with_capacity(mesh.positions.len() * stride);
+            for (v, (normal, uv)) in mesh.normals.iter().zip(&mesh.uvs).enumerate() {
                 packed.extend_from_slice(&[normal[0], normal[1], normal[2], uv[0], uv[1]]);
+                if let Some(&w) = deform_weights.get(v) {
+                    packed.push(f32::from(w) / 255.0);
+                }
             }
-            Some((
-                packed,
-                [normal_weight, normal_weight, normal_weight, uv_weight, uv_weight],
-            ))
+            let mut weights = vec![normal_weight, normal_weight, normal_weight, uv_weight, uv_weight];
+            if !deform_weights.is_empty() {
+                weights.push(DEFORM_SIMPLIFY_WEIGHT * diameter);
+            }
+            Some((packed, weights, stride))
         } else {
             None
         };
-        let locks = vec![false; mesh.positions.len()];
+        let locks = deform_boundary_locks(&mesh.indices, &deform_weights, mesh.positions.len());
         let mut prev = mesh.indices.clone();
         for (i, ratio) in ratios.iter().enumerate().skip(1) {
             if i >= 4 {
@@ -224,13 +260,13 @@ pub fn pack_cooked_mesh(
             }
             let target = ((mesh.indices.len() as f32) * ratio).max(3.0) as usize;
             let mut relative_error = 0.0f32;
-            let simplified = if let Some((packed, weights)) = &attributes {
+            let simplified = if let Some((packed, weights, stride)) = &attributes {
                 simplify_with_attributes_and_locks_decoder(
                     &prev,
                     &mesh.positions,
                     packed,
                     weights,
-                    5 * 4,
+                    stride * 4,
                     &locks,
                     target,
                     0.01,
@@ -324,7 +360,34 @@ pub fn pack_cooked_mesh(
         } else {
             regia_asset::DEFAULT_SKIN_INFLUENCES
         },
+        stream_uv1: regia_asset::pack_uv1_f32(&mesh.uv1),
+        deform_weights,
+        stream_curvature: regia_asset::pack_curvatures_f32(&mesh.curvatures),
     })
+}
+
+/// The simplifier's vertex locks for a mesh with `_DEFORM` weights: every vertex of a triangle
+/// whose corners mix weight 0 (rigid) with a weight above 0. No locks without weights.
+fn deform_boundary_locks(indices: &[u32], deform_weights: &[u8], vertex_count: usize) -> Vec<bool> {
+    let mut locks = vec![false; vertex_count];
+    if deform_weights.is_empty() {
+        return locks;
+    }
+    let (triangles, _) = indices.as_chunks::<3>();
+    for triangle in triangles {
+        let weight = |i: u32| deform_weights.get(i as usize).copied();
+        let corners = triangle.map(weight);
+        let rigid = corners.contains(&Some(0));
+        let free = corners.iter().any(|w| w.is_some_and(|w| w > 0));
+        if rigid && free {
+            for &i in triangle {
+                if let Some(lock) = locks.get_mut(i as usize) {
+                    *lock = true;
+                }
+            }
+        }
+    }
+    locks
 }
 
 fn lod_ratios(lod: &MeshLodSettings) -> Vec<f32> {
@@ -736,19 +799,23 @@ mod tests {
         let mesh = cook_mesh(wavy_grid(8, 1.0));
         let packed = pack_cooked_mesh(&mesh, None).expect("pack");
         assert!(packed.skin.is_none() && packed.stream_color0.is_empty() && packed.morph_targets.is_empty());
-        // The current payload is the v1 payload plus the version, three empty v2 blocks and the
-        // v3 `skin_influences` byte (4 by default, ADR-1622).
+        // The current payload is the v1 payload plus the version, three empty v2 blocks, the
+        // v3 `skin_influences` byte (4 by default, ADR-1622) and the two empty v4 blocks (the
+        // `stream_uv1` length byte, ADR-16579, and the deform block, ADR-15400). The optional
+        // `stream_curvature` block (ADR-16822) writes nothing when the mesh has no curvatures.
         let v1 = packed.to_postcard_v1().expect("v1");
-        let v3 = packed.to_postcard().expect("v3");
-        assert_eq!(&v3[..v1.len()], v1.as_slice());
+        let current = packed.to_postcard().expect("current");
+        assert_eq!(&current[..v1.len()], v1.as_slice());
         assert_eq!(
-            &v3[v1.len()..],
+            &current[v1.len()..],
             &[
                 COOKED_MESH_FORMAT_VERSION as u8,
                 0,
                 0,
                 0,
-                regia_asset::DEFAULT_SKIN_INFLUENCES
+                regia_asset::DEFAULT_SKIN_INFLUENCES,
+                0,
+                0,
             ]
         );
     }
@@ -907,5 +974,91 @@ mod tests {
             "UV warp stays in the coarse LOD: {attribute_indices} indices vs {} positions-only",
             positions_only.len()
         );
+    }
+
+    /// `_DEFORM` on a 32 x 32 grid: rigid (0) where x < 1, free (1) from x = 1 on. The weights for
+    /// [`pack_cooked_mesh_with_deform`].
+    fn half_rigid(mesh: &CpuMesh) -> Vec<f32> {
+        mesh.positions
+            .iter()
+            .map(|p| if p[0] < 1.0 { 0.0 } else { 1.0 })
+            .collect()
+    }
+
+    /// LOD triangles that put a non-rigid vertex on a triangle reaching more than one grid cell
+    /// into the rigid half: free area spread over rigid surface.
+    fn bleeding_triangles(cooked: &CookedMesh, mesh: &CpuMesh, weights: &[u8], cell: f32) -> usize {
+        let mut bleeding = 0;
+        for lod in 1..cooked.lods.len() {
+            let indices = cooked.lod_indices(lod).expect("LOD decodes");
+            let (triangles, _) = indices.as_chunks::<3>();
+            for triangle in triangles {
+                let free = triangle.iter().any(|&i| weights[i as usize] > 0);
+                let min_x = triangle
+                    .iter()
+                    .map(|&i| mesh.positions[i as usize][0])
+                    .fold(f32::INFINITY, f32::min);
+                if free && min_x < 1.0 - cell - 1.0e-4 {
+                    bleeding += 1;
+                }
+            }
+        }
+        bleeding
+    }
+
+    /// The rigid/free boundary survives simplification: every generated LOD keeps the weights
+    /// (one shared array) and no LOD triangle with a free corner reaches past the boundary strip of
+    /// LOD0 into the rigid half. The same mesh simplified without the weights does bleed, so the
+    /// check is not vacuous.
+    #[test]
+    fn generated_lods_keep_the_rigid_boundary() {
+        let n = 32;
+        let mesh = wavy_grid(n, 2.0);
+        let cell = 2.0 / n as f32;
+        let deform = half_rigid(&mesh);
+        let settings = MeshLodSettings {
+            count: 4,
+            ratios: vec![1.0, 0.5, 0.25, 0.1],
+        };
+        let cooked = pack_cooked_mesh_with_deform(&mesh, Some(&settings), &deform).expect("cook");
+        assert!(
+            cooked.lods.len() >= 3,
+            "the grid must simplify: {} LODs",
+            cooked.lods.len()
+        );
+        cooked.validate().expect("valid");
+        let weights = cooked.deform_weights.clone();
+        assert_eq!(weights.len(), mesh.positions.len());
+        for lod in 0..cooked.lods.len() {
+            assert_eq!(cooked.deform_weights(lod), Some(weights.as_slice()), "LOD {lod}");
+        }
+        assert_eq!(bleeding_triangles(&cooked, &mesh, &weights, cell), 0);
+        // LOD1+ still simplify the rigid and free interiors.
+        let last = cooked.lod_indices(cooked.lods.len() - 1).expect("last LOD");
+        assert!(
+            last.len() < mesh.indices.len() / 2,
+            "{} of {}",
+            last.len(),
+            mesh.indices.len()
+        );
+
+        let plain = pack_cooked_mesh(&mesh, Some(&settings)).expect("cook");
+        assert!(
+            bleeding_triangles(&plain, &mesh, &weights, cell) > 0,
+            "without the weights the simplifier crosses the boundary; the check above would be vacuous"
+        );
+    }
+
+    #[test]
+    fn deform_weights_must_match_the_vertex_count() {
+        let mesh = wavy_grid(4, 1.0);
+        let err =
+            pack_cooked_mesh_with_deform(&mesh, None, &[0.5; 3]).expect_err("3 weights for 25 vertices");
+        assert!(matches!(
+            err,
+            MeshValidationError::DeformWeightLength { len: 3, vertices: 25 }
+        ));
+        let none = pack_cooked_mesh_with_deform(&mesh, None, &[]).expect("no weights");
+        assert!(none.deform_weights.is_empty());
     }
 }

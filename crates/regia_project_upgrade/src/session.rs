@@ -531,6 +531,7 @@ pub struct Process {
     /// The child.
     pub child: Child,
     stdin: Option<ChildStdin>,
+    automation_token: String,
     /// The artifact folder.
     pub dir: PathBuf,
     /// The agent directory (`<dir>/agent`).
@@ -567,6 +568,7 @@ pub fn spawn_instance(spec: &SpawnSpec<'_>) -> Result<Process, SessionError> {
         fs::File::create(spec.dir.join(name))
             .map_err(io_err(format!("creating {name} in {}", spec.dir.display())))
     };
+    let automation_token = regia_agent::endpoint::new_token();
     let mut cmd = Command::new(spec.exe);
     cmd.args(spec.args)
         .env(AGENT_DIR_ENV, &agent_dir)
@@ -574,6 +576,8 @@ pub fn spawn_instance(spec: &SpawnSpec<'_>) -> Result<Process, SessionError> {
         .env("REGIA_SESSION_INDEX", spec.instance.index.to_string())
         .env("REGIA_SESSION_RENDER", if spec.render { "1" } else { "0" })
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
+        .env("REGIA_AUTOMATION_TOKEN", &automation_token)
+        .env("REGIA_AUTOMATION_METHODS", "*")
         .stdin(Stdio::piped())
         .stdout(Stdio::from(open("stdout.log")?))
         .stderr(Stdio::from(open("stderr.log")?));
@@ -588,6 +592,7 @@ pub fn spawn_instance(spec: &SpawnSpec<'_>) -> Result<Process, SessionError> {
         instance: spec.instance.clone(),
         child,
         stdin,
+        automation_token,
         dir: spec.dir.to_path_buf(),
         agent_dir,
         stopped_by_harness: false,
@@ -610,13 +615,13 @@ pub fn log_tail(dir: &Path, lines: usize) -> String {
 /// [`SessionError::ExitedBeforeReady`].
 pub fn wait_ready(process: &mut Process, poll: Poll) -> Result<(Endpoint, String), SessionError> {
     for _ in 0..poll.max_attempts {
-        if let Ok(found) = regia_agent::endpoint::read(&process.agent_dir) {
-            return Ok(found);
+        if let Ok((endpoint, _)) = regia_agent::endpoint::read(&process.agent_dir) {
+            return Ok((endpoint, process.automation_token.clone()));
         }
         if let Ok(Some(status)) = process.child.try_wait() {
             // The endpoint may have been written just before the exit.
-            if let Ok(found) = regia_agent::endpoint::read(&process.agent_dir) {
-                return Ok(found);
+            if let Ok((endpoint, _)) = regia_agent::endpoint::read(&process.agent_dir) {
+                return Ok((endpoint, process.automation_token.clone()));
             }
             return Err(SessionError::ExitedBeforeReady {
                 instance: process.instance.key(),

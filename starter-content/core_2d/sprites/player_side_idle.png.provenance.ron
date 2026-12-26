@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/player_side_idle.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 100,
+        params_hash: "b3:34cf62762e6b2dc216bb3f7aafa3e438a3e80b353ffdc983389f3c198e34d338",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:3db8e7753be293594fd26e98e86d5b71370f14e4014ded4f8ed36c3443446362",
+)

@@ -1716,7 +1716,7 @@ pub fn run_project(
     Ok((next_mesh, next_uv, target_set.len()))
 }
 
-fn fit_uvs_to_unit_square(uvs: &mut [[f32; 2]], verts: &[u32]) {
+pub(super) fn fit_uvs_to_unit_square(uvs: &mut [[f32; 2]], verts: &[u32]) {
     let mut lo = [f32::INFINITY; 2];
     let mut hi = [f32::NEG_INFINITY; 2];
     for &v in verts {

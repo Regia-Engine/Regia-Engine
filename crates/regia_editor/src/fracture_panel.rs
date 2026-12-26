@@ -686,7 +686,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut FracturePanel, project: Option<&Path>) ->
             PanelSource::Mesh { path } => {
                 ui.horizontal(|ui| {
                     ui.label(tr!("ed-fracture-panel-mesh", "Mesh"));
-                    ui.text_edit_singleline(path);
+                    ui.add(crate::controls::floor_text_line(ui, path));
                 });
             }
         }
@@ -731,7 +731,7 @@ fn draw(ui: &mut egui::Ui, panel: &mut FracturePanel, project: Option<&Path>) ->
                 );
                 ui.end_row();
                 ui.label(tr!("ed-fracture-panel-effect-tag", "Effect tag"));
-                ui.text_edit_singleline(&mut s.fx_tag);
+                ui.add(crate::controls::floor_text_line(ui, &mut s.fx_tag));
                 ui.end_row();
                 ui.label(tr!("ed-fracture-panel-free-object", "Free object"));
                 ui.checkbox(
@@ -871,13 +871,17 @@ fn draw(ui: &mut egui::Ui, panel: &mut FracturePanel, project: Option<&Path>) ->
     });
     ui.separator();
     if let Some(e) = &panel.error {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 90, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
+            kib_status_color_1,
+            crate::controls::status_line(
                 crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 90, 90),
+                crate::data_panels::sentence(&e.message),
             ),
-            crate::data_panels::sentence(&e.message),
         )
         .on_hover_text(tr!(
             "ed-fracture-panel-agent-error-code",

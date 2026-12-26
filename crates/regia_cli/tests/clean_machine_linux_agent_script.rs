@@ -93,6 +93,7 @@ fn the_dry_run_plan_runs_the_book_commands_in_order() {
         "regia doctor --platform linux",      // book § 4
         "regia new \"Rooftop Run\" --template first_person", // getting started § 1
         "permissions = [",                    // the build permission grant
+        "regia project seat drive --project", // the seat that allows a build
         "regia editor --headless --project",  // headless editor
         "\"event\":\"ready\"",                // waits on the ready line
         "agent.build_game",                   // the build through the editor

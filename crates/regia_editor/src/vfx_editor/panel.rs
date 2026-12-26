@@ -105,7 +105,7 @@ pub fn vfx_editor_panel(ui: &mut egui::Ui, world: &mut World, device: Option<&Re
     let mut actions = Actions::default();
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut panel.ui.path_input).hint_text(tr!(
+            crate::controls::floor_singleline(ui, &mut panel.ui.path_input).hint_text(tr!(
                 "ed-vfx-editor-vfx-explosion-vfx-ron",
                 "vfx/explosion.vfx.ron"
             )),
@@ -161,13 +161,14 @@ pub fn vfx_editor_panel(ui: &mut egui::Ui, world: &mut World, device: Option<&Re
         ));
     }
     if let Some(e) = &panel.last_error {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 90, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 90, 90),
-            ),
-            e,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, e),
         );
     }
     world.insert_resource(panel);
@@ -344,7 +345,7 @@ fn emitter_list(
     }
     ui.horizontal(|ui| {
         ui.add(
-            egui::TextEdit::singleline(&mut panel.ui.new_emitter)
+            crate::controls::floor_singleline(ui, &mut panel.ui.new_emitter)
                 .hint_text(tr!("ed-vfx-editor-sparks", "sparks")),
         );
         if ui
@@ -402,12 +403,22 @@ fn module_stack(ui: &mut egui::Ui, panel: &mut VfxEditorPanel, doc: &super::VfxD
                         tr!("ed-vfx-editor-disabled", "{ $title } (disabled)", title = title),
                     );
                 }
-                if !kind.required() && ui.small_button(tr!("ed-vfx-editor-remove", "Remove")).clicked() {
+                if !kind.required()
+                    && ui
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-vfx-editor-remove", "Remove"),
+                        ))
+                        .clicked()
+                {
                     actions.change = Some(VfxChange::RemoveModule(i, *kind));
                 }
                 if *kind != ModuleKind::Events
                     && ui
-                        .small_button(tr!("ed-vfx-editor-copy", "Copy"))
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-vfx-editor-copy", "Copy"),
+                        ))
                         .on_hover_text(tr!(
                             "ed-vfx-editor-copy-module-hint",
                             "Copy this module's values; Paste writes them into any emitter of any effect"
@@ -523,12 +534,12 @@ fn param_rows(
                     }
                     (ParamKind::Color, ParamValue::Text(s)) => {
                         let mut x = s.clone();
-                        let r = ui.add(egui::TextEdit::singleline(&mut x).desired_width(90.0));
+                        let r = ui.add(crate::controls::floor_singleline(ui, &mut x).desired_width(90.0));
                         (r.lost_focus() && x != *s).then_some(ParamValue::Text(x))
                     }
                     (ParamKind::Text, ParamValue::Text(s)) => {
                         let mut x = s.clone();
-                        let r = ui.add(egui::TextEdit::singleline(&mut x).desired_width(140.0));
+                        let r = ui.add(crate::controls::floor_singleline(ui, &mut x).desired_width(140.0));
                         (r.lost_focus() && x != *s).then_some(ParamValue::Text(x))
                     }
                     _ => None,
@@ -830,7 +841,7 @@ fn gradient_widget(
             let mut hex = key.color.clone();
             let color_changed = ui
                 .add(
-                    egui::TextEdit::singleline(&mut hex)
+                    crate::controls::floor_singleline(ui, &mut hex)
                         .desired_width(90.0)
                         .id_salt(("vfx-hex", id)),
                 )
@@ -839,7 +850,13 @@ fn gradient_widget(
             if t_changed || color_changed {
                 edit = Some(KeyEdit::MoveColor(gradient, k, t, hex));
             }
-            if ui.small_button(tr!("ed-vfx-editor-delete", "Delete")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-vfx-editor-delete", "Delete"),
+                ))
+                .clicked()
+            {
                 edit = Some(KeyEdit::DeleteColor(gradient, k));
                 panel.ui.color_key = None;
             }
@@ -943,13 +960,14 @@ fn preview_ui(
         ));
     }
     if let Some(e) = &panel.ui.preview_error {
+        let kib_status_color_2 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 90, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 90, 90),
-            ),
-            e,
+            kib_status_color_2,
+            crate::controls::status_line(crate::theme::Tone::Error, e),
         );
     }
 }

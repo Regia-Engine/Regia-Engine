@@ -13,6 +13,7 @@ bitflags | v1.3.2, v2.13.2 | Retained v0.2.20 baseline: png 0.17/core-graphics r
 calloop | v0.13.0, v0.14.5 | winit 0.30.13 pins calloop 0.13; cosmic-text and smithay-clipboard use 0.14 — coupled to the winit move (docs/03 § 2)
 calloop-wayland-source | v0.3.0, v0.4.1 | follows the calloop split: smithay-client-toolkit 0.19 (winit) vs 0.20 (smithay-clipboard) — with the winit move
 codespan-reporting | v0.12.0, v0.13.1 | naga_oil 0.23 pins 0.12; naga 30 uses 0.13 — with naga_oil (GPU/UI group, docs/03 § 2)
+constant_time_eq | v0.4.2, v0.6.2 | blake3 1.8 caps 0.4; zip 9 (openusd 0.9, the desktop USD pipeline) uses 0.6. Unifies when blake3 moves
 darling | v0.21.3, v0.24.1 | enumset_derive caps 0.21; rmcp-macros caps 0.24 — with upstream releases
 darling_core | v0.21.3, v0.24.1 | follows darling: enumset_derive 0.21 vs rmcp-macros 0.24
 darling_macro | v0.21.3, v0.24.1 | follows darling: enumset_derive 0.21 vs rmcp-macros 0.24

@@ -4,7 +4,9 @@
 //! (`audio.impact_probe`) and replacing the bank (`audio.impacts_set`).
 
 use regia_app::prelude::*;
-use regia_audio::{Audio, ImpactBank, ImpactBankDef, ImpactContact, ImpactPlay, SoundAssets};
+use regia_audio::{
+    Audio, ImpactBank, ImpactBankDef, ImpactContact, ImpactPlay, ImpactSetName, ImpactSource, SoundAssets,
+};
 use regia_core::math::Vec3;
 use regia_framework::physics_audio::{PairVoice, PhysicsAudioState};
 use serde_json::{Map, Value, json};
@@ -72,12 +74,28 @@ fn bank_error(error: &regia_audio::ImpactBankError) -> RpcError {
     )
 }
 
+fn set_json(set: &ImpactSetName) -> Value {
+    match set {
+        ImpactSetName::Named(name) => json!(name.as_ref()),
+        ImpactSetName::Pair([a, b]) => json!([a.as_ref(), b.as_ref()]),
+    }
+}
+
+fn asset_role(source: ImpactSource) -> Option<&'static str> {
+    match source {
+        ImpactSource::Asset(role) => Some(role.as_str()),
+        _ => None,
+    }
+}
+
 fn play_json(play: &ImpactPlay) -> Value {
     json!({
         "kind": play.kind,
         "body": play.body,
         "materials": [play.materials.0, play.materials.1],
         "source": play.source.as_str(),
+        "asset_role": asset_role(play.source),
+        "set": set_json(&play.set),
         "variant": play.variant,
         "sound": play.sound,
         "curve_db": play.curve_db,
@@ -144,6 +162,9 @@ fn pair_json(pair: &PairVoice) -> Value {
         "a": pair.a.to_bits(),
         "b": pair.b.to_bits(),
         "kind": pair.kind.as_str(),
+        "source": pair.selection.as_ref().map(|(source, _)| source.as_str()),
+        "asset_role": pair.selection.as_ref().and_then(|(source, _)| asset_role(*source)),
+        "set": pair.selection.as_ref().map(|(_, set)| set_json(set)),
         "level_db": pair.level_db,
         "gain": pair.gain,
         "pitch": pair.pitch,
@@ -202,6 +223,7 @@ pub(crate) fn impact_probe(world: &mut World, params: &Value) -> Result<Value, R
     };
     let a = text(p, "a")?.unwrap_or("");
     let b = text(p, "b")?.unwrap_or("");
+    let assets = [text(p, "struck_set")?, text(p, "other_set")?];
     let impulse = num(p, "impulse_ns", (0.0, 1.0e6))?.unwrap_or(0.0);
     let speed = num(p, "normal_speed_m_s", (0.0, 1.0e4))?.unwrap_or(0.0);
     let slip = num(p, "slip_m_s", (0.0, 1.0e4))?.unwrap_or(0.0);
@@ -217,30 +239,40 @@ pub(crate) fn impact_probe(world: &mut World, params: &Value) -> Result<Value, R
         })?;
         bank.reseed(seed);
     }
-    let Some((_, source, _)) = bank.resolve(a, b) else {
+    let source = bank
+        .resolve_impact(a, b, assets)
+        .map(|(_, source, _)| source.as_str());
+    let impact = bank
+        .plan_impact_with_assets(
+            &ImpactContact {
+                body: 0,
+                material_a: a,
+                material_b: b,
+                impulse_ns: impulse,
+                normal_speed_m_s: speed,
+                position: Vec3::ZERO,
+            },
+            assets,
+        )
+        .map(|play| play_json(&play));
+    let level = bank.contact_loop(slip, rolling, force);
+    let selected = level.and_then(|l| bank.loop_with_assets(a, b, assets, l.kind));
+    if source.is_none() && selected.is_none() {
         return Err(impacts_error(
             "impacts_no_set",
-            format!("no set for `{a}` + `{b}` and the bank has no default material set"),
-            "add a set for one of the materials or for default_material",
+            format!("no matching asset, material or default set for `{a}` + `{b}`"),
+            "add a named asset, material, pair or default set",
         ));
-    };
-    let source = source.as_str();
-    let impact = bank
-        .plan_impact(&ImpactContact {
-            body: 0,
-            material_a: a,
-            material_b: b,
-            impulse_ns: impulse,
-            normal_speed_m_s: speed,
-            position: Vec3::ZERO,
-        })
-        .map(|play| play_json(&play));
-    let contact_loop = bank.contact_loop(slip, rolling, force).map(|level| {
+    }
+    let contact_loop = level.map(|level| {
         json!({
             "kind": level.kind.as_str(),
             "level_db": level.db,
             "pitch": level.pitch,
-            "sound": bank.loop_sound(a, b, level.kind).map(|(sound, _, _)| sound),
+            "sound": selected.as_ref().map(|s| s.sound),
+            "source": selected.as_ref().map(|s| s.source.as_str()),
+            "asset_role": selected.as_ref().and_then(|s| asset_role(s.source)),
+            "set": selected.as_ref().map(|s| set_json(&s.set)),
         })
     });
     Ok(json!({
@@ -361,6 +393,54 @@ mod tests {
         assert!(rolling["impact"].is_null(), "no impulse, no impact");
         // The probe works on a copy: the live bank played nothing.
         assert_eq!(impacts(w).expect("report")["bank"]["played"], 0);
+    }
+
+    #[test]
+    fn probe_explains_asset_and_fallback_per_kind() {
+        let mut app = world();
+        let result = impact_probe(
+            app.world_mut(),
+            &json!({
+                "ron": BANK, "a": "wood", "b": "stone", "struck_set": "missing",
+                "other_set": "default", "impulse_ns": 10, "normal_speed_m_s": 5,
+                "rolling_speed_m_s": 2
+            }),
+        )
+        .expect("probe");
+        assert_eq!(result["impact"]["set"], "default");
+        assert_eq!(result["impact"]["source"], "asset");
+        assert_eq!(result["impact"]["asset_role"], "other");
+        assert_eq!(result["loop"]["set"], "wood");
+        assert_eq!(result["loop"]["source"], "first");
+        assert!(result["loop"]["asset_role"].is_null());
+    }
+
+    #[test]
+    fn recent_impact_retains_the_selected_set_after_a_bank_edit() {
+        let mut app = world();
+        let w = app.world_mut();
+        let mut bank = ImpactBank::from_ron(BANK).expect("bank");
+        let hit = ImpactContact {
+            body: 7,
+            material_a: "metal",
+            material_b: "stone",
+            impulse_ns: 5.0,
+            normal_speed_m_s: 5.0,
+            position: Vec3::ZERO,
+        };
+        let play = bank
+            .plan_impact_with_assets(&hit, [Some("wood"), None])
+            .expect("plan");
+        bank.play(&mut w.resource_mut::<Audio>(), None, play)
+            .expect("logged");
+        w.insert_resource(bank);
+        impacts_set(w, &json!({ "ron": "(format_version: 1)" })).expect("replace bank");
+        let report = impacts(w).expect("read history");
+        let play = &report["bank"]["recent"][0];
+        assert_eq!(play["materials"], json!(["metal", "stone"]));
+        assert_eq!(play["source"], "asset");
+        assert_eq!(play["asset_role"], "struck");
+        assert_eq!(play["set"], "wood");
     }
 
     #[test]

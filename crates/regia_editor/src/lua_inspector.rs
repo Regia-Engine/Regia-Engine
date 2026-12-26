@@ -348,7 +348,7 @@ fn prop_ui(
                 ui.add(egui::TextEdit::multiline(&mut s).desired_rows(3))
                     .changed()
             } else {
-                ui.add(egui::TextEdit::singleline(&mut s).desired_width(160.0))
+                ui.add(crate::controls::floor_singleline(ui, &mut s).desired_width(160.0))
                     .changed()
             };
             if changed {
@@ -476,7 +476,14 @@ fn prop_ui(
                     ui.weak(tr!("ed-lua-inspector-none", "none"));
                 }
             }
-            if bits.is_some() && ui.small_button(tr!("ed-lua-inspector-clear", "clear")).clicked() {
+            if bits.is_some()
+                && ui
+                    .add(crate::controls::floor_button(
+                        ui,
+                        tr!("ed-lua-inspector-clear", "clear"),
+                    ))
+                    .clicked()
+            {
                 cleared = true;
             }
             if cleared {

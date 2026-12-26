@@ -155,10 +155,13 @@ impl ToolTokens {
     }
 
     /// Mints a fresh token for `scope` (its `id` is assigned here) and returns `(token, scope)`.
-    pub fn issue(&self, mut scope: ToolScope) -> (String, Arc<ToolScope>) {
+    pub fn issue(&self, scope: ToolScope) -> (String, Arc<ToolScope>) {
+        self.issue_named(crate::endpoint::new_token(), scope)
+    }
+
+    pub(crate) fn issue_named(&self, token: String, mut scope: ToolScope) -> (String, Arc<ToolScope>) {
         scope.id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let scope = Arc::new(scope);
-        let token = crate::endpoint::new_token();
         match self.inner.write() {
             Ok(mut table) => table.push((token.clone(), Arc::clone(&scope))),
             Err(poisoned) => poisoned.into_inner().push((token.clone(), Arc::clone(&scope))),

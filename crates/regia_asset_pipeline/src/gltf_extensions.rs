@@ -334,6 +334,9 @@ pub struct GltfMaterialExtensions {
     pub iridescence: Option<GltfIridescence>,
     /// `extras.regia_transmission_roughness`.
     pub transmission_roughness: Option<GltfTransmissionRoughness>,
+    /// `extras.real_size_mm`: physical UV tile dimensions in millimetres `[width_mm, height_mm]`
+    /// (ADR-15974).
+    pub real_size_mm: Option<[f32; 2]>,
     /// Textures by slot: `clearcoat`, `clearcoat_roughness`, `clearcoat_normal`, `sheen_color`,
     /// `sheen_roughness`, `specular`, `specular_color`, `anisotropy`, `iridescence`,
     /// `iridescence_thickness` (always listed) and
@@ -644,6 +647,9 @@ impl GltfExtensionTable {
         apply_transmission_roughness(ext, authored);
         apply_specular(ext, authored, &slot);
         apply_sheen(ext, authored, &slot);
+        if let Some(size_mm) = ext.real_size_mm {
+            authored.real_size_mm = Some(size_mm);
+        }
     }
 
     /// Source images of understood extension textures and the cook usage each needs, for tools
@@ -1172,6 +1178,24 @@ fn parse_material(
                 .map(|n| GltfTransmissionRoughness::Value((n as f32).clamp(0.0, 1.0))),
             _ => None,
         });
+    out.real_size_mm = material
+        .get("extras")
+        .and_then(|e| e.get("real_size_mm"))
+        .and_then(|v| {
+            let parsed = v.as_array().filter(|arr| arr.len() == 2).and_then(|arr| {
+                let w = arr[0].as_f64()? as f32;
+                let h = arr[1].as_f64()? as f32;
+                (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some([w, h])
+            });
+            if parsed.is_none() {
+                tracing::warn!(
+                    target: "regia_asset_pipeline",
+                    material = index,
+                    "glTF material extras.real_size_mm is not a 2-element array of positive finite numbers; ignored"
+                );
+            }
+            parsed
+        });
     let iridescence = get("KHR_materials_iridescence").map(|i| {
         add_tex("iridescence", i.get("iridescenceTexture"), true);
         add_tex(
@@ -1189,6 +1213,7 @@ fn parse_material(
     out.iridescence = iridescence;
     let any = out.detail.is_some()
         || out.transmission_roughness.is_some()
+        || out.real_size_mm.is_some()
         || out.iridescence.is_some()
         || out.clearcoat.is_some()
         || out.sheen.is_some()

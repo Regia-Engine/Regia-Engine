@@ -27,6 +27,8 @@ pub(super) struct GpuStateInputs<'a> {
 pub(super) struct FrameUniformInputs<'a> {
     /// The frame's scene (eye, clip planes, quality, exposure).
     pub(super) scene: &'a FrameScene<'a>,
+    /// The frame's modes and matrices.
+    pub(super) modes: &'a steps::modes::FrameModes,
     /// The CPU shadow plan (atlas size, tiles, light tiles).
     pub(super) plan: &'a shadow_plan::ShadowPlan,
     /// The local lights uploaded this frame.
@@ -37,46 +39,14 @@ pub(super) struct FrameUniformInputs<'a> {
     pub(super) directional: DirectionalLightUniform,
     /// The sky body's fill light, when there is one.
     pub(super) fill_light: Option<[[f32; 3]; 2]>,
-    /// The fog the forward pass applies.
-    pub(super) forward_fog: crate::FogSettings,
-    /// The view matrix.
-    pub(super) view: regia_core::glam::Mat4,
-    /// The jittered view-projection.
-    pub(super) view_proj: regia_core::glam::Mat4,
-    /// The unjittered view-projection.
-    pub(super) unjittered_vp: regia_core::glam::Mat4,
-    /// The previous frame's unjittered view-projection.
-    pub(super) prev_vp: [[f32; 4]; 4],
-    /// Vertical field of view (radians).
-    pub(super) fov_y: f32,
     /// Output aspect ratio.
     pub(super) aspect: f32,
     /// Output width.
     pub(super) width: u32,
     /// Output height.
     pub(super) height: u32,
-    /// Internal (pre-upscale) render width.
-    pub(super) internal_w: u32,
-    /// Internal (pre-upscale) render height.
-    pub(super) internal_h: u32,
-    /// The frame renders linear HDR.
-    pub(super) linear_hdr: bool,
-    /// The frame's pre-exposure scale.
-    pub(super) pre_exposure: f32,
-    /// Temporal AA/upscale is on.
-    pub(super) taau_on: bool,
-    /// The temporal upscaler is TSR this frame.
-    pub(super) tsr_frame: bool,
     /// Frames since the last camera cut (jitter and noise phase).
     pub(super) temporal_index: u64,
-    /// Texture LOD bias of the meshes.
-    pub(super) texture_lod_bias: f32,
-    /// Stochastic screen-space reflections read the material codes.
-    pub(super) sssr_on: bool,
-    /// The AO texture's layer 1 holds bent normals.
-    pub(super) bent_on: bool,
-    /// A planet frame without the LUT sky (the bake's sky map is the background).
-    pub(super) planet_ldr: bool,
 }
 
 impl FrameRenderer {
@@ -202,32 +172,36 @@ impl FrameRenderer {
     pub(super) fn write_frame_uniforms(&mut self, d: &crate::TrackedDevice, inputs: FrameUniformInputs<'_>) {
         let FrameUniformInputs {
             scene,
+            modes,
             plan,
             uploaded,
             emissive_records,
             directional,
             fill_light,
+            aspect,
+            width,
+            height,
+            temporal_index,
+        } = inputs;
+        let &steps::modes::FrameModes {
             forward_fog,
             view,
             view_proj,
             unjittered_vp,
             prev_vp,
             fov_y,
-            aspect,
-            width,
-            height,
             internal_w,
             internal_h,
             linear_hdr,
             pre_exposure,
             taau_on,
             tsr_frame,
-            temporal_index,
             texture_lod_bias,
             sssr_on,
             bent_on,
             planet_ldr,
-        } = inputs;
+            ..
+        } = modes;
         let card_temporal =
             crate::hair::cards::temporal_frame(taau_on, scene.post, scene.quality.shadow_debug);
         let material_bias = texture_lod_bias + self.material_anisotropy_lod_offset();
@@ -300,6 +274,16 @@ impl FrameRenderer {
             report.frames = state.report.frames + u64::from(report.capsules > 0);
             report
         };
+        // The outdoor composite replaces forward fog on a LUT-sky frame. Lit surfaces must
+        // not also apply it. UnlitFog still needs the authored amount: a negative alpha is
+        // that mark. `apply_fog` mixes `color.rgb` and ignores alpha.
+        let mut fog_params = forward_fog.params_vec4();
+        let mut fog_color = forward_fog.color_vec4();
+        if !forward_fog.enabled && scene.fog.enabled {
+            fog_params = scene.fog.params_vec4();
+            fog_color = scene.fog.color_vec4();
+            fog_color[3] = -1.0;
+        }
         let frame = LabFrame {
             view_proj: view_proj.to_cols_array_2d(),
             view: view.to_cols_array_2d(),
@@ -336,8 +320,8 @@ impl FrameRenderer {
                 crate::SKY_IBL_SCALE,
                 scene.ambient_lux,
             ],
-            fog_params: forward_fog.params_vec4(),
-            fog_color: forward_fog.color_vec4(),
+            fog_params,
+            fog_color,
             quality: [
                 scene.quality.shadow_filter_mode() as f32,
                 if gi_on { 2.0 } else { 0.0 },
@@ -400,7 +384,16 @@ impl FrameRenderer {
                 );
                 let [x, y, z] = interior_box.map_or([0.0; 3], |v| v.half_extent);
                 // Bit 8 enables hashed hair alpha on TAA without changing other masked materials.
-                [x, y, z, flags + if card_temporal { 256.0 } else { 0.0 }]
+                // Bit 9 is silhouette POM (ADR-16683). Materials with it on lose early-Z only
+                // on the depth pipeline compiled with `SILHOUETTE_POM`.
+                [
+                    x,
+                    y,
+                    z,
+                    flags
+                        + if card_temporal { 256.0 } else { 0.0 }
+                        + if scene.quality.silhouette_pom { 512.0 } else { 0.0 },
+                ]
             },
             fill_dir: fill_light.map_or([0.0; 4], |[d, _]| [d[0], d[1], d[2], 1.0]),
             // `specular_aa.w` = 1 when the IBL is a reference studio's environment

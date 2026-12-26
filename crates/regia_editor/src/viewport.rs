@@ -1378,6 +1378,8 @@ fn panel_body(
     panel: PanelKind,
 ) -> Vec<InstancePane> {
     world.get_resource_or_insert_with::<Selection>(Selection::default);
+    // Load project snap steps before the gizmo runs, even when its controls are folded.
+    crate::viewport_ops::ensure_snap_steps(world);
     if view.layout.any_visible_pane_show(|show| show.stats) {
         let lines = stats.lines();
         let stats_id = ui.id().with("viewport-stats-lines");
@@ -1642,7 +1644,7 @@ fn viewport_toolbar(
                     );
                     resolution_preview_toolbar(ui, world, instance);
                     // The active pane's view mode, exposure and screen percentage (ADR-7770).
-                    pane_display_menus(ui, layout);
+                    pane_display_menus(ui, layout, world);
                     world.insert_resource(regia_terrain::ScatterLodDebug {
                         enabled: layout.display(active_pane).view_mode == crate::views::ViewMode::ScatterLod,
                     });
@@ -2239,8 +2241,8 @@ struct IsolateKeyFrame(u64);
 
 /// The View mode, Exposure, Scale and Audio menus of the active pane (ADR-7770, ADR-12904); every
 /// choice is also `editor.set_viewport { pane, view_mode, exposure, exposure_ev, screen_percentage,
-/// level_audio, level_doppler }`.
-fn pane_display_menus(ui: &mut egui::Ui, layout: &mut ViewportLayout) {
+/// level_audio, level_doppler }` and `editor.set_matcap` (ADR-15975).
+fn pane_display_menus(ui: &mut egui::Ui, layout: &mut ViewportLayout, world: &mut World) {
     let pane = layout.active.min(3);
     let display = layout.display_mut(pane);
     ui.menu_button(
@@ -2269,10 +2271,104 @@ fn pane_display_menus(ui: &mut egui::Ui, layout: &mut ViewportLayout) {
             );
             if display.view_mode == crate::views::ViewMode::ScatterLod {
                 ui.label(tr!(
-                    "ed-scatter-lod-legend",
+                    "ed-viewport-scatter-lod-legend",
                     "Green mesh LOD 0, yellow LOD 1, orange LOD 2, red LOD 3+, magenta fading, cyan impostor"
                 ));
             }
+            ui.selectable_value(
+                &mut display.view_mode,
+                crate::views::ViewMode::Matcap,
+                tr!("ed-viewport-matcap", "Matcap"),
+            );
+            ui.menu_button(tr!("ed-viewport-matcap-image", "Matcap image"), |ui| {
+                let current_source = world
+                    .get_resource::<regia_render::MatcapSettings>()
+                    .map(|m| m.source.clone())
+                    .unwrap_or_default();
+                for preset in regia_render::MatcapPreset::ALL {
+                    let selected = current_source.preset() == Some(preset);
+                    if ui.selectable_label(selected, preset.label()).clicked() {
+                        world
+                            .get_resource_or_insert_with(regia_render::MatcapSettings::default)
+                            .source = regia_render::MatcapSource::Builtin(preset);
+                        if let Some(mut prefs) =
+                            world.get_resource_mut::<crate::editor_prefs::EditorPreferences>()
+                        {
+                            let _ = prefs.set(
+                                "viewport.matcap",
+                                &crate::editor_prefs::PrefValue::Text(preset.name().to_owned()),
+                            );
+                        }
+                        display.view_mode = crate::views::ViewMode::Matcap;
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if current_source.preset().is_none() {
+                    let _ = ui.selectable_label(
+                        true,
+                        tr!(
+                            "ed-viewport-matcap-custom-active",
+                            "Custom: { $label }",
+                            label = current_source.label()
+                        ),
+                    );
+                }
+                if ui
+                    .button(tr!("ed-viewport-matcap-load-custom", "Load custom image..."))
+                    .clicked()
+                {
+                    if let Some(path) = crate::file_dialog::FileDialog::new()
+                        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "tga"])
+                        .pick_file()
+                    {
+                        match std::fs::read(&path)
+                            .map_err(|err| err.to_string())
+                            .and_then(|bytes| crate::viewport_agent::decode_matcap_bytes(&bytes))
+                        {
+                            Ok(image) => {
+                                let label = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("custom")
+                                    .to_owned();
+                                world
+                                    .get_resource_or_insert_with(regia_render::MatcapSettings::default)
+                                    .source =
+                                    regia_render::MatcapSource::custom(label, std::sync::Arc::new(image));
+                                display.view_mode = crate::views::ViewMode::Matcap;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    target: "regia_editor",
+                                    path = %path.display(),
+                                    "failed to load custom matcap image: {err}"
+                                );
+                            }
+                        }
+                    }
+                    ui.close();
+                }
+                if ui
+                    .button(tr!("ed-viewport-matcap-reset", "Reset to Clay"))
+                    .clicked()
+                {
+                    world
+                        .get_resource_or_insert_with(regia_render::MatcapSettings::default)
+                        .source = regia_render::MatcapSource::default();
+                    if let Some(mut prefs) =
+                        world.get_resource_mut::<crate::editor_prefs::EditorPreferences>()
+                    {
+                        let _ = prefs.set(
+                            "viewport.matcap",
+                            &crate::editor_prefs::PrefValue::Text(
+                                regia_render::MatcapPreset::Clay.name().to_owned(),
+                            ),
+                        );
+                    }
+                    ui.close();
+                }
+            });
             ui.menu_button(tr!("ed-viewport-buffer-views", "Buffer views"), |ui| {
                 for (name, label) in crate::views::BUFFER_VIEWS {
                     if let Some(mode) = crate::views::ViewMode::from_name(name) {
@@ -3085,6 +3181,11 @@ fn viewport_pane(
                 shapes.extend(crate::volume_overlay::post_volume_shapes(world, &view, size_vec));
             }
         }
+        if !layout.game_view {
+            shapes.extend(crate::volume_overlay::weather_volume_shapes(
+                world, &view, size_vec,
+            ));
+        }
         if settings.labels && !layout.game_view {
             for entity in selection.entities() {
                 if let Some(position) = world_position(world, *entity)
@@ -3242,13 +3343,25 @@ fn viewport_pane(
         // The zoom readout (ADR-12771) changes this pane's camera, stored at the end of the frame.
         crate::zoom2d::pane_readout(ui, world, &mut camera, response.rect, index);
     }
+    // Interactive 3D UV projection gizmo handles (ADR-16593): while active, draws the oriented
+    // planar/box/cylinder cage and handles over the 3D pane and claims handle drags before
+    // polygon-modeling selection or entity picking.
+    let uv_projection_gizmo = kind == crate::views::ViewKind::Perspective
+        && !possessed
+        && !kit_painting
+        && crate::uv_editor::is_projection_gizmo_live(world)
+        && {
+            crate::uv_editor::paint_projection_gizmo_overlay(ui, world, &camera, response.rect);
+            crate::uv_editor::viewport_projection_gizmo_input(ui, world, &response, &camera, size_vec)
+        };
     // Polygon modeling (spec 127 § 8, ADR-10879): wireframe and selection overlay, then its keys
     // and pointer. While it owns the pointer, box select and entity picking stand aside.
     let modeling = kind == crate::views::ViewKind::Perspective && !possessed && !kit_painting && {
         crate::modeling::paint_overlay(ui, world, &camera, response.rect);
-        crate::modeling::viewport_input(ui, world, &response, &camera, size_vec)
+        !uv_projection_gizmo && crate::modeling::viewport_input(ui, world, &response, &camera, size_vec)
     };
     let sculpting = kit_painting
+        || uv_projection_gizmo
         || modeling
         || world
             .get_resource::<crate::terrain_tool::TerrainTool>()
@@ -4245,6 +4358,14 @@ fn viewport_pane(
     // preview in the focused pane (ADR-7768, ADR-14929).
     if !possessed {
         let perspective = instance.layout.panes[index.min(3)].kind == crate::views::ViewKind::Perspective;
+        let noted = match panel {
+            PanelKind::Main => None,
+            PanelKind::Instance => Some(instance.id),
+        };
+        crate::screenshot::note_addressed_pane_size(world, noted, index, buffer);
+        if focused {
+            crate::screenshot::note_focused_pane(world, noted, index);
+        }
         if panel == PanelKind::Main && index == 0 && perspective {
             crate::screenshot::note_pane_size(world, buffer);
         }
@@ -5826,7 +5947,7 @@ mod tests {
             let mut output = ctx.run_ui(raw, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     if let Some(text) = text.as_mut() {
-                        ui.add(egui::TextEdit::singleline(text).id(*text_id));
+                        ui.add(crate::controls::floor_singleline(ui, text).id(*text_id));
                     }
                     let full = ui.available_rect_before_wrap();
                     let half = egui::vec2(full.width() * 0.5, full.height()) - egui::vec2(2.0, 2.0);

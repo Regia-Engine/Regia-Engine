@@ -17,6 +17,7 @@
 //! Nothing listens on the editor host's network: the forward binds host loopback only, the token
 //! never leaves the editor, adb and the app, and a shipping build ignores the extra.
 
+use std::net::SocketAddr;
 use std::path::Path;
 
 use regia_framework::dev_launch::{self, DevLaunch, DevLaunchError};
@@ -162,10 +163,85 @@ pub fn write_host_endpoint(
     regia_agent::endpoint::write(dir, &endpoint, token)
 }
 
+/// The file of a launch's agent directory that holds an iOS device app's address and token.
+/// `endpoint.json` names only loopback addresses, so a LAN address has its own file.
+const LAN_ENDPOINT: &str = "lan_endpoint.json";
+
+/// The size limit of [`LAN_ENDPOINT`].
+const LAN_ENDPOINT_MAX: u64 = 4 * 1024;
+
+/// Writes the LAN address of a device app's agent listener and the launch token into the launch's
+/// agent directory, readable by the owner only.
+///
+/// # Errors
+///
+/// The directory or the file cannot be written.
+pub fn write_lan_endpoint(dir: &Path, addr: SocketAddr, token: &str) -> std::io::Result<()> {
+    regia_agent::endpoint::prepare_dir(dir)?;
+    let text = serde_json::json!({ "addr": addr.to_string(), "token": token }).to_string();
+    regia_agent::endpoint::write_owner_only(dir, LAN_ENDPOINT, text.as_bytes())
+}
+
+/// The address and token [`write_lan_endpoint`] wrote; `None` when the directory holds none. The
+/// caller connects with `Client::connect_remote`, which refuses an address outside private ranges.
+///
+/// # Errors
+///
+/// The file is not a regular file, is too large or is malformed. The error never quotes it.
+pub fn read_lan_endpoint(dir: &Path) -> std::io::Result<Option<(SocketAddr, String)>> {
+    let bytes = match regia_core::project_path::read_regular_capped(&dir.join(LAN_ENDPOINT), LAN_ENDPOINT_MAX)
+    {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let parsed = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|value| {
+            let addr = value["addr"].as_str()?.parse().ok()?;
+            Some((addr, value["token"].as_str()?.to_owned()))
+        });
+    parsed.map(Some).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{LAN_ENDPOINT} is malformed"),
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use regia_framework::dev_launch::DevAgent;
+
+    #[test]
+    fn kib_ios_package_metadata_lan_endpoint_round_trips_and_refuses_damage() {
+        let root = regia_test_utils::TempDir::new("kib-ios-lan-endpoint");
+        let dir = root.path().join("agent");
+        assert!(read_lan_endpoint(&dir).expect("absent is no error").is_none());
+        let addr: SocketAddr = "192.168.77.5:47901".parse().expect("address");
+        write_lan_endpoint(&dir, addr, "launch-token").expect("writes");
+        assert_eq!(
+            read_lan_endpoint(&dir).expect("reads"),
+            Some((addr, "launch-token".to_owned()))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.join(LAN_ENDPOINT))
+                .expect("file")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "the token is owner-only");
+        }
+        for damaged in ["", "{}", r#"{"addr":"phone.local:1","token":"secret"}"#] {
+            std::fs::write(dir.join(LAN_ENDPOINT), damaged).expect("damage");
+            let error = read_lan_endpoint(&dir).expect_err("damaged");
+            assert!(!error.to_string().contains("secret"), "{error}");
+        }
+        std::fs::write(dir.join(LAN_ENDPOINT), vec![b' '; 5000]).expect("large");
+        assert!(read_lan_endpoint(&dir).is_err(), "over the limit");
+    }
 
     #[test]
     fn a_remote_cache_launch_starts_a_fresh_process_for_its_capability() {

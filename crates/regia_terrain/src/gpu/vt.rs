@@ -416,9 +416,12 @@ pub struct VtLayout {
     pub texel0_m: f32,
     /// Payload texels per page side.
     pub page_texels: u32,
-    /// The map-extent lane: the texture's origin is `(-half_width, -half_width)`. Half the map
-    /// width, less the map's grid origin ([`Self::with_grid_origin`], ADR-8179).
+    /// The X map-extent lane: the texture's origin is `(-half_width, -half_depth)`. Half the map
+    /// width, less the map's X grid origin ([`Self::with_grid_origin`], ADR-8179, ADR-16594).
     pub half_width: f32,
+    /// The Z map-extent lane: half the map quadtree width less the map's Z grid origin (equals
+    /// `half_width` when the origin is equal on X and Z).
+    pub half_depth: f32,
 }
 
 impl VtLayout {
@@ -456,14 +459,16 @@ impl VtLayout {
             texel0_m: settings.lod0_texel_m,
             page_texels: settings.page_texels,
             half_width: world_width * 0.5,
+            half_depth: world_width * 0.5,
         })
     }
 
-    /// The layout over a map centred on world XZ `origin` ([`crate::TerrainMap::grid_origin`],
-    /// equal on X and Z): the texture's origin moves with the map (ADR-8179).
+    /// The layout over a map centred on world XZ `origin` ([`crate::TerrainMap::grid_origin`]):
+    /// the texture's origin moves with the map on both X and Z (ADR-8179, ADR-16594).
     #[must_use]
     pub fn with_grid_origin(mut self, origin: [f32; 2]) -> Self {
         self.half_width -= origin[0];
+        self.half_depth -= origin[1];
         self
     }
 
@@ -491,7 +496,7 @@ impl VtLayout {
         let size = self.texel_m(lod) * self.page_texels as f32;
         (
             -self.half_width + x as f32 * size,
-            -self.half_width + y as f32 * size,
+            -self.half_depth + y as f32 * size,
             size,
         )
     }

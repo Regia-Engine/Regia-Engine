@@ -4107,14 +4107,14 @@ pub(super) fn prefab_override_controls(
         ui.push_id((entity.to_bits(), &path), |ui| {
             ui.horizontal(|ui| {
                 ui.strong(tr!("ed-inspector-override", "Override { $to_bits } · { $path }", to_bits = entity.to_bits(), path = path));
-                if ui.small_button(tr!("ed-inspector-revert", "Revert")).clicked()
+                if ui.add(crate::controls::floor_button(ui, tr!("ed-inspector-revert", "Revert"))).clicked()
                     && !ui.ctx().will_discard()
                     && let Err(err) = revert_prefab_override(world, entity, component, &path)
                 {
                     tracing::warn!(target: "regia_editor", "revert override: {err}");
                 }
                 if ui
-                    .small_button(tr!("ed-inspector-apply", "Apply"))
+                    .add(crate::controls::floor_button(ui, tr!("ed-inspector-apply", "Apply")))
                     .on_hover_text(
                         tr!("ed-inspector-apply-to-the-prefab-writes", "Apply to the prefab: writes its .prefab.ron when the project has it, and other instances without an override follow (one undo)"),
                     )

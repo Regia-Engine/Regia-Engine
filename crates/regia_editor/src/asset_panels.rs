@@ -1877,7 +1877,10 @@ fn graph_errors_section(ui: &mut egui::Ui, world: &mut World) {
             ui.label(egui::RichText::new(problem.line()).color(color));
             let name = format!("Open {} in {}", problem.target, problem.label);
             let button = crate::a11y_audit::name(
-                ui.small_button(tr!("ed-asset-panels-open", "Open")),
+                ui.add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-asset-panels-open", "Open"),
+                )),
                 egui::WidgetType::Button,
                 &name,
             );

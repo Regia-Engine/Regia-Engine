@@ -105,6 +105,7 @@
 //! ```
 
 mod delay;
+mod frame_budget;
 mod host;
 mod loss;
 mod migration;
@@ -502,7 +503,22 @@ pub struct LockstepConfig {
     /// [`DelayPolicy::PerSeat`], which steers a lead of its own. The host's status reports the
     /// lead as [`SeatLockstepStatus::extra_lead_ticks`].
     pub rollback_seat_lead: bool,
+    /// The seat count a seat's frame memory is sized for (1..=4096): the frames it received and
+    /// has not stepped (its ready queue) and the stepped frames it keeps for a resync together
+    /// hold at most [`Self::frame_budget_bytes`], and a frames payload that would take them past
+    /// that is refused with [`LockstepError::FrameBudget`] (ADR-16198). Set it to the most
+    /// seats the match lists; a dedicated server sets its `max_seats`.
+    pub frame_budget_seats: u32,
 }
+
+/// What one listed seat, membership change or control record costs in a seat's frame budget
+/// on top of its bytes ([`LockstepConfig::frame_budget_bytes`]): the frame's per-entry
+/// bookkeeping, so a frame listing many seats with empty inputs is not free.
+pub const FRAME_ENTRY_OVERHEAD_BYTES: usize = 16;
+
+/// Seats [`LockstepConfig::frame_budget_seats`] is sized for by default: a dedicated server's
+/// default `max_seats` (40) with room.
+pub const DEFAULT_FRAME_BUDGET_SEATS: u32 = 64;
 
 impl Default for LockstepConfig {
     fn default() -> Self {
@@ -535,6 +551,7 @@ impl Default for LockstepConfig {
             mode: LockstepMode::Strict,
             release_slow_seat_hold: true,
             rollback_seat_lead: false,
+            frame_budget_seats: DEFAULT_FRAME_BUDGET_SEATS,
         }
     }
 }
@@ -615,7 +632,27 @@ impl LockstepConfig {
         // At least two frames per application frame: a catch-up has to outrun the live edge.
         self.catchup_steps_per_frame = self.catchup_steps_per_frame.clamp(2, 10_000);
         self.resume_window_ms = self.resume_window_ms.min(3_600_000);
+        self.frame_budget_seats = self.frame_budget_seats.clamp(1, wire::MAX_SEATS as u32);
         self
+    }
+
+    /// The most bytes a seat's frames may hold (ADR-16198): the received, not yet stepped ones
+    /// and the stepped ones it keeps for a resync, `frame_budget_seats × (max_input_bytes +
+    /// FRAME_ENTRY_OVERHEAD_BYTES) × (2 × frame_log_ticks + 2 × 256)`. A frame costs its inputs'
+    /// encoded bytes plus [`FRAME_ENTRY_OVERHEAD_BYTES`] per listed seat, membership change and
+    /// control record (plus the record's bytes). An honest match holds at most `frame_log_ticks`
+    /// stepped frames and `frame_log_ticks - 1 + 256` waiting ones (a 256-frame payload lands
+    /// on a queue one short of full); the other 257 frames are headroom for the worst case a
+    /// body is checked against before it is decoded. 113,950,720 bytes (108.7 MiB) at the
+    /// defaults (64 seats, 1,024-byte inputs, 600 frames).
+    pub fn frame_budget_bytes(&self) -> usize {
+        let frames = self
+            .frame_log_ticks
+            .saturating_mul(2)
+            .saturating_add(2 * wire::MAX_FRAMES_PER_PAYLOAD);
+        (self.frame_budget_seats as usize)
+            .saturating_mul(self.max_input_bytes.saturating_add(FRAME_ENTRY_OVERHEAD_BYTES))
+            .saturating_mul(frames)
     }
 
     /// Whether a seat steers its own lead under rollback ([`Self::rollback_seat_lead`]): the flag,
@@ -686,6 +723,16 @@ pub enum LockstepError {
     /// The match has ended: no frame is built and no input is taken after the end frame.
     #[error("the lockstep match has ended")]
     MatchEnded,
+    /// A frames payload would take the seat's frames past [`LockstepConfig::frame_budget_bytes`]
+    /// (ADR-16198): the payload is refused whole. An honest host never sends one; it is
+    /// malformed authority input.
+    #[error("frames payload needs {needed} bytes of frames past the {budget}-byte budget")]
+    FrameBudget {
+        /// The seat's frame bytes with the payload, as far as it was checked.
+        needed: usize,
+        /// [`LockstepConfig::frame_budget_bytes`].
+        budget: usize,
+    },
 }
 
 impl LockstepError {
@@ -702,18 +749,24 @@ impl LockstepError {
             Self::CatchupGap { .. } => "lockstep_catchup_gap",
             Self::ResumeRefused => "lockstep_resume_refused",
             Self::MatchEnded => "lockstep_match_ended",
+            Self::FrameBudget { .. } => "lockstep_frame_budget",
         }
     }
 
     /// True for a payload the seat itself got wrong (ADR-8734): bytes that do not decode as a
-    /// lockstep payload, a field or input that does not decode, or an input over the limit. An
-    /// honest seat never sends one (the transport delivers whole, authenticated messages), so a
-    /// host scores these ([`net::SeatScores`]). The others (an unknown seat, a closed capture, a
-    /// match not started or ended, a refused resume) are state, not malformation.
+    /// lockstep payload, a field or input that does not decode, an input over the limit, or a
+    /// frames payload past the seat's frame budget. An honest seat never sends one (the
+    /// transport delivers whole, authenticated messages), so a host scores these
+    /// ([`net::SeatScores`]). The others (an unknown seat, a closed capture, a match not started
+    /// or ended, a refused resume) are state, not malformation.
     pub fn is_malformation(&self) -> bool {
         matches!(
             self,
-            Self::Malformed(_) | Self::Bits(_) | Self::Input(_) | Self::InputTooLarge { .. }
+            Self::Malformed(_)
+                | Self::Bits(_)
+                | Self::Input(_)
+                | Self::InputTooLarge { .. }
+                | Self::FrameBudget { .. }
         )
     }
 }
@@ -927,4 +980,15 @@ pub struct LockstepStatus {
     /// start from a save.
     #[serde(default)]
     pub start_vote_state: String,
+    /// Bytes the seat's frames hold (the received, not yet stepped ones and the stepped ones it
+    /// keeps for a resync), as the frame budget counts them (seat only, ADR-16198).
+    #[serde(default)]
+    pub frame_bytes: u64,
+    /// [`LockstepConfig::frame_budget_bytes`] (seat only).
+    #[serde(default)]
+    pub frame_budget_bytes: u64,
+    /// Frames payloads refused because they would take the seat's frames past the budget
+    /// ([`LockstepError::FrameBudget`]; seat only).
+    #[serde(default)]
+    pub frame_budget_refusals: u64,
 }

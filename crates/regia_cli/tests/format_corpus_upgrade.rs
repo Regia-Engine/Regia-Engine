@@ -45,7 +45,7 @@ const NOT_HANDLED: &[(&str, &str)] = &[
     ),
     (
         "gpu-mesh",
-        "a pak entry only (desktop paks; the cooked cache keeps the compact mesh), never a project file: v1 and v2 entries still load (GpuMeshView::parse, gpu_mesh_migration_sources) and the next cook writes v3; the loader's migrate-and-reencode is checked by format_corpus (ADR-10080)",
+        "a pak entry only (desktop paks; the cooked cache keeps the compact mesh), never a project file: v1, v2 and v3 entries still load (GpuMeshView::parse, gpu_mesh_migration_sources) and the next cook writes v4; the loader's migrate-and-reencode is checked by format_corpus (ADR-10080, ADR-16579, ADR-15400, ADR-16983)",
     ),
     (
         "detlog",
@@ -204,6 +204,9 @@ const SUFFIX: &[(&str, &str)] = &[
     // until a v2; an older fixture then goes under the suffix the command reads.
     ("plantdyn-ron", "plantdyn.ron"),
     ("plantdyn-bin", "plantdyn.bin"),
+    // `.render_job.ron` v5 (ADR-17263) made `render-job/v4.ron`, blessed under the bare `.ron` name, an old fixture;
+    // the command reads jobs by `.render_job.ron`. The older fixtures already carry that suffix.
+    ("render-job", "render_job.ron"),
     // `.animedit.ron` v2 and `.tilemap.ron` v3 (ADR-12509): older fixtures (`v1.ron`, `v2.ron`)
     // carry bare `.ron` names and must be placed under the compound suffixes upgrade-project reads.
     ("animedit", "animedit.ron"),
@@ -223,6 +226,19 @@ const SUFFIX: &[(&str, &str)] = &[
     ("motiondb", "motiondb.ron"),
     ("render-queue", "render_queue.ron"),
     ("corridor", "corridor.ron"),
+    // `heightfield.raster.json` v1 -> v2 (ADR-16594): `terrain-raster-descriptor/v1.json` carries a bare
+    // `.json` name and must land under `.raster.json` so `upgrade-project` classifies and migrates it.
+    ("terrain-raster-descriptor", "raster.json"),
+    ("crowd-brain", "crowdbrain.ron"),
+    ("crowd-motion-tree", "motiontree.ron"),
+    ("crowd-place", "crowdplace.ron"),
+    ("crowd-archetype", "crowdarchetype.ron"),
+    ("crowd-bake", "crowdbake.bin"),
+    // `.groom.ron` (hair groom format v1, format batch 4; ADR-15803): only v1 exists at baseline.
+    ("groom", "groom.ron"),
+    // `.atlas.ron` v2 (filter and normal images) made `atlas/v1.ron`, blessed under the bare `.ron` name, an old fixture.
+    ("atlas", "atlas.ron"),
+    ("gaussian-splat", "gsplat"),
 ];
 
 /// Formats whose corpus fixture is the bare payload of a cooked `.fckd` file (the cook writes no standalone file):
@@ -630,11 +646,10 @@ fn the_v1_meta_fixture_upgrades_to_v4_by_bytes() {
     let _ = std::fs::remove_dir_all(&project);
 }
 
-/// ADR-14068: the corpus's v3 `.meta` fixtures upgrade to v4 through the real `regia upgrade-project`
-/// binary with only `format_version` rewritten. `format-hashes.ron` stays at v3 until
-/// `cargo xtask check-formats --update` runs, so this covers the v3 → v4 binary path directly.
+/// ADR-14068, ADR-16599: the corpus's v3 `.meta` fixtures upgrade to the current version through the
+/// real `regia upgrade-project` binary with only `format_version` rewritten.
 #[test]
-fn the_v3_meta_fixtures_upgrade_to_v4_by_bytes() {
+fn the_v3_meta_fixtures_upgrade_to_the_current_version_by_bytes() {
     let project = unique_temp_dir("format_corpus_meta_v3");
     let cases = [
         ("meta/v3.ron", "DamagedHelmet.glb.meta"),

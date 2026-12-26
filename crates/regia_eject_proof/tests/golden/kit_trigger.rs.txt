@@ -1,0 +1,102 @@
+//! Regia logic eject generator version 1.
+//!
+//! The logic graph kit-trigger ejected to Rust.
+//!
+//! `graph` builds the same graph with the functions of this module as its rule bodies. Events, timers,
+//! watches, cooldowns and action chains keep running in the engine's logic tick, so the module behaves
+//! as the graph did, step for step.
+#![allow(clippy::approx_constant)]
+
+use regia_ai::logic::ejected::*;
+
+/// Builds the graph: the declarations and events of the source graph, with the rule bodies of this
+/// module as its program. The result goes where the entity's `LogicGraph` component goes; `registry`
+/// must hold every task the module still runs by path.
+pub fn graph(registry: &BtTaskRegistry) -> Result<LogicGraph, LogicGraphError> {
+    let mut def = LogicProgramDef::new(0u64);
+    def.reads_event();
+    def.on_event("hurt", "trigger_enter");
+    def.action("kit::Damage");
+    def.action("logic::SetBlackboard");
+    def.on_event("bye", "trigger_exit");
+    def.action("logic::SetBlackboard");
+    def.build(registry, Box::new(Program))
+}
+
+/// The rule bodies of the graph, by rule and action index.
+struct Program;
+
+impl LogicProgram for Program {
+    fn condition(&self, rule: usize, s: &LogicScopes<'_>) -> bool {
+        match rule {
+            0 => hurt_when(s),
+            1 => bye_when(s),
+            _ => false,
+        }
+    }
+
+    fn step(&mut self, rule: usize, action: usize, step: &mut LogicStep<'_>) -> StepResult {
+        match rule {
+            0 => hurt(action, step),
+            1 => bye(action, step),
+            _ => Ok(BtStatus::Failure),
+        }
+    }
+}
+
+/// Rule 0: hurt
+///
+/// When trigger_enter, then Damage 25 on event/other, then Set variable entered event/other
+fn hurt_when(_s: &LogicScopes<'_>) -> bool {
+    true
+}
+
+/// Runs one action of rule 0, by its index in the rule.
+fn hurt(action: usize, step: &mut LogicStep<'_>) -> StepResult {
+    match action {
+        0 => hurt_0(step),
+        1 => hurt_1(step),
+        _ => Ok(BtStatus::Failure),
+    }
+}
+
+/// Rule 0, action 0: kit::Damage
+fn hurt_0(step: &mut LogicStep<'_>) -> StepResult {
+    step.param_float("amount", 25.0f32);
+    step.param_ref("target", LogicScope::Event, "other")?;
+    step.publish();
+    let a0 = regia_kit::eject::target(step);
+    let a1 = regia_kit::eject::amount(step);
+    let a2 = regia_kit::eject::source(step);
+    let ok = regia_kit::api::damage(step.world_mut(), a0, a1, a2);
+    Ok(status(ok))
+}
+
+/// Rule 0, action 1: logic::SetBlackboard
+fn hurt_1(step: &mut LogicStep<'_>) -> StepResult {
+    let key = LogicKey::new(LogicScope::Entity, "entered", "entered");
+    let value = step.read(LogicScope::Event, "other")?;
+    step.set(&key, LogicSetOp::Set, Some(&value))
+}
+
+/// Rule 1: bye
+///
+/// When trigger_exit, then Set variable left event/other
+fn bye_when(_s: &LogicScopes<'_>) -> bool {
+    true
+}
+
+/// Runs one action of rule 1, by its index in the rule.
+fn bye(action: usize, step: &mut LogicStep<'_>) -> StepResult {
+    match action {
+        0 => bye_0(step),
+        _ => Ok(BtStatus::Failure),
+    }
+}
+
+/// Rule 1, action 0: logic::SetBlackboard
+fn bye_0(step: &mut LogicStep<'_>) -> StepResult {
+    let key = LogicKey::new(LogicScope::Entity, "left", "left");
+    let value = step.read(LogicScope::Event, "other")?;
+    step.set(&key, LogicSetOp::Set, Some(&value))
+}

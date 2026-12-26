@@ -1,0 +1,11 @@
+(
+    format: "meshbake",
+    entries: [
+        (
+            version: 1,
+            file: "v1.meshbake.ron",
+            origin: "written by encode_link for a one-map bake (ADR-15461)",
+            exercises: "the current version: version, mesh, high, high_hash and one map line",
+        ),
+    ],
+)

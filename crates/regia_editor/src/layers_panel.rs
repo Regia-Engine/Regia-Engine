@@ -628,12 +628,17 @@ pub fn layers_panel(ui: &mut egui::Ui, world: &mut World) {
     let panel = world.get_resource::<LayersPanel>().cloned().unwrap_or_default();
     if let Some(session) = &panel.session {
         ui.horizontal(|ui| {
+            let kib_status_color_1 =
+                crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::YELLOW);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::YELLOW),
-                tr!(
-                    "ed-layers-panel-editing-placed-level",
-                    "Editing placed level { $display }",
-                    display = session.path.display()
+                kib_status_color_1,
+                crate::controls::status_line(
+                    crate::theme::Tone::Warn,
+                    tr!(
+                        "ed-layers-panel-editing-placed-level",
+                        "Editing placed level { $display }",
+                        display = session.path.display()
+                    ),
                 ),
             );
             if ui.button(tr!("ed-layers-panel-commit", "Commit")).clicked() {
@@ -646,9 +651,11 @@ pub fn layers_panel(ui: &mut egui::Ui, world: &mut World) {
         ui.separator();
     }
     if let Some(error) = &panel.error {
+        let kib_status_color_2 =
+            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
         ui.colored_label(
-            crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-            error,
+            kib_status_color_2,
+            crate::controls::status_line(crate::theme::Tone::Error, error),
         );
     }
     ui.horizontal(|ui| {
@@ -661,7 +668,13 @@ pub fn layers_panel(ui: &mut egui::Ui, world: &mut World) {
                 "New entities join: { $n }",
                 n = names.join(", ")
             ));
-            if ui.small_button(tr!("ed-layers-panel-clear", "clear")).clicked() {
+            if ui
+                .add(crate::controls::floor_button(
+                    ui,
+                    tr!("ed-layers-panel-clear", "clear"),
+                ))
+                .clicked()
+            {
                 actions.push(Action::ClearCurrent);
             }
         }
@@ -672,7 +685,7 @@ pub fn layers_panel(ui: &mut egui::Ui, world: &mut World) {
             let mut path = panel.create_path.clone();
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-layers-panel-assets", "assets/"));
-                if ui.text_edit_singleline(&mut path).changed() {
+                if ui.add(crate::controls::floor_text_line(ui, &mut path)).changed() {
                     actions.push(Action::CreatePath(path));
                 }
             });
@@ -778,11 +791,15 @@ pub fn layers_panel(ui: &mut egui::Ui, world: &mut World) {
             let mut changed = false;
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-layers-panel-file-assets", "file assets/"));
-                changed |= ui.text_edit_singleline(&mut next.defs).changed();
+                changed |= ui
+                    .add(crate::controls::floor_text_line(ui, &mut next.defs))
+                    .changed();
             });
             ui.horizontal(|ui| {
                 ui.label(tr!("ed-layers-panel-name", "name"));
-                changed |= ui.text_edit_singleline(&mut next.name).changed();
+                changed |= ui
+                    .add(crate::controls::floor_text_line(ui, &mut next.name))
+                    .changed();
                 changed |= crate::agent_parity::action_toggle(
                     ui,
                     &crate::agent_parity::LAYERS_NEW_EDITOR_ONLY,
@@ -887,13 +904,19 @@ pub fn layers_panel(ui: &mut egui::Ui, world: &mut World) {
                         actions.push(Action::OwnFile(row.name.clone(), !own));
                     }
                     if ui
-                        .small_button(tr!("ed-layers-panel-add-selection", "add selection"))
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-layers-panel-add-selection", "add selection"),
+                        ))
                         .clicked()
                     {
                         actions.push(Action::AddSelection(row.name.clone()));
                     }
                     if ui
-                        .small_button(tr!("ed-layers-panel-remove-selection", "remove selection"))
+                        .add(crate::controls::floor_button(
+                            ui,
+                            tr!("ed-layers-panel-remove-selection", "remove selection"),
+                        ))
                         .clicked()
                     {
                         actions.push(Action::RemoveSelection(row.name.clone()));
@@ -912,18 +935,25 @@ pub fn layers_panel(ui: &mut egui::Ui, world: &mut World) {
             }
         });
         for warning in &warnings {
+            let kib_status_color_3 =
+                crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::YELLOW);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::YELLOW),
-                warning,
+                kib_status_color_3,
+                crate::controls::status_line(crate::theme::Tone::Warn, warning),
             );
         }
         // A capped list (ADR-7306): a large level can have a finding per entity; the agent's
         // layer methods return them all.
         let found = cached_problems(world);
         for problem in found.iter().take(MAX_PROBLEM_ROWS) {
+            let kib_status_color_4 =
+                crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::YELLOW);
             ui.colored_label(
-                crate::theme::tone(ui.ctx(), crate::theme::Tone::Warn, egui::Color32::YELLOW),
-                format!("{} {}", problem.reason, problem.detail),
+                kib_status_color_4,
+                crate::controls::status_line(
+                    crate::theme::Tone::Warn,
+                    format!("{} {}", problem.reason, problem.detail),
+                ),
             );
         }
         if found.len() > MAX_PROBLEM_ROWS {
@@ -1666,7 +1696,7 @@ fn open_levels_section(ui: &mut egui::Ui, world: &mut World, actions: &mut Vec<A
         }
         ui.horizontal(|ui| {
             let mut path = form.path.clone();
-            let field = ui.text_edit_singleline(&mut path);
+            let field = ui.add(crate::controls::floor_text_line(ui, &mut path));
             let field = crate::a11y_audit::name(
                 field,
                 egui::WidgetType::TextEdit,

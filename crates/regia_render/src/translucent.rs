@@ -35,6 +35,8 @@ pub struct LayerCamera {
     pub eye: [f32; 3],
     /// World-space look-at point.
     pub target: [f32; 3],
+    /// World-space up of the picture: +Y without roll ([`crate::ExtractedCamera::up`]).
+    pub up: [f32; 3],
     /// Vertical field of view (radians).
     pub fov_y: f32,
     /// Near plane.
@@ -282,6 +284,11 @@ pub trait TranslucentLayer: Send + Sync {
     /// ([`LayerWaterSurface`], ADR-15783) before [`Self::simulate`]; `None` when no water surface
     /// was published. Kept until the next call. The default ignores it.
     fn bind_water_surface(&self, _surface: Option<&LayerWaterSurface>) {}
+
+    /// Writes this layer's opaque surfaces into the scene depth after the colour pass
+    /// (ADR-16606). The colour pass stays read-only so it can sample the scene depth.
+    /// The default does nothing.
+    fn draw_scene_depth(&self, _encoder: &mut wgpu::CommandEncoder, _depth: &wgpu::TextureView) {}
 }
 
 /// The frame's distance fog and outdoor aerial-perspective state handed to translucent layers

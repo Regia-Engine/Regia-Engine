@@ -1024,6 +1024,32 @@ impl HolesMask {
         })
     }
 
+    /// World XZ bounding rectangle `(min, max)` enclosing every active footprint in this mask,
+    /// or `None` when the mask is empty.
+    #[must_use]
+    pub fn world_bounds(&self) -> Option<([f32; 2], [f32; 2])> {
+        let mut lo = [f32::INFINITY; 2];
+        let mut hi = [f32::NEG_INFINITY; 2];
+        let mut extend = |b: ([f32; 2], [f32; 2])| {
+            lo[0] = lo[0].min(b.0[0]);
+            lo[1] = lo[1].min(b.0[1]);
+            hi[0] = hi[0].max(b.1[0]);
+            hi[1] = hi[1].max(b.1[1]);
+        };
+        for hole in &self.holes {
+            extend(hole.world_bounds());
+        }
+        for shape in &self.shapes {
+            extend(shape.world_bounds());
+        }
+        for named in &self.named {
+            if named.open {
+                extend(named.shape.world_bounds());
+            }
+        }
+        (lo[0] <= hi[0] && lo[1] <= hi[1]).then_some((lo, hi))
+    }
+
     /// Every footprint that cuts: ellipses first, then `shapes`, then the open named holes
     /// in id order.
     pub fn all_shapes(&self) -> impl Iterator<Item = HoleShape> + '_ {

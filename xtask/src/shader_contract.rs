@@ -5,13 +5,15 @@
 
 use regia_render::{AllowEntry, ContractReport, ContractRow, LimitsReport, MatrixScope};
 
-/// Every row: `regia_render`, `regia_terrain`, `regia_vfx` and `regia_pt`.
+/// Every row: `regia_render`, `regia_terrain`, `regia_vfx`, `regia_pt` and the mesh map baker.
 #[must_use]
 pub fn rows() -> Vec<ContractRow> {
     let mut rows = regia_render::render_contract_rows();
+    rows.extend(regia_2d::shader_contract_rows());
     rows.extend(regia_terrain::shader_contract_rows());
     rows.extend(regia_vfx::shader_contract_rows());
     rows.extend(regia_pt::shader_contract_rows());
+    rows.extend(regia_asset_pipeline::mesh_map_bake::shader_contract_rows());
     rows
 }
 
@@ -20,8 +22,86 @@ pub fn rows() -> Vec<ContractRow> {
 pub fn allowlist() -> Vec<AllowEntry> {
     let mut allow = regia_render::render_contract_allowlist();
     allow.extend_from_slice(OTHER_CRATES_ALLOWLIST);
+    for (structs, reason) in [
+        (GPU_PHYSICS, CHECKED_IN_PHYS_GPU),
+        (GPU_PHYSICS_SPIKE, SPIKE_ONLY),
+    ] {
+        allow.extend(structs.iter().flat_map(|&(file, names)| {
+            names.iter().map(move |&wgsl_struct| AllowEntry {
+                file,
+                wgsl_struct,
+                reason,
+            })
+        }));
+    }
     allow
 }
+
+const CHECKED_IN_PHYS_GPU: &str = "the row is in regia_phys_gpu's own test \
+     `every_bound_struct_matches_its_rust_type`: the Rust types are private and behind \
+     `experimental_gpu_physics`, which xtask must not turn on for the workspace";
+
+const SPIKE_ONLY: &str = "no row: the test-only broadphase spike keeps its Rust types private behind its `gpu` \
+     feature";
+
+/// The structs the GPU physics shaders bind, by file.
+const GPU_PHYSICS: &[(&str, &[&str])] = &[
+    ("broadphase_morton.wgsl", &["AabbGpu", "BroadphaseParams"]),
+    ("broadphase_sort.wgsl", &["PassShiftUniform", "SortUniform"]),
+    (
+        "broadphase_static.wgsl",
+        &["AabbGpu", "BroadphaseParams", "StaticBvhNode", "StaticProxy"],
+    ),
+    ("broadphase_traverse.wgsl", &["AabbGpu", "BroadphaseParams"]),
+    (
+        "broadphase_tree.wgsl",
+        &["AabbGpu", "BroadphaseParams", "RefitPassParams"],
+    ),
+    ("color_ctrl.wgsl", &["NarrowSolveUniform"]),
+    ("color_work.wgsl", &["NarrowSolveUniform", "PassIndexUniform"]),
+    (
+        "emit_impulses.wgsl",
+        &["GpuContactManifold", "GpuImpulseRecord", "NarrowSolveUniform"],
+    ),
+    (
+        "init_manifolds.wgsl",
+        &["GpuContactManifold", "NarrowSolveUniform"],
+    ),
+    ("integrate.wgsl", &["GpuDynamics", "IntegrateParams"]),
+    (
+        "narrow_convex.wgsl",
+        &["GpuContactManifold", "NarrowSolveUniform"],
+    ),
+    ("narrow_dyn.wgsl", &["GpuContactManifold", "NarrowSolveUniform"]),
+    ("narrow_filter_static_convex.wgsl", &["NarrowSolveUniform"]),
+    ("narrow_prepare.wgsl", &["NarrowSolveUniform", "PassIndexUniform"]),
+    (
+        "narrow_static.wgsl",
+        &["GpuContactManifold", "GpuStaticPrim", "NarrowSolveUniform"],
+    ),
+    (
+        "narrow_static_convex.wgsl",
+        &["GpuContactManifold", "GpuStaticPrim", "NarrowSolveUniform"],
+    ),
+    (
+        "post_solve.wgsl",
+        &["GpuDynamics", "NarrowSolveUniform", "PassIndexUniform"],
+    ),
+    ("sleep.wgsl", &["GpuSleep", "SleepParams"]),
+    ("snapshot_vel.wgsl", &["NarrowSolveUniform"]),
+    (
+        "solve_color.wgsl",
+        &["GpuContactManifold", "NarrowSolveUniform", "PassIndexUniform"],
+    ),
+    (
+        "solve_jacobi.wgsl",
+        &["GpuContactManifold", "NarrowSolveUniform", "PassIndexUniform"],
+    ),
+    ("solve_jacobi_apply.wgsl", &["NarrowSolveUniform"]),
+];
+
+/// The structs the broadphase spike's shader binds.
+const GPU_PHYSICS_SPIKE: &[(&str, &[&str])] = &[("lbvh.wgsl", &["AabbGpu", "Body", "Params"])];
 
 const FIRST_TABLE: &str = "no row yet: the struct was bound before this list had its first table (b73986eb3 left it \
      empty while `plain_sources` already held these modules, so the ratchet was red from its start; ADR-5802); \

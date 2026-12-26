@@ -1,0 +1,2 @@
+{"format_version":1,"kind":"regia.collab.session_log","epoch":7,"project":"arena","level":"main","seq":1,"first":1,"rows":1}
+{"seq":1,"author":1,"method":"editor.spawn","affected":["00000000-0000-0000-0000-000000000001"],"outcome":"committed","undo_of":null}

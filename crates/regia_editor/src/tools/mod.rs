@@ -9,6 +9,7 @@
 //! - [`panel`]: the egui panel.
 
 pub mod agent;
+pub(crate) mod grants;
 pub mod host;
 pub mod manifest;
 pub mod panel;
@@ -16,3 +17,8 @@ pub mod panel;
 pub use agent::{launch_tool, tick_tools};
 pub use host::ToolHost;
 pub use manifest::ToolManifest;
+
+/// Typed declarative view items and row buttons.
+pub mod view;
+
+mod images;

@@ -440,6 +440,9 @@ pub fn job_for(world: &mut World, settings: &RenderMovieSettings) -> Result<Rend
         shots: None,
         sequence: Some(job_sequence),
         bindings: bindings_for(world, path, &sequence),
+        camera: None,
+        exposure_ev: None,
+        setup: Vec::new(),
         out: out.to_string(),
         path: DEFAULT_PATH.to_string(),
         output: OutputSettings {
@@ -809,9 +812,11 @@ pub fn window(ctx: &egui::Context, world: &mut World) {
                 }
             }
             if let Some(error) = &dialog.error {
+                let kib_status_color_1 =
+                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED);
                 ui.colored_label(
-                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, egui::Color32::LIGHT_RED),
-                    error,
+                    kib_status_color_1,
+                    crate::controls::status_line(crate::theme::Tone::Error, error),
                 );
             }
         });
@@ -826,7 +831,7 @@ fn fields(ui: &mut egui::Ui, dialog: &mut RenderMovieDialog) {
         .show(ui, |ui| {
             ui.label(tr!("ed-render-out-job-sequence", "Sequence"));
             let field = ui.add(
-                egui::TextEdit::singleline(&mut s.sequence)
+                crate::controls::floor_singleline(ui, &mut s.sequence)
                     .hint_text(tr!("ed-render-out-job-cine-intro-seq-ron", "cine/intro.seq.ron")),
             );
             crate::a11y_audit::name(
@@ -837,7 +842,7 @@ fn fields(ui: &mut egui::Ui, dialog: &mut RenderMovieDialog) {
             ui.end_row();
             ui.label(tr!("ed-render-out-job-output-folder", "Output folder"));
             let field = ui.add(
-                egui::TextEdit::singleline(&mut s.out)
+                crate::controls::floor_singleline(ui, &mut s.out)
                     .hint_text(tr!("ed-render-out-job-renders-movie", "renders/movie")),
             );
             crate::a11y_audit::name(

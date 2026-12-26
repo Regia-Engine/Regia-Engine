@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "backgrounds/parallax_mid.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 601,
+        params_hash: "b3:1f80d3314c80a44bc98f21cf70dab04f8a0b5aed14b3b2cf406bd44285072cde",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:259ebf012c45cf645f683d858da6d8c0a8d6a1ef0c5449e9f7a4f3720d3df5c4",
+)

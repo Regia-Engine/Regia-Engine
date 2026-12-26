@@ -26,8 +26,8 @@ pub use disc::{
 pub use hooks::{BodyLayers, ContactHooks, ContactPolicy, NoHooks, PairFilter, PairOutcome};
 pub use hull_sat::{
     GroundImpactKind, HeadOnCone, HullSatAllow, HullSatBody, HullSatDamage, HullSatMeta, HullSatParams,
-    HullSatSolver, HullSatStats, HullSatWorld, ImpactDamageCurve, ImpactDamageKind, ImpactDamageParams,
-    ImpactStats, PairMaterial, RecentRelief,
+    HullSatSolver, HullSatStats, HullSatWorld, ImpactDamageCurve, ImpactDamageKind, ImpactDamageMass,
+    ImpactDamageParams, ImpactStats, PairMaterial, RecentRelief,
 };
 pub use record::{ContactImpact, ContactRecord, sort_records};
 pub use solver::{

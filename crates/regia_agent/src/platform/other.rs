@@ -58,7 +58,12 @@ pub(crate) fn start_with_policy(
     _token: String,
     _dir: &Path,
     _board: Option<crate::render_out::RenderOutBoard>,
-    _allow_fast_quit: bool,
+    policy: crate::local::ConnectionPolicy,
 ) -> io::Result<Option<LocalServer>> {
+    tracing::trace!(
+        fast_quit = policy.fast_quit,
+        assistant = policy.assistant,
+        "Local agent transport unavailable"
+    );
     Ok(None)
 }

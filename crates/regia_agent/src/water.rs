@@ -36,9 +36,9 @@ use regia_terrain::water_body::{
     WaterPoint, WaterShore, WaterSurface, WaveMode, WeatherSea, raycast_all, surface_at,
 };
 use regia_terrain::{
-    IceShelf, LavaLook, MAX_MESH_TRIANGLES, MAX_MESH_VERTICES, SwashConfig, SwashSettings, SwashStats,
-    SwashWetnessMask, Swell, WaterBody, WaterCaustics, WaterClock, WaterLook, WaterMeshVertex, WaterSettings,
-    WaterShape, WaterState, WaterTier,
+    IceShelf, LavaLook, MAX_MESH_TRIANGLES, MAX_MESH_VERTICES, SwashBed, SwashBedGrid, SwashConfig,
+    SwashSettings, SwashStats, SwashWetnessMask, Swell, WaterBody, WaterCaustics, WaterClock, WaterLook,
+    WaterMeshVertex, WaterSettings, WaterShape, WaterState, WaterTier,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -1712,6 +1712,69 @@ fn swash_config_json(cfg: &SwashConfig) -> Value {
     })
 }
 
+/// The bed source as reported by the swash methods: the kind and its small parameters, never the
+/// grid's heights.
+fn swash_bed_json(bed: &SwashBed) -> Value {
+    match bed {
+        SwashBed::Slope { slope } => json!({ "source": bed.kind(), "slope": slope }),
+        SwashBed::Grid(grid) => json!({
+            "source": bed.kind(),
+            "origin": grid.origin(),
+            "spacing": grid.spacing(),
+            "size": grid.size(),
+        }),
+        SwashBed::Terrain | SwashBed::Function(_) => json!({ "source": bed.kind() }),
+    }
+}
+
+/// Parses the `bed` parameter of `water.swash_set_strip`.
+fn swash_bed_param(params: &Value) -> Result<Option<SwashBed>, RpcError> {
+    let Some(bed) = params.get("bed") else {
+        return Ok(None);
+    };
+    let required = |name: &str| RpcError::invalid_params(format!("`bed.{name}` is required for this source"));
+    let source = bed.get("source").and_then(Value::as_str).ok_or_else(|| {
+        RpcError::invalid_params("`bed` must be an object with a `source` of terrain, slope or grid")
+    })?;
+    match source {
+        "terrain" => Ok(Some(SwashBed::Terrain)),
+        "slope" => {
+            let slope = f32_param_opt(bed, "slope")?.ok_or_else(|| required("slope"))?;
+            Ok(Some(SwashBed::Slope { slope }))
+        }
+        "grid" => {
+            let origin = vec2_param_opt(bed, "origin")?.ok_or_else(|| required("origin"))?;
+            let spacing = vec2_param_opt(bed, "spacing")?.ok_or_else(|| required("spacing"))?;
+            let bad_size = || RpcError::invalid_params("`bed.size` must be [nx, nz] sample counts");
+            let size = bed.get("size").and_then(Value::as_array).ok_or_else(bad_size)?;
+            let side = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
+            let size = match size.as_slice() {
+                [nx, nz] => side(nx).zip(side(nz)).map(|(nx, nz)| [nx, nz]),
+                _ => None,
+            }
+            .ok_or_else(bad_size)?;
+            let bad_heights = || RpcError::invalid_params("`bed.heights` must be an array of numbers");
+            let heights = bed
+                .get("heights")
+                .and_then(Value::as_array)
+                .ok_or_else(bad_heights)?
+                .iter()
+                .map(|h| h.as_f64().map(|h| h as f32))
+                .collect::<Option<Vec<f32>>>()
+                .ok_or_else(bad_heights)?;
+            SwashBedGrid::new(origin, spacing, size, heights)
+                .map(|grid| Some(SwashBed::Grid(grid)))
+                .map_err(|e| RpcError::invalid_params(format!("invalid swash bed: {e}")))
+        }
+        "function" => Err(RpcError::invalid_params(
+            "a `function` bed comes from host code only (SwashSettings::set_bed); send a `grid` instead",
+        )),
+        other => Err(RpcError::invalid_params(format!(
+            "unknown bed source `{other}`; use terrain, slope or grid"
+        ))),
+    }
+}
+
 fn swash_no_plugin() -> RpcError {
     RpcError::not_found(
         "no SwashSettings resource in this app",
@@ -1795,15 +1858,17 @@ pub(crate) fn swash_enable(world: &mut World, params: &Value) -> Result<Value, R
         "paused": settings.paused,
         "generation": settings.generation,
         "reset_requested": settings.reset_requested,
+        "bed": swash_bed_json(&settings.bed),
+        "bed_revision": settings.bed_revision,
         "config": swash_config_json(&settings.config),
     });
     world.insert_resource(settings);
     Ok(reply)
 }
 
-/// `water.swash_set_strip { origin?, strip_size?, cell_size?, ... }`: updates the shore strip
-/// geometry and shallow-water / surf parameters, validates before applying, and bumps the
-/// swash generation (ADR-16505).
+/// `water.swash_set_strip { origin?, strip_size?, cell_size?, bed?, ... }`: updates the shore strip
+/// geometry, bed source and shallow-water / surf parameters, validates before applying, and bumps
+/// the swash generation, and the bed revision with a `bed` (ADR-16505).
 pub(crate) fn swash_set_strip(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let mut settings = world
         .get_resource::<SwashSettings>()
@@ -1812,8 +1877,11 @@ pub(crate) fn swash_set_strip(world: &mut World, params: &Value) -> Result<Value
     let before = json!({
         "enabled": settings.enabled,
         "generation": settings.generation,
+        "bed": swash_bed_json(&settings.bed),
+        "bed_revision": settings.bed_revision,
         "config": swash_config_json(&settings.config),
     });
+    let bed = swash_bed_param(params)?;
     let mut cfg = settings.config;
     if let Some(v) = vec2_param_opt(params, "origin")? {
         cfg.origin = v;
@@ -1897,12 +1965,17 @@ pub(crate) fn swash_set_strip(world: &mut World, params: &Value) -> Result<Value
     }
     settings.config = cfg;
     settings.generation = settings.generation.wrapping_add(1);
+    if let Some(bed) = bed {
+        settings.set_bed(bed);
+    }
 
     let reply = json!({
         "before": before,
         "enabled": settings.enabled,
         "generation": settings.generation,
         "grid_size": cfg.grid_size(),
+        "bed": swash_bed_json(&settings.bed),
+        "bed_revision": settings.bed_revision,
         "config": swash_config_json(&cfg),
     });
     world.insert_resource(settings);
@@ -1938,6 +2011,8 @@ pub(crate) fn swash_stats(world: &mut World, params: &Value) -> Result<Value, Rp
         "paused": settings.as_ref().map(|s| s.paused),
         "generation": settings.as_ref().map(|s| s.generation),
         "deterministic_sim_path": false,
+        "bed": settings.as_ref().map(|s| swash_bed_json(&s.bed)),
+        "bed_revision": settings.as_ref().map(|s| s.bed_revision),
         "config": settings.as_ref().map(|s| swash_config_json(&s.config)),
         "wetness_mask": wetness.map(|m| json!({
             "format": "Rg32Float",
@@ -3574,5 +3649,57 @@ mod tests {
         let st1 = swash_stats(app.world_mut(), &json!({})).expect("swash.stats after");
         assert_eq!(st1["enabled"], json!(true));
         assert_eq!(st1["config"]["grid_size"], json!([1024, 192]));
+    }
+
+    #[test]
+    fn swash_agent_sets_and_reports_the_bed_source() {
+        let mut app = App::new();
+        app.add_plugins(WaterPlugin);
+        let st = swash_stats(app.world_mut(), &json!({})).expect("stats");
+        assert_eq!(st["bed"], json!({ "source": "terrain" }));
+        assert_eq!(st["bed_revision"], json!(0));
+
+        let slope = json!({ "bed": { "source": "slope", "slope": 0.125 } });
+        let reply = swash_set_strip(app.world_mut(), &slope).expect("slope");
+        assert_eq!(reply["before"]["bed"], json!({ "source": "terrain" }));
+        assert_eq!(reply["bed"], json!({ "source": "slope", "slope": 0.125 }));
+        assert_eq!(reply["bed_revision"], json!(1));
+
+        let grid = json!({ "bed": {
+            "source": "grid", "origin": [-8.0, -4.0], "spacing": [16.0, 8.0], "size": [2, 2],
+            "heights": [-1.0, -1.0, 0.5, 0.75]
+        } });
+        let reply = swash_set_strip(app.world_mut(), &grid).expect("grid");
+        assert_eq!(
+            reply["bed"],
+            json!({ "source": "grid", "origin": [-8.0, -4.0], "spacing": [16.0, 8.0], "size": [2, 2] })
+        );
+        let SwashBed::Grid(set) = &app.world().resource::<SwashSettings>().bed else {
+            panic!("a grid bed");
+        };
+        assert_eq!(set.heights(), [-1.0, -1.0, 0.5, 0.75]);
+
+        // A strip edit without `bed` keeps the source and its revision.
+        let reply = swash_set_strip(app.world_mut(), &json!({ "foam_gain": 1.0 })).expect("strip");
+        assert_eq!(reply["bed"]["source"], json!("grid"));
+        assert_eq!(reply["bed_revision"], json!(2));
+
+        for bad in [
+            json!("terrain"),
+            json!({ "source": "mesh" }),
+            json!({ "source": "function" }),
+            json!({ "source": "slope" }),
+            json!({ "source": "slope", "slope": "steep" }),
+            json!({ "source": "grid", "origin": [0.0, 0.0], "spacing": [1.0, 1.0], "size": [2, 2] }),
+            json!({ "source": "grid", "origin": [0.0, 0.0], "spacing": [1.0, 1.0], "size": [2, 2],
+                "heights": [0.0, 0.0, 0.0] }),
+            json!({ "source": "grid", "origin": [0.0, 0.0], "spacing": [0.0, 1.0], "size": [2, 2],
+                "heights": [0.0, 0.0, 0.0, 0.0] }),
+        ] {
+            let err = swash_set_strip(app.world_mut(), &json!({ "bed": bad })).expect_err("bad bed refused");
+            assert_eq!(err.code, crate::protocol::INVALID_PARAMS, "{bad}");
+        }
+        let settings = app.world().resource::<SwashSettings>();
+        assert_eq!((settings.bed.kind(), settings.bed_revision), ("grid", 2));
     }
 }

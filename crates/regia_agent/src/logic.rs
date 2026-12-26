@@ -303,6 +303,7 @@ pub fn emit(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         None => {
             e.insert(LogicInbox {
                 events: vec![event.to_string()],
+                ..LogicInbox::default()
             });
             1
         }

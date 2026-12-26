@@ -149,6 +149,8 @@ rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 uuid = { workspace = true }
 # package_e2e decodes the agent's `png_base64` screenshot of the packaged arena.
 base64 = { workspace = true }
+# `engine_update_cli` signs test releases with `regia_update`'s throwaway minisign signer (ADR-15344).
+regia_update = { workspace = true, features = ["signing", "test-support"] }
 
 [[test]]
 name = "closure_integrity"

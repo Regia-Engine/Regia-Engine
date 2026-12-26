@@ -677,7 +677,7 @@ pub fn play_check_dialog(ctx: &egui::Context, world: &mut World) {
     let mut cancel = ctx.input(|input| input.key_pressed(egui::Key::Escape));
     let tokens = crate::theme::ui_tokens(ctx);
     egui::Window::new(tr!(
-        "ed-play-check-dialog-title",
+        "ed-write-check-dialog-title",
         "Play held by validation checks"
     ))
     .id(egui::Id::new("play-check-hold-dialog"))
@@ -686,7 +686,7 @@ pub fn play_check_dialog(ctx: &egui::Context, world: &mut World) {
     .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
     .show(ctx, |ui| {
         ui.label(tr!(
-            "ed-play-check-dialog-body",
+            "ed-write-check-dialog-body",
             "Open findings block Play under config/validation.ron (write_check.mode: Block)."
         ));
         ui.add_space(ui.spacing().item_spacing.y);
@@ -710,14 +710,21 @@ pub fn play_check_dialog(ctx: &egui::Context, world: &mut World) {
                         ),
                     );
                     if let Some(hint) = &finding.hint {
-                        ui.colored_label(tokens.muted, format!("  hint: {hint}"));
+                        ui.colored_label(
+                            tokens.muted,
+                            format!("  {}", tr!("ed-write-check-hint", "hint: { $hint }", hint = hint)),
+                        );
                     }
                 }
                 if dialog.findings.len() > MAX_PLAY_ERROR_FINDINGS {
                     let extra = dialog.findings.len() - MAX_PLAY_ERROR_FINDINGS;
                     ui.colored_label(
                         tokens.muted,
-                        format!("... and {extra} more finding(s) in the Problems panel"),
+                        tr!(
+                            "ed-write-check-more-findings",
+                            "... and { $count } more finding(s) in the Problems panel",
+                            count = extra
+                        ),
                     );
                 }
             });
@@ -726,7 +733,7 @@ pub fn play_check_dialog(ctx: &egui::Context, world: &mut World) {
             if action_button_text(
                 ui,
                 &PLAY_CHECK_DIALOG_ANYWAY,
-                tr!("ed-play-check-dialog-play-anyway", "Play anyway"),
+                tr!("ed-write-check-dialog-play-anyway", "Play anyway"),
             )
             .clicked()
             {
@@ -735,7 +742,7 @@ pub fn play_check_dialog(ctx: &egui::Context, world: &mut World) {
             if action_button_text(
                 ui,
                 &PLAY_CHECK_DIALOG_CANCEL,
-                tr!("ed-play-check-dialog-cancel", "Cancel"),
+                tr!("ed-write-check-dialog-cancel", "Cancel"),
             )
             .clicked()
             {

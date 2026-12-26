@@ -762,7 +762,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                             "lit",
                             "boolean",
                             false,
-                            "Render the lit mesh thumbnails the panel shows (needs a render device; a skeleton node has none). Default false: report the ones already drawn.",
+                            "Render the lit thumbnails the panel shows (needs a render device). A skeleton node is drawn as a bark mesh of its branches; without a device the strip draws strokes. Default false: report the ones already drawn.",
                         ),
                     ]
                 },

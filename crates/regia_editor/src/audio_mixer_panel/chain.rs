@@ -1037,7 +1037,7 @@ pub(super) fn snapshots_ui(
     }
     ui.horizontal(|ui| {
         let field = ui.add(
-            egui::TextEdit::singleline(new_name)
+            crate::controls::floor_singleline(ui, new_name)
                 .hint_text(tr!("ed-audio-mixer-panel-snapshot-name", "Snapshot name"))
                 .desired_width(140.0),
         );

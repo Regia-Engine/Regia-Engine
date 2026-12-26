@@ -27,7 +27,7 @@ fn call(client: &mut Client, method: &str, params: Value) -> Value {
 
 #[test]
 fn recipe_over_the_wire_reports_the_failing_step() {
-    let project = regia_test_utils::unique_temp_dir("functest_e2e");
+    let project = regia_test_utils::unique_drive_project("functest_e2e");
     std::fs::create_dir_all(&project).expect("project dir");
     // `functest.create` resolves the project through this variable, as the agent server does.
     let agent_dir = endpoint::agent_dir(&project);

@@ -57,7 +57,7 @@ another still-invalid field's refusal message (`error`) visible.
 
 `editor.set_import_settings` checks values the same way since ADR-7469: a value of the wrong type
 or outside the importer's range (`max_size` 1 to 16384, `cube_face_px` 4 to 8192,
-`alpha_cutoff` 0 to 1, `scale` above 0, FBX `sample_rate` 1 to 240, `target_lufs` -70 to 0, the
+`alpha_cutoff` 0 to 1 with 0 for off, `scale` above 0, FBX `sample_rate` 1 to 240, `target_lufs` -70 to 0, the
 `collision_hulls` decomposition ranges, an unknown enum spelling) is `asset_settings_invalid`, and
 nothing is written or cooked.
 

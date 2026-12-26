@@ -490,3 +490,188 @@ fn ani_16_retarget_panel_previews_target_skinned_mesh() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+const SETUP: &str = "assets/retarget/legs.retarget.ron";
+
+/// A cooked project (`assets/anim/legs.bvh` with lossless clips, `rigs/target.glb`) with the crossed
+/// legs mapped in the panel and a rest offset on the leg that moves. The map is not saved yet.
+fn setup_project(tag: &str) -> (PathBuf, PathBuf, World) {
+    let root = regia_test_utils::unique_temp_dir(tag);
+    let bvh = root.join("assets/anim/legs.bvh");
+    let target = root.join("rigs/target.glb");
+    for (path, bytes) in [(&bvh, LEGS_BVH.as_bytes().to_vec()), (&target, target_glb())] {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        std::fs::write(path, bytes).expect("fixture");
+    }
+    std::fs::create_dir_all(root.join("assets/retarget")).expect("setup folder");
+    crate::asset_ops_agent::cook_for_job(&root).expect("initial cook");
+    crate::asset_ops_agent::set_import_settings_at(
+        &root,
+        "assets/anim/legs.bvh",
+        Some("(lossless_clips: true)"),
+    )
+    .expect("lossless, so a cooked clip compares exactly");
+    let mut world = World::new();
+    world.insert_resource(EditorProject {
+        root: Some(root.clone()),
+    });
+    call(
+        &mut world,
+        "editor.retarget_open",
+        json!({ "source": "assets/anim/legs.bvh", "target": "rigs/target.glb" }),
+    )
+    .expect("open");
+    for (role, source, target) in [
+        ("hips", "Hips", "Pelvis"),
+        ("leftUpperLeg", "LegA", "Right"),
+        ("rightUpperLeg", "LegB", "Left"),
+    ] {
+        call(
+            &mut world,
+            "editor.retarget_map_set",
+            json!({ "role": role, "source": source, "target": target }),
+        )
+        .expect("map");
+    }
+    offset_moving_leg(&mut world, 25.0);
+    (root, bvh, world)
+}
+
+fn offset_moving_leg(world: &mut World, degrees: f32) {
+    call(
+        world,
+        "editor.retarget_map_set",
+        json!({ "chain": "left_leg", "rest_offset_deg": [0.0, 0.0, degrees] }),
+    )
+    .expect("offset");
+}
+
+fn save_setup(world: &mut World) {
+    call(world, "editor.retarget_save", json!({ "path": SETUP })).expect("save");
+}
+
+fn written_retarget(bvh: &Path) -> BvhRetarget {
+    let meta =
+        regia_asset::MetaSidecar::from_ron(&std::fs::read(regia_asset::meta_path_for(bvh)).expect("meta"))
+            .expect("meta parses");
+    BvhImportSettings::try_from_meta_string(meta.settings.as_deref())
+        .expect("settings")
+        .retarget
+        .expect("retarget")
+}
+
+/// What the runtime retargeter bakes with the setup file at `path`.
+fn runtime_bake(path: &Path) -> AnimationClip {
+    let settings = BvhImportSettings {
+        lossless_clips: true,
+        ..Default::default()
+    };
+    let import = convert_bvh(LEGS_BVH.as_bytes(), "legs", &settings).expect("bvh");
+    let target = regia_asset_pipeline::gltf_anim::import_gltf_animation(
+        &target_glb(),
+        &regia_asset_pipeline::gltf_anim::GltfAnimSettings::default(),
+    )
+    .expect("target")
+    .skins
+    .remove(0)
+    .skeleton;
+    let setup = RetargetSetup::from_ron_str(&std::fs::read_to_string(path).expect("setup")).expect("setup");
+    let mut clip = setup
+        .build(&import.skeleton, &target)
+        .expect("fits")
+        .retarget_clip(&import.clip);
+    clip.name = import.clip.name;
+    clip
+}
+
+#[test]
+fn kib_bvh_retarget_cook_panel_setup_bakes_into_the_cook_cache() {
+    let (root, bvh, mut world) = setup_project("retarget-bvh-setup");
+    save_setup(&mut world);
+    let result = call(&mut world, "editor.retarget_write_bvh", json!({})).expect("write");
+    assert_eq!(result["errors"], json!([]), "{result}");
+    assert_eq!(written_retarget(&bvh).setup.as_deref(), Some(SETUP));
+    assert_eq!(result["setup"], SETUP, "{result}");
+    assert_eq!(result["unsaved_edits"], false, "{result}");
+
+    let cache = regia_asset::cooked_cache_dir(&root, regia_asset_pipeline::host_platform());
+    let manifest = regia_asset::AssetManifest::read_from_cache(&cache)
+        .expect("manifest")
+        .expect("present");
+    assert!(
+        manifest
+            .id_for_path("assets/anim/legs.bvh#retarget/legs")
+            .is_some(),
+        "the bake is an asset of the cook cache"
+    );
+    let first = cooked_retarget_clip(&root, &bvh, "legs").expect("bake");
+    assert_eq!(first, runtime_bake(&root.join(SETUP)));
+
+    // The panel saves a new offset: the next cook follows the file, without another write.
+    offset_moving_leg(&mut world, -35.0);
+    save_setup(&mut world);
+    let report = crate::asset_ops_agent::cook_for_job(&root).expect("cook");
+    // The setup file itself is listed as a raw file without an importer.
+    let failures: Vec<_> = report
+        .errors
+        .iter()
+        .filter(|(_, error)| !crate::launch::is_benign_cook_error(error))
+        .collect();
+    assert!(failures.is_empty(), "{failures:?}");
+    let second = cooked_retarget_clip(&root, &bvh, "legs").expect("bake");
+    assert_ne!(second, first, "the saved edit reaches the bake");
+    assert_eq!(second, runtime_bake(&root.join(SETUP)));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn kib_bvh_retarget_cook_write_reports_edits_the_setup_file_lacks() {
+    let (root, bvh, mut world) = setup_project("retarget-bvh-unsaved");
+    let result = call(&mut world, "editor.retarget_write_bvh", json!({})).expect("write");
+    assert_eq!(result["setup"], Value::Null, "never saved: {result}");
+    assert_eq!(result["unsaved_edits"], true, "{result}");
+    assert_eq!(written_retarget(&bvh).setup, None);
+
+    save_setup(&mut world);
+    call(&mut world, "editor.retarget_write_bvh", json!({})).expect("write");
+    let saved = runtime_bake(&root.join(SETUP));
+    offset_moving_leg(&mut world, 60.0);
+    let result = call(&mut world, "editor.retarget_write_bvh", json!({})).expect("write");
+    assert_eq!(result["setup"], SETUP, "{result}");
+    assert_eq!(result["unsaved_edits"], true, "{result}");
+    assert_eq!(cooked_retarget_clip(&root, &bvh, "legs"), Some(saved));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn kib_bvh_retarget_cook_write_refuses_a_setup_that_does_not_fit() {
+    let (root, bvh, mut world) = setup_project("retarget-bvh-bad-setup");
+    save_setup(&mut world);
+    let good = std::fs::read_to_string(root.join(SETUP)).expect("setup");
+    let other = "assets/retarget/other.retarget.ron";
+    std::fs::write(root.join(other), good.replace("\"Right\"", "\"Tail\"")).expect("other setup");
+    let before = std::fs::read(regia_asset::meta_path_for(&bvh)).expect("meta");
+    for bad in [other, "assets/retarget/absent.retarget.ron", "rigs/target.glb"] {
+        assert_eq!(
+            reason(call(
+                &mut world,
+                "editor.retarget_write_bvh",
+                json!({ "setup": bad })
+            )),
+            "retarget_bvh_bad_setup",
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(regia_asset::meta_path_for(&bvh)).expect("meta"),
+        before,
+        "a refusal writes nothing"
+    );
+
+    call(&mut world, "editor.retarget_write_bvh", json!({ "setup": SETUP })).expect("named setup");
+    assert_eq!(written_retarget(&bvh).setup.as_deref(), Some(SETUP));
+    let result = call(&mut world, "editor.retarget_write_bvh", json!({ "setup": null })).expect("cleared");
+    assert_eq!(result["setup"], Value::Null, "{result}");
+    assert_eq!(written_retarget(&bvh).setup, None, "null drops the setup");
+    let _ = std::fs::remove_dir_all(&root);
+}

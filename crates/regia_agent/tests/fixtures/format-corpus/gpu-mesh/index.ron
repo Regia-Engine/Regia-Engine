@@ -11,6 +11,12 @@
             version: 3,
             file: "v3.bin",
             origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "The v3 trailing FGPX block (skin, skin_influences, morph targets) without stream_uv1 or deform_weights: read through the private v3 extras layout.",
+        ),
+        (
+            version: 4,
+            file: "v4.bin",
+            origin: "frozen copy of the fuzz-target registry fixture",
             exercises: "the current version: what the loader writes today must stay readable",
         ),
     ],

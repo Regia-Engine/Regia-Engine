@@ -84,6 +84,8 @@ fn start_fake_app(project_dir: &Path) -> mpsc::Sender<()> {
         app: "regia-cli-conformance".into(),
     };
     endpoint::write(&agent_dir, &ep, TOKEN).expect("endpoint written");
+    regia_agent::endpoint::write_owner_only(&agent_dir, "assistant-token", TOKEN.as_bytes())
+        .expect("assistant fixture credential");
     let (release_tx, release_rx) = mpsc::channel::<()>();
     let hold = Mutex::new(release_rx);
     let inbox = srv.inbox.clone();

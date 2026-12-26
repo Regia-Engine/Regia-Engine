@@ -174,6 +174,8 @@ impl Plugin for WaterPlugin {
             .init_resource::<super::SwashSettings>()
             .init_resource::<super::SwashWetnessMask>()
             .init_resource::<super::ContactRippleField>()
+            .init_resource::<super::WaterOffscreenReflection>()
+            .init_resource::<regia_render::WaterReflectionQueue>()
             // Authored bodies save with the level (scene format v16); terrain-derived ones carry
             // no `EntityGuid`, so snapshots skip them.
             .register_type::<WaterBody>()
@@ -205,6 +207,9 @@ impl Plugin for WaterPlugin {
                 (
                     sync_water
                         .after(regia_render::extract_frame)
+                        .before(regia_render::render_texture_views),
+                    sync_water_reflections
+                        .after(sync_water)
                         .before(regia_render::render_texture_views),
                     sync_swash
                         .after(sync_water)
@@ -830,6 +835,9 @@ pub fn sync_water(
         Some(field) => water.set_contact_ripples(field),
         None => water.set_contact_ripples(&super::ContactRippleField::default()),
     }
+    // The heat-haze pass reads these columns before post (ADR-16606). Strength 0 records nothing.
+    let haze = render.as_deref().map(|s| s.profile.lava_heat_haze).unwrap_or(0.0);
+    water.publish_lava_haze(haze);
     water.set_tier(tier);
     water.set_enabled(settings.enabled);
     water.set_ocean_draw(settings.ocean_draw);
@@ -856,6 +864,10 @@ pub fn sync_water(
         {
             renderer.0.insert_translucent_layer(0, water.layer());
         }
+        // The haze pass joins with the first lava body, like the ocean pass below.
+        if refs.iter().any(|body| body.look.is_lava()) {
+            renderer.0.enable_lava_haze();
+        }
         // The compute pass joins the graph with the first ocean: a frame without one stays free
         // of extensions. Asking the renderer, like the layer above, also covers a new renderer.
         if refs.iter().any(|body| body.active_ocean().is_some())
@@ -876,7 +888,13 @@ pub fn sync_water(
 struct SwashSyncState {
     enabled: bool,
     generation: u64,
+    /// The strip exists for the synced settings (its last setup did not fail).
+    live: bool,
+    /// Bed source and [`super::SwashSettings::bed_revision`] the strip was last built on.
+    bed: super::SwashBed,
     bed_revision: u64,
+    /// Terrain deformation generation last seen.
+    deform_revision: u64,
 }
 
 /// Synchronizes [`super::SwashSettings`] with [`WaterRenderer`] and exports the live
@@ -898,37 +916,55 @@ fn sync_swash(
     let water = &state.renderer;
     water.set_swash_paused(swash.paused);
 
-    let bed_revision = deform.as_ref().map(|d| d.generation()).unwrap_or(0);
+    let deform_revision = deform.as_ref().map(|d| d.generation()).unwrap_or(0);
+    let terrain = terrains.iter().next();
+    let on_terrain = swash.bed == super::SwashBed::Terrain;
     let changed = synced.enabled != swash.enabled || synced.generation != swash.generation;
-    if changed {
+    let bed_changed = synced.bed_revision != swash.bed_revision || synced.bed != swash.bed;
+    if changed || (synced.live && bed_changed) {
         if swash.enabled {
-            let config = swash.config;
-            let result = if let Some(terrain) = terrains.iter().next() {
-                water.enable_swash(config, &terrain.map)
-            } else {
-                let fallback = super::AnalyticBed::new(|_, z| (z - config.origin[1]) * 0.08);
-                water.enable_swash(config, &fallback)
+            let bed = super::swash::ResolvedBed {
+                bed: &swash.bed,
+                terrain: terrain.as_ref().map(|t| &t.map),
+                origin: swash.config.origin,
             };
-            if let Err(error) = result {
-                tracing::warn!(target: "regia_terrain", %error, "swash GPU setup failed");
-                water.disable_swash();
+            let result = if changed {
+                water.enable_swash(swash.config, &bed)
+            } else {
+                Ok(())
+            };
+            synced.live = result.is_ok();
+            match result {
+                Ok(()) if bed_changed => {
+                    // A strip that keeps its grid keeps its bed through `enable_swash`.
+                    water.rebuild_swash_bed(&bed);
+                    synced.bed = swash.bed.clone();
+                    synced.bed_revision = swash.bed_revision;
+                }
+                Ok(()) => {}
+                Err(error) => {
+                    tracing::warn!(target: "regia_terrain", %error, "swash GPU setup failed");
+                    water.disable_swash();
+                }
             }
         } else {
             water.disable_swash();
+            synced.live = false;
         }
         synced.enabled = swash.enabled;
         synced.generation = swash.generation;
-        synced.bed_revision = bed_revision;
-    } else if swash.enabled && synced.bed_revision != bed_revision {
+        synced.deform_revision = deform_revision;
+    } else if swash.enabled && on_terrain && synced.deform_revision != deform_revision {
         let bounds = swash.config.world_bounds();
         if deform.as_ref().is_some_and(|d| d.edit_intersects_swash(bounds))
-            && let Some(terrain) = terrains.iter().next()
+            && let Some(terrain) = &terrain
         {
-            water.sync_swash_bed(&super::DeformedBed::new(&terrain.map, bed_revision));
+            water.sync_swash_bed(&super::DeformedBed::new(&terrain.map, deform_revision));
         }
-        synced.bed_revision = bed_revision;
+        synced.deform_revision = deform_revision;
     } else if swash.enabled
-        && let Some(terrain) = terrains.iter().next()
+        && on_terrain
+        && let Some(terrain) = &terrain
         && terrain.is_changed()
     {
         water.sync_swash_bed(&terrain.map);
@@ -943,6 +979,69 @@ fn sync_swash(
         *wetness = water.swash_wetness_mask();
     } else if wetness.texture_view.is_some() || wetness.grid_size != [0, 0] {
         *wetness = super::SwashWetnessMask::default();
+    }
+}
+
+/// Frame and water-state resources consumed by [`sync_water_reflections`].
+type WaterReflectionContext<'w> = (
+    Option<Res<'w, ExtractedFrame>>,
+    Option<Res<'w, regia_scene::streaming::OriginOffset>>,
+    Option<Res<'w, WaterState>>,
+);
+
+/// Populates [`regia_render::WaterReflectionQueue`] from active [`WaterBody`] entities that opted
+/// into off-screen reflections (either globally via [`super::WaterOffscreenReflection`] or per
+/// entity via [`super::WaterReflector`], ADR-15932) and syncs the water renderer's SSR blend flag.
+pub fn sync_water_reflections(
+    settings: Res<WaterSettings>,
+    offscreen: Option<Res<super::WaterOffscreenReflection>>,
+    render: Option<Res<RenderSettings>>,
+    (frame, origin, state): WaterReflectionContext<'_>,
+    bodies: Query<(Entity, &WaterBody, Option<&super::WaterReflector>)>,
+    queue: Option<ResMut<regia_render::WaterReflectionQueue>>,
+) {
+    let _span = tracing::info_span!("water_reflection_sync").entered();
+    let Some(mut queue) = queue else { return };
+    let offscreen = offscreen.as_deref().copied().unwrap_or_default();
+    let preset = render
+        .as_deref()
+        .and_then(RenderSettings::preset)
+        .unwrap_or_else(regia_render::RenderProfilePreset::runtime_default);
+    let policy = offscreen
+        .overrides
+        .apply_to(regia_render::WaterReflectionPolicy::for_preset(preset));
+    if let Some(state) = state.as_deref() {
+        state.renderer.set_planar_ssr_blend(policy.ssr_blend);
+    }
+    queue.enabled = offscreen.enabled;
+    queue.overrides = offscreen.overrides;
+    queue.requests.clear();
+    if !settings.enabled || !policy.mode.uses_planar() {
+        return;
+    }
+    let Some(eye) = frame
+        .as_deref()
+        .and_then(|f| f.window_view_refs().first().map(|(_, v)| v.camera.eye))
+    else {
+        return;
+    };
+    let origin_offset = origin.map_or([0.0; 3], |o| o.0.map(|axis| axis as f32));
+    let mut list: Vec<(Entity, &WaterBody, Option<&super::WaterReflector>)> = bodies
+        .iter()
+        .filter(|(_, _, reflector)| offscreen.enabled || reflector.is_some())
+        .collect();
+    list.sort_by_key(|(entity, _, _)| *entity);
+    for (entity, body, reflector) in list {
+        let base_settings = reflector.map_or(policy.settings, |r| r.settings_over(policy.settings));
+        if let Some(request) =
+            super::water_reflection_request(body, entity.to_bits(), eye, origin_offset, base_settings)
+        {
+            queue.requests.push(regia_render::WaterReflectionRequest {
+                entity,
+                shape: super::water_shape_name(&body.shape),
+                request,
+            });
+        }
     }
 }
 
@@ -1086,6 +1185,252 @@ mod tests {
         .expect("terrain");
         t.water = water;
         t
+    }
+
+    /// An app running only the swash sync over a small strip, or `None` without a GPU adapter.
+    fn swash_app(bed: super::super::SwashBed) -> Option<App> {
+        let Ok(device) = RenderDevice::shared_headless() else {
+            eprintln!("skipping: no GPU adapter (lavapipe) available");
+            return None;
+        };
+        let mut settings = super::super::SwashSettings {
+            enabled: true,
+            generation: 1,
+            config: super::super::SwashConfig {
+                origin: [3.0, -2.0],
+                strip_size: [16.0, 12.0],
+                cell_size: 0.5,
+                edge_margin: [1.0, 1.0],
+                rim_width: 1.0,
+                ..super::super::SwashConfig::default()
+            },
+            ..super::super::SwashSettings::default()
+        };
+        if bed != super::super::SwashBed::Terrain {
+            settings.set_bed(bed);
+        }
+        let mut app = App::new();
+        app.insert_resource(settings)
+            .init_resource::<super::super::SwashWetnessMask>()
+            .insert_resource(WaterState {
+                renderer: WaterRenderer::new(&device),
+                tier: WaterTier::High,
+            })
+            .add_systems(Update, sync_swash);
+        app.update();
+        Some(app)
+    }
+
+    /// Sampled dune: a ridge along x that no plain slope reproduces.
+    fn dune_grid(lift: f32) -> super::super::SwashBedGrid {
+        let heights: Vec<f32> = (0..41 * 41)
+            .map(|i| {
+                let (col, row) = ((i % 41) as f32, (i / 41) as f32);
+                lift + 0.4 * (col * 0.3).sin() - 0.05 * row
+            })
+            .collect();
+        super::super::SwashBedGrid::new([-17.0, -22.0], [1.0, 1.0], [41, 41], heights).expect("grid")
+    }
+
+    fn swash_cells(app: &App) -> Vec<[f32; 4]> {
+        app.world()
+            .resource::<WaterState>()
+            .renderer
+            .swash_readback()
+            .state
+    }
+
+    /// Asserts that every cell of the strip holds exactly `bed`, with still water up to sea level.
+    #[track_caller]
+    fn assert_still_strip_over(app: &App, bed: &dyn super::super::SwashBedSource) {
+        let config = app.world().resource::<super::super::SwashSettings>().config;
+        let [nx, _] = config.grid_size();
+        for (cell, state) in swash_cells(app).into_iter().enumerate() {
+            let [x, z] = config.cell_center(cell as u32 % nx, cell as u32 / nx);
+            let want = bed.bed_height(x, z);
+            assert_eq!(
+                state[3].to_bits(),
+                want.to_bits(),
+                "bed of cell {cell} at {x}, {z}"
+            );
+            assert_eq!(
+                state[0],
+                (config.sea_level - want).max(0.0),
+                "depth of cell {cell}"
+            );
+        }
+    }
+
+    fn step_swash(app: &App, frames: u32) {
+        for _ in 0..frames {
+            app.world()
+                .resource::<WaterState>()
+                .renderer
+                .step_swash_once(1.0 / 60.0);
+        }
+    }
+
+    /// A scene whose sand is a mesh has no `Terrain` entity; the strip runs over the bed the host
+    /// supplies, not over the plain fallback beach.
+    #[test]
+    fn swash_uses_the_host_bed_in_a_scene_without_terrain() {
+        let grid = dune_grid(-0.2);
+        let Some(app) = swash_app(super::super::SwashBed::Grid(grid.clone())) else {
+            return;
+        };
+        assert_still_strip_over(&app, &grid);
+
+        let func = |x: f32, z: f32| 0.1 * x - 0.03 * z;
+        let app = swash_app(super::super::SwashBed::function(func)).expect("adapter");
+        assert_still_strip_over(&app, &super::super::AnalyticBed::new(func));
+
+        let app = swash_app(super::super::SwashBed::Slope { slope: 0.15 }).expect("adapter");
+        assert_still_strip_over(&app, &super::super::AnalyticBed::new(|_, z| (z + 2.0) * 0.15));
+    }
+
+    /// A new source on a running strip replaces its bed and its water on the next sync, without
+    /// the strip's `generation` moving.
+    #[test]
+    fn changing_the_swash_bed_source_rebuilds_a_running_strip() {
+        let Some(mut app) = swash_app(super::super::SwashBed::Terrain) else {
+            return;
+        };
+        step_swash(&app, 4);
+        let first = dune_grid(-0.2);
+        let bed = super::super::SwashBed::Grid(first.clone());
+        app.world_mut()
+            .resource_mut::<super::super::SwashSettings>()
+            .set_bed(bed);
+        app.update();
+        assert_still_strip_over(&app, &first);
+
+        // A write to the field alone is seen as well.
+        step_swash(&app, 4);
+        let second = dune_grid(0.3);
+        app.world_mut().resource_mut::<super::super::SwashSettings>().bed =
+            super::super::SwashBed::Grid(second.clone());
+        app.update();
+        assert_still_strip_over(&app, &second);
+
+        // An unchanged source leaves the running water alone.
+        step_swash(&app, 4);
+        let running = swash_cells(&app);
+        app.update();
+        assert_eq!(swash_cells(&app), running);
+
+        // A source set while the strip is off is there when it comes back on.
+        {
+            let mut swash = app.world_mut().resource_mut::<super::super::SwashSettings>();
+            swash.enabled = false;
+        }
+        app.update();
+        app.world_mut()
+            .resource_mut::<super::super::SwashSettings>()
+            .set_bed(super::super::SwashBed::Grid(first.clone()));
+        app.update();
+        app.world_mut()
+            .resource_mut::<super::super::SwashSettings>()
+            .enabled = true;
+        app.update();
+        assert_still_strip_over(&app, &first);
+
+        // `refresh_bed` samples a function again after its data moved.
+        let level = Arc::new(std::sync::atomic::AtomicU32::new((-0.5_f32).to_bits()));
+        let shared = level.clone();
+        let read = move |_: f32, _: f32| f32::from_bits(shared.load(std::sync::atomic::Ordering::Relaxed));
+        app.world_mut()
+            .resource_mut::<super::super::SwashSettings>()
+            .set_bed(super::super::SwashBed::function(read));
+        app.update();
+        assert_still_strip_over(&app, &super::super::AnalyticBed::new(|_, _| -0.5));
+        level.store((-0.25_f32).to_bits(), std::sync::atomic::Ordering::Relaxed);
+        app.world_mut()
+            .resource_mut::<super::super::SwashSettings>()
+            .refresh_bed();
+        app.update();
+        assert_still_strip_over(&app, &super::super::AnalyticBed::new(|_, _| -0.25));
+    }
+
+    /// The default source is the terrain bed, or the 8 % beach without a terrain, bit for bit.
+    #[test]
+    fn the_default_swash_bed_is_unchanged() {
+        let Some(app) = swash_app(super::super::SwashBed::default()) else {
+            return;
+        };
+        assert_still_strip_over(&app, &super::super::AnalyticBed::new(|_, z| (z - -2.0) * 0.08));
+
+        let mut app = swash_app(super::super::SwashBed::default()).expect("adapter");
+        let sand = terrain(None);
+        let map = sand.map.clone();
+        app.world_mut().spawn(sand);
+        {
+            let mut swash = app.world_mut().resource_mut::<super::super::SwashSettings>();
+            swash.config.strip_size = [18.0, 12.0];
+            swash.generation += 1;
+        }
+        app.update();
+        assert_still_strip_over(&app, &map);
+    }
+
+    /// Terrain edits reach a strip on the terrain bed and leave a host-supplied bed alone.
+    #[test]
+    fn a_terrain_edit_leaves_the_host_bed_alone() {
+        let grid = dune_grid(-0.2);
+        let Some(mut app) = swash_app(super::super::SwashBed::Grid(grid.clone())) else {
+            return;
+        };
+        let entity = app.world_mut().spawn(terrain(None)).id();
+        app.update();
+        app.world_mut()
+            .entity_mut(entity)
+            .get_mut::<Terrain>()
+            .expect("terrain")
+            .set_changed();
+        app.update();
+        step_swash(&app, 1);
+        let config = app.world().resource::<super::super::SwashSettings>().config;
+        let [nx, _] = config.grid_size();
+        for (cell, state) in swash_cells(&app).into_iter().enumerate() {
+            let [x, z] = config.cell_center(cell as u32 % nx, cell as u32 / nx);
+            let want = super::super::SwashBedSource::bed_height(&grid, x, z);
+            assert_eq!(state[3], want, "bed of cell {cell}");
+        }
+
+        app.world_mut()
+            .resource_mut::<super::super::SwashSettings>()
+            .set_bed(super::super::SwashBed::Terrain);
+        app.update();
+        let map = terrain(None).map;
+        assert_still_strip_over(&app, &map);
+    }
+
+    /// A deform transaction uploads the terrain's bed, before the next sync, only when the strip
+    /// reads the terrain.
+    #[test]
+    fn a_deform_transaction_leaves_the_host_bed_alone() {
+        let grid = dune_grid(-0.2);
+        let Some(mut app) = swash_app(super::super::SwashBed::Grid(grid.clone())) else {
+            return;
+        };
+        let sand = terrain(None);
+        let map = sand.map.clone();
+        app.world_mut().spawn(sand);
+        // An uploaded bed reaches the cells in the strip's next step, so step before each read.
+        let deform_and_check = |app: &mut App, bed: &dyn super::super::SwashBedSource| {
+            crate::transaction::sync_swash_bed_after_deform(app.world_mut(), [-1000.0; 3], [1000.0; 3]);
+            step_swash(app, 1);
+            let config = app.world().resource::<super::super::SwashSettings>().config;
+            let [nx, _] = config.grid_size();
+            for (cell, state) in swash_cells(app).into_iter().enumerate() {
+                let [x, z] = config.cell_center(cell as u32 % nx, cell as u32 / nx);
+                assert_eq!(state[3], bed.bed_height(x, z), "bed of cell {cell}");
+            }
+        };
+        deform_and_check(&mut app, &grid);
+
+        // The same call on the terrain source does write, so the check above is not vacuous.
+        app.world_mut().resource_mut::<super::super::SwashSettings>().bed = super::super::SwashBed::Terrain;
+        deform_and_check(&mut app, &map);
     }
 
     fn terrain_bodies(app: &mut App) -> Vec<(Entity, WaterBody, TerrainWater)> {

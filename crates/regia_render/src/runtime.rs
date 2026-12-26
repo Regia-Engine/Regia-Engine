@@ -934,6 +934,18 @@ pub struct MeshLodFade(pub f32);
 #[derive(Component, Clone, Debug)]
 pub struct MeshUv1(pub Arc<Vec<[f32; 2]>>);
 
+/// Optional per-vertex directional curvature (`CURVATURE`, ADR-16822) of the entity's
+/// [`MeshRenderer`] mesh, one `[k_t, k_b]` pair per vertex in inverse metres (`1/m`, object
+/// space; positive = convex). When present and silhouette POM is active, the shader marches
+/// against the local quadric `z(u, v) = -0.5 * (k_t u^2 + k_b v^2)` instead of the tangent
+/// plane. When absent, the mesh executes the exact flat Part A path.
+///
+/// The stream needs one entry per vertex of the mesh's CPU copy. These draws march the flat path:
+/// a mesh uploaded without a CPU copy, a LOD during its cross-fade, and a morphed or
+/// compute-skinned mesh.
+#[derive(Component, Clone, Debug)]
+pub struct MeshCurvature(pub Arc<Vec<[f32; 2]>>);
+
 /// A level-serializable mesh reference: what a `.level.ron` / `.prefab.ron` stores for a
 /// placed mesh (`specs/14` A2). [`MeshRenderer`] holds the loaded data and is never saved;
 /// a host resolves this component into one (the editor's resolver, its `mesh_source` module, loads
@@ -995,6 +1007,7 @@ pub fn register_render_types(app: &mut App) {
         // Lightmap receivers are level content (ADR-2313, scene format v11).
         .register_type::<crate::lightmap::LightmapReceiver>()
         .register_type::<crate::Camera>()
+        .register_type::<crate::CameraFullOrientation>()
         .register_type::<crate::RenderTarget>()
         .register_type::<crate::ClearMode>()
         .register_type::<DirectionalLight>()
@@ -1026,8 +1039,10 @@ pub fn register_render_types(app: &mut App) {
         .register_type::<crate::PhysicalCamera>()
         .register_type::<crate::CameraExposureMode>()
         .register_type::<crate::DepthOfFieldMode>()
-        // Lens effects in scene files (ADR-3196).
+        .register_type::<crate::MotionBlurSettings>()
+        // Lens effects in scene files (ADR-3196) and optical veiling glare (ADR-15937).
         .register_type::<crate::LensEffects>()
+        .register_type::<crate::LensGlare>()
         // Local reflection captures are level content (ADR-2860); their bake is the level's `.fcap`.
         .register_type::<crate::LocalCapture>()
         .register_type::<[f32; 3]>()
@@ -1437,6 +1452,9 @@ impl RenderSettings {
             // The planar-reflection view cap is a cost switch (ADR-15274): turning it on for
             // Mobile or the Deck, or off for a desktop row, keeps the preset.
             candidate.max_planar_reflectors = profile.max_planar_reflectors;
+            // Set at runtime by `render.set_lava_heat_haze` (ADR-16606). Rows differ (0 or 1),
+            // so both sides take the profile's value and a runtime strength keeps the preset.
+            candidate.lava_heat_haze = profile.lava_heat_haze;
             candidate == profile
         };
         RenderProfilePreset::WITH_OFFLINE
@@ -1650,6 +1668,10 @@ pub struct ExtractedCamera {
     /// `normalize(target − eye)` gives the forward direction to `f32` precision anywhere in the
     /// world (ADR-1488). It is not one unit ahead: normalize `target − eye` for the direction.
     pub target: [f32; 3],
+    /// World-space direction the picture's up axis follows: exactly +Y for a camera without roll or
+    /// whose roll is not drawn ([`crate::camera_draws_roll`]), else the camera's own unit up axis
+    /// ([`crate::view_math::camera_view_up`]).
+    pub up: [f32; 3],
     /// Vertical field of view in radians.
     pub fov_y: f32,
     /// Near plane.
@@ -1732,6 +1754,8 @@ pub struct ExtractedMesh {
 /// from the ECS by [`extract_frame`].
 #[derive(Default, Resource, Clone)]
 pub struct ExtractedFrame {
+    /// Resident world-space splats and runtime quality settings.
+    pub splat_scene: crate::gaussian_splats::SplatScene,
     /// Sparse world-aligned fields, empty when no volume entities exist (ADR-11222).
     pub sparse_volumes: Vec<crate::sparse_volumes::SparseVolumeInstance>,
     /// Integration and coarse sun-shadow quality for the sparse fields.
@@ -1748,6 +1772,8 @@ pub struct ExtractedFrame {
     /// view (`specs/13` § 6, § 10, § 11; ADR-7211). The render systems hand it to
     /// [`crate::FrameRenderer::set_lights_views`].
     pub lights_views: crate::LightsViews,
+    /// Active matcap source for [`crate::DebugViewMode::Matcap`] (ADR-15975).
+    pub matcap_source: crate::matcap::MatcapSource,
     /// Point and spot lights.
     pub local_lights: Vec<LabLocalLight>,
     /// The entity of each point and spot light [`extract_frame`] put in [`Self::local_lights`],
@@ -1831,6 +1857,12 @@ pub struct ExtractedFrame {
     /// that pushes views of its own leaves this shorter than `views`; [`Self::view_index_of`]
     /// then answers `None`.
     pub view_entities: Vec<Entity>,
+    /// World-space up vector for each entry in [`Self::views`], index for index (ADR-15937).
+    /// `[0.0; 3]` means the default world `+Y`; cameras whose roll is drawn
+    /// ([`crate::camera_draws_roll`]) store their view's up axis so roll, horizon lock, and inverted
+    /// flight render accurately. A host may overwrite an entry. Read via [`Self::camera_up_for`], or
+    /// [`Self::view_up`] for the resolved direction.
+    pub view_ups: Vec<[f32; 3]>,
     /// The outdoors the window views see from inside a cell (plan row W-22, ADR-8413): the union
     /// of [`Self::outdoor_portal_views`] (ADR-8843), restricted only when every window view is,
     /// with the first window view's eye. Filled by [`crate::viscells::cull_unreachable_cells`];
@@ -1848,6 +1880,9 @@ pub struct ExtractedFrame {
     /// [`crate::UnlitFog`], in mesh order. The render systems hand them to
     /// [`crate::FrameRenderer::set_unlit_fog`]; a host that renders this frame itself does too.
     pub unlit_fog_keys: Vec<u64>,
+    /// Per-mesh `CURVATURE` streams extracted from [`MeshCurvature`] components, keyed by
+    /// [`mesh_key`] (ADR-16822). Synced via [`crate::FrameRenderer::sync_mesh_curvatures`].
+    pub mesh_curvatures: Vec<(u64, Arc<Vec<[f32; 2]>>)>,
     /// Why the internal scale was chosen (ADR-16436). Native until the resolution policy runs.
     pub resolution_reason: crate::resolution_policy::ResolutionReason,
     /// Settled probes traced per frame (ADR-16455). `None` is the Apple-GPU hint.
@@ -1855,6 +1890,32 @@ pub struct ExtractedFrame {
 }
 
 impl ExtractedFrame {
+    /// Registers [`Self::mesh_curvatures`] under the mesh key of every coarser LOD drawn this frame.
+    ///
+    /// A LOD draw keeps the vertices of its base mesh and changes only the indices, so the stream
+    /// is valid for it; its key differs ([`Self::frame_scene`]) and a lookup by that key would miss.
+    /// Shadow-only draws are left out: they do not march.
+    pub(crate) fn add_lod_curvatures(&mut self) {
+        if self.mesh_curvatures.is_empty() {
+            return;
+        }
+        let mut base: Option<crate::key_hash::KeyMap<u64, Arc<Vec<[f32; 2]>>>> = None;
+        let mut added = crate::key_hash::KeySet::default();
+        for mesh in &self.meshes {
+            if mesh.lod_key == 0 || crate::frame::is_shadow_lod_key(mesh.lod_key) {
+                continue;
+            }
+            let base = base.get_or_insert_with(|| self.mesh_curvatures.iter().cloned().collect());
+            let key = mesh_key(&mesh.mesh);
+            let variant = crate::mesh_lod::lod_variant_key(key, mesh.lod_key);
+            if let Some(stream) = base.get(&key)
+                && added.insert(variant)
+            {
+                self.mesh_curvatures.push((variant, Arc::clone(stream)));
+            }
+        }
+    }
+
     /// Mesh keys ([`crate::FrameMesh::mesh_key`], [`mesh_key`] of the mesh) whose
     /// [`ExtractedMesh::gi_proxy`] is false.
     ///
@@ -1884,6 +1945,22 @@ impl ExtractedFrame {
             .iter()
             .filter(|mesh| mesh.joints.is_empty() && crate::emissive_lights::material_emits(&mesh.material))
             .map(|mesh| &mesh.mesh)
+    }
+
+    /// The up direction of the view at `view_index`: its entry in [`Self::view_ups`] when that is
+    /// set, else its [`ExtractedCamera::up`]. +Y without that view.
+    ///
+    /// [`FrameScene`] carries no roll: hand this to [`FrameRenderer::set_next_view_up`] right before
+    /// rendering a [`Self::frame_scene`] of the same view, or a rolled camera draws level.
+    #[must_use]
+    pub fn view_up(&self, view_index: usize) -> [f32; 3] {
+        let set = self.camera_up_for(view_index);
+        if set != [0.0; 3] {
+            return set;
+        }
+        self.views
+            .get(view_index)
+            .map_or([0.0, 1.0, 0.0], |view| view.camera.up)
     }
 
     /// Builds the renderer's frame input for the view at `view_index`,
@@ -2084,20 +2161,35 @@ impl ExtractedFrame {
             .cloned()
     }
 
+    /// World-space up vector for view `view` (`[0.0; 3]` when unset, meaning world `+Y`).
+    #[must_use]
+    pub fn camera_up_for(&self, view: usize) -> [f32; 3] {
+        self.view_ups.get(view).copied().unwrap_or([0.0; 3])
+    }
+
     /// Removes the window views: a host that drew the frame elsewhere (XR eyes) leaves the window
     /// to its overlay layers.
     pub fn drop_window_views(&mut self) {
-        if self.view_entities.len() == self.views.len() {
+        let has_entities = self.view_entities.len() == self.views.len();
+        let has_ups = self.view_ups.len() == self.views.len();
+        if has_entities || has_ups {
             let views = std::mem::take(&mut self.views);
             let entities = std::mem::take(&mut self.view_entities);
-            for (view, entity) in views.into_iter().zip(entities) {
+            let ups = std::mem::take(&mut self.view_ups);
+            for (idx, view) in views.into_iter().enumerate() {
                 if !matches!(view.target, ExtractedTarget::Window) {
                     self.views.push(view);
-                    self.view_entities.push(entity);
+                    if has_entities {
+                        self.view_entities.push(entities[idx]);
+                    }
+                    if has_ups {
+                        self.view_ups.push(ups[idx]);
+                    }
                 }
             }
         } else {
             self.view_entities.clear();
+            self.view_ups.clear();
             self.views
                 .retain(|view| !matches!(view.target, ExtractedTarget::Window));
         }
@@ -2114,10 +2206,25 @@ impl ExtractedFrame {
         self.view_entities.iter().position(|entity| *entity == camera)
     }
 
-    /// True when extraction found at least one view and mesh.
+    /// True when extraction found a view and either a mesh or a nonempty splat capture.
     #[must_use]
     pub fn is_renderable(&self) -> bool {
-        !self.views.is_empty() && !self.meshes.is_empty()
+        !self.views.is_empty()
+            && (!self.meshes.is_empty()
+                || self
+                    .splat_scene
+                    .asset
+                    .as_ref()
+                    .is_some_and(|asset| !asset.splats().is_empty()))
+    }
+
+    /// True when `renderer` has something to draw this frame with: [`Self::is_renderable`], or a view
+    /// and the shared draw (native terrain) the renderer holds, which is no extracted mesh. An
+    /// offscreen capture of a level that is only terrain, light and sky passes this and not
+    /// [`Self::is_renderable`].
+    #[must_use]
+    pub fn is_renderable_by(&self, renderer: &FrameRenderer) -> bool {
+        self.is_renderable() || (!self.views.is_empty() && renderer.has_shared_draw())
     }
 }
 
@@ -2139,9 +2246,11 @@ fn warn_unrendered_camera_fields(camera: &Camera) {
 
 /// Converts a camera entity's `Camera` + `GlobalTransform` into an
 /// [`ExtractedView`] (None when the transform has no forward direction).
+/// `draws_roll` is [`crate::camera_draws_roll`] of the entity.
 pub(crate) fn extract_view(
     camera: &Camera,
     transform: &GlobalTransform,
+    draws_roll: bool,
     target: ExtractedTarget,
     mut post: PostSettings,
 ) -> Option<ExtractedView> {
@@ -2171,6 +2280,12 @@ pub(crate) fn extract_view(
             // Not `eye + forward`: one unit ahead of an eye far from the origin, the target's f32
             // rounding quantized the direction every pass rebuilds from it (ADR-1488).
             target: crate::view_math::look_target(eye, forward).to_array(),
+            up: if draws_roll {
+                let up = transform.0.transform_vector3(regia_core::math::Vec3::Y);
+                crate::view_math::camera_view_up(forward, up).to_array()
+            } else {
+                [0.0, 1.0, 0.0]
+            },
             fov_y: camera.fov_y,
             near: camera.near,
             far: camera.far,
@@ -2194,6 +2309,7 @@ type ExtractedMeshData = (
     &'static GlobalTransform,
     Option<&'static SkinJoints>,
     Option<&'static MeshUv1>,
+    Option<&'static MeshCurvature>,
     Option<&'static NotShadowCaster>,
     Option<&'static MeshLodFade>,
     Option<&'static MeshShadowCast>,
@@ -2342,9 +2458,17 @@ type ExtractedLookInputs<'w, 's> = (
     Option<ResMut<'w, crate::post_volume_luts::PostVolumeLuts>>,
 );
 
+/// Optional high-speed camera components read alongside each camera during extraction.
+type ExtractedCameraExtras = (
+    (Has<crate::CameraFullOrientation>, Has<crate::CameraRollDriven>),
+    Option<&'static crate::MotionBlurSettings>,
+    Option<&'static crate::LensGlare>,
+);
+
 /// What [`extract_frame`] reads per camera: the camera, its placement, its lens, its texture-view
-/// settings, its lens effects (ADR-1863) and its lens weather (ADR-16458). `Entity` is part of the read so equal-`order`
-/// cameras tie-break by entity id, never by query (archetype) order.
+/// settings, its lens effects (ADR-1863), its lens weather (ADR-16458) and its high-speed camera
+/// extensions (ADR-15937). `Entity` is part of the read so equal-`order` cameras tie-break by entity
+/// id, never by query (archetype) order.
 type ExtractedCameras<'w, 's> = Query<
     'w,
     's,
@@ -2356,6 +2480,7 @@ type ExtractedCameras<'w, 's> = Query<
         Option<&'static crate::TextureViewSettings>,
         Option<&'static crate::LensEffects>,
         Option<&'static crate::LensWeather>,
+        ExtractedCameraExtras,
     ),
 >;
 
@@ -2385,6 +2510,7 @@ type ExtractedVolumeInputs<'w, 's> = (
         Without<LayerParked>,
     >,
     Option<Res<'w, crate::sparse_volumes::VolumeQuality>>,
+    Option<Res<'w, crate::gaussian_splats::SplatScene>>,
 );
 
 /// Records the profile of the light about to be pushed onto `extracted.local_lights` (ADR-2592). `lumens` is a
@@ -2469,13 +2595,14 @@ pub fn extract_frame(
     volumetric_fog: Option<Res<crate::VolumetricFogSettings>>,
     (fog_volumes, fog_components): ExtractedFogVolumes<'_, '_>,
     valley_mist: Option<Res<crate::ValleyMist>>,
-    (clouds, sparse_volumes, volume_quality): ExtractedVolumeInputs<'_, '_>,
+    (clouds, sparse_volumes, volume_quality, splat_scene): ExtractedVolumeInputs<'_, '_>,
     (level, aerosol, scene_wind, surface_weather, weather_air, fog_probe, field_sway, sky_flash): ExtractedAirInputs<'_>,
     (level_lut, post_volumes, mut volume_scratch, mut volume_luts): ExtractedLookInputs<'_, '_>,
 ) {
     let _mem = regia_core::memory::enter_owner(&crate::heap_owners::EXTRACT);
     extracted.views.clear();
     extracted.view_entities.clear();
+    extracted.view_ups.clear();
     extracted.texture_view_settings.clear();
     // Drop active foliage shadow leases before recycling/dropping last frame's joint buffers.
     extracted.foliage_shadows.clear();
@@ -2488,6 +2615,7 @@ pub fn extract_frame(
     }
     extracted.meshes.clear();
     extracted.unlit_fog_keys.clear();
+    extracted.mesh_curvatures.clear();
     extracted.morphs.clear();
     extracted.local_lights.clear();
     extracted.local_light_entities.clear();
@@ -2521,8 +2649,18 @@ pub fn extract_frame(
     // the renderer's persistent textures. Views are pushed in entity order so
     // equal-`order` tie-breaks (the primary view, split-screen draw order) never
     // depend on query (archetype) order.
-    let mut extracted_views: Vec<(Entity, ExtractedView)> = Vec::new();
-    for (entity, camera, transform, lens, texture_view, lens_effects, lens_weather) in &cameras {
+    let mut extracted_views: Vec<(Entity, ExtractedView, [f32; 3])> = Vec::new();
+    for (
+        entity,
+        camera,
+        transform,
+        lens,
+        texture_view,
+        lens_effects,
+        lens_weather,
+        ((full_orientation, roll_driven), motion_blur_settings, lens_glare),
+    ) in &cameras
+    {
         // A lens from a newer engine is ignored, not misread (ADR-2323).
         let lens = lens.filter(|lens| {
             let supported = lens.is_supported();
@@ -2552,6 +2690,9 @@ pub fn extract_frame(
                 crate::lens_effects::warn_newer_lens_effects_once(effects.format_version);
             }
         }
+        if let Some(glare) = lens_glare {
+            glare.apply_camera(&mut view_post);
+        }
         // Post volumes at this camera's eye (ADR-1464); none leaves the post untouched.
         if !post_volumes.is_empty() {
             let _span = tracing::info_span!("post_volumes").entered();
@@ -2574,14 +2715,20 @@ pub fn extract_frame(
         if let Some(lens) = lens {
             lens.apply(&mut view_post, &settings.profile);
         }
-        // Lens effects only where the preset allows them, whatever the volumes asked for.
+        if let Some(mb_settings) = motion_blur_settings
+            && let Some(ref mut mb) = view_post.motion_blur
+        {
+            mb.max_blur_fraction = mb_settings.sanitized_max_blur_fraction();
+        }
+        // Lens effects and glare only where the preset allows them, whatever the volumes asked for.
         crate::gate_lens_effects(&mut view_post, &settings.profile);
         crate::gate_local_tone(&mut view_post, &settings.profile);
         // A camera's rain and grit replace the project's for its view (ADR-16458).
         if let Some(weather) = lens_weather {
             weather.apply_camera(&mut view_post);
         }
-        if let Some(mut view) = extract_view(camera, transform, target, view_post) {
+        let draws_roll = full_orientation || roll_driven;
+        if let Some(mut view) = extract_view(camera, transform, draws_roll, target, view_post) {
             // The lens's exposure mode and focal length come after the camera's EV pin, so a
             // manual or physical lens wins over it (ADR-1464).
             if let Some(lens) = lens {
@@ -2590,20 +2737,22 @@ pub fn extract_frame(
                     view.camera.fov_y = fov_y;
                 }
             }
-            extracted_views.push((entity, view));
+            let up = if draws_roll { view.camera.up } else { [0.0; 3] };
+            extracted_views.push((entity, view, up));
         }
     }
     // Spawn index, not `Entity::to_bits`. bevy_ecs stores the index xored with `u32::MAX`
     // (`NonMaxU32`), so `to_bits` reverses spawn order. The stream origin uses `index_u32`
     // (`pick_primary_view`); sorting views the other way drew the other equal-order camera.
-    extracted_views.sort_by_key(|(entity, _)| entity.index_u32());
+    extracted_views.sort_by_key(|(entity, _, _)| entity.index_u32());
     // `ExtractedView` carries the whole post stack. Vec growth keeps four slots once an
     // element is at most 1024 bytes, so a one-camera frame would retain three unused copies
     // for the rest of the idle run. Capacity stays at the camera count instead.
     extracted.views.reserve_exact(extracted_views.len());
-    for (entity, view) in extracted_views {
+    for (entity, view, up) in extracted_views {
         extracted.views.push(view);
         extracted.view_entities.push(entity);
+        extracted.view_ups.push(up);
     }
 
     // Test the contiguous visibility column before fetching transforms, materials,
@@ -2618,6 +2767,7 @@ pub fn extract_frame(
             transforms,
             joints,
             uv1,
+            curvature,
             no_shadow,
             fade,
             cast,
@@ -2638,6 +2788,7 @@ pub fn extract_frame(
                     &transforms[i],
                     joints.map(|column| &column[i]),
                     uv1.map(|column| &column[i]),
+                    curvature.map(|column| &column[i]),
                     no_shadow.map(|column| &column[i]),
                     fade.map(|column| &column[i]),
                     cast.map(|column| &column[i]),
@@ -2657,6 +2808,7 @@ pub fn extract_frame(
         transform,
         joints,
         uv1,
+        curvature,
         not_shadow_caster,
         lod_fade,
         shadow_cast,
@@ -2726,6 +2878,13 @@ pub fn extract_frame(
         // An entity mesh's object key is its entity bits (`object_key_xor` 0).
         if unlit_fog {
             extracted.unlit_fog_keys.push(entity.to_bits());
+        }
+        if let Some(curvature) = curvature
+            && curvature.0.len() == mesh.mesh.vertices.len()
+        {
+            extracted
+                .mesh_curvatures
+                .push((mesh_key(&mesh.mesh), Arc::clone(&curvature.0)));
         }
     }
     // Palettes this frame did not need (fewer skins) are freed, not kept.
@@ -2996,6 +3155,7 @@ pub fn extract_frame(
         .sparse_volumes
         .extend(drawn_volumes.into_iter().map(|(_, instance)| instance.clone()));
     extracted.volume_quality = volume_quality.as_deref().copied().unwrap_or_default();
+    extracted.splat_scene = splat_scene.as_deref().cloned().unwrap_or_default();
     if let Some(level) = level.as_deref() {
         extracted.outdoor.apply_level(&level.atmosphere, clouds.is_some());
     }
@@ -3210,6 +3370,7 @@ pub fn sync_view_tables(renderer: &mut FrameRenderer, extracted: &ExtractedFrame
     renderer.set_ambient_color(extracted.environment.ambient_color);
     renderer.set_gi_proxy_disabled(extracted.gi_proxy_disabled_keys());
     renderer.set_unlit_fog(extracted.unlit_fog_keys.iter().copied());
+    renderer.sync_mesh_curvatures(&extracted.mesh_curvatures);
     renderer.release_meshes(&extracted.released_mesh_keys);
     renderer.set_render_overrides(tables.overrides.iter().flat_map(|o| o.keys.iter().copied()));
     renderer.set_material_shading(tables.shading.iter().flat_map(|s| s.entries()));
@@ -3219,6 +3380,7 @@ pub fn sync_view_tables(renderer: &mut FrameRenderer, extracted: &ExtractedFrame
     }
     renderer.hold_mesh_identities(extracted.emissive_meshes());
     renderer.set_sparse_volumes(&extracted.sparse_volumes, extracted.volume_quality);
+    renderer.set_gaussian_splats(extracted.splat_scene.clone());
     renderer.set_outdoor(extracted.outdoor.clone());
     renderer.set_outdoor_portals(Some(&extracted.outdoor_portals));
     renderer.set_valley_mist(extracted.valley_mist.clone());
@@ -3349,6 +3511,7 @@ pub fn render_texture_views(
                 level,
             );
         }
+        runtime.0.set_next_view_up(extracted.view_up(view_index));
         match runtime.0.render_texture_view(&device, asset_id, frame, settings) {
             Ok(timing) => {
                 if let Some(queue) = warm.as_deref() {
@@ -3383,6 +3546,7 @@ pub fn render_extracted_into(
     target: FrameTarget<'_>,
 ) -> Result<(), RenderError> {
     renderer.set_sparse_volumes(&extracted.sparse_volumes, extracted.volume_quality);
+    renderer.set_gaussian_splats(extracted.splat_scene.clone());
     renderer.set_outdoor(extracted.outdoor.clone());
     renderer.set_outdoor_portals(Some(&extracted.outdoor_portals));
     renderer.set_valley_mist(extracted.valley_mist.clone());
@@ -3395,6 +3559,7 @@ pub fn render_extracted_into(
     renderer.set_gizmos(Some(extracted.gizmos.clone()));
     renderer.set_gi_proxy_disabled(extracted.gi_proxy_disabled_keys());
     renderer.set_unlit_fog(extracted.unlit_fog_keys.iter().copied());
+    renderer.sync_mesh_curvatures(&extracted.mesh_curvatures);
     renderer.set_dynamic_gi_tier(extracted.dynamic_gi_tier);
     renderer.set_resolution_reason(extracted.resolution_reason);
     renderer.set_probe_updates_per_frame(extracted.probe_updates_per_frame);
@@ -3406,12 +3571,14 @@ pub fn render_extracted_into(
     renderer.set_occlusion_characters(&extracted.occlusion_characters);
     renderer.sync_profile_rt_reflections(extracted.rt_reflections);
     renderer.set_lights_views(&extracted.lights_views);
+    renderer.set_matcap_source_deferred(&extracted.matcap_source);
     renderer.release_meshes(&extracted.released_mesh_keys);
     renderer.hold_mesh_identities(extracted.emissive_meshes());
     let frame = extracted.frame_scene(0, target.width, target.height);
     renderer.bake_pending_local_captures(device, &frame)?;
     renderer.retain_occlusion_views(extracted.views.len().max(1));
     renderer.set_occlusion_view(0);
+    renderer.set_next_view_up(extracted.view_up(0));
     renderer.render_into(device, &frame, target)
 }
 
@@ -3462,7 +3629,7 @@ pub fn spawn_lab_scene(world: &mut World, scene: &crate::LabScene) -> Entity {
     let eye = Vec3::from_array(scene.eye);
     let target = Vec3::from_array(scene.target);
     let forward = (target - eye).normalize_or_zero();
-    let rotation = Quat::from_rotation_arc(-Vec3::Z, forward);
+    let rotation = crate::view_math::level_look_rotation(forward);
     let transform = Transform {
         translation: eye,
         rotation,

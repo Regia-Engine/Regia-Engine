@@ -676,7 +676,10 @@ fn program_rows(ui: &mut egui::Ui, program: &regia_audio::ProgramLoudness) -> bo
             .monospace(),
         );
         reset = ui
-            .small_button(tr!("ed-audio-mixer-panel-reset", "Reset"))
+            .add(crate::controls::floor_button(
+                ui,
+                tr!("ed-audio-mixer-panel-reset", "Reset"),
+            ))
             .clicked();
     });
     let floor = |x: f32| if x.is_finite() { x } else { METER_FLOOR_DB };
@@ -777,13 +780,14 @@ pub fn audio_mixer_panel(ui: &mut egui::Ui, world: &mut World) {
         }
     });
     if let Some(e) = last_error {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 90, 90),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 90, 90),
-            ),
-            e,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, e),
         );
     }
     let mut requests: Vec<(String, EditRequest)> = Vec::new();

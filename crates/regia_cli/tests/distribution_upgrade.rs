@@ -75,24 +75,64 @@ fn release(version: &str, out: &Path) -> PathBuf {
     )
     .expect("workspace");
     // The release's tested third-party versions: serde's patch tracks the whole engine version (not
-    // its last digit: 0.1.9 and 0.2.9 must differ too), so two releases disagree on one package.
+    // its last digit: 0.1.9 and 0.2.9 must differ too), so two releases disagree on one package. A
+    // vendored directory stands in for crates.io, so cargo writes and checks the lock offline.
     let patch = version
         .split('.')
         .fold(0u64, |acc, part| acc * 1000 + part.parse::<u64>().unwrap_or(0));
+    let serde = tree.join("registry/serde");
+    std::fs::create_dir_all(serde.join("src")).expect("serde dir");
     std::fs::write(
-        tree.join("Cargo.lock"),
-        format!(
-            "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.{patch}\"\n\
-             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
-        ),
+        serde.join("Cargo.toml"),
+        format!("[package]\nname = \"serde\"\nversion = \"1.0.{patch}\"\n"),
     )
-    .expect("lock");
-    for name in engine_crates() {
+    .expect("serde manifest");
+    std::fs::write(serde.join("src/lib.rs"), "").expect("serde lib");
+    std::fs::write(
+        serde.join(".cargo-checksum.json"),
+        format!("{{\"files\":{{}},\"package\":\"{}\"}}", "0".repeat(64)),
+    )
+    .expect("serde checksum");
+    std::fs::create_dir_all(tree.join(".cargo")).expect("cargo config dir");
+    std::fs::write(
+        tree.join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with = \"fixture\"\n\n[source.fixture]\ndirectory = \"registry\"\n",
+    )
+    .expect("cargo config");
+    for (index, name) in engine_crates().into_iter().enumerate() {
         let dir = tree.join("crates").join(&name);
         std::fs::create_dir_all(dir.join("src")).expect("crate dir");
-        std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\n")).expect("crate");
+        let dependencies = if index == 0 {
+            "\n[dependencies]\nserde = \"1\"\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\n{dependencies}"),
+        )
+        .expect("crate");
         std::fs::write(dir.join("src/lib.rs"), "").expect("lib");
     }
+    // `regia new` checks that the engine holds the starter pack a template asks for.
+    let packs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../starter-content");
+    for pack in std::fs::read_dir(&packs)
+        .expect("starter packs")
+        .filter_map(Result::ok)
+    {
+        let manifest = pack.path().join("pack.ron");
+        if manifest.is_file() {
+            let dir = tree.join("starter-content").join(pack.file_name());
+            std::fs::create_dir_all(&dir).expect("pack dir");
+            std::fs::copy(&manifest, dir.join("pack.ron")).expect("pack manifest");
+        }
+    }
+    let locked = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(&tree)
+        .output()
+        .expect("run cargo");
+    assert!(locked.status.success(), "{}", stderr(&locked));
     let packaged = regia(&[
         "engine",
         "package",
@@ -169,6 +209,7 @@ fn every_template_upgrades_from_a_previous_release() {
             s(&parent),
             "--engine-source",
             &format!("path:{}", s(&old)),
+            "--no-fetch",
         ]);
         assert!(created.status.success(), "{template}: {}", stderr(&created));
         let project = PathBuf::from(String::from_utf8_lossy(&created.stdout).trim());
@@ -356,7 +397,15 @@ fn a_vendored_release_is_pinned_relatively_and_not_scanned() {
     let releases = unique_temp_dir("dist_e2e_vendor_rel");
     let new = release(env!("CARGO_PKG_VERSION"), &releases);
     let parent = unique_temp_dir("dist_e2e_vendor");
-    let created = regia(&["new", "Vend", "--template", "blank", "--path", s(&parent)]);
+    let created = regia(&[
+        "new",
+        "Vend",
+        "--template",
+        "blank",
+        "--path",
+        s(&parent),
+        "--no-fetch",
+    ]);
     assert!(created.status.success(), "{}", stderr(&created));
     let project = parent.join("vend");
     let vendored = project.join("vendor").join(new.file_name().expect("name"));
@@ -483,6 +532,7 @@ fn a_game_named_like_an_engine_crate_upgrades() {
         s(&parent),
         "--engine-source",
         &format!("path:{}", s(&old)),
+        "--no-fetch",
     ]);
     assert!(created.status.success(), "{}", stderr(&created));
     let project = PathBuf::from(String::from_utf8_lossy(&created.stdout).trim());
@@ -573,6 +623,19 @@ fn refused_upgrades_write_nothing() {
             Some("git:https://example.com/regia.git#v0.1.9".to_string()),
             "engine_source_version_mismatch",
         ),
+        // A tag that starts like a date and is not one.
+        (
+            "dist_e2e_bad_date",
+            "0.1",
+            Some("git:https://example.com/regia.git#2026.13.40".to_string()),
+            "engine_tag_invalid",
+        ),
+        (
+            "dist_e2e_short_date",
+            "0.1",
+            Some("git:https://example.com/regia.git#2026.1.2".to_string()),
+            "engine_tag_invalid",
+        ),
         // Same line, a newer patch than this engine: never a downgrade either.
         ("dist_e2e_patch", newer_patch.as_str(), None, "engine_too_old"),
     ] {
@@ -608,6 +671,46 @@ fn refused_upgrades_write_nothing() {
     std::fs::remove_dir_all(&releases).ok();
 }
 
+/// Spec 94 § 3.3: `--engine git:<url>#YYYY.MM.DD` moves the pin to the weekly's tag, and the moved
+/// pin is then neither stale nor a mismatch.
+#[test]
+fn a_date_tag_source_moves_the_pin() {
+    // A test run with `REGIA_SNAPSHOT_TAG` set builds a `regia` that accepts only that tag.
+    let running = option_env!("REGIA_SNAPSHOT_TAG")
+        .map(str::trim)
+        .filter(|tag| tag.starts_with("20"));
+    let tag = running.unwrap_or("2026.12.24");
+    let project = project_with_engine("dist_e2e_date_tag", "0.1");
+    let target = format!("git:https://example.com/regia.git#{tag}");
+    let args = ["upgrade-project", "--project", s(&project), "--write", "--json"];
+    let out = regia(&[&args[..], &["--engine", &target]].concat());
+    let doc = json(&out);
+    assert!(out.status.success(), "{doc}");
+    let unverified = problem_codes(&doc).iter().any(|c| c == "engine_tag_unverified");
+    assert_eq!(unverified, running.is_none(), "{doc}");
+    let text = std::fs::read_to_string(project.join("Cargo.toml")).expect("manifest");
+    assert!(
+        text.contains(&format!(
+            "regia = {{ git = \"https://example.com/regia.git\", tag = \"{tag}\" }}"
+        )),
+        "{text}"
+    );
+
+    let info = regia(&["engine", "info", "--project", s(&project), "--json"]);
+    let again = regia(&args);
+    for out in [info, again] {
+        let doc = json(&out);
+        assert!(out.status.success(), "{doc}");
+        assert!(
+            problem_codes(&doc)
+                .iter()
+                .all(|c| c != "engine_pin_stale" && c != "engine_tag_invalid"),
+            "{doc}"
+        );
+    }
+    std::fs::remove_dir_all(&project).ok();
+}
+
 /// `engine verify` fails on a changed file and names it; git and registry sources are written by
 /// `regia new`.
 #[test]
@@ -640,6 +743,7 @@ fn verify_fails_on_a_changed_file_and_new_writes_git_pins() {
         s(&parent),
         "--engine-source",
         &format!("git:https://example.com/regia.git#{tag}"),
+        "--no-fetch",
     ]);
     assert!(created.status.success(), "{}", stderr(&created));
     let game = std::fs::read_to_string(parent.join("gitty/game/Cargo.toml")).expect("game");

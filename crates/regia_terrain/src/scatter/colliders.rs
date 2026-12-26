@@ -11,17 +11,25 @@
 //! out of those spheres. Small stones under the threshold stay walk-through, and a sphere never
 //! gives support (a body does not stand on a rock).
 //!
+//! [`bake_scenery`] is the same bake for a set whose meshes may carry authored collision
+//! (`collision_*` proxies): those instances keep their proxies ([`super::proxies`]) and get no
+//! sphere.
+//!
 //! The bake must place with the same [`PlacementOrigin`] as the drawn field. With
 //! [`PlacementOrigin::World`] it may run on the inner, playable map while the field draws a
 //! larger map with a backdrop ring: the rocks inside agree (see
 //! [`WorldAnchor`](super::placement::WorldAnchor)).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::ScatterError;
 use super::field::ScatterMeshAsset;
 use super::painted::PaintedScatter;
 use super::placement::{PlacementInputs, PlacementOrigin, place_set_with_origin};
+use super::proxies::{
+    SceneryBake, SceneryProxy, SceneryProxyInstance, SceneryProxyMesh, mirrored_pose, mirrored_set,
+    seated_pose,
+};
 use super::set::{ScatterClass, ScatterSet};
 
 /// Size of a scatter mesh at unit scale (its LOD 0), metres.
@@ -119,12 +127,20 @@ fn mm(v: f32) -> i64 {
 }
 
 /// Can any mesh of `class` stand taller than the threshold?
-fn class_can_collide(class: &ScatterClass, extents: &[MeshExtent], threshold_m: f32) -> bool {
+fn class_can_collide(class: &ScatterClass, meshes: &[ClassMesh], threshold_m: f32) -> bool {
     class
         .meshes
         .iter()
-        .zip(extents)
-        .any(|(m, e)| e.height * m.max_scale * (1.0 - class.sink) > threshold_m)
+        .zip(meshes)
+        .any(|(m, e)| e.extent.height * m.max_scale * (1.0 - class.sink) > threshold_m)
+}
+
+/// What the bake knows of one mesh of a class.
+#[derive(Clone, Copy)]
+struct ClassMesh {
+    extent: MeshExtent,
+    /// Index into the bake's proxies when the mesh has authored collision.
+    proxy: Option<usize>,
 }
 
 /// Places `set` the way the drawn field does (same `inputs`, same `origin`) and returns one
@@ -145,7 +161,7 @@ pub fn bake_scenery_colliders(
     extent_of: impl FnMut(&str) -> Option<MeshExtent>,
     settings: &SceneryColliderSettings,
 ) -> Result<Vec<SceneryCollider>, ScatterError> {
-    bake_with(set, inputs, origin, None, extent_of, settings)
+    bake_scenery(set, inputs, origin, None, extent_of, |_| None, settings).map(|bake| bake.spheres)
 }
 
 /// [`bake_scenery_colliders`] that also takes the instances a designer painted by hand
@@ -168,44 +184,70 @@ pub fn bake_scenery_colliders_with_painted(
     extent_of: impl FnMut(&str) -> Option<MeshExtent>,
     settings: &SceneryColliderSettings,
 ) -> Result<Vec<SceneryCollider>, ScatterError> {
-    bake_with(set, inputs, origin, Some(painted), extent_of, settings)
+    bake_scenery(set, inputs, origin, Some(painted), extent_of, |_| None, settings).map(|bake| bake.spheres)
 }
 
-fn bake_with(
+/// [`bake_scenery_colliders_with_painted`] for meshes with authored collision (ADR-17161).
+///
+/// `proxy_of` gives a mesh path's [`SceneryProxy`] (asked once per path), or `None` when its glTF
+/// has no `collision_*` proxies. An instance of a mesh with proxies becomes a
+/// [`SceneryProxyInstance`] in the pose the field draws it and **no** sphere; every other instance
+/// becomes the same sphere as before. The threshold, the clip, the mirror and `painted` apply to
+/// both.
+///
+/// # Errors
+///
+/// As [`bake_scenery_colliders`]; a mesh with proxies needs its extent too.
+pub fn bake_scenery(
     set: &ScatterSet,
     inputs: PlacementInputs<'_>,
     origin: &PlacementOrigin,
     painted: Option<&PaintedScatter>,
     mut extent_of: impl FnMut(&str) -> Option<MeshExtent>,
+    mut proxy_of: impl FnMut(&str) -> Option<SceneryProxy>,
     settings: &SceneryColliderSettings,
-) -> Result<Vec<SceneryCollider>, ScatterError> {
+) -> Result<SceneryBake, ScatterError> {
     let _span = tracing::info_span!(target: "regia_terrain", "scatter.bake_colliders").entered();
     let mut kept = ScatterSet {
         classes: Vec::new(),
         ..set.clone()
     };
-    let mut all_extents: Vec<Vec<MeshExtent>> = Vec::with_capacity(set.classes.len());
-    let mut kept_extents: Vec<Vec<MeshExtent>> = Vec::new();
+    // By path, so the index order is the path order.
+    let paths: BTreeSet<&str> = set
+        .classes
+        .iter()
+        .flat_map(|c| c.meshes.iter().map(|m| m.mesh.as_str()))
+        .collect();
+    let proxies: Vec<(&str, SceneryProxy)> = paths
+        .into_iter()
+        .filter_map(|path| Some((path, proxy_of(path).filter(|p| !p.set.shapes.is_empty())?)))
+        .collect();
+    let mut all_meshes: Vec<Vec<ClassMesh>> = Vec::with_capacity(set.classes.len());
+    let mut kept_meshes: Vec<Vec<ClassMesh>> = Vec::new();
     for class in &set.classes {
         let e = class
             .meshes
             .iter()
             .map(|m| {
-                extent_of(&m.mesh).ok_or_else(|| ScatterError::Asset {
+                let extent = extent_of(&m.mesh).ok_or_else(|| ScatterError::Asset {
                     path: m.mesh.clone(),
                     reason: format!("no mesh extent for class '{}'", class.name),
-                })
+                })?;
+                let proxy = proxies.binary_search_by(|(path, _)| (*path).cmp(&m.mesh)).ok();
+                Ok(ClassMesh { extent, proxy })
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, ScatterError>>()?;
         if class_can_collide(class, &e, settings.threshold_m) {
             kept.classes.push(class.clone());
-            kept_extents.push(e.clone());
+            kept_meshes.push(e.clone());
         }
-        all_extents.push(e);
+        all_meshes.push(e);
     }
     let placed = place_set_with_origin(&kept, inputs, origin)?;
     let mut out = Vec::new();
-    let mut push_collider = |class: &ScatterClass, e: MeshExtent, p: &super::placement::PlacedInstance| {
+    let mut instances: Vec<SceneryProxyInstance> = Vec::new();
+    let mut push_collider = |class: &ScatterClass, mesh: ClassMesh, p: &super::placement::PlacedInstance| {
+        let e = mesh.extent;
         let up_y = p.up[1].clamp(0.2, 1.0);
         // The field buries `sink` of the height, then stands the mesh along `up`.
         let rise = (e.height * p.scale * (1.0 - class.sink)) * up_y;
@@ -223,6 +265,20 @@ fn bake_with(
         {
             return;
         }
+        if let Some(index) = mesh.proxy {
+            let mut pose = seated_pose(p, class, proxies[index].1.seat);
+            if settings.mirror_x {
+                pose = mirrored_pose(pose);
+            }
+            let (translation, rotation, scale) = pose;
+            instances.push(SceneryProxyInstance {
+                mesh: index as u32,
+                translation,
+                rotation,
+                scale,
+            });
+            return;
+        }
         let r = settings.radius_per_scale * p.scale * (e.footprint[0] * e.footprint[1]).max(0.0).sqrt();
         let top = p.position[1] + rise;
         out.push(SceneryCollider {
@@ -234,13 +290,13 @@ fn bake_with(
     };
     for p in &placed {
         let class = &kept.classes[usize::from(p.class)];
-        let e = kept_extents[usize::from(p.class)][usize::from(p.mesh)];
-        push_collider(class, e, p);
+        let mesh = kept_meshes[usize::from(p.class)][usize::from(p.mesh)];
+        push_collider(class, mesh, p);
     }
     if let Some(painted) = painted {
         // Painted instances can carry brush scale multipliers above the class's seeded
         // `max_scale`, so check every class in `set`, not only the seeded `kept` subset.
-        for (index, (class, class_extents)) in set.classes.iter().zip(&all_extents).enumerate() {
+        for (index, (class, class_meshes)) in set.classes.iter().zip(&all_meshes).enumerate() {
             let Ok(class_index) = u16::try_from(index) else {
                 break;
             };
@@ -257,13 +313,34 @@ fn bake_with(
                     continue;
                 };
                 let placed_inst = instance.placed(class_index, mesh_u16, class);
-                push_collider(class, class_extents[mesh], &placed_inst);
+                push_collider(class, class_meshes[mesh], &placed_inst);
             }
         }
     }
     out.sort_unstable();
     out.dedup();
-    Ok(out)
+    instances.sort_unstable_by(SceneryProxyInstance::order);
+    instances.dedup();
+    // Keep the sets some instance uses; the instances are sorted by the old index.
+    let mut meshes: Vec<SceneryProxyMesh> = Vec::new();
+    let mut last = None;
+    for instance in &mut instances {
+        if last != Some(instance.mesh) {
+            last = Some(instance.mesh);
+            let (path, proxy) = &proxies[instance.mesh as usize];
+            let set = proxy.set.clone();
+            meshes.push(SceneryProxyMesh {
+                mesh: (*path).to_owned(),
+                set: if settings.mirror_x { mirrored_set(set) } else { set },
+            });
+        }
+        instance.mesh = (meshes.len() - 1) as u32;
+    }
+    Ok(SceneryBake {
+        spheres: out,
+        meshes,
+        instances,
+    })
 }
 
 /// One collider sphere in metres. `y + r` is the top of the rock, `r` its XZ radius.
@@ -787,7 +864,10 @@ mod tests {
         // Pebbles never reach the threshold (0.3 m × 0.6 at most) and are not even placed.
         assert!(!class_can_collide(
             &set.classes[1],
-            &[extent_of("pebble.glb").expect("e")],
+            &[ClassMesh {
+                extent: extent_of("pebble.glb").expect("e"),
+                proxy: None
+            }],
             0.7
         ));
         // Some boulders stay under the threshold (scale bias toward small).

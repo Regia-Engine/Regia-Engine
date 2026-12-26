@@ -9,42 +9,16 @@ use super::*;
 pub(super) struct SharedPrepareInputs<'a> {
     /// The frame's scene (eye, clip planes, quality, exposure).
     pub(super) scene: &'a FrameScene<'a>,
+    /// The frame's modes and matrices.
+    pub(super) modes: &'a steps::modes::FrameModes,
     /// The CPU shadow plan (sun cascades).
     pub(super) plan: &'a shadow_plan::ShadowPlan,
     /// The frame's sun.
     pub(super) directional: &'a DirectionalLightUniform,
     /// The sky body's fill light, when there is one.
     pub(super) fill_light: Option<[[f32; 3]; 2]>,
-    /// The fog the forward pass applies.
-    pub(super) forward_fog: crate::FogSettings,
-    /// The planet IBL lights the frame.
-    pub(super) planet_ibl: bool,
-    /// The jittered view-projection.
-    pub(super) view_proj: regia_core::glam::Mat4,
-    /// The unjittered view-projection.
-    pub(super) unjittered_vp: regia_core::glam::Mat4,
-    /// The previous frame's unjittered view-projection.
-    pub(super) prev_vp: [[f32; 4]; 4],
-    /// Vertical field of view (radians).
-    pub(super) fov_y: f32,
-    /// Internal (pre-upscale) render width.
-    pub(super) internal_w: u32,
-    /// Internal (pre-upscale) render height.
-    pub(super) internal_h: u32,
     /// The color format the passes render into.
     pub(super) color_format: wgpu::TextureFormat,
-    /// The frame renders linear HDR.
-    pub(super) linear_hdr: bool,
-    /// The frame's pre-exposure scale.
-    pub(super) pre_exposure: f32,
-    /// Temporal AA/upscale is on.
-    pub(super) taau_on: bool,
-    /// Texture LOD bias of the meshes.
-    pub(super) texture_lod_bias: f32,
-    /// Texture LOD bias of the terrain.
-    pub(super) terrain_texture_lod_bias: f32,
-    /// Stochastic screen-space reflections read the material codes.
-    pub(super) sssr_on: bool,
     /// MSAA sample count.
     pub(super) samples: u32,
     /// Sun cascade map edge in texels.
@@ -53,6 +27,8 @@ pub(super) struct SharedPrepareInputs<'a> {
     pub(super) cascade_count: usize,
     /// Per cascade: the UV union of the mesh pages redrawn.
     pub(super) shadow_regions: [[f32; 4]; 4],
+    /// Per extra directional cascade: the UV union of dirty pages redrawn (`[0,0,1,1]` = whole).
+    pub(super) extra_shadow_regions: [[f32; 4]; crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES],
     /// Sun cascades the dynamic-caster class refreshes this frame (ADR-2028; 0 unpaged).
     pub(super) dynamic_shadow_cascades: u8,
 }
@@ -68,9 +44,19 @@ impl FrameRenderer {
     ) -> Result<Option<crate::SharedFrameInfo>, RenderError> {
         let SharedPrepareInputs {
             scene,
+            modes,
             plan,
             directional,
             fill_light,
+            color_format,
+            samples,
+            csm_size,
+            cascade_count,
+            shadow_regions,
+            extra_shadow_regions,
+            dynamic_shadow_cascades,
+        } = inputs;
+        let &steps::modes::FrameModes {
             forward_fog,
             planet_ibl,
             view_proj,
@@ -79,19 +65,14 @@ impl FrameRenderer {
             fov_y,
             internal_w,
             internal_h,
-            color_format,
             linear_hdr,
             pre_exposure,
             taau_on,
             texture_lod_bias,
             terrain_texture_lod_bias,
             sssr_on,
-            samples,
-            csm_size,
-            cascade_count,
-            shadow_regions,
-            dynamic_shadow_cascades,
-        } = inputs;
+            ..
+        } = modes;
         // Large-mesh proxies (`set_mesh_occluders`), shaded with the planet IBL's hemisphere
         // light: none without it, so frames lit otherwise are unchanged.
         let sky_ambient = if scene.ibl && planet_ibl {
@@ -266,6 +247,24 @@ impl FrameRenderer {
                 == crate::OccluderFarBackend::Storage)
                 .then_some(&self.mesh_occluder_far_band);
             draw.set_mesh_occluder_far_band(far_band_for_draw);
+            let mut extra_cascades: Vec<crate::SharedExtraCascade> =
+                Vec::with_capacity(plan.extra_tile_meta.len());
+            for (k, &(tile_index, cascade_in_light, split_distance)) in plan
+                .extra_tile_meta
+                .iter()
+                .enumerate()
+                .take(crate::MAX_EXTRA_DIRECTIONAL_SHADOW_CASCADES)
+            {
+                let tile = &plan.tiles[tile_index];
+                extra_cascades.push(crate::SharedExtraCascade {
+                    view_proj: tile.gpu.view_proj,
+                    texel_m: tile.gpu.bias[0],
+                    split_distance,
+                    cascade_in_light,
+                    region: extra_shadow_regions[k],
+                });
+            }
+            draw.set_extra_shadow_cascades(&extra_cascades);
             let mut upload = crate::SharedUpload::new(&mut self.belt, d);
             draw.prepare(&info, &mut upload);
             self.shared_upload_last = (upload.writes(), upload.bytes());

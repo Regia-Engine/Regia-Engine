@@ -448,3 +448,6 @@ lua.run {"chunk": "<chunk>"}
 lua.state {"mod": "<mod>"}
 lua.watch
 ```
+
+The dialect, the binding type-check and `lua.run`'s optional `dialect` parameter are on
+[Lua dialect](lua-dialect.md) (`lua.dialect`, `lua.typecheck`, ADR-15578).

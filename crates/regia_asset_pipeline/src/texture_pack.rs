@@ -828,7 +828,11 @@ pub(crate) fn cook_texpack(
         crate::texture_settings::TextureImporterSettings::from_meta_string(meta.settings.as_deref());
     let usage = settings.usage_or(recipe.usage());
     let packed = pack_rgba8(source).map_err(err)?;
-    let own = format!("{};texpack;usage={usage:?};", settings.fingerprint());
+    let own = format!(
+        "{};texpack;usage={usage:?};{}",
+        settings.fingerprint(),
+        crate::cook_diet::cap_key_text(crate::cook_diet::texture_cap())
+    );
     let mut own = own.into_bytes();
     own.extend_from_slice(bytes);
     let settings_hash = crate::cook::input_files_hash(&own, packed.inputs.iter().cloned());

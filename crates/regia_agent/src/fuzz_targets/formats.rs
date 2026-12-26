@@ -72,6 +72,8 @@ fn gpu_mesh_fixture() -> Vec<u8> {
         skin: Some(skin),
         skin_influences: regia_asset::EIGHT_SKIN_INFLUENCES,
         morph_targets: vec![morph],
+        stream_uv1: regia_asset::pack_uv1_f32(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]),
+        deform_weights: vec![0, 64, 192, 255],
     };
     let vertices = vec![0u8; regia_asset::GPU_VERTEX_STRIDE as usize * 4];
     regia_asset::encode_gpu_mesh_parts(
@@ -281,6 +283,19 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
                     .and_then(|d| pretty(&d))
             },
         ),
+        // Hair groom assets `.groom.ron` (ADR-15803): read, bounds/bindings/shading checked, written canonical.
+        text(
+            "groom",
+            Some("groom"),
+            regia_asset::groom::GROOM_FORMAT_VERSION,
+            true,
+            || include_str!("fixtures/groom.example.groom.ron").into(),
+            |s| {
+                regia_asset::groom::GroomAsset::from_ron(s)
+                    .and_then(|g| g.to_ron())
+                    .map_err(e)
+            },
+        ),
         text(
             "data-table",
             Some("data-table"),
@@ -304,8 +319,9 @@ pub(super) fn targets() -> Vec<FuzzTarget> {
                 load: data_table_cooked_load,
             },
         },
-        // The GPU-ready mesh a desktop pak holds (`gpu-mesh` v3, ADR-2788, ADR-10080): parsed, then written again
-        // from what it holds. The fixture has two LODs, two submeshes and the skin and morph block.
+        // The GPU-ready mesh a desktop pak holds (`gpu-mesh` v4, ADR-2788, ADR-10080, ADR-15400): parsed, then
+        // written again from what it holds. The fixture has two LODs, two submeshes and the skin, morph and deform
+        // weight block.
         FuzzTarget {
             name: "gpu-mesh",
             format: Some("gpu-mesh"),

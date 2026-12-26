@@ -2480,6 +2480,22 @@ fn ime_composing(ctx: &egui::Context) -> bool {
     composing
 }
 
+/// Combines profile filtering with the project seat's Agent-panel visibility.
+fn seat_hidden_commands(world: &mut World) -> Vec<&'static str> {
+    let mut hidden = crate::feature_profiles::hidden_command_ids(world);
+    if regia_agent::seat::current(world) == regia_agent::seat::Seat::Off {
+        hidden.extend(
+            entries()
+                .iter()
+                .filter(|entry| {
+                    entry.id.ends_with("/Agent") || matches!(entry.id, "window.open_agent" | "window.agent")
+                })
+                .map(|entry| entry.id),
+        );
+    }
+    hidden
+}
+
 /// Draws the palette window when open, and handles Ctrl/Cmd+Shift+P. Returns a status line when a
 /// command ran this frame. Not shown during play (`playing`), where the shortcut is ignored.
 pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<String> {
@@ -2583,7 +2599,7 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
     let mut palette = world
         .get_resource_or_insert_with::<CommandPalette>(CommandPalette::default)
         .clone();
-    palette.hidden = crate::feature_profiles::hidden_command_ids(world);
+    palette.hidden = seat_hidden_commands(world);
     if palette.open || toggle {
         refresh_dynamic_rows(&mut palette, world, toggle);
     }
@@ -2643,7 +2659,7 @@ pub fn show(ctx: &egui::Context, world: &mut World, playing: bool) -> Option<Str
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 60.0))
             .show(ctx, |ui| {
                 let edit = ui.add(
-                    egui::TextEdit::singleline(&mut palette.query)
+                    crate::controls::floor_singleline(ui, &mut palette.query)
                         .hint_text(tr!("ed-command-palette-type-a-command", "Type a command"))
                         .desired_width(380.0),
                 );
@@ -2918,7 +2934,7 @@ fn editor_command(world: &mut World, params: &Value) -> Result<Value, RpcError> 
         .get_resource::<CommandPalette>()
         .cloned()
         .unwrap_or_default();
-    palette.hidden = crate::feature_profiles::hidden_command_ids(world);
+    palette.hidden = seat_hidden_commands(world);
     refresh_dynamic_rows(&mut palette, world, true);
     let rows = palette.rank(query);
     let keymap = world.get_resource::<CommandKeymap>().cloned().unwrap_or_default();
@@ -3433,12 +3449,18 @@ mod tests {
             .count();
         assert_eq!(game_view, 1, "{variants:?}");
         // `UtilityPanel` opens by utility panel id (`editor.utility_panels { op: "open" }`,
-        // ADR-8189) and is never saved in a layout either.
+        // ADR-8189).
         let utility = variants
             .iter()
             .filter(|v| v.trim_start().starts_with("UtilityPanel("))
             .count();
         assert_eq!(utility, 1, "{variants:?}");
+        // `ToolView` opens by tool id (`editor.tool_view_open`, ADR-15350), not a built-in id.
+        let tool_view = variants
+            .iter()
+            .filter(|v| v.trim_start().starts_with("ToolView("))
+            .count();
+        assert_eq!(tool_view, 1, "{variants:?}");
         // `Instance` opens by `editor.panel_new_instance` (ADR-8145). Tabs are
         // `outliner#2`, not one built-in id, so they are not in BUILT_IN_PANELS.
         let instance = variants
@@ -3448,7 +3470,7 @@ mod tests {
         assert_eq!(instance, 1, "{variants:?}");
         assert_eq!(
             crate::editor_layout::BUILT_IN_PANELS.len(),
-            variants.len() - extension - game_view - utility - instance,
+            variants.len() - extension - game_view - utility - tool_view - instance,
             "a Panel variant is missing from BUILT_IN_PANELS (editor_layout.rs): add it there"
         );
         let mut world = World::new();
@@ -4006,7 +4028,7 @@ mod tests {
             let frame = |world: &mut World, field: &mut String, events: Vec<egui::Event>| {
                 let mut out = ctx.run_ui(raw([1200.0, 800.0], events), |ui| {
                     let mut draw_field = |ui: &mut egui::Ui| {
-                        ui.add(egui::TextEdit::singleline(field).id(id));
+                        ui.add(crate::controls::floor_singleline(ui, field).id(id));
                     };
                     if before {
                         draw_field(ui);

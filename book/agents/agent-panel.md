@@ -287,7 +287,7 @@ stopping the session (below). Calls that manage history or replace the world (`e
 `editor.redo`, `editor.history_jump`, the `editor.transaction_*` calls, opening
 levels, projects or prefabs, `editor.command` and `editor.menu_invoke`), deferred
 methods, and calls outside `editor.*` (for example `scene.spawn`) cannot be staged
-and still return `session_propose_live_unsupported`. Approval needs no open undo
+and still return `seat_staging_unsupported`. Approval needs no open undo
 transaction; with one open it returns `session_staged_busy`.
 
 ### Staged calls after a stop or restart
@@ -455,7 +455,7 @@ While a hosted session is running, Show ▸ Agent changes outlines entities that
 | `session_not_found` | Missing or unknown session id |
 | `session_owner_only` | Hosted callers cannot approve work or control sessions |
 | `session_plan_pending` | The current plan awaits approval |
-| `session_propose_live_unsupported` | Propose cannot stage this call (see above) |
+| `seat_staging_unsupported` | Propose cannot stage this call (see above) |
 | `session_spawn` | Executable, pipes, worker, or process containment failed |
 | `session_staged_busy` | An undo transaction is open; approve after it ends |
 | `session_staged_failed` | An approved call failed; none of the approved calls stay applied |
@@ -551,3 +551,5 @@ Host methods outside the runtime schema:
 ```text
 agent.panel
 ```
+
+The [Agent seat](agent-seat.md) is a ceiling over hosted session modes and the project profile. Assist forces Propose for edits, while reads and play run directly. Off hides the panel. Drive permits Act; approvals and session controls remain maker actions.

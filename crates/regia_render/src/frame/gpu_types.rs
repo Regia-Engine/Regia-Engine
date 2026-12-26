@@ -181,7 +181,7 @@ const _: () = assert!(size_of::<GpuMaterial>() == crate::surface_graph::GRAPH_ST
 
 /// Bytes of a standard material's arena record on the texture table path (ADR-863): the
 /// constants, then the table indices (`LabMaterial::texture_indices` in the shaders).
-pub(super) const TABLE_RECORD_BYTES: u64 =
+pub(crate) const TABLE_RECORD_BYTES: u64 =
     size_of::<GpuMaterial>() as u64 + crate::texture_table::TABLE_INDEX_BYTES;
 
 #[repr(C)]
@@ -212,8 +212,33 @@ pub(super) struct GpuMaterial {
     pub(super) shading: [[f32; 4]; crate::shading_model::SHADING_VEC4S],
     /// Hair cards (`crate::hair`): shifts and exponents; strengths, transmission and strategy;
     /// tip color and alpha; ramp range, root alpha and shift jitter; root color and streak
-    /// density. All zero unless the material enables hair.
+    /// density. All zero unless the material enables hair. When hair is off, `[0][1..4]` holds the
+    /// silhouette-POM fade start, fade end and opt-in, and `[1][0]` its clip mask (ADR-16683).
     pub(super) hair: [[f32; 4]; 5],
+    /// Multi-tile (1001-based UDIM) grid (`[cols, rows, slot_mask, 0.0]`, `crate::uv_tiles`).
+    /// All zero when single-tile.
+    pub(super) uv_tile: [f32; 4],
+}
+
+/// Whether this device links the silhouette-POM pipelines.
+///
+/// They hold the full forward shader plus the silhouette march, more than an Adreno driver links
+/// (`FORWARD_TRIM`). Every draw keeps the offset march there and no pass displaces depth.
+#[must_use]
+pub(super) fn silhouette_pipelines_link() -> bool {
+    !crate::shader_workarounds::sun_shadow_pcf_only()
+}
+
+/// The depth prepass should write this material's displaced depth (ADR-16683).
+///
+/// Hair keeps `hair[1].w` at 1, 2 or 3, and that path owns `hair[0]`, so a hair material never
+/// displaces. `profile_on` is the frame's silhouette-POM flag; `hair[0].w` is the per-material
+/// opt-in mobile and web read. The scale is `response.z`.
+#[must_use]
+pub(super) fn material_displaces_depth(params: &GpuMaterial, profile_on: bool) -> bool {
+    let hair_off = params.hair[1][3] < 0.5;
+    let opt_in = params.hair[0][3] > 0.5;
+    silhouette_pipelines_link() && params.response[2] > 1.0e-5 && hair_off && (profile_on || opt_in)
 }
 
 #[repr(C)]
@@ -390,6 +415,8 @@ pub(super) fn pack_material(mat: &LabMaterial) -> GpuMaterial {
             block
         },
         // Rough transmission (ADR-2075) rides in `hair_a.x` of a material without hair.
+        // Silhouette POM (ADR-16683) takes `hair_a.yzw` and `hair_b.x`, which no other non-hair
+        // feature reads.
         // WorldXz origin, the second detail set and the triplanar threshold ride in the
         // remaining hair lanes while hair is off (ADR-16444), and an active season map
         // (ADR-16411) takes them when set (stamped in `hair_e.w`).
@@ -397,15 +424,39 @@ pub(super) fn pack_material(mat: &LabMaterial) -> GpuMaterial {
             mat,
             overlay_detail_on_hair(
                 mat,
-                crate::rough_transmission::pack_into_hair(mat, crate::hair::pack_hair(&mat.hair)),
+                overlay_silhouette_on_hair(
+                    mat,
+                    crate::rough_transmission::pack_into_hair(mat, crate::hair::pack_hair(&mat.hair)),
+                ),
             ),
         ),
+        uv_tile: mat.uv_tile_grid.to_gpu(),
     };
     if mat.hair.enabled && mat.card_maps.flags() != 0 {
         (packed.wear, packed.wear_tint) = mat.card_maps.pack();
         packed.detail[..3].fill(0.0);
     }
     packed
+}
+
+/// Writes the silhouette-POM parameters into the hair block of a material without hair.
+///
+/// `hair_a.y` and `hair_a.z` are the fade start and end, `hair_a.w` the per-material opt-in and
+/// `hair_b.x` the clip mask. `hair_a.x` (transmission roughness), `hair_b.w` (the "not hair"
+/// strategy, 0) and the lanes of the detail projection and the season map are left alone.
+fn overlay_silhouette_on_hair(
+    mat: &LabMaterial,
+    mut hair: crate::hair::HairUniform,
+) -> crate::hair::HairUniform {
+    if mat.hair.enabled {
+        return hair;
+    }
+    let hs = &mat.hard_surface;
+    hair[0][1] = hs.pom_fade_start;
+    hair[0][2] = hs.pom_fade_end;
+    hair[0][3] = f32::from(u8::from(hs.pom_opt_in));
+    hair[1][0] = f32::from(u8::from(hs.pom_clip_mask));
+    hair
 }
 
 /// Writes detail-projection parameters into the hair block of a material without hair.
@@ -580,6 +631,50 @@ mod detail_uv_packing {
         assert_eq!(packed.hair[0], [0.0; 4]);
     }
 
+    /// The silhouette-POM parameters keep their own lanes beside the detail projection and beside an
+    /// active season map, and a hair material stores none of them.
+    #[test]
+    fn silhouette_pom_packs_beside_the_detail_projection_and_the_season_map() {
+        let mut mat = LabMaterial::default();
+        mat.hard_surface.pom_scale = 0.05;
+        mat.hard_surface.pom_fade_start = 6.0;
+        mat.hard_surface.pom_fade_end = 18.0;
+        mat.hard_surface.pom_opt_in = true;
+        mat.hard_surface.pom_clip_mask = true;
+        mat.hard_surface.detail_height_start = 12.0;
+        mat.hard_surface.detail_height_width = 4.0;
+        mat.hard_surface.detail_triplanar_slope = 0.8;
+        mat.hard_surface.detail_triplanar_width = 0.2;
+        let detail = pack_material(&mat);
+        assert_eq!(detail.hair[0], [0.0, 6.0, 18.0, 1.0]);
+        assert_eq!(detail.hair[1], [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(detail.hair[3], [12.0, 4.0, 0.8, 0.2]);
+        assert!(super::material_displaces_depth(&detail, false));
+
+        let map = crate::SeasonRemap::prepare(crate::BROADLEAF_REFERENCE, crate::BROADLEAF_AUTUMN, 1.0)
+            .expect("a color shift");
+        mat.season_remap = Some(map);
+        let season = pack_material(&mat);
+        assert_eq!(season.hair[0], detail.hair[0]);
+        assert_eq!(season.hair[1], detail.hair[1]);
+        assert_eq!(
+            season.hair[3],
+            [map.delta[0], map.delta[1], map.delta[2], map.brightness]
+        );
+        assert_eq!(season.hair[4][3], -16411.0);
+        assert!(super::material_displaces_depth(&season, false));
+
+        mat.season_remap = None;
+        mat.hard_surface.pom_opt_in = false;
+        let plain = pack_material(&mat);
+        assert!(!super::material_displaces_depth(&plain, false));
+        assert!(super::material_displaces_depth(&plain, true));
+
+        mat.hair.enabled = true;
+        assert_eq!(pack_material(&mat).hair[0], crate::hair::pack_hair(&mat.hair)[0]);
+        assert!(!super::material_displaces_depth(&pack_material(&mat), true));
+    }
+
     /// `DetailUv::MeshUv1` sets `alpha.w` bit 20 alone and keeps the UV0 scale and fade lanes,
     /// with every weather bit still representable exactly in the f32.
     #[test]
@@ -631,7 +726,7 @@ mod card_map_packing {
             "empty texture takes the original fallbacks"
         );
         assert_eq!(pack_material(&material).wear, before.wear);
-        assert_eq!(size_of_val(&before), 22 * 16, "GPU material record stays fixed");
+        assert_eq!(size_of_val(&before), 23 * 16, "GPU material record stays fixed");
         material.card_maps.strand = Some(GraphTexture::rgba(
             LabTexture {
                 width: 1,

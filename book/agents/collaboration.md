@@ -4,10 +4,10 @@ Collaboration is off by default. Open **Collaboration** through the command pale
 (`editor.command { "run": "window.collaboration" }`). Tab reaches its named fields and
 buttons; Enter/Space activates buttons. UI scale and theme tokens apply.
 Closing the window keeps the session active; use Leave to end it. This is a trusted
-LAN feature: names are self-reported and traffic is unencrypted. The UDP presence
-layer carries cameras and selections only; level edits replicate over the accompanying
-TCP edit channel described in [Live co-editing: the edit channel](co-editing.md).
-Asset replication and graph documents remain single-user.
+LAN feature: names are self-reported and UDP presence traffic is unencrypted. The UDP presence
+layer carries cameras and selections only; level edits, scopes, entity leases and asset claims
+replicate over the accompanying Noise-encrypted TCP edit channel described in
+[Live co-editing: the edit channel](co-editing.md). Graph documents remain single-user.
 
 ## Host, join, accept, leave
 
@@ -62,8 +62,7 @@ The UDP presence layer carries cameras and selections only (ADR-7842, ADR-10216)
 edits travel over the separate TCP edit channel ([Live co-editing: the edit channel](co-editing.md)).
 These presence-layer limits still apply:
 
-- No asset replication: asset files and graph documents are not replicated over presence or the edit channel yet.
-- No encryption and no account identity: names are self-reported and traffic is plain UDP/TCP on a trusted LAN.
+- No presence-datagram encryption and no account identity: names are self-reported and UDP presence datagrams stay plain on a trusted LAN (the accompanying TCP edit channel is Noise `NX` encrypted with TOFU host pinning).
 - No discovery, relay or reconnect: you give the host's address, and a lost session is joined again by hand.
 - Only the main viewport's active pane is shared; a selection snapshot holds at most 64 entities.
 - A presence stall of more than five seconds ends the session.
@@ -111,8 +110,19 @@ user pending until accepted, jump, leaving, loss, ordering, validation, bounded 
 theme-based indicators and keyboard operation. The dispatcher integration test uses real
 loopback sockets and `regia_agent` request/reply dispatch. No GPU or golden is needed.
 
-For host-ordered level edit replication over the edit channel, see
-[Live co-editing: the edit channel](co-editing.md).
+For host-ordered level edit replication, scopes, leases, Noise encryption, asset replication and
+offline session archives over the edit channel, see
+[Live co-editing: the edit channel](co-editing.md): `editor.collab_edit_scope`,
+`editor.collab_lock`, `editor.collab_locks`, `editor.collab_log`, `editor.collab_resync`,
+`editor.collab_export_log`, `editor.collab_assets` and `editor.collab_archive`. Besides the
+presence codes above, those methods refuse with `collab_no_edit_channel`, `collab_locked`,
+`collab_not_held`, `collab_scope`, `collab_target_gone`, `collab_too_many_locks`,
+`collab_too_many_targets`, `collab_export_off`, `collab_no_project`, `collab_host_key_changed`,
+the asset codes `collab_asset_too_large`, `collab_asset_corrupt`, `collab_asset_stale`,
+`collab_asset_locked`, `collab_asset_not_claimed`, `collab_asset_out_of_root`,
+`collab_asset_manifest_full` and `collab_asset_bad_params`, and the session-archive codes
+`collab_archive_missing`, `collab_archive_invalid`, `collab_archive_too_large` and
+`collab_archive_closed`. The co-editing page lists every code with its recovery.
 
 When selections overlap, the remote silhouette's outer ring alternates participant colors;
 the local selection keeps its inner outline. This preserves both local and remote indicators.

@@ -85,6 +85,7 @@ impl FrameRenderer {
                 fsr3_pass,
                 vendor_upscaler,
                 sun_pages,
+                extra_pages,
                 atlas_tiles,
                 emissive_cache,
                 ddgi,
@@ -159,7 +160,7 @@ impl FrameRenderer {
                 part("ssao and contact shadows", &mut parts);
                 drop((taau_pass, tsr_pass, fsr3_pass, vendor_upscaler));
                 part("temporal upscalers", &mut parts);
-                drop((sun_pages, atlas_tiles, csm, atlas, translucent_maps));
+                drop((sun_pages, extra_pages, atlas_tiles, csm, atlas, translucent_maps));
                 part("shadow maps", &mut parts);
                 drop((emissive_cache, ddgi, gi_field, probe_atlas, ibl));
                 part("gi and probes", &mut parts);

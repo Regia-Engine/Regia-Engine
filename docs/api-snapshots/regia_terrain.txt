@@ -1251,6 +1251,7 @@ HolesMask::to_holes_ron	pub fn to_holes_ron(&self) -> Result<String, HolesFileEr
 HolesMask::validate	pub fn validate(&self) -> Result<(), HolesError>
 HolesMask::window_texel_m	pub fn window_texel_m(&self) -> f32
 HolesMask::windows	pub fn windows(&self) -> Vec<HoleWindow>
+HolesMask::world_bounds	pub fn world_bounds(&self) -> Option<([f32; 2], [f32; 2])>
 HorizonBakeState	pub enum HorizonBakeState { Idle, Baking, Ready }
 HorizonBakeState impl Clone	derive(Clone)
 HorizonBakeState impl Copy	derive(Copy)
@@ -1647,7 +1648,7 @@ LayerWeightMap::sample	pub fn sample(&self, _: u32, _: u32) -> [f32; MAX_LAYERS]
 LayerWeightMap::set	pub fn set(&mut self, _: u32, _: u32, _: u32, _: u8)
 LayerWeightMap::to_bytes	pub fn to_bytes(&self) -> Result<Vec<u8>, LayerWeightError>
 LayerWeightMap::width	pub fn width(&self) -> u32
-LevelGround	pub struct LevelGround { pub map_id: regia_asset::AssetId, pub layers: TerrainLayers, pub heightfield: regia_asset::Heightfield, pub cooked_heightfield: PathBuf, pub world_width_m: f32, pub sample_layout: regia_scene::level::TerrainSampleLayout, pub height_scale_m: f32, pub height_offset_m: f32, pub source_mapping: Option<CountMapping> }
+LevelGround	pub struct LevelGround { pub map_id: regia_asset::AssetId, pub layers: TerrainLayers, pub heightfield: regia_asset::Heightfield, pub cooked_heightfield: PathBuf, pub world_width_m: f32, pub sample_layout: regia_scene::level::TerrainSampleLayout, pub height_scale_m: f32, pub height_offset_m: f32, pub source_mapping: Option<CountMapping>, pub source_spacing_z_m: Option<f32>, pub source_valid_mask: Option<crate::stream::TerrainValidMaskIndex> }
 LevelGround impl Clone	derive(Clone)
 LevelGround impl Debug	derive(Debug)
 LevelGround::mapped_map	pub fn mapped_map(&self, _: &LevelTerrain) -> Result<Option<crate::TerrainMap>, LevelTerrainError>
@@ -1662,7 +1663,7 @@ LevelTerrainFiles impl Debug	derive(Debug)
 LevelTerrainFiles impl Eq	derive(Eq)
 LevelTerrainFiles impl PartialEq	derive(PartialEq)
 LevelTerrainFiles::resolve	pub fn resolve(_: &Path, _: &str, _: Option<&LevelTerrain>) -> Result<Self, LevelTerrainError>
-LevelTerrainLoad	pub struct LevelTerrainLoad { pub files: LevelTerrainFiles, pub terrain: Option<Terrain>, pub map_id: Option<regia_asset::AssetId>, pub cooked_heightfield: Option<PathBuf>, pub holes: Option<HolesMask>, pub paint: Option<LayerWeightMap>, pub grass_density: Option<GrassDensityPaint>, pub source_mapping: Option<CountMapping>, pub mesh_layers: Option<crate::mesh_layer::TerrainMeshLayers> }
+LevelTerrainLoad	pub struct LevelTerrainLoad { pub files: LevelTerrainFiles, pub terrain: Option<Terrain>, pub map_id: Option<regia_asset::AssetId>, pub cooked_heightfield: Option<PathBuf>, pub holes: Option<HolesMask>, pub paint: Option<LayerWeightMap>, pub grass_density: Option<GrassDensityPaint>, pub source_mapping: Option<CountMapping>, pub source_spacing_z_m: Option<f32>, pub source_valid_mask: Option<crate::stream::TerrainValidMaskIndex>, pub mesh_layers: Option<crate::mesh_layer::TerrainMeshLayers> }
 LevelTerrainLoad impl Clone	derive(Clone)
 LevelTerrainLoad impl Debug	derive(Debug)
 LevelTerrainLoad::digest	pub fn digest(&self) -> u64
@@ -1674,7 +1675,7 @@ LevelTerrainRoots impl Debug	derive(Debug)
 LevelTerrainRoots impl Eq	derive(Eq)
 LevelTerrainRoots impl PartialEq	derive(PartialEq)
 LevelTerrainRoots impl Resource	derive(Resource)
-LevelTerrainSource	pub struct LevelTerrainSource { pub level: String, pub terrain: Option<LevelTerrain>, pub files: LevelTerrainFiles, pub map_id: Option<regia_asset::AssetId>, pub cooked_heightfield: Option<PathBuf>, pub digest: u64, pub source_mapping: Option<CountMapping> }
+LevelTerrainSource	pub struct LevelTerrainSource { pub level: String, pub terrain: Option<LevelTerrain>, pub files: LevelTerrainFiles, pub map_id: Option<regia_asset::AssetId>, pub cooked_heightfield: Option<PathBuf>, pub digest: u64, pub source_mapping: Option<CountMapping>, pub source_spacing_z_m: Option<f32>, pub source_valid_mask: Option<crate::stream::TerrainValidMaskIndex> }
 LevelTerrainSource impl Clone	derive(Clone)
 LevelTerrainSource impl Component	derive(Component)
 LevelTerrainSource impl Debug	derive(Debug)
@@ -1748,6 +1749,7 @@ MAX_WORLD_WAVES	pub const MAX_WORLD_WAVES: usize
 MAX_WORLD_WAVES_LOW_TIER	pub const MAX_WORLD_WAVES_LOW_TIER: usize
 MAX_WORLD_WAVE_HEIGHT_M	pub const MAX_WORLD_WAVE_HEIGHT_M: f32
 MIN_GROUND_ALBEDO	pub const MIN_GROUND_ALBEDO: f32
+MIN_REFLECTION_PLANE_NORMAL_Y	pub const MIN_REFLECTION_PLANE_NORMAL_Y: f32
 MOISTURE_MILLI_MAX	pub const MOISTURE_MILLI_MAX: u16
 MacroBake	pub struct MacroBake { pub world_size: f32, pub tiles: u32, pub tile_size: u32, pub albedo: Vec<Rgba8Image>, pub normal: Vec<Rgba8Image>, pub coarse_albedo: Rgba8Image, pub coarse_normal: Rgba8Image }
 MacroBake impl Clone	derive(Clone)
@@ -1793,6 +1795,13 @@ MeshExtent impl Debug	derive(Debug)
 MeshExtent impl PartialEq	derive(PartialEq)
 MeshExtent::from_asset	pub fn from_asset(_: &ScatterMeshAsset) -> Option<Self>
 MeshExtent::from_bounds	pub fn from_bounds(_: [f32; 3], _: [f32; 3]) -> Self
+MeshSeat	pub struct MeshSeat { pub footprint_radius: f32, pub height: f32 }
+MeshSeat impl Clone	derive(Clone)
+MeshSeat impl Copy	derive(Copy)
+MeshSeat impl Debug	derive(Debug)
+MeshSeat impl PartialEq	derive(PartialEq)
+MeshSeat::from_asset	pub fn from_asset(_: &ScatterMeshAsset) -> Option<Self>
+MeshSeat::from_points	pub fn from_points(_: &[[f32; 3]]) -> Option<Self>
 MeshTunnel	pub struct MeshTunnel { pub holes: HolesMask, pub render_mesh: CpuMesh, pub collision_vertices: Vec<[f32; 3]>, pub collision_indices: Vec<u32>, pub provenance: CollisionProvenance }
 MeshTunnel impl Clone	derive(Clone)
 MeshTunnel impl Debug	derive(Debug)
@@ -2182,6 +2191,7 @@ SCATTER_SET_V2_VERSION	pub const SCATTER_SET_V2_VERSION: u32
 SCATTER_SET_VERSION	pub const SCATTER_SET_VERSION: u32
 SCATTER_TYPE_PATH	pub const SCATTER_TYPE_PATH: &str
 SCENE_WIND_REFERENCE_M_PER_S	pub const SCENE_WIND_REFERENCE_M_PER_S: f32
+SOURCE_VALID_MASK_HOLE_ID	pub const SOURCE_VALID_MASK_HOLE_ID: &str
 STROKE_LOG_CAP	pub const STROKE_LOG_CAP: usize
 SandLawQ	pub struct SandLawQ { pub dry_q16: u32, pub wet_q16: u32, pub soaked_q16: u32, pub wet_at_milli: u16, pub soaked_at_milli: u16 }
 SandLawQ impl Clone	derive(Clone)
@@ -2386,6 +2396,7 @@ ScatterField::lod_debug	pub fn lod_debug(&self) -> bool
 ScatterField::lod_scale	pub fn lod_scale(&self) -> f32
 ScatterField::motion_lod	pub fn motion_lod(&self) -> Option<super::forest::MotionLod>
 ScatterField::new	pub fn new(_: &ScatterSet, _: ScatterSource, _: &ScatterLibrary, _: u64) -> Result<Self, ScatterError>
+ScatterField::new_underside	pub fn new_underside(_: &ScatterSet, _: ScatterSource, _: HolesMask, _: &ScatterLibrary, _: u64) -> Result<Self, ScatterError>
 ScatterField::new_with	pub fn new_with(_: &ScatterSet, _: ScatterSource, _: &ScatterLibrary, _: u64, _: ScatterBuildOptions) -> Result<Self, ScatterError>
 ScatterField::painted_generation	pub fn painted_generation(&self) -> u64
 ScatterField::placement_origin	pub fn placement_origin(&self) -> PlacementOrigin
@@ -2403,6 +2414,7 @@ ScatterField::set_class_caster_hint	pub fn set_class_caster_hint(&mut self, _: &
 ScatterField::set_class_enabled	pub fn set_class_enabled(&mut self, _: &str, _: bool) -> bool
 ScatterField::set_class_season	pub fn set_class_season(&mut self, _: &str, _: Option<ScatterSeason>) -> bool
 ScatterField::set_class_subsurface	pub fn set_class_subsurface(&mut self, _: &str, _: regia_render::SubsurfaceFactors) -> bool
+ScatterField::set_class_surface	pub fn set_class_surface(&mut self, _: &str, _: ScatterSurface) -> bool
 ScatterField::set_crater_foliage_zones	pub fn set_crater_foliage_zones(&mut self, _: Vec<crate::crater::CraterFoliageZone>) -> ScatterResitStats
 ScatterField::set_detail	pub fn set_detail(&mut self, _: Option<ScatterDetail>)
 ScatterField::set_enabled	pub fn set_enabled(&mut self, _: bool)
@@ -2420,9 +2432,11 @@ ScatterField::set_rendered_surface	pub fn set_rendered_surface(&mut self, _: Opt
 ScatterField::set_resit_budget	pub fn set_resit_budget(&mut self, _: usize)
 ScatterField::set_shadow_lod_hint	pub fn set_shadow_lod_hint(&mut self, _: Option<regia_render::ShadowLodHint>)
 ScatterField::set_tile_budget	pub fn set_tile_budget(&mut self, _: usize)
+ScatterField::set_underside	pub fn set_underside(&mut self, _: Option<HolesMask>)
 ScatterField::settle_streaming	pub fn settle_streaming(&mut self, _: [f32; 3]) -> ScatterStreamStats
 ScatterField::shadow_lod_hint	pub fn shadow_lod_hint(&self) -> Option<regia_render::ShadowLodHint>
 ScatterField::state_generation	pub fn state_generation(&self) -> u64
+ScatterField::underside	pub fn underside(&self) -> Option<&HolesMask>
 ScatterField::update	pub fn update(&mut self, _: [f32; 3]) -> ScatterStreamStats
 ScatterField::with_placement_origin	pub fn with_placement_origin(mut self, _: PlacementOrigin) -> Self
 ScatterFrameStats	pub struct ScatterFrameStats { pub resident: u32, pub tiles_visible: u32, pub tiles: u32, pub emitted: u32, pub per_lod: [u32; MAX_SCATTER_LODS], pub fading: u32, pub lod_fading: u32, pub seated: u32, pub seat_max_cm: u32, pub seat_fast: u32, pub seat_checked: u32, pub seat_computed: u32, pub considered: u32, pub impostor_band: u32, pub caster_triangles: u64, pub leafless: u32, pub portal_culled: u32, pub impostor: u32, pub culled: u32, pub color_triangles: u64, pub visible_triangles: u64 }
@@ -2569,12 +2583,28 @@ ScatterStroke::is_empty	pub fn is_empty(&self) -> bool
 ScatterStroke::len	pub fn len(&self) -> usize
 ScatterStroke::merge	pub fn merge(&mut self, _: Self)
 ScatterStroke::restore	pub fn restore(&self, _: &mut PaintedScatter, _: bool)
-ScatterView	pub struct ScatterView { pub eye: [f32; 3], pub view_proj: [[f32; 4]; 4], pub fov_y: f32, pub sun_dir: [f32; 3] }
+ScatterSurface	pub enum ScatterSurface { Top, Underside }
+ScatterSurface impl Clone	derive(Clone)
+ScatterSurface impl Copy	derive(Copy)
+ScatterSurface impl Debug	derive(Debug)
+ScatterSurface impl Default	derive(Default)
+ScatterSurface impl Eq	derive(Eq)
+ScatterSurface impl Hash	derive(Hash)
+ScatterSurface impl PartialEq	derive(PartialEq)
+ScatterView	pub struct ScatterView { pub eye: [f32; 3], pub view_proj: [[f32; 4]; 4], pub fov_y: f32, pub sun_dir: [f32; 3], pub extra_light_dirs: [Option<[f32; 3]>; regia_render::MAX_EXTRA_DIRECTIONAL] }
 ScatterView impl Clone	derive(Clone)
 ScatterView impl Copy	derive(Copy)
 ScatterView impl Debug	derive(Debug)
 ScatterView::look_at	pub fn look_at(_: [f32; 3], _: [f32; 3], _: f32, _: f32, _: f32, _: f32) -> Self
+ScatterView::of_camera	pub fn of_camera(_: &ExtractedCamera, _: f32) -> Self
+ScatterView::with_extra_lights	pub fn with_extra_lights(mut self, _: &[[f32; 3]]) -> Self
 ScatterView::with_sun	pub fn with_sun(mut self, _: [f32; 3]) -> Self
+SceneryBake	pub struct SceneryBake { pub spheres: Vec<SceneryCollider>, pub meshes: Vec<SceneryProxyMesh>, pub instances: Vec<SceneryProxyInstance> }
+SceneryBake impl Clone	derive(Clone)
+SceneryBake impl Debug	derive(Debug)
+SceneryBake impl Default	derive(Default)
+SceneryBake impl PartialEq	derive(PartialEq)
+SceneryBake::shape_count	pub fn shape_count(&self) -> usize
 SceneryCollider	pub struct SceneryCollider { pub x_mm: i64, pub z_mm: i64, pub y_mm: i64, pub r_mm: i64 }
 SceneryCollider impl Clone	derive(Clone)
 SceneryCollider impl Copy	derive(Copy)
@@ -2591,6 +2621,20 @@ SceneryColliderSettings impl Copy	derive(Copy)
 SceneryColliderSettings impl Debug	derive(Debug)
 SceneryColliderSettings impl Default	impl Default for SceneryColliderSettings
 SceneryColliderSettings impl PartialEq	derive(PartialEq)
+SceneryProxy	pub struct SceneryProxy { pub seat: MeshSeat, pub set: CookedCollisionSet }
+SceneryProxy impl Clone	derive(Clone)
+SceneryProxy impl Debug	derive(Debug)
+SceneryProxy impl PartialEq	derive(PartialEq)
+SceneryProxyInstance	pub struct SceneryProxyInstance { pub mesh: u32, pub translation: [f32; 3], pub rotation: [f32; 4], pub scale: f32 }
+SceneryProxyInstance impl Clone	derive(Clone)
+SceneryProxyInstance impl Copy	derive(Copy)
+SceneryProxyInstance impl Debug	derive(Debug)
+SceneryProxyInstance impl PartialEq	derive(PartialEq)
+SceneryProxyInstance::transform	pub fn transform(&self) -> Transform
+SceneryProxyMesh	pub struct SceneryProxyMesh { pub mesh: String, pub set: CookedCollisionSet }
+SceneryProxyMesh impl Clone	derive(Clone)
+SceneryProxyMesh impl Debug	derive(Debug)
+SceneryProxyMesh impl PartialEq	derive(PartialEq)
 ScorchList	pub struct ScorchList { pub marks: Vec<ScorchMark> }
 ScorchList impl Clone	derive(Clone)
 ScorchList impl Debug	derive(Debug)
@@ -2737,6 +2781,27 @@ SurfaceOwner impl Copy	derive(Copy)
 SurfaceOwner impl Debug	derive(Debug)
 SurfaceOwner impl Eq	derive(Eq)
 SurfaceOwner impl PartialEq	derive(PartialEq)
+SwashBed	pub enum SwashBed { Terrain, Slope { slope: f32 }, Function(SwashBedFunction), Grid(SwashBedGrid) }
+SwashBed impl Clone	derive(Clone)
+SwashBed impl Debug	derive(Debug)
+SwashBed impl Default	derive(Default)
+SwashBed impl PartialEq	derive(PartialEq)
+SwashBed::function	pub fn function(_: impl Fn(f32, f32) -> f32 + Send + Sync + 'static) -> Self
+SwashBed::kind	pub const fn kind(&self) -> &'static str
+SwashBedFunction	pub struct SwashBedFunction(_);
+SwashBedFunction impl Clone	derive(Clone)
+SwashBedFunction impl Debug	impl Debug for SwashBedFunction
+SwashBedFunction impl PartialEq	impl PartialEq for SwashBedFunction
+SwashBedGrid	pub struct SwashBedGrid { .. }
+SwashBedGrid impl Clone	derive(Clone)
+SwashBedGrid impl Debug	derive(Debug)
+SwashBedGrid impl PartialEq	impl PartialEq for SwashBedGrid
+SwashBedGrid impl SwashBedSource	impl SwashBedSource for SwashBedGrid
+SwashBedGrid::heights	pub fn heights(&self) -> &[f32]
+SwashBedGrid::new	pub fn new(_: [f32; 2], _: [f32; 2], _: [u32; 2], _: impl Into<Arc<[f32]>>) -> Result<Self, SwashError>
+SwashBedGrid::origin	pub const fn origin(&self) -> [f32; 2]
+SwashBedGrid::size	pub const fn size(&self) -> [u32; 2]
+SwashBedGrid::spacing	pub const fn spacing(&self) -> [f32; 2]
 SwashBedSource	pub trait SwashBedSource { fn bed_height(&self, _: f32, _: f32) -> f32; .. }
 SwashBedSource::bed_revision	fn bed_revision(&self) -> u64 { .. }
 SwashConfig	pub struct SwashConfig { pub origin: [f32; 2], pub strip_size: [f32; 2], pub cell_size: f32, pub yaw: f32, pub edge_margin: [f32; 2], pub sea_level: f32, pub gravity: f32, pub manning: f32, pub calm: f32, pub rim_width: f32, pub rim_edges: u32, pub foam_gain: f32, pub foam_life: f32, pub wet_dry_seconds: f32, pub wave_amplitude: f32, pub wave_period: f32, pub wave_dir: [f32; 2], pub wave_variation: f32, pub wave_seed: u32, pub breaking_index: f32 }
@@ -2765,7 +2830,7 @@ SwashCost impl Copy	derive(Copy)
 SwashCost impl Debug	derive(Debug)
 SwashCost impl PartialEq	derive(PartialEq)
 SwashCost impl Serialize	derive(Serialize)
-SwashError	pub enum SwashError { NotFinite(&'static str), OutOfRange { name: &'static str, value: f32, min: f32, max: f32 }, ZeroWaveDir, GridTooLarge { grid: [u32; 2] } }
+SwashError	pub enum SwashError { NotFinite(&'static str), OutOfRange { name: &'static str, value: f32, min: f32, max: f32 }, ZeroWaveDir, GridTooLarge { grid: [u32; 2] }, BedGridSize { size: [u32; 2], heights: usize } }
 SwashError impl Clone	derive(Clone)
 SwashError impl Debug	derive(Debug)
 SwashError impl Error	derive(Error)
@@ -2781,6 +2846,7 @@ SwashGpu::measure_cost	pub fn measure_cost(_: &RenderDevice, _: SwashConfig, _: 
 SwashGpu::mesh_step	pub fn mesh_step(&self) -> u32
 SwashGpu::new	pub fn new(_: wgpu::Device, _: wgpu::Queue, _: SwashConfig, _: &dyn SwashBedSource, _: bool) -> Result<Self, RenderError>
 SwashGpu::readback	pub fn readback(&self) -> Result<SwashReadback, RenderError>
+SwashGpu::rebuild_bed	pub fn rebuild_bed(&mut self, _: &dyn SwashBedSource)
 SwashGpu::recenter	pub fn recenter(&mut self, _: [f32; 2], _: &dyn SwashBedSource) -> bool
 SwashGpu::reconfigure	pub fn reconfigure(&mut self, _: SwashConfig, _: &dyn SwashBedSource) -> Result<(), SwashError>
 SwashGpu::reset	pub fn reset(&mut self)
@@ -2795,12 +2861,14 @@ SwashReadback	pub struct SwashReadback { pub grid_size: [u32; 2], pub state: Vec
 SwashReadback impl Clone	derive(Clone)
 SwashReadback impl Debug	derive(Debug)
 SwashReadback impl PartialEq	derive(PartialEq)
-SwashSettings	pub struct SwashSettings { pub enabled: bool, pub config: SwashConfig, pub generation: u64, pub reset_requested: bool, pub paused: bool }
+SwashSettings	pub struct SwashSettings { pub enabled: bool, pub config: SwashConfig, pub generation: u64, pub reset_requested: bool, pub paused: bool, pub bed: SwashBed, pub bed_revision: u64 }
 SwashSettings impl Clone	derive(Clone)
 SwashSettings impl Debug	derive(Debug)
 SwashSettings impl Default	derive(Default)
 SwashSettings impl PartialEq	derive(PartialEq)
 SwashSettings impl Resource	derive(Resource)
+SwashSettings::refresh_bed	pub fn refresh_bed(&mut self)
+SwashSettings::set_bed	pub fn set_bed(&mut self, _: SwashBed)
 SwashSim	pub struct SwashSim { .. }
 SwashSim impl Clone	derive(Clone)
 SwashSim impl Debug	derive(Debug)
@@ -2897,6 +2965,7 @@ Terrain	pub struct Terrain { pub map: TerrainMap, pub cdlod: CdlodConfig, pub ro
 Terrain impl Clone	derive(Clone)
 Terrain impl Component	derive(Component)
 Terrain impl Debug	derive(Debug)
+Terrain::apply_published_mesh	pub fn apply_published_mesh(&mut self, _: &TerrainTierMesh) -> Result<(), TerrainError>
 Terrain::new	pub fn new(_: &regia_asset::Heightfield, _: f32, _: f32, _: f32, _: CdlodConfig, _: u32, _: TerrainLayers) -> Result<Self, TerrainError>
 TerrainBrushPreview	pub struct TerrainBrushPreview { pub center: Option<Vec2>, pub shape: brush::BrushShape, pub color: regia_core::math::Color }
 TerrainBrushPreview impl Clone	derive(Clone)
@@ -2909,6 +2978,15 @@ TerrainCorridorMasks impl Clone	derive(Clone)
 TerrainCorridorMasks impl Component	derive(Component)
 TerrainCorridorMasks impl Debug	derive(Debug)
 TerrainCorridorMasks impl Default	derive(Default)
+TerrainCpuQuery	pub struct TerrainCpuQuery { .. }
+TerrainCpuQuery impl Clone	derive(Clone)
+TerrainCpuQuery impl Debug	derive(Debug)
+TerrainCpuQuery::answer	pub fn answer(&self, _: &TerrainTierMesh, _: f32, _: f32) -> TerrainQueryAnswer
+TerrainCpuQuery::grid_size	pub fn grid_size(&self) -> u32
+TerrainCpuQuery::heights	pub fn heights(&self) -> &[f32]
+TerrainCpuQuery::positions	pub fn positions(&self) -> &[[f32; 2]]
+TerrainCpuQuery::publish	pub fn publish(_: &TerrainTierMesh) -> Self
+TerrainCpuQuery::revision	pub fn revision(&self) -> u64
 TerrainCraterState	pub struct TerrainCraterState { pub version: u32, pub map_width: u32, pub map_height: u32, pub world_width: f32, pub world_depth: f32, pub height_scale: f32, pub height_offset: f32, pub grid_origin: [f32; 2], pub height_patches: Vec<SavedHeightPatch>, pub layer_count: u32, pub paint_patches: Vec<SavedPaintPatch>, pub scorches: ScorchList, pub foliage_zones: Vec<CraterFoliageZone>, pub grass_clears: Vec<CraterGrassClear>, pub craters: Vec<AppliedCraterRecord> }
 TerrainCraterState impl Clone	derive(Clone)
 TerrainCraterState impl Debug	derive(Debug)
@@ -3059,6 +3137,7 @@ TerrainDrawStats::camera_nodes	pub fn camera_nodes(&self) -> u32
 TerrainDrawStats::cascade_edit_invalidations	pub fn cascade_edit_invalidations(&self) -> [u64; 4]
 TerrainDrawStats::cascade_nodes	pub fn cascade_nodes(&self) -> [u32; 4]
 TerrainDrawStats::dense_nodes	pub fn dense_nodes(&self) -> u32
+TerrainDrawStats::extra_shadow_draws	pub fn extra_shadow_draws(&self) -> u64
 TerrainDrawStats::grass_edit_reselects	pub fn grass_edit_reselects(&self) -> u64
 TerrainDrawStats::height_edit_boxes	pub fn height_edit_boxes(&self) -> u64
 TerrainDrawStats::hole_tests	pub fn hole_tests(&self) -> u32
@@ -3069,6 +3148,7 @@ TerrainDrawStats::selected_nodes	pub fn selected_nodes(&self) -> u32
 TerrainDrawStats::set_record_camera_nodes	pub fn set_record_camera_nodes(&self, _: bool)
 TerrainDrawStats::underside_draws	pub fn underside_draws(&self) -> u64
 TerrainDrawStats::underside_nodes	pub fn underside_nodes(&self) -> u32
+TerrainDrawStats::underside_shadow_draws	pub fn underside_shadow_draws(&self) -> u64
 TerrainDrawStats::view_band_draws	pub fn view_band_draws(&self) -> BandDrawCounts
 TerrainDrawStats::virtual_texture	pub fn virtual_texture(&self) -> Option<super::vt::VtStats>
 TerrainDrawStats::virtual_texture_edits	pub fn virtual_texture_edits(&self) -> super::VtEditCounters
@@ -3491,6 +3571,11 @@ TerrainPreparation	pub struct TerrainPreparation { .. }
 TerrainPreparation::is_finished	pub fn is_finished(&self) -> bool
 TerrainPreparation::is_ready	pub fn is_ready(&self) -> bool
 TerrainPreparation::take	pub fn take(&self) -> Option<Result<Box<TerrainSharedDraw>, String>>
+TerrainQueryAnswer	pub enum TerrainQueryAnswer { Hit { position: [f32; 3] }, Miss, Refused }
+TerrainQueryAnswer impl Clone	derive(Clone)
+TerrainQueryAnswer impl Copy	derive(Copy)
+TerrainQueryAnswer impl Debug	derive(Debug)
+TerrainQueryAnswer impl PartialEq	derive(PartialEq)
 TerrainRayHit	pub struct TerrainRayHit { pub entity: Entity, pub position: Vec3, pub distance: f32 }
 TerrainRayHit impl Clone	derive(Clone)
 TerrainRayHit impl Copy	derive(Copy)
@@ -3545,6 +3630,7 @@ TerrainSharedDraw::displayed_heights	pub fn displayed_heights(&self, _: &[[f32; 
 TerrainSharedDraw::draw_passes_handle	pub fn draw_passes_handle(&self) -> super::pass_selections::TerrainDrawPasses
 TerrainSharedDraw::fill_canyon_scope	pub fn fill_canyon_scope(&self) -> crate::FillCanyonScope
 TerrainSharedDraw::from_cooked	pub fn from_cooked(_: &RenderDevice, _: &PakTileSource, _: &TerrainLayers, _: f32, _: f32, _: f32, _: CdlodConfig, _: u32) -> Result<(Self, TerrainIndex), TerrainError>
+TerrainSharedDraw::from_cooked_for_lod_height	pub fn from_cooked_for_lod_height(_: &RenderDevice, _: &PakTileSource, _: &TerrainLayers, _: f32, _: f32, _: f32, _: CdlodConfig, _: u32, _: u32) -> Result<(Self, TerrainIndex), TerrainError>
 TerrainSharedDraw::gpu	pub fn gpu(&self) -> &TerrainGpu
 TerrainSharedDraw::gpu_mut	pub fn gpu_mut(&mut self) -> &mut TerrainGpu
 TerrainSharedDraw::grass_handle	pub fn grass_handle(&self) -> Option<crate::TerrainGrassHandle>
@@ -3555,6 +3641,7 @@ TerrainSharedDraw::holes	pub fn holes(&self) -> Option<&crate::HolesMask>
 TerrainSharedDraw::holes_handle	pub fn holes_handle(&self) -> crate::TerrainHoles
 TerrainSharedDraw::layer_albedo_report	pub fn layer_albedo_report(&self) -> Vec<crate::LayerAlbedo>
 TerrainSharedDraw::map	pub fn map(&self) -> &TerrainMap
+TerrainSharedDraw::mesh_revision	pub fn mesh_revision(&self) -> u64
 TerrainSharedDraw::new	pub fn new(_: &RenderDevice, _: TerrainMap, _: &TerrainLayers, _: CdlodConfig, _: u32) -> Result<Self, TerrainError>
 TerrainSharedDraw::new_for_lod_height	pub fn new_for_lod_height(_: &RenderDevice, _: TerrainMap, _: &TerrainLayers, _: CdlodConfig, _: u32, _: u32) -> Result<Self, TerrainError>
 TerrainSharedDraw::new_runtime	pub fn new_runtime(_: &RenderDevice, _: TerrainMap, _: &TerrainLayers, _: CdlodConfig, _: u32) -> Result<Self, TerrainError>
@@ -3562,6 +3649,7 @@ TerrainSharedDraw::new_runtime_for_lod_height	pub fn new_runtime_for_lod_height(
 TerrainSharedDraw::offscreen_pipelines_built	pub fn offscreen_pipelines_built(&self) -> bool
 TerrainSharedDraw::paint_patches_handle	pub fn paint_patches_handle(&self) -> crate::TerrainPaintPatches
 TerrainSharedDraw::prewarm	pub fn prewarm(&mut self, _: wgpu::TextureFormat)
+TerrainSharedDraw::rebuild_for_lod_height	pub fn rebuild_for_lod_height(&mut self, _: u32) -> Result<crate::TerrainTierMesh, TerrainError>
 TerrainSharedDraw::render_albedo_view	pub fn render_albedo_view(&mut self, _: &RenderDevice, _: [[f32; 4]; 4], _: [f32; 3], _: u32, _: u32) -> Result<crate::material::Rgba8Image, TerrainError>
 TerrainSharedDraw::render_normal_view	pub fn render_normal_view(&mut self, _: &RenderDevice, _: [[f32; 4]; 4], _: [f32; 3], _: u32, _: u32) -> Result<crate::material::Rgba8Image, TerrainError>
 TerrainSharedDraw::rendered_heights	pub fn rendered_heights(&self, _: &[[f32; 2]]) -> Vec<f32>
@@ -3653,6 +3741,22 @@ TerrainSurfaceWeatherReport impl Debug	derive(Debug)
 TerrainSurfaceWeatherReport impl Default	derive(Default)
 TerrainSurfaceWeatherReport impl Eq	derive(Eq)
 TerrainSurfaceWeatherReport impl PartialEq	derive(PartialEq)
+TerrainTierMesh	pub struct TerrainTierMesh { .. }
+TerrainTierMesh impl Clone	derive(Clone)
+TerrainTierMesh impl Debug	derive(Debug)
+TerrainTierMesh::grid_size	pub fn grid_size(&self) -> u32
+TerrainTierMesh::heights	pub fn heights(&self) -> &[f32]
+TerrainTierMesh::heights_generation	pub fn heights_generation(&self) -> u64
+TerrainTierMesh::lod_height	pub fn lod_height(&self) -> u32
+TerrainTierMesh::note_height_edit	pub fn note_height_edit(&mut self, _: &TerrainMap)
+TerrainTierMesh::plan	pub fn plan(_: &TerrainMap, _: u32, _: u32, _: u64, _: u64) -> Result<Self, TerrainError>
+TerrainTierMesh::plan_with_grid	pub fn plan_with_grid(_: &TerrainMap, _: u32, _: u32, _: u64, _: u64) -> Result<Self, TerrainError>
+TerrainTierMesh::positions	pub fn positions(&self) -> &[[f32; 2]]
+TerrainTierMesh::pyramid	pub fn pyramid(&self) -> &MinMaxPyramid
+TerrainTierMesh::rebuild	pub fn rebuild(&mut self, _: &TerrainMap, _: u32, _: u32) -> Result<(), TerrainError>
+TerrainTierMesh::revision	pub fn revision(&self) -> u64
+TerrainTierMesh::root_level	pub fn root_level(&self) -> u32
+TerrainTierMesh::span	pub fn span(&self) -> f32
 TerrainTileAtlasHandle	pub struct TerrainTileAtlasHandle { .. }
 TerrainTileAtlasHandle impl Clone	derive(Clone)
 TerrainTileAtlasHandle impl Debug	derive(Debug)
@@ -3980,6 +4084,8 @@ WaterBody::probe	pub fn probe(&self, _: f32, _: f32) -> Option<WaterPoint>
 WaterBody::raycast	pub fn raycast(&self, _: [f32; 3], _: [f32; 3], _: f32, _: &WaterClock) -> Option<WaterHit>
 WaterBody::raycast_on	pub fn raycast_on(&self, _: [f32; 3], _: [f32; 3], _: f32, _: &WaterClock, _: Option<&ShoreField>) -> Option<WaterHit>
 WaterBody::reads_scene_at	pub fn reads_scene_at(&self, _: WaterTier) -> bool
+WaterBody::reflection_plane_for	pub fn reflection_plane_for(&self, _: [f32; 3]) -> Option<regia_render::ReflectionPlane>
+WaterBody::reflection_request_for	pub fn reflection_request_for(&self, _: u64, _: [f32; 3], _: regia_render::PlanarReflectionSettings) -> Option<regia_render::PlanarReflectionRequest>
 WaterBody::ribbon	pub fn ribbon(_: Vec<RibbonPoint>, _: WaterLook) -> Self
 WaterBody::set_surface_mesh	pub fn set_surface_mesh(&mut self, _: Vec<WaterMeshVertex>, _: Vec<u32>) -> Result<(), WaterBodyError>
 WaterBody::set_wave_mode	pub fn set_wave_mode(&mut self, _: WaveMode) -> Result<(), WaterBodyError>
@@ -4065,6 +4171,14 @@ WaterObstacle impl Deserialize	derive(Deserialize)
 WaterObstacle impl PartialEq	derive(PartialEq)
 WaterObstacle impl Reflect	derive(Reflect)
 WaterObstacle impl Serialize	derive(Serialize)
+WaterOffscreenReflection	pub struct WaterOffscreenReflection { pub enabled: bool, pub overrides: WaterReflectionOverrides }
+WaterOffscreenReflection impl Clone	derive(Clone)
+WaterOffscreenReflection impl Copy	derive(Copy)
+WaterOffscreenReflection impl Debug	derive(Debug)
+WaterOffscreenReflection impl Default	derive(Default)
+WaterOffscreenReflection impl PartialEq	derive(PartialEq)
+WaterOffscreenReflection impl Resource	derive(Resource)
+WaterOffscreenReflection::enabled	pub fn enabled() -> Self
 WaterPlane	pub struct WaterPlane { pub level: f32, pub shallow_color: [f32; 3], pub deep_color: [f32; 3], pub foam_color: [f32; 3], pub foam_width: f32, pub max_depth: f32, pub alpha: f32, pub wave_amplitude: f32, pub wave_frequency: f32 }
 WaterPlane impl Clone	derive(Clone)
 WaterPlane impl Debug	derive(Debug)
@@ -4092,6 +4206,14 @@ WaterProbe impl Clone	derive(Clone)
 WaterProbe impl Copy	derive(Copy)
 WaterProbe impl Debug	derive(Debug)
 WaterProbe impl PartialEq	derive(PartialEq)
+WaterReflector	pub struct WaterReflector { pub resolution_scale: Option<f32>, pub max_distance: Option<f32>, pub clip_plane_bias: Option<f32> }
+WaterReflector impl Clone	derive(Clone)
+WaterReflector impl Component	derive(Component)
+WaterReflector impl Copy	derive(Copy)
+WaterReflector impl Debug	derive(Debug)
+WaterReflector impl Default	derive(Default)
+WaterReflector impl PartialEq	derive(PartialEq)
+WaterReflector::settings_over	pub fn settings_over(&self, _: PlanarReflectionSettings) -> PlanarReflectionSettings
 WaterRenderer	pub struct WaterRenderer { .. }
 WaterRenderer impl Clone	derive(Clone)
 WaterRenderer impl Debug	impl Debug for WaterRenderer
@@ -4106,10 +4228,13 @@ WaterRenderer::new	pub fn new(_: &RenderDevice) -> Self
 WaterRenderer::ocean_pass	pub fn ocean_pass(&self) -> Box<dyn FramePass>
 WaterRenderer::oceans_drawn_into	pub fn oceans_drawn_into(&self, _: &mut Vec<bool>)
 WaterRenderer::owns_layer	pub fn owns_layer(&self, _: &Arc<dyn TranslucentLayer>) -> bool
+WaterRenderer::planar_ssr_blend	pub fn planar_ssr_blend(&self) -> bool
 WaterRenderer::probe_ring_vertices	pub fn probe_ring_vertices(&self, _: &LayerCamera, _: &[(u32, [f32; 2])]) -> Result<RingProbe, RenderError>
+WaterRenderer::publish_lava_haze	pub fn publish_lava_haze(&self, _: f32)
 WaterRenderer::read_caustic_tile	pub fn read_caustic_tile(&self) -> Option<Vec<[f32; 4]>>
 WaterRenderer::read_ocean_maps	pub fn read_ocean_maps(&self) -> Result<Option<OceanMaps>, RenderError>
 WaterRenderer::read_shafts	pub fn read_shafts(&self) -> Option<(Vec<[f32; 4]>, [u32; 2])>
+WaterRenderer::rebuild_swash_bed	pub fn rebuild_swash_bed(&self, _: &dyn super::swash::SwashBedSource)
 WaterRenderer::recenter_swash	pub fn recenter_swash(&self, _: [f32; 2], _: &dyn super::swash::SwashBedSource) -> bool
 WaterRenderer::reset_ocean_foam	pub fn reset_ocean_foam(&self)
 WaterRenderer::reset_shaft_history	pub fn reset_shaft_history(&self)
@@ -4126,6 +4251,7 @@ WaterRenderer::set_frame_gpu_ms	pub fn set_frame_gpu_ms(&self, _: f32)
 WaterRenderer::set_gpu_timing	pub fn set_gpu_timing(&self, _: u32)
 WaterRenderer::set_ocean_draw	pub fn set_ocean_draw(&self, _: bool)
 WaterRenderer::set_origin_offset	pub fn set_origin_offset(&self, _: [f32; 3])
+WaterRenderer::set_planar_ssr_blend	pub fn set_planar_ssr_blend(&self, _: bool)
 WaterRenderer::set_ring_culling	pub fn set_ring_culling(&self, _: bool)
 WaterRenderer::set_ring_snap	pub fn set_ring_snap(&self, _: bool)
 WaterRenderer::set_shore_refraction	pub fn set_shore_refraction(&self, _: bool)
@@ -4332,6 +4458,7 @@ bake_report::BakeWarning	pub use BakeWarning
 bake_report::PlatformClass	pub use PlatformClass
 bake_report::bake	pub use bake
 bake_report::estimate_peak_bytes	pub use estimate_peak_bytes
+bake_scenery	pub fn bake_scenery(_: &ScatterSet, _: PlacementInputs<'_>, _: &PlacementOrigin, _: Option<&PaintedScatter>, _: impl FnMut(&str) -> Option<MeshExtent>, _: impl FnMut(&str) -> Option<SceneryProxy>, _: &SceneryColliderSettings) -> Result<SceneryBake, ScatterError>
 bake_scenery_colliders	pub fn bake_scenery_colliders(_: &ScatterSet, _: PlacementInputs<'_>, _: &PlacementOrigin, _: impl FnMut(&str) -> Option<MeshExtent>, _: &SceneryColliderSettings) -> Result<Vec<SceneryCollider>, ScatterError>
 bake_scenery_colliders_with_painted	pub fn bake_scenery_colliders_with_painted(_: &ScatterSet, _: PlacementInputs<'_>, _: &PlacementOrigin, _: &PaintedScatter, _: impl FnMut(&str) -> Option<MeshExtent>, _: &SceneryColliderSettings) -> Result<Vec<SceneryCollider>, ScatterError>
 beach_lab	pub mod beach_lab
@@ -5335,7 +5462,7 @@ gpu::pass_selections::DrawnPass	pub use DrawnPass
 gpu::pass_selections::TerrainDrawPasses	pub use TerrainDrawPasses
 gpu::render_offscreen	pub fn render_offscreen(_: &mut TerrainGpu, _: &RenderDevice, _: &TerrainFrame, _: &LodSelection, _: u32, _: u32, _: [f64; 4]) -> Result<Vec<u8>, TerrainError>
 gpu::render_offscreen_opts	pub fn render_offscreen_opts(_: &mut TerrainGpu, _: &RenderDevice, _: &TerrainFrame, _: &LodSelection, _: u32, _: u32, _: [f64; 4], _: bool) -> Result<Vec<u8>, TerrainError>
-gpu::shader_sources	pub fn shader_sources() -> [(&'static str, &'static str); 10]
+gpu::shader_sources	pub fn shader_sources() -> [(&'static str, &'static str); 9]
 gpu::shared	pub mod shared
 gpu::shared::BandDrawCounts	pub use BandDrawCounts
 gpu::shared::RenderedSurface	pub use RenderedSurface
@@ -5369,7 +5496,7 @@ gpu::vt::VT_MAX_LODS	pub const VT_MAX_LODS: u32
 gpu::vt::VirtualTextureSettings	pub use VirtualTextureSettings
 gpu::vt::VtCache	pub use VtCache
 gpu::vt::VtDepthTest	pub use VtDepthTest
-gpu::vt::VtLayout	pub struct VtLayout { pub side0: u32, pub lods: u32, pub offsets: [u32; VT_MAX_LODS as usize], pub total: u32, pub texel0_m: f32, pub page_texels: u32, pub half_width: f32 }
+gpu::vt::VtLayout	pub struct VtLayout { pub side0: u32, pub lods: u32, pub offsets: [u32; VT_MAX_LODS as usize], pub total: u32, pub texel0_m: f32, pub page_texels: u32, pub half_width: f32, pub half_depth: f32 }
 gpu::vt::VtLayout impl Clone	derive(Clone)
 gpu::vt::VtLayout impl Copy	derive(Copy)
 gpu::vt::VtLayout impl Debug	derive(Debug)
@@ -5582,6 +5709,12 @@ grass::trample::CoarseTrample::bend_share	pub fn bend_share(&self, _: f32, _: f3
 grass::trample::CoarseTrample::cell	pub fn cell(&self, _: f32, _: f32) -> Option<CoarseCell>
 grass::trample::CoarseTrample::is_empty	pub fn is_empty(&self) -> bool
 grass::trample::CoarseTrample::len	pub fn len(&self) -> usize
+grass::trample::RadialBlowdownZone	pub struct RadialBlowdownZone { pub origin_xz: [f32; 2], pub radius_m: f32, pub strength: u8, pub tick: u64 }
+grass::trample::RadialBlowdownZone impl Clone	derive(Clone)
+grass::trample::RadialBlowdownZone impl Copy	derive(Copy)
+grass::trample::RadialBlowdownZone impl Debug	derive(Debug)
+grass::trample::RadialBlowdownZone impl PartialEq	derive(PartialEq)
+grass::trample::RadialBlowdownZone impl Serialize	derive(Serialize)
 grass::trample::TRAIL_CAPACITY	pub const TRAIL_CAPACITY: usize
 grass::trample::TRAIL_MAX_SPAN	pub const TRAIL_MAX_SPAN: u32
 grass::trample::TRAMPLE_BEND_MAX_RAD	pub const TRAMPLE_BEND_MAX_RAD: f32
@@ -5622,6 +5755,7 @@ grass::trample::TrampleField impl Clone	derive(Clone)
 grass::trample::TrampleField impl Debug	derive(Debug)
 grass::trample::TrampleField impl PartialEq	derive(PartialEq)
 grass::trample::TrampleField::bend_at	pub fn bend_at(&self, _: f32, _: f32, _: f64, _: f32, _: TrampleRecovery) -> Option<(f32, [f32; 2])>
+grass::trample::TrampleField::blowdown_zones	pub fn blowdown_zones(&self) -> &[RadialBlowdownZone]
 grass::trample::TrampleField::clear	pub fn clear(&mut self)
 grass::trample::TrampleField::coarse	pub fn coarse(&self) -> &CoarseTrample
 grass::trample::TrampleField::counts	pub fn counts(&self) -> TrampleCounts
@@ -5633,6 +5767,7 @@ grass::trample::TrampleField::rebase_for	pub fn rebase_for(&mut self, _: u64)
 grass::trample::TrampleField::recenter	pub fn recenter(&mut self, _: [f32; 2])
 grass::trample::TrampleField::resync	pub fn resync(&mut self)
 grass::trample::TrampleField::samples	pub fn samples(&self, _: [f32; 2], _: f32, _: f32, _: usize) -> Vec<([f32; 2], TrampleTexel)>
+grass::trample::TrampleField::stamp_radial_blowdown	pub fn stamp_radial_blowdown(&mut self, _: [f32; 2], _: [f32; 2], _: f32, _: bool, _: bool, _: u64)
 grass::trample::TrampleField::stamp_tick	pub fn stamp_tick(&mut self, _: u64, _: f32, _: &[TramplePusher])
 grass::trample::TrampleField::take_frame	pub fn take_frame(&mut self) -> TrampleFrame
 grass::trample::TrampleField::texel_at	pub fn texel_at(&self, _: f32, _: f32) -> Option<TrampleTexel>
@@ -5737,6 +5872,7 @@ grass::trample_run::GroundQuery	pub type GroundQuery = std::sync::Arc<dyn Fn(f32
 grass::trample_run::TRAMPLE_MAX_PUSHERS	pub const TRAMPLE_MAX_PUSHERS: usize
 grass::trample_run::TRAMPLE_MAX_TICKS_PER_FRAME	pub const TRAMPLE_MAX_TICKS_PER_FRAME: u32
 grass::trample_run::max_age_s	pub fn max_age_s(_: f32) -> f32
+grass::trample_run::update_grass_blowdown	pub fn update_grass_blowdown(_: ResMut<GrassTrample>, _: Option<Res<FoliageForceSources>>, _: Option<Res<FoliageClock>>, _: Query<&GlobalTransform, With<Camera>>)
 grass::trample_run::update_grass_trample	pub fn update_grass_trample(_: ResMut<GrassTrample>, _: Option<Res<FoliagePushers>>, _: Option<Res<FoliageSyntheticPushers>>, _: Option<Res<FoliageClock>>, _: Option<Res<WindField>>, _: Option<Res<super::TerrainGrassHandle>>, _: Option<ResMut<FoliagePassProbe>>, _: Query<&GlobalTransform, With<Camera>>)
 grass::trample_run::window_bounds	pub fn window_bounds(_: TrampleWindow, _: f32) -> [f32; 4]
 grass::wake	pub mod wake
@@ -5953,6 +6089,7 @@ level_terrain::LevelTerrainRoots	pub use LevelTerrainRoots
 level_terrain::LevelTerrainSource	pub use LevelTerrainSource
 level_terrain::LevelTerrainSpawn	pub use LevelTerrainSpawn
 level_terrain::LevelTerrainStatus	pub use LevelTerrainStatus
+level_terrain::SOURCE_VALID_MASK_HOLE_ID	pub use SOURCE_VALID_MASK_HOLE_ID
 level_terrain::UNTITLED_LEVEL_KEY	pub use UNTITLED_LEVEL_KEY
 level_terrain::apply_block_extent	pub fn apply_block_extent(_: crate::TerrainMap, _: &LevelTerrain) -> Result<crate::TerrainMap, LevelTerrainError>
 level_terrain::despawn_other_levels	pub use despawn_other_levels
@@ -5964,6 +6101,10 @@ level_terrain::meshlayers_source_path	pub use meshlayers_source_path
 level_terrain::root_level_for	pub use root_level_for
 level_terrain::spawn_level_terrain	pub use spawn_level_terrain
 linear_to_srgb8	pub fn linear_to_srgb8(_: f32) -> u8
+live_revision	pub mod live_revision
+live_revision::TerrainCpuQuery	pub use TerrainCpuQuery
+live_revision::TerrainQueryAnswer	pub use TerrainQueryAnswer
+live_revision::TerrainTierMesh	pub use TerrainTierMesh
 load_edit_layers	pub fn load_edit_layers(_: &Path, _: &TerrainMap) -> Result<Option<TerrainEditLayers>, EditLayerError>
 load_holes_ron	pub fn load_holes_ron(_: &std::path::Path) -> Result<Option<HolesMask>, HolesFileError>
 load_layer_chunk_mesh	pub fn load_layer_chunk_mesh(_: Option<&mut regia_asset::AssetServer>, _: Option<&std::path::Path>, _: AssetId) -> Result<Arc<RenderMesh>, String>
@@ -6562,6 +6703,12 @@ place_cell	pub fn place_cell(_: &TerrainMap, _: Option<&HolesMask>, _: Option<&T
 place_class_cell_with_origin	pub fn place_class_cell_with_origin(_: u64, _: usize, _: &ScatterClass, _: Option<&DensityMap>, _: PlacementInputs<'_>, _: &PlacementOrigin, _: i32, _: i32, _: &mut Vec<PlacedInstance>)
 place_set	pub fn place_set(_: &ScatterSet, _: PlacementInputs<'_>) -> Result<Vec<PlacedInstance>, ScatterError>
 place_set_with_origin	pub fn place_set_with_origin(_: &ScatterSet, _: PlacementInputs<'_>, _: &PlacementOrigin) -> Result<Vec<PlacedInstance>, ScatterError>
+place_underside	pub fn place_underside(_: &TerrainMap, _: Option<&HolesMask>, _: Option<&TerrainLayers>, _: &ScatterRule, _: &HolesMask) -> Vec<ScatterInstance>
+place_underside_cell	pub fn place_underside_cell(_: &TerrainMap, _: Option<&HolesMask>, _: Option<&TerrainLayers>, _: &ScatterRule, _: &HolesMask, _: i32, _: i32) -> Vec<ScatterInstance>
+place_underside_class_cell	pub fn place_underside_class_cell(_: u64, _: usize, _: &ScatterClass, _: Option<&DensityMap>, _: PlacementInputs<'_>, _: &HolesMask, _: i32, _: i32, _: &mut Vec<PlacedInstance>)
+place_underside_class_cell_with_origin	pub fn place_underside_class_cell_with_origin(_: u64, _: usize, _: &ScatterClass, _: Option<&DensityMap>, _: PlacementInputs<'_>, _: &PlacementOrigin, _: &HolesMask, _: i32, _: i32, _: &mut Vec<PlacedInstance>)
+place_underside_set	pub fn place_underside_set(_: &ScatterSet, _: PlacementInputs<'_>, _: &HolesMask) -> Result<Vec<PlacedInstance>, ScatterError>
+place_underside_set_with_origin	pub fn place_underside_set_with_origin(_: &ScatterSet, _: PlacementInputs<'_>, _: &PlacementOrigin, _: &HolesMask) -> Result<Vec<PlacedInstance>, ScatterError>
 placement	pub mod placement
 placement::DEFAULT_EDGE_TOLERANCE_M	pub const DEFAULT_EDGE_TOLERANCE_M: f32
 placement::DEFAULT_GROUND_TOLERANCE_M	pub const DEFAULT_GROUND_TOLERANCE_M: f32
@@ -6907,6 +7054,7 @@ scatter::colliders::SceneryCollider	pub use SceneryCollider
 scatter::colliders::SceneryColliderSettings	pub use SceneryColliderSettings
 scatter::colliders::SphereBlockerSettings	pub use SphereBlockerSettings
 scatter::colliders::SphereBlockers	pub use SphereBlockers
+scatter::colliders::bake_scenery	pub use bake_scenery
 scatter::colliders::bake_scenery_colliders	pub use bake_scenery_colliders
 scatter::colliders::bake_scenery_colliders_with_painted	pub use bake_scenery_colliders_with_painted
 scatter::contact	pub mod contact
@@ -7603,6 +7751,8 @@ scatter::painted::scatter_paint_schema_fingerprint	pub use scatter_paint_schema_
 scatter::painted::scatter_stroke	pub use scatter_stroke
 scatter::place	pub use place
 scatter::place_cell	pub use place_cell
+scatter::place_underside	pub use place_underside
+scatter::place_underside_cell	pub use place_underside_cell
 scatter::placement	pub mod placement
 scatter::placement::DensityMap	pub use DensityMap
 scatter::placement::DensityMaps	pub use DensityMaps
@@ -7610,11 +7760,22 @@ scatter::placement::PlacedInstance	pub use PlacedInstance
 scatter::placement::PlacementGrid	pub use PlacementGrid
 scatter::placement::PlacementInputs	pub use PlacementInputs
 scatter::placement::PlacementOrigin	pub use PlacementOrigin
+scatter::placement::ScatterSurface	pub use ScatterSurface
 scatter::placement::WorldAnchor	pub use WorldAnchor
 scatter::placement::place_class_cell	pub fn place_class_cell(_: u64, _: usize, _: &ScatterClass, _: Option<&DensityMap>, _: PlacementInputs<'_>, _: i32, _: i32, _: &mut Vec<PlacedInstance>)
 scatter::placement::place_class_cell_with_origin	pub use place_class_cell_with_origin
 scatter::placement::place_set	pub use place_set
 scatter::placement::place_set_with_origin	pub use place_set_with_origin
+scatter::placement::place_underside_class_cell	pub use place_underside_class_cell
+scatter::placement::place_underside_class_cell_with_origin	pub use place_underside_class_cell_with_origin
+scatter::placement::place_underside_set	pub use place_underside_set
+scatter::placement::place_underside_set_with_origin	pub use place_underside_set_with_origin
+scatter::proxies	pub mod proxies
+scatter::proxies::MeshSeat	pub use MeshSeat
+scatter::proxies::SceneryBake	pub use SceneryBake
+scatter::proxies::SceneryProxy	pub use SceneryProxy
+scatter::proxies::SceneryProxyInstance	pub use SceneryProxyInstance
+scatter::proxies::SceneryProxyMesh	pub use SceneryProxyMesh
 scatter::rock	pub mod rock
 scatter::rock::ROCK_LOD_SUBDIVISIONS	pub const ROCK_LOD_SUBDIVISIONS: [u32; 4]
 scatter::rock::RockPalette	pub use RockPalette
@@ -7742,6 +7903,7 @@ source::CountMapping::height_m	pub fn height_m(&self, _: u16) -> f32
 source::CountMapping::sample_axis	pub fn sample_axis(&self, _: usize, _: u32) -> f32
 source::CountMapping::sample_world	pub fn sample_world(&self, _: u32, _: u32) -> [f32; 2]
 source::CountMapping::terrain_map	pub fn terrain_map(&self, _: &Heightfield) -> Result<TerrainMap, SourceError>
+source::CountMapping::terrain_map_with_source_grid	pub fn terrain_map_with_source_grid(&self, _: &Heightfield, _: f32, _: Option<&ValidMask>) -> Result<(TerrainMap, Option<HoleShape>), SourceError>
 source::CountMapping::validate	pub fn validate(&self) -> Result<(), SourceError>
 source::CountMapping::world_max	pub fn world_max(&self) -> [f32; 2]
 source::CountMapping::world_min	pub fn world_min(&self) -> [f32; 2]
@@ -7786,7 +7948,7 @@ source::PngImportSettings impl Clone	derive(Clone)
 source::PngImportSettings impl Debug	derive(Debug)
 source::PngImportSettings impl Default	impl Default for PngImportSettings
 source::RASTER_DESCRIPTOR_VERSION	pub const RASTER_DESCRIPTOR_VERSION: u32
-source::RasterDescriptor	pub struct RasterDescriptor { pub version: u32, pub spacing_m: [f32; 2], pub skew_m: [f32; 2], pub row0: RowOrder, pub col0: ColOrder, pub registration: RasterRegistration, pub origin_m: Option<[f32; 2]>, pub nodata_counts: Option<u16>, pub valid_mask: Option<RasterMaskSpec> }
+source::RasterDescriptor	pub struct RasterDescriptor { pub version: u32, pub spacing_m: [f32; 2], pub skew_m: [f32; 2], pub row0: RowOrder, pub col0: ColOrder, pub registration: RasterRegistration, pub origin_m: Option<[f32; 2]>, pub nodata_counts: Option<u16>, pub valid_mask: Option<RasterMaskSpec>, pub missing_data: MissingDataPolicy }
 source::RasterDescriptor impl Clone	derive(Clone)
 source::RasterDescriptor impl Debug	derive(Debug)
 source::RasterDescriptor impl Deserialize	derive(Deserialize)
@@ -7859,6 +8021,7 @@ source::TILE_SET_VERSION	pub const TILE_SET_VERSION: u32
 source::TerrainSource	pub struct TerrainSource { .. }
 source::TerrainSource impl Clone	derive(Clone)
 source::TerrainSource impl Debug	derive(Debug)
+source::TerrainSource::canonical_raster_descriptor	pub fn canonical_raster_descriptor(&self) -> RasterDescriptor
 source::TerrainSource::cell_m	pub fn cell_m(&self) -> f32
 source::TerrainSource::count_mapping	pub fn count_mapping(&self) -> Result<CountMapping, SourceError>
 source::TerrainSource::counts	pub fn counts(&self) -> &[u16]
@@ -7875,6 +8038,7 @@ source::TerrainSource::is_valid	pub fn is_valid(&self, _: u32, _: u32) -> bool
 source::TerrainSource::layout	pub fn layout(&self) -> RasterLayout
 source::TerrainSource::mapping	pub fn mapping(&self) -> CountMapping
 source::TerrainSource::meters_per_count	pub fn meters_per_count(&self) -> f32
+source::TerrainSource::missing_data_policy	pub fn missing_data_policy(&self) -> MissingDataPolicy
 source::TerrainSource::missing_samples	pub fn missing_samples(&self) -> usize
 source::TerrainSource::sample0	pub fn sample0(&self) -> [f32; 2]
 source::TerrainSource::sample_height_m	pub fn sample_height_m(&self, _: u32, _: u32) -> Option<f32>
@@ -7882,6 +8046,7 @@ source::TerrainSource::sample_world	pub fn sample_world(&self, _: u32, _: u32) -
 source::TerrainSource::spacing_m	pub fn spacing_m(&self) -> [f32; 2]
 source::TerrainSource::terrain_map	pub fn terrain_map(&self, _: MissingDataPolicy) -> Result<(crate::sampler::TerrainMap, Option<crate::holes::HoleShape>), SourceError>
 source::TerrainSource::valid_mask	pub fn valid_mask(&self) -> Option<&ValidMask>
+source::TerrainSource::validate_for_cook	pub fn validate_for_cook(&self) -> Result<(), SourceError>
 source::TerrainSource::with_raster	pub fn with_raster(&self, _: &RasterDescriptor, _: ImportLimits) -> Result<Self, SourceError>
 source::TerrainSource::zero_counts	pub fn zero_counts(&self) -> u16
 source::TileReadStats	pub struct TileReadStats { pub tiles_decoded: u64, pub seam_samples_checked: u64, pub peak_charged_samples: usize, pub samples_read: u64 }
@@ -7927,6 +8092,7 @@ source::ValidMask::invalid_count	pub fn invalid_count(&self) -> usize
 source::ValidMask::is_valid	pub fn is_valid(&self, _: u32, _: u32) -> bool
 source::ValidMask::to_flags	pub fn to_flags(&self) -> Vec<bool>
 source::ValidMask::to_packed_bytes	pub fn to_packed_bytes(&self) -> Vec<u8>
+source::migrate_raster_descriptor_json	pub fn migrate_raster_descriptor_json(_: &[u8], _: ImportLimits) -> Result<Vec<u8>, SourceError>
 source::raster_descriptor_file_version	pub fn raster_descriptor_file_version(_: &[u8]) -> Result<u32, SourceError>
 source::raster_descriptor_migration_sources	pub fn raster_descriptor_migration_sources() -> Vec<u32>
 source::raster_descriptor_schema_fingerprint	pub fn raster_descriptor_schema_fingerprint() -> String
@@ -8033,6 +8199,7 @@ sun_cover::update_terrain_sun_cover	pub use update_terrain_sun_cover
 surface_owner	pub fn surface_owner(_: &TerrainMap, _: &HoleShape, _: f32, _: f32) -> SurfaceOwner
 swash_strip_overlaps	pub fn swash_strip_overlaps(_: [f32; 4], _: [f32; 3], _: [f32; 3]) -> bool
 sync_terrain_wind	pub fn sync_terrain_wind(_: Option<Res<TerrainWind>>, _: Option<Res<crate::TerrainGrassHandle>>)
+sync_water_reflections	pub fn sync_water_reflections(_: Res<WaterSettings>, _: Option<Res<super::WaterOffscreenReflection>>, _: Option<Res<RenderSettings>>, _: WaterReflectionContext<'_>, _: Query<(Entity, &WaterBody, Option<&super::WaterReflector>)>, _: Option<ResMut<regia_render::WaterReflectionQueue>>)
 synthetic_mountains	pub fn synthetic_mountains(_: u32, _: f32, _: f32, _: u64) -> Vec<f32>
 tail_asset_id	pub fn tail_asset_id(_: AssetId, _: &str) -> AssetId
 tail_asset_path	pub fn tail_asset_path(_: &str) -> String
@@ -8419,6 +8586,7 @@ water_body::MAX_SLOPE	pub const MAX_SLOPE: f32
 water_body::MAX_WAKE_PATCHES	pub const MAX_WAKE_PATCHES: usize
 water_body::MIN_FETCH	pub const MIN_FETCH: f32
 water_body::MIN_FLOW_SPEED	pub const MIN_FLOW_SPEED: f32
+water_body::MIN_REFLECTION_PLANE_NORMAL_Y	pub use MIN_REFLECTION_PLANE_NORMAL_Y
 water_body::MIN_SLOPE	pub const MIN_SLOPE: f32
 water_body::MeshSample	pub struct MeshSample { pub height: f32, pub normal: [f32; 3], pub flow: [f32; 2], pub depth: Option<f32> }
 water_body::MeshSample impl Clone	derive(Clone)
@@ -8502,6 +8670,8 @@ water_body::SPARK_DENSITY	pub const SPARK_DENSITY: f32
 water_body::SPARK_FACET	pub const SPARK_FACET: f32
 water_body::SPLASH_SPEED_MIN	pub const SPLASH_SPEED_MIN: f32
 water_body::SUN_DISC_RADIUS	pub const SUN_DISC_RADIUS: f32
+water_body::SWASH_BED_GRID_MAX_SIDE	pub const SWASH_BED_GRID_MAX_SIDE: u32
+water_body::SWASH_DEFAULT_BED_SLOPE	pub const SWASH_DEFAULT_BED_SLOPE: f32
 water_body::SWASH_DEFAULT_CALM	pub const SWASH_DEFAULT_CALM: f32
 water_body::SWASH_DEFAULT_FOAM_GAIN	pub const SWASH_DEFAULT_FOAM_GAIN: f32
 water_body::SWASH_DEFAULT_FOAM_LIFE	pub const SWASH_DEFAULT_FOAM_LIFE: f32
@@ -8590,6 +8760,9 @@ water_body::ShoreTravel impl Copy	derive(Copy)
 water_body::ShoreTravel impl Debug	derive(Debug)
 water_body::ShoreTravel impl PartialEq	derive(PartialEq)
 water_body::ShoreTravel impl Serialize	derive(Serialize)
+water_body::SwashBed	pub use SwashBed
+water_body::SwashBedFunction	pub use SwashBedFunction
+water_body::SwashBedGrid	pub use SwashBedGrid
 water_body::SwashBedSource	pub use SwashBedSource
 water_body::SwashConfig	pub use SwashConfig
 water_body::SwashCost	pub use SwashCost
@@ -8703,6 +8876,7 @@ water_body::WaterMesh impl Default	derive(Default)
 water_body::WaterMesh impl PartialEq	derive(PartialEq)
 water_body::WaterMeshVertex	pub use WaterMeshVertex
 water_body::WaterObstacle	pub use WaterObstacle
+water_body::WaterOffscreenReflection	pub use WaterOffscreenReflection
 water_body::WaterPlugin	pub use WaterPlugin
 water_body::WaterPoint	pub struct WaterPoint { pub surface_height: f32, pub flow: [f32; 2], pub lateral: f32, pub half_width: f32, pub depth: Option<f32>, pub distance_along: f32 }
 water_body::WaterPoint impl Clone	derive(Clone)
@@ -8722,6 +8896,7 @@ water_body::WaterQuery::lava_surface	pub fn lava_surface(&self, _: f32, _: f32) 
 water_body::WaterQuery::raycast	pub fn raycast(&self, _: [f32; 3], _: [f32; 3], _: f32, _: Option<&WakeField>) -> Option<(Entity, WaterHit)>
 water_body::WaterQuery::shore_enabled	pub fn shore_enabled(&self) -> bool
 water_body::WaterQuery::surface	pub fn surface(&self, _: f32, _: f32, _: Option<&WakeField>) -> Option<(Entity, WaterSurface)>
+water_body::WaterReflector	pub use WaterReflector
 water_body::WaterRenderer	pub use WaterRenderer
 water_body::WaterRendererWarm	pub use WaterRendererWarm
 water_body::WaterSettings	pub use WaterSettings
@@ -9154,6 +9329,7 @@ water_body::plugin::look_from_plane	pub fn look_from_plane(_: &WaterPlane) -> Wa
 water_body::plugin::sync_terrain_water	pub fn sync_terrain_water(_: Commands, _: Res<WaterSettings>, _: Query<(Entity, Ref<Terrain>)>, _: Query<(Entity, &mut TerrainWater, &mut WaterBody, Option<&WaterShore>)>, _: Local<ShoreBakeGate>)
 water_body::plugin::sync_water	pub fn sync_water(_: Option<ResMut<WaterState>>, _: Res<WaterSettings>, _: Res<WaterClock>, _: Query<(Entity, &WaterBody, Option<&WaterShore>)>, _: Option<Res<RenderSettings>>, _: SyncFrameInputs<'_>, _: (Option<ResMut<RuntimeRenderer>>, DrawnOceansReport, Option<Res<super::ContactRippleField>>))
 water_body::plugin::sync_water_body_submersion	pub fn sync_water_body_submersion(_: Res<WaterSettings>, _: Res<WaterClock>, _: Query<(Entity, &regia_render::Camera, &regia_scene::GlobalTransform)>, _: Query<(Entity, &WaterBody, Option<&WaterShore>)>, _: Option<ResMut<regia_render::WaterBodySubmersion>>)
+water_body::plugin::sync_water_reflections	pub use sync_water_reflections
 water_body::plugin::terrain_plane_body	pub use water_body::terrain_plane_body
 water_body::put_water_ripple	pub fn put_water_ripple(_: &mut ContactRippleField, _: [f32; 3], _: f32, _: f32) -> Result<u64, RippleParamError>
 water_body::quantize_wind	pub fn quantize_wind(_: f32) -> f32
@@ -9195,6 +9371,13 @@ water_body::receive::extra_tile_range	pub fn extra_tile_range(_: f32) -> Option<
 water_body::receive::fragment_storage	pub fn fragment_storage(_: &wgpu::Limits) -> bool
 water_body::receive::scaled_extra_rows	pub fn scaled_extra_rows(_: &[[f32; 4]; 2*MAX_EXTRA_DIRECTIONAL], _: f32) -> ([[f32; 4]; 2*MAX_EXTRA_DIRECTIONAL], u32)
 water_body::receive::shader_source	pub fn shader_source(_: &str, _: bool) -> std::borrow::Cow<'_, str>
+water_body::reflection	pub mod reflection
+water_body::reflection::MIN_REFLECTION_PLANE_NORMAL_Y	pub use MIN_REFLECTION_PLANE_NORMAL_Y
+water_body::reflection::WaterOffscreenReflection	pub use WaterOffscreenReflection
+water_body::reflection::WaterReflector	pub use WaterReflector
+water_body::reflection::water_reflection_plane	pub use water_reflection_plane
+water_body::reflection::water_reflection_request	pub use water_reflection_request
+water_body::reflection::water_shape_name	pub use water_shape_name
 water_body::sea_state	pub mod sea_state
 water_body::sea_state::MIN_FETCH	pub use water_body::MIN_FETCH
 water_body::sea_state::OCEAN_HEADING_STEP_DEG	pub const OCEAN_HEADING_STEP_DEG: f32
@@ -9264,6 +9447,8 @@ water_body::swash::RIM_EDGE_NEG_X	pub use water_body::RIM_EDGE_NEG_X
 water_body::swash::RIM_EDGE_NEG_Z	pub use water_body::RIM_EDGE_NEG_Z
 water_body::swash::RIM_EDGE_POS_X	pub use water_body::RIM_EDGE_POS_X
 water_body::swash::RIM_EDGE_POS_Z	pub use water_body::RIM_EDGE_POS_Z
+water_body::swash::SWASH_BED_GRID_MAX_SIDE	pub use water_body::SWASH_BED_GRID_MAX_SIDE
+water_body::swash::SWASH_DEFAULT_BED_SLOPE	pub use water_body::SWASH_DEFAULT_BED_SLOPE
 water_body::swash::SWASH_DEFAULT_CALM	pub use water_body::SWASH_DEFAULT_CALM
 water_body::swash::SWASH_DEFAULT_EDGE_MARGIN_X	pub const SWASH_DEFAULT_EDGE_MARGIN_X: f32
 water_body::swash::SWASH_DEFAULT_EDGE_MARGIN_Z	pub const SWASH_DEFAULT_EDGE_MARGIN_Z: f32
@@ -9286,6 +9471,9 @@ water_body::swash::SWASH_RAFT_FOLLOW	pub const SWASH_RAFT_FOLLOW: f32
 water_body::swash::SWASH_WAVE_COURANT	pub const SWASH_WAVE_COURANT: f32
 water_body::swash::SWASH_WETNESS_DRY_SECONDS	pub use water_body::SWASH_WETNESS_DRY_SECONDS
 water_body::swash::SWASH_WETNESS_THRESHOLD	pub use water_body::SWASH_WETNESS_THRESHOLD
+water_body::swash::SwashBed	pub use SwashBed
+water_body::swash::SwashBedFunction	pub use SwashBedFunction
+water_body::swash::SwashBedGrid	pub use SwashBedGrid
 water_body::swash::SwashBedSource	pub use SwashBedSource
 water_body::swash::SwashConfig	pub use SwashConfig
 water_body::swash::SwashError	pub use SwashError
@@ -9405,7 +9593,13 @@ water_body::wake::WakePatch	pub use water_body::WakePatch
 water_body::wake::WakeSample	pub use water_body::WakeSample
 water_body::wake::WakeTrail	pub use water_body::WakeTrail
 water_body::wake::should_inject	pub use water_body::should_inject
+water_body::water_reflection_plane	pub use water_reflection_plane
+water_body::water_reflection_request	pub use water_reflection_request
+water_body::water_shape_name	pub use water_shape_name
 water_body::with_world_displacement	pub fn with_world_displacement<'a>(_: impl Fn(f32, f32) -> Option<WaterSurface> + 'a, _: &'a crate::WorldField) -> impl Fn(f32, f32) -> Option<WaterSurface> + 'a
+water_reflection_plane	pub fn water_reflection_plane(_: &WaterBody, _: [f32; 3], _: [f32; 3]) -> Option<ReflectionPlane>
+water_reflection_request	pub fn water_reflection_request(_: &WaterBody, _: u64, _: [f32; 3], _: [f32; 3], _: PlanarReflectionSettings) -> Option<PlanarReflectionRequest>
+water_shape_name	pub const fn water_shape_name(_: &WaterShape) -> &'static str
 wave_wet	pub mod wave_wet
 wave_wet::DRY_BASE	pub const DRY_BASE: f32
 wave_wet::DRY_SLOPE_MAX	pub const DRY_SLOPE_MAX: f32

@@ -562,6 +562,65 @@ pub(crate) fn preview_duplicate(
     entities: &[Entity],
     offset: Vec3,
 ) -> Result<(Vec<Entity>, CommandBatch), HierarchyError> {
+    let DuplicatePlan {
+        file,
+        top,
+        source_guids,
+        remap,
+    } = plan_duplicate(world, entities, offset)?;
+    let mut spawn = SpawnEntities {
+        file,
+        spawned_guids: Vec::new(),
+        spawned_entities: Vec::new(),
+    };
+    spawn.apply(world);
+    // Copies of non-root originals go under the original's parent (the scene file cannot
+    // name a parent outside itself, so the spawn put them at the root).
+    let mut relink = ReparentEntities::default();
+    let mut copies: Vec<Entity> = Vec::with_capacity(top.len());
+    for (&original, source) in top.iter().zip(&source_guids) {
+        let Some(copy_guid) = remap.get(source).copied() else {
+            continue;
+        };
+        let Some(copy) = guid_entity(world, copy_guid) else {
+            continue;
+        };
+        copies.push(copy);
+        if let Some(parent) = world.get::<ChildOf>(original).map(ChildOf::parent) {
+            relink.moves.push(ReparentMove {
+                entity: EntityKey::capture(world, copy),
+                old_parent: None,
+                new_parent: Some(EntityKey::capture(world, parent)),
+                old_local: None,
+                new_local: None,
+            });
+        }
+    }
+    relink.apply(world);
+    let batch = CommandBatch {
+        label: match top.len() {
+            1 => "Duplicate entity".to_string(),
+            n => format!("Duplicate {n} entities"),
+        },
+        commands: vec![Box::new(spawn), Box::new(relink)],
+    };
+    select_exactly(world, &copies);
+    Ok((copies, batch))
+}
+
+/// Validated scene records and the identities assigned to their copies, before spawning.
+pub(crate) struct DuplicatePlan {
+    pub(crate) file: regia_scene::format::SceneFile,
+    pub(crate) top: Vec<Entity>,
+    pub(crate) source_guids: Vec<Guid>,
+    pub(crate) remap: HashMap<Guid, Guid>,
+}
+
+pub(crate) fn plan_duplicate(
+    world: &mut World,
+    entities: &[Entity],
+    offset: Vec3,
+) -> Result<DuplicatePlan, HierarchyError> {
     validate_entities(world, entities)?;
     refuse_parent_cycles(world, entities)?;
     let top = top_level(world, entities);
@@ -637,44 +696,12 @@ pub(crate) fn preview_duplicate(
     // (ADR-7663). In the file, so redo brings the copy back with the same id.
     crate::shapes::fresh_capture_ids(world, &mut file.entities);
 
-    let mut spawn = SpawnEntities {
+    Ok(DuplicatePlan {
         file,
-        spawned_guids: Vec::new(),
-        spawned_entities: Vec::new(),
-    };
-    spawn.apply(world);
-    // Copies of non-root originals go under the original's parent (the scene file cannot
-    // name a parent outside itself, so the spawn put them at the root).
-    let mut relink = ReparentEntities::default();
-    let mut copies: Vec<Entity> = Vec::with_capacity(top.len());
-    for (&original, source) in top.iter().zip(&source_guids) {
-        let Some(copy_guid) = remap.get(source).copied() else {
-            continue;
-        };
-        let Some(copy) = guid_entity(world, copy_guid) else {
-            continue;
-        };
-        copies.push(copy);
-        if let Some(parent) = world.get::<ChildOf>(original).map(ChildOf::parent) {
-            relink.moves.push(ReparentMove {
-                entity: EntityKey::capture(world, copy),
-                old_parent: None,
-                new_parent: Some(EntityKey::capture(world, parent)),
-                old_local: None,
-                new_local: None,
-            });
-        }
-    }
-    relink.apply(world);
-    let batch = CommandBatch {
-        label: match top.len() {
-            1 => "Duplicate entity".to_string(),
-            n => format!("Duplicate {n} entities"),
-        },
-        commands: vec![Box::new(spawn), Box::new(relink)],
-    };
-    select_exactly(world, &copies);
-    Ok((copies, batch))
+        top,
+        source_guids,
+        remap,
+    })
 }
 
 /// The duplicate naming rule (ADR-7757): a name splits into a stem and an optional trailing

@@ -1637,3 +1637,183 @@ fn six_m_room_on_the_high_layout_variants() {
         let _ = room_surfaces_with(name, &settings, 3.0, &|| sealed_room_of_height(0.1, 3.0));
     }
 }
+
+/// KIF-0717: a settled probe whose crease stops being estimated while its wall remains listed in
+/// `ddgi_surface_word` must clear its stored crease-gradient sums immediately so lookup returns
+/// neutral and a later crease estimate with an opposite light direction cannot inherit stale
+/// gradient direction.
+#[test]
+fn kib_render_gi_probe_updates_gpu_vanished_crease_resets_while_wall_persists() {
+    let _gpu = SERIAL_GPU
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(device) = device() else {
+        return;
+    };
+    let mut renderer = FrameRenderer::new();
+    let settings = DdgiSettings {
+        cascades: 1,
+        dims: [6, 4, 6],
+        spacing: 1.0,
+        hysteresis: 0.75,
+        update_divisor: 1,
+        inactive_slowdown: 0,
+        irradiance_gradients: 1.0,
+        bake_on_caller: true,
+        min_proxy_radius: 0.2,
+        ..DdgiSettings::default()
+    };
+    renderer.set_ddgi_settings(settings.clone());
+    renderer.set_ddgi_enabled(Some(true));
+
+    let eye = [0.0, 1.0, 1.8];
+    let target = [0.0, 0.2, -1.0];
+    let make_scene = |wall_front_z: f32, bright_on_neg_x: bool| {
+        let mut meshes = Vec::new();
+        // Floor at y = -0.15 (top face at y = -0.15).
+        meshes.push(block([0.0, -0.65, 0.0], [10.0, 0.5, 10.0]));
+        // Thick back wall (2 m deep toward -z so neighbor (0, 0, -1) at z = -1.0 cannot escape
+        // when `wall_front_z == -0.50`, since max relocation is 0.45 m) split at x = 0.05 (off
+        // the neighbor cell's x = 0 plane) into a brightly emissive half and a dark half.
+        let mut left = block([-1.975, 1.5, wall_front_z - 1.0], [2.025, 2.5, 1.0]);
+        let mut right = block([2.025, 1.5, wall_front_z - 1.0], [1.975, 2.5, 1.0]);
+        left.material = if bright_on_neg_x { 1 } else { 2 };
+        right.material = if bright_on_neg_x { 2 } else { 1 };
+        meshes.push(left);
+        meshes.push(right);
+        let mut s = scene(eye, target, meshes);
+        s.directional = DirectionalLightUniform::new([0.0, -1.0, 0.0], [0.0; 3], 0.0);
+        s.ambient_lux = 0.0;
+        s.materials = vec![
+            grey(0.5),
+            LabMaterial {
+                base_color: [0.5, 0.5, 0.5, 1.0],
+                emissive: [40.0, 40.0, 40.0],
+                emissive_intensity: 1.0,
+                roughness: 0.9,
+                ..LabMaterial::default()
+            },
+            LabMaterial {
+                base_color: [0.05, 0.05, 0.05, 1.0],
+                emissive: [0.0; 3],
+                roughness: 0.9,
+                ..LabMaterial::default()
+            },
+        ];
+        s
+    };
+
+    // Layout offsets matching `DdgiState::data_words` (`ddgi_common.wgsl`).
+    let probes = settings.probe_count() as usize;
+    let packed_base = probes * (12 + 192 + 256 + 2);
+    let grad_base = packed_base + probes * 64;
+    // Floor face (+Y: j = 2) toward back wall (-Z: side c = 3) -> ci = 2 * 4 + 3 = 11.
+    // `along = cross(+Y, -Z) = (-1, 0, 0)`: plus = -X, minus = +X.
+    const CREASE_CI: usize = 11;
+    let grad_sums = |rb: &regia_render::DdgiReadback, slot: usize| -> [[f32; 4]; 3] {
+        let base = grad_base + (slot * 24 + CREASE_CI) * 12;
+        std::array::from_fn(|k| std::array::from_fn(|m| f32::from_bits(rb.data[base + k * 4 + m])))
+    };
+    let surface_word = |rb: &regia_render::DdgiReadback, slot: usize| rb.data[packed_base + slot * 64];
+    let find_slot = |rb: &regia_render::DdgiReadback, cell: [i32; 3]| -> usize {
+        (0..probes)
+            .find(|&i| {
+                let tag = rb.probe(i as u32).1;
+                [tag[0], tag[1], tag[2]] == cell
+            })
+            .unwrap_or_else(|| panic!("cell {cell:?} not in volume"))
+    };
+
+    // Phase 1: wall at z = -0.50 traps neighbor (0, 0, -1) inside the wall (inactive), so probe
+    // (0, 0, 0) estimates the crease toward -Z with bright light on -X (+along) and dark on +X (-along).
+    let phase1 = make_scene(-0.50, true);
+    converge(&mut renderer, &device, &phase1, 44);
+    let rb1 = renderer
+        .ddgi_read_back(&device)
+        .expect("readback 1")
+        .expect("probes ran");
+    let slot = find_slot(&rb1, [0, 0, 0]);
+    let nslot1 = find_slot(&rb1, [0, 0, -1]);
+    let (_, age1, _) = probe_record(&rb1, slot);
+    let (nstate1, _, _) = probe_record(&rb1, nslot1);
+    let backs1 = surface_word(&rb1, slot);
+    let floor_bits1 = (backs1 >> 10) & 31;
+    let wall_bits1 = (backs1 >> 20) & 31;
+    let sums1 = grad_sums(&rb1, slot);
+    assert!(age1 >= 32, "probe must be settled (age {age1})");
+    assert!(
+        nstate1 < 0.5,
+        "phase 1 neighbor (0, 0, -1) must be inside the wall (state {nstate1})"
+    );
+    assert!(
+        floor_bits1 > 0 && wall_bits1 > 0,
+        "probe must list floor ({floor_bits1}) and wall ({wall_bits1}) in backs"
+    );
+    assert!(
+        sums1[0][3] > 0.0 && sums1[1][3] > 0.0 && sums1[2][3] > 0.0,
+        "phase 1 must populate crease gradient sums: {sums1:?}"
+    );
+    let center1 = sums1[0][0] / sums1[0][3];
+    let plus1 = sums1[1][0] / sums1[1][3];
+    let minus1 = sums1[2][0] / sums1[2][3];
+    assert!(
+        minus1 < 0.75 * center1 && plus1 > minus1 * 1.4,
+        "phase 1 must fall off toward dark +X (-along): center={center1} plus(-X)={plus1} minus(+X)={minus1}"
+    );
+
+    // Phase 2: wall moves to z = -0.96 so neighbor (0, 0, -1) emerges in front of the wall
+    // (active, taking ownership of the crease so `crease_point` returns none for (0, 0, 0)),
+    // while the wall stays within `DDGI_SURFACE_REACH` (1.05 m) and remains listed in `backs`.
+    let phase2 = make_scene(-0.96, true);
+    converge(&mut renderer, &device, &phase2, 24);
+    let rb2 = renderer
+        .ddgi_read_back(&device)
+        .expect("readback 2")
+        .expect("probes ran");
+    let slot2 = find_slot(&rb2, [0, 0, 0]);
+    let nslot2 = find_slot(&rb2, [0, 0, -1]);
+    let (_, age2, _) = probe_record(&rb2, slot2);
+    let (nstate2, _, _) = probe_record(&rb2, nslot2);
+    let backs2 = surface_word(&rb2, slot2);
+    let wall_bits2 = (backs2 >> 20) & 31;
+    let sums2 = grad_sums(&rb2, slot2);
+    assert!(
+        age2 > age1,
+        "settled probe must not have restarted (age1={age1}, age2={age2})"
+    );
+    assert!(
+        nstate2 > 0.5,
+        "phase 2 neighbor (0, 0, -1) must be active in front of wall (state {nstate2})"
+    );
+    assert!(
+        wall_bits2 > 0,
+        "wall must remain listed in backs while crease estimation vanished (backs2={backs2:#x})"
+    );
+    assert_eq!(
+        sums2, [[0.0; 4]; 3],
+        "vanished crease gradient sums must reset to zero while wall persists (got {sums2:?})"
+    );
+
+    // Phase 3: wall returns to z = -0.50 with the light edge flipped (bright on +X, dark on -X).
+    // Even after a few updates, the new estimate must reflect the new direction (falloff toward -X,
+    // not stale falloff toward +X).
+    let phase3 = make_scene(-0.50, false);
+    converge(&mut renderer, &device, &phase3, 12);
+    let rb3 = renderer
+        .ddgi_read_back(&device)
+        .expect("readback 3")
+        .expect("probes ran");
+    let slot3 = find_slot(&rb3, [0, 0, 0]);
+    let sums3 = grad_sums(&rb3, slot3);
+    assert!(
+        sums3[0][3] > 0.0 && sums3[1][3] > 0.0 && sums3[2][3] > 0.0,
+        "phase 3 must re-populate crease gradient sums: {sums3:?}"
+    );
+    let center3 = sums3[0][0] / sums3[0][3];
+    let plus3 = sums3[1][0] / sums3[1][3];
+    let minus3 = sums3[2][0] / sums3[2][3];
+    assert!(
+        plus3 < 0.75 * center3 && minus3 > plus3 * 1.4,
+        "phase 3 must reflect flipped direction without stale inheritance: center={center3} plus(-X)={plus3} minus(+X)={minus3}"
+    );
+}

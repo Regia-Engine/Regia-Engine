@@ -16,6 +16,7 @@ regia_ecs = { workspace = true }
 regia_app = { workspace = true }
 regia_asset = { workspace = true }
 regia_scene = { workspace = true }
+regia_gen = { workspace = true }
 # `vehicle_track` steps through the lockstep tracked model (ADR-8551). Foundation crate: no ECS, GPU or
 # platform dependency of its own.
 regia_detsim = { workspace = true }
@@ -101,4 +102,9 @@ harness = false
 # `cargo bench -p regia_physics --bench body_removal`.
 [[bench]]
 name = "body_removal"
+harness = false
+
+# Per-step rapier-store sync cost under phys_v2 (pose write-back, collider poses, query pipeline).
+[[bench]]
+name = "rapier_sync"
 harness = false

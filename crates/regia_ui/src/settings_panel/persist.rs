@@ -53,7 +53,7 @@ impl From<&SettingsDocument> for FileBody {
 
 /// RON text of the persisted fields.
 pub fn export_ron(doc: &SettingsDocument) -> Result<String, SettingsPanelError> {
-    ron::ser::to_string_pretty(&FileBody::from(doc), ron::ser::PrettyConfig::default())
+    ron::ser::to_string_pretty(&FileBody::from(doc), regia_core::ron_pretty())
         .map_err(|err| SettingsPanelError::new(codes::IO, format!("could not encode settings: {err}")))
 }
 

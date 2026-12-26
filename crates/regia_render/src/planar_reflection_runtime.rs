@@ -19,8 +19,8 @@ use regia_scene::GlobalTransform;
 
 use crate::planar_reflection::{
     PlanarReflectionBudget, PlanarReflectionDecision, PlanarReflectionRequest, PlanarReflectionSettings,
-    PlanarReflectionSkip, ReflectionPlane, main_view_projection, plan_planar_reflections,
-    planar_reflection_view_id,
+    PlanarReflectionSkip, ReflectionPlane, WaterReflectionMode, WaterReflectionPolicy, main_view_projection,
+    plan_planar_reflections, plan_water_reflections, planar_reflection_view_id,
 };
 use crate::runtime::{ExtractedFrame, RuntimeRenderer};
 use crate::{RenderDevice, RenderSettings};
@@ -503,9 +503,11 @@ pub fn render_planar_reflections(
         return;
     };
     let horizontal_plus = extracted.quality.horizontal_plus;
+    let view_up = extracted.view_up(view_index);
     let Some((view, projection)) = main_view_projection(
         Vec3::from_array(camera.eye),
         Vec3::from_array(camera.target),
+        Vec3::from_array(view_up),
         camera.fov_y,
         camera.near,
         camera.far,
@@ -553,6 +555,7 @@ pub fn render_planar_reflections(
             let slot = slots.slot_for(*entity);
             row.view_id = Some(planar_reflection_view_id(slot));
             let scene = extracted.frame_scene(view_index, size[0], size[1]);
+            runtime.0.set_next_view_up(view_up);
             match runtime
                 .0
                 .render_planar_reflection(&device, slot, scene, request.plane, &request.settings)
@@ -577,6 +580,384 @@ pub fn render_planar_reflections(
     }
     slots.release_stale(&mut runtime.0);
     publish(stats);
+}
+
+/// First slot index reserved for water off-screen reflections (keeps their texture-view ids
+/// disjoint from explicit [`PlanarReflector`] slots `0..64`).
+pub const WATER_PLANAR_REFLECTION_SLOT_BASE: u32 = 64;
+
+/// One water body requesting an off-screen planar reflection this frame (ADR-15932).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaterReflectionRequest {
+    /// Entity owning the water body.
+    pub entity: Entity,
+    /// Shape label (`"plane"`, `"outline"`, `"ribbon"`, `"mesh"`).
+    pub shape: &'static str,
+    /// Plane, bounds and reflection settings derived for the current camera.
+    pub request: PlanarReflectionRequest,
+}
+
+/// Optional host or agent overrides applied on top of [`WaterReflectionPolicy::for_preset`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct WaterReflectionOverrides {
+    /// Forced off-screen reflection strategy (`None` follows the tier preset).
+    pub mode: Option<WaterReflectionMode>,
+    /// Forced resolution scale (`None` follows the tier preset).
+    pub resolution_scale: Option<f32>,
+    /// Forced distance limit in meters (`None` follows the tier preset).
+    pub max_distance: Option<f32>,
+    /// Forced oblique clip-plane bias in meters (`None` follows the tier preset).
+    pub clip_plane_bias: Option<f32>,
+    /// Forced far-plane draw distance clamp in meters (`None` follows the tier preset).
+    pub max_draw_distance: Option<f32>,
+    /// Forced SSR blending toggle (`None` follows the tier preset).
+    pub ssr_blend: Option<bool>,
+}
+
+impl WaterReflectionOverrides {
+    /// Applies every set override to `policy` and sanitizes the result.
+    #[must_use]
+    pub fn apply_to(&self, mut policy: WaterReflectionPolicy) -> WaterReflectionPolicy {
+        if let Some(mode) = self.mode {
+            policy.mode = mode;
+        }
+        if let Some(scale) = self.resolution_scale {
+            policy.settings.resolution_scale = scale;
+        }
+        if let Some(distance) = self.max_distance {
+            policy.settings.max_distance = distance;
+        }
+        if let Some(bias) = self.clip_plane_bias {
+            policy.settings.clip_plane_bias = bias;
+        }
+        if let Some(draw_distance) = self.max_draw_distance {
+            policy.detail.max_draw_distance = draw_distance;
+        }
+        if let Some(ssr_blend) = self.ssr_blend {
+            policy.ssr_blend = ssr_blend;
+        }
+        policy.sanitized()
+    }
+}
+
+/// Per-frame queue of water off-screen reflection requests populated by `WaterPlugin` before
+/// `render_water_reflections` runs (ADR-15932).
+#[derive(Resource, Debug, Clone, Default)]
+pub struct WaterReflectionQueue {
+    /// Whether scene-wide off-screen water reflections are enabled.
+    pub enabled: bool,
+    /// Optional overrides on top of the active preset's [`WaterReflectionPolicy`].
+    pub overrides: WaterReflectionOverrides,
+    /// Water bodies asking for an off-screen reflection this frame.
+    pub requests: Vec<WaterReflectionRequest>,
+}
+
+/// One water body row in [`WaterReflectionStats`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaterReflectionRow {
+    /// Water body entity (`Entity::to_bits`).
+    pub entity: u64,
+    /// Shape label (`"plane"`, `"outline"`, `"ribbon"`, `"mesh"`).
+    pub shape: String,
+    /// Distance (m) from the camera to the water body's bounds.
+    pub distance: f32,
+    /// Reflection texture size (px) planned or drawn.
+    pub size: [u32; 2],
+    /// Reflection plane `(nx, ny, nz, offset)` in frame world space.
+    pub plane: [f32; 4],
+    /// Why this body did not get a reflection view (`None` when drawn).
+    pub skip: Option<PlanarReflectionSkip>,
+    /// Texture view id holding the reflection (`None` when no slot is bound).
+    pub view_id: Option<u64>,
+    /// CPU time of this reflection view, ms.
+    pub cpu_ms: f32,
+    /// GPU time of this reflection view, ms.
+    pub gpu_ms: f32,
+    /// Error message when a planned view failed to render.
+    pub error: Option<String>,
+}
+
+/// Published snapshot of what [`render_water_reflections`] did on the newest `Render` schedule
+/// (ADR-15932).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaterReflectionStats {
+    /// Whether scene-wide water off-screen reflections were enabled.
+    pub enabled: bool,
+    /// Active render preset used to derive the tier policy.
+    pub preset: crate::RenderProfilePreset,
+    /// Effective water off-screen reflection policy after overrides.
+    pub policy: WaterReflectionPolicy,
+    /// Whether hardware ray-traced reflections (`rt_reflections`) cover translucent water surfaces
+    /// (false: `rt_reflections` runs before translucent water passes).
+    pub rt_reflections_cover_water: bool,
+    /// Water bodies evaluated this frame.
+    pub bodies: u32,
+    /// Water reflection views drawn this frame.
+    pub drawn: u32,
+    /// Texels drawn across water reflection views this frame.
+    pub texels: u64,
+    /// Total CPU time of water reflection views, ms.
+    pub cpu_ms: f32,
+    /// Total GPU time of water reflection views, ms.
+    pub gpu_ms: f32,
+    /// Per-body reflection decisions in request order.
+    pub rows: Vec<WaterReflectionRow>,
+    /// Publication counter (1-based; 0 before the first frame).
+    pub seq: u64,
+}
+
+impl Default for WaterReflectionStats {
+    fn default() -> Self {
+        EMPTY_WATER_STATS
+    }
+}
+
+const EMPTY_WATER_STATS: WaterReflectionStats = WaterReflectionStats {
+    enabled: false,
+    preset: crate::RenderProfilePreset::DesktopHigh,
+    policy: WaterReflectionPolicy::for_preset(crate::RenderProfilePreset::DesktopHigh),
+    rt_reflections_cover_water: false,
+    bodies: 0,
+    drawn: 0,
+    texels: 0,
+    cpu_ms: 0.0,
+    gpu_ms: 0.0,
+    rows: Vec::new(),
+    seq: 0,
+};
+
+static WATER_STATS: std::sync::Mutex<WaterReflectionStats> = std::sync::Mutex::new(EMPTY_WATER_STATS);
+
+fn publish_water(stats: WaterReflectionStats) {
+    let mut slot = WATER_STATS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let seq = slot.seq + 1;
+    *slot = WaterReflectionStats { seq, ..stats };
+}
+
+/// The newest frame's [`WaterReflectionStats`] (empty with `seq == 0` before the first frame).
+#[must_use]
+pub fn water_reflection_stats() -> WaterReflectionStats {
+    WATER_STATS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Core render resources consumed by [`render_water_reflections`].
+type WaterRenderCore<'w> = (
+    Option<Res<'w, RenderDevice>>,
+    Option<Res<'w, ExtractedFrame>>,
+    Option<ResMut<'w, RuntimeRenderer>>,
+    Option<Res<'w, RenderSettings>>,
+);
+
+/// Viewport sizing and warm-state resources consumed by [`render_water_reflections`].
+type WaterViewportState<'w> = (
+    Option<Res<'w, crate::surface::WindowSurfaces>>,
+    Option<Res<'w, crate::headless_draw::HeadlessViewDraw>>,
+    Option<Res<'w, crate::GameFrameWarm>>,
+);
+
+/// Releases stale water slots offset by [`WATER_PLANAR_REFLECTION_SLOT_BASE`].
+fn release_stale_water_slots(slots: &mut PlanarReflectionSlots, renderer: &mut crate::FrameRenderer) {
+    let frame = slots.frame;
+    let stale: Vec<Entity> = slots
+        .slots
+        .iter()
+        .filter(|(_, (_, drawn))| frame.saturating_sub(*drawn) > SLOT_RELEASE_FRAMES)
+        .map(|(entity, _)| *entity)
+        .collect();
+    for entity in stale {
+        if let Some((slot, _)) = slots.slots.remove(&entity) {
+            renderer.drop_planar_reflection(WATER_PLANAR_REFLECTION_SLOT_BASE + slot);
+            slots.free.push(slot);
+        }
+    }
+}
+
+/// `Render`: plans and renders budgeted off-screen planar reflections for queued water bodies
+/// ([`WaterReflectionQueue`], ADR-15932) right after [`render_planar_reflections`] and before
+/// window/headless views draw. Scenes without queued water bodies perform zero GPU work.
+#[tracing::instrument(skip_all)]
+pub fn render_water_reflections(
+    (device, extracted, runtime, settings): WaterRenderCore<'_>,
+    (surfaces, headless_draw, game_warm): WaterViewportState<'_>,
+    queue: Option<Res<WaterReflectionQueue>>,
+    mut slots: Local<PlanarReflectionSlots>,
+    (overrides, scalar_overlays, shading, skinning): SideTables<'_>,
+) {
+    let _mem = regia_core::memory::enter_owner(&crate::heap_owners::FRAME);
+    let (Some(device), Some(extracted), Some(mut runtime)) = (device, extracted, runtime) else {
+        return;
+    };
+    if game_warm
+        .as_deref()
+        .is_some_and(crate::GameFrameWarm::holds_scene)
+    {
+        return;
+    }
+    slots.frame += 1;
+    let preset = settings
+        .as_deref()
+        .and_then(RenderSettings::preset)
+        .unwrap_or_else(crate::RenderProfilePreset::runtime_default);
+    let base_policy = WaterReflectionPolicy::for_preset(preset);
+    let (enabled, policy, water_requests) = match queue.as_deref() {
+        Some(q) => (
+            q.enabled,
+            q.overrides.apply_to(base_policy),
+            q.requests.as_slice(),
+        ),
+        None => (false, base_policy, &[][..]),
+    };
+    let mut stats = WaterReflectionStats {
+        enabled,
+        preset,
+        policy,
+        rt_reflections_cover_water: false,
+        bodies: water_requests.len() as u32,
+        ..WaterReflectionStats::default()
+    };
+    if water_requests.is_empty() || !extracted.is_renderable() {
+        release_stale_water_slots(&mut slots, &mut runtime.0);
+        publish_water(stats);
+        return;
+    }
+    let primary = extracted
+        .window_view_refs()
+        .first()
+        .map(|(index, view)| (*index, view.camera, view.viewport));
+    let surfaces = surfaces.as_deref();
+    let size = primary.and_then(|(_, _, viewport)| {
+        primary_view_size(
+            viewport,
+            surfaces.and_then(crate::surface::WindowSurfaces::primary_size),
+            surfaces.is_some_and(|surfaces| surfaces.created_total() > 0),
+            headless_draw
+                .as_deref()
+                .and_then(crate::headless_draw::HeadlessViewDraw::size),
+        )
+    });
+    let (Some((view_index, camera, _)), Some(size)) = (primary, size) else {
+        release_stale_water_slots(&mut slots, &mut runtime.0);
+        publish_water(stats);
+        return;
+    };
+    let horizontal_plus = extracted.quality.horizontal_plus;
+    let view_up = extracted.view_up(view_index);
+    let Some((view, projection)) = main_view_projection(
+        Vec3::from_array(camera.eye),
+        Vec3::from_array(camera.target),
+        Vec3::from_array(view_up),
+        camera.fov_y,
+        camera.near,
+        camera.far,
+        horizontal_plus,
+        size,
+    ) else {
+        release_stale_water_slots(&mut slots, &mut runtime.0);
+        publish_water(stats);
+        return;
+    };
+    let planar_requests: Vec<PlanarReflectionRequest> = water_requests
+        .iter()
+        .map(|item| {
+            let mut req = item.request;
+            // Apply policy overrides cleanly when a body used the tier defaults.
+            if let Some(scale) = queue.as_deref().and_then(|q| q.overrides.resolution_scale) {
+                req.settings.resolution_scale = scale;
+            }
+            if let Some(dist) = queue.as_deref().and_then(|q| q.overrides.max_distance) {
+                req.settings.max_distance = dist;
+            }
+            if let Some(bias) = queue.as_deref().and_then(|q| q.overrides.clip_plane_bias) {
+                req.settings.clip_plane_bias = bias;
+            }
+            req
+        })
+        .collect();
+    let decisions = plan_water_reflections(
+        Vec3::from_array(camera.eye),
+        projection * view,
+        size,
+        &planar_requests,
+        &policy,
+    );
+    if decisions.iter().any(PlanarReflectionDecision::drawn) {
+        crate::runtime::sync_view_tables(
+            &mut runtime.0,
+            &extracted,
+            crate::runtime::ViewTables {
+                overrides: overrides.as_deref(),
+                scalar_overlays: scalar_overlays.as_deref(),
+                shading: shading.as_deref(),
+                skinning: skinning.as_deref(),
+            },
+        );
+    }
+    for ((decision, req), item) in decisions.iter().zip(&planar_requests).zip(water_requests) {
+        let plane = req.plane;
+        let mut row = WaterReflectionRow {
+            entity: item.entity.to_bits(),
+            shape: item.shape.to_owned(),
+            distance: decision.distance,
+            size: decision.size,
+            plane: [plane.normal.x, plane.normal.y, plane.normal.z, plane.offset],
+            skip: decision.skip,
+            view_id: slots
+                .slot_of(item.entity)
+                .map(|s| planar_reflection_view_id(WATER_PLANAR_REFLECTION_SLOT_BASE + s)),
+            cpu_ms: 0.0,
+            gpu_ms: 0.0,
+            error: None,
+        };
+        if decision.drawn() {
+            if runtime
+                .0
+                .has_planar_reflection_near(camera.eye, camera.target, view_up, plane)
+            {
+                // An explicit PlanarReflector already rendered a view for this plane this frame.
+                stats.rows.push(row);
+                continue;
+            }
+            let slot = WATER_PLANAR_REFLECTION_SLOT_BASE + slots.slot_for(item.entity);
+            row.view_id = Some(planar_reflection_view_id(slot));
+            let scene = extracted.frame_scene(view_index, size[0], size[1]);
+            let spec = crate::frame::SizedPlanarSpec {
+                plane,
+                settings: req.settings,
+                detail: policy.detail,
+                size: decision.size,
+            };
+            runtime.0.set_next_view_up(view_up);
+            match runtime
+                .0
+                .render_planar_reflection_sized(&device, slot, scene, spec)
+            {
+                Ok(frame) => {
+                    stats.drawn += 1;
+                    stats.texels += u64::from(frame.size[0]) * u64::from(frame.size[1]);
+                    stats.cpu_ms += frame.timing.cpu_ms;
+                    stats.gpu_ms += frame.timing.gpu_ms;
+                    row.size = frame.size;
+                    row.cpu_ms = frame.timing.cpu_ms;
+                    row.gpu_ms = frame.timing.gpu_ms;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "regia_render",
+                        "water off-screen reflection slot {slot} failed: {err}"
+                    );
+                    row.error = Some(err.to_string());
+                }
+            }
+        }
+        stats.rows.push(row);
+    }
+    release_stale_water_slots(&mut slots, &mut runtime.0);
+    publish_water(stats);
 }
 
 #[cfg(test)]
@@ -691,5 +1072,33 @@ mod tests {
         assert_eq!(slots.slot_for(b), 1);
         assert_eq!(slots.slot_for(a), 0);
         assert_eq!(slots.slot_of(b), Some(1));
+    }
+
+    #[test]
+    fn water_reflection_overrides_patch_and_sanitize_policy() {
+        let base = WaterReflectionPolicy::for_preset(crate::RenderProfilePreset::Deck);
+        let overrides = WaterReflectionOverrides {
+            mode: Some(WaterReflectionMode::PlanarWithSsr),
+            resolution_scale: Some(0.5),
+            max_distance: Some(220.0),
+            clip_plane_bias: Some(0.08),
+            max_draw_distance: Some(160.0),
+            ssr_blend: Some(true),
+        };
+        let patched = overrides.apply_to(base);
+        assert_eq!(patched.mode, WaterReflectionMode::PlanarWithSsr);
+        assert_eq!(patched.settings.resolution_scale, 0.5);
+        assert_eq!(patched.settings.max_distance, 220.0);
+        assert_eq!(patched.settings.clip_plane_bias, 0.08);
+        assert_eq!(patched.detail.max_draw_distance, 160.0);
+        assert!(patched.ssr_blend);
+        // Water reflection view ids sit apart from explicit reflector slots 0..64.
+        assert_ne!(
+            planar_reflection_view_id(0),
+            planar_reflection_view_id(WATER_PLANAR_REFLECTION_SLOT_BASE)
+        );
+        assert!(crate::is_planar_reflection_view(Some(planar_reflection_view_id(
+            WATER_PLANAR_REFLECTION_SLOT_BASE
+        ))));
     }
 }

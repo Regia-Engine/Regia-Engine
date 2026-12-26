@@ -22,7 +22,9 @@ mints, `.regia/agent/mcp_http_token` of this project, a regular file (not a link
 is refused and nothing is printed. A server started with `--token-file` uses your own file, which the helper
 refuses: read that file directly.
 
-Every request carries the token: `Authorization: Bearer <contents of token_file>`. A token is
+Every request carries the token: `Authorization: Bearer <contents of token_file>`. The scheme is
+case-insensitive (`BEARER` and `Bearer` are the same scheme); the token is compared exactly, and a
+second scheme such as `Basic` is refused. A token is
 minted per launch into `.regia/agent/mcp_http_token` (mode 0600 on Unix, an owner-only DACL on Windows, ADR-5489); `--token-file FILE`
 uses an owner-provided token instead (at least 16 printable ASCII characters; on Unix the file must
 not be readable by group or others, else the command exits and asks for `chmod 600`).

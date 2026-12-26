@@ -28,7 +28,7 @@ const SCRIPT_TIMEOUT: Duration = Duration::from_secs(120);
 const LIST_TIMEOUT_MS: u64 = 90_000;
 
 fn project(tag: &str, read_only: bool) -> PathBuf {
-    let root = regia_test_utils::unique_temp_dir(tag);
+    let root = regia_test_utils::unique_drive_project(tag);
     if read_only {
         let state = root.join(regia_core::brand::PROJECT_STATE_DIR);
         std::fs::create_dir_all(&state).expect("state folder");

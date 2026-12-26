@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `.meta` sidecar format v4 (`docs/specs/12-assets.md` § 1, `docs/specs/23` § 5,
+//! `.meta` sidecar format v5 (`docs/specs/12-assets.md` § 1, `docs/specs/23` § 5,
 //! `docs/formats/meta.md`). v2 (ADR-7819) adds the importer setting `lossless_clips`; a v1 file
 //! migrates with it off. v3 (ADR-10569) adds `support_box` and `sites` to the glTF importer's
-//! glTF importer's `fracture` block; a v2 file migrates without them (a v2 importer ignored both).
-//! v4 (ADR-13933, ADR-13956) adds `lossless_clip_names`; a v3 file migrates without that key (a
-//! v3 importer ignored it). The same unreleased v4 adds `BvhRetarget.setup`, a project path
-//! to a `.retarget.ron` file (ADR-14068); it needs no additional settings transformation.
+//! `fracture` block; a v2 file migrates without them (a v2 importer ignored both). v4 (ADR-13933,
+//! ADR-13956, ADR-14068) adds `lossless_clip_names` and `BvhRetarget.setup`; a v3 file migrates
+//! without `lossless_clip_names` (a v3 importer ignored it). v5 (ADR-16599) adds static mesh
+//! `attach_points`; a v4 file migrates without them (a v4 importer ignored the key). Every step
+//! preserves every unrelated setting.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,8 +20,9 @@ use crate::id::AssetId;
 /// Current `.meta` format version (v1 frozen at M4; v2 adds the `lossless_clips` importer
 /// setting, ADR-7819; v3 stores fracture bias, clustering, `support_box` and `sites` inside
 /// `settings`, ADR-10405, ADR-10569; v4 adds the per-clip `lossless_clip_names` list,
-/// ADR-13933, ADR-13956, and the BVH retarget setup path, ADR-14068).
-pub const META_FORMAT_VERSION: u32 = 4;
+/// ADR-13933, ADR-13956, and the BVH retarget setup path, ADR-14068; v5 adds static mesh
+/// `attach_points`, ADR-16599).
+pub const META_FORMAT_VERSION: u32 = 5;
 
 /// The importer settings key (`.meta` v2, ADR-7819) that keeps every animation clip a source
 /// produces lossless at cook: `settings: "(lossless_clips: true)"`. Read by
@@ -32,6 +34,18 @@ pub const LOSSLESS_CLIPS_KEY: &str = "lossless_clips";
 /// means the source-wide bool applies and key reduction still runs. Hashed into
 /// [`meta_schema_fingerprint`] so `cargo xtask check-formats` tracks the v4 step.
 pub const LOSSLESS_CLIP_NAMES_KEY: &str = "lossless_clip_names";
+
+/// The importer settings key (`.meta` v5, ADR-13598, ADR-16599) holding named
+/// mesh-space attachment points on static meshes (`gltf`, `fbx`, `obj`, `ply`, `stl`, `usd`).
+/// Absent means empty. Hashed into [`meta_schema_fingerprint`] so `cargo xtask check-formats`
+/// tracks the schema.
+pub const ATTACH_POINTS_KEY: &str = "attach_points";
+
+/// Maximum number of static attachment points permitted on a single mesh `.meta` sidecar.
+pub const MAX_ATTACH_POINTS: usize = 1024;
+
+/// Maximum byte length of a static attachment point name.
+pub const MAX_ATTACH_POINT_NAME_LEN: usize = 256;
 
 /// The importer settings keys `.meta` v2 added on top of v1's (ADR-7819). Hashed into
 /// [`meta_schema_fingerprint`], so `cargo xtask check-formats` sees a change to the list.
@@ -133,6 +147,281 @@ pub fn clip_cooks_lossless(settings: Option<&str>, clip_name: &str) -> Result<bo
 /// The errors of [`lossless_clip_names`].
 pub fn clip_skips_key_reduction(settings: Option<&str>, clip_name: &str) -> Result<bool, String> {
     Ok(lossless_clip_names(settings)?.is_some_and(|names| names.iter().any(|name| name == clip_name)))
+}
+
+/// Default unit identity quaternion `(x, y, z, w)` for [`StaticAttachPoint::rotation`].
+#[must_use]
+pub const fn default_attach_point_rotation() -> [f32; 4] {
+    [0.0, 0.0, 0.0, 1.0]
+}
+
+/// One named attachment point on a static mesh in mesh space (`.meta` v5, ADR-13598, ADR-16599).
+///
+/// Stored under [`ATTACH_POINTS_KEY`] (`attach_points`) in mesh importer `.meta` settings.
+/// `position` is meters in mesh space; `rotation` is a unit quaternion `(x, y, z, w)` in mesh
+/// space (default identity `(0.0, 0.0, 0.0, 1.0)`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticAttachPoint {
+    /// Unique non-empty name per mesh (no leading/trailing whitespace or control characters).
+    pub name: String,
+    /// Mesh-space position `(x, y, z)` in meters.
+    #[serde(default)]
+    pub position: [f32; 3],
+    /// Mesh-space orientation quaternion `(x, y, z, w)` (unit length; default identity).
+    #[serde(default = "default_attach_point_rotation")]
+    pub rotation: [f32; 4],
+}
+
+impl StaticAttachPoint {
+    /// Constructs a static attachment point with explicit mesh-space position and quaternion.
+    #[must_use]
+    pub fn new(name: impl Into<String>, position: [f32; 3], rotation: [f32; 4]) -> Self {
+        Self {
+            name: name.into(),
+            position,
+            rotation,
+        }
+    }
+
+    /// Constructs a static attachment point at the mesh origin with identity rotation.
+    #[must_use]
+    pub fn at_origin(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            position: [0.0, 0.0, 0.0],
+            rotation: default_attach_point_rotation(),
+        }
+    }
+
+    /// Validates the point's name, finite position, and unit finite quaternion.
+    ///
+    /// # Errors
+    ///
+    /// A message describing the first invalid field.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_attach_point_name(&self.name)?;
+        if !self.position.iter().all(|v| v.is_finite()) {
+            return Err(format!(
+                "attach point {:?}: position must have finite coordinates",
+                self.name
+            ));
+        }
+        if !self.rotation.iter().all(|v| v.is_finite()) {
+            return Err(format!(
+                "attach point {:?}: rotation must have finite quaternion components",
+                self.name
+            ));
+        }
+        let len_sq: f32 = self.rotation.iter().map(|v| v * v).sum();
+        if !len_sq.is_finite() || len_sq <= 1.0e-12 {
+            return Err(format!(
+                "attach point {:?}: rotation quaternion must be non-zero",
+                self.name
+            ));
+        }
+        if (len_sq - 1.0).abs() > 1.0e-2 {
+            return Err(format!(
+                "attach point {:?}: rotation quaternion must be unit length (got norm^2 = {len_sq})",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates name, finite position, and non-zero finite quaternion, returning a copy whose
+    /// quaternion is normalized to unit length.
+    ///
+    /// # Errors
+    ///
+    /// A message when the name is invalid, any coordinate is non-finite, or the quaternion has
+    /// near-zero length.
+    pub fn normalized(&self) -> Result<Self, String> {
+        validate_attach_point_name(&self.name)?;
+        if !self.position.iter().all(|v| v.is_finite()) {
+            return Err(format!(
+                "attach point {:?}: position must have finite coordinates",
+                self.name
+            ));
+        }
+        if !self.rotation.iter().all(|v| v.is_finite()) {
+            return Err(format!(
+                "attach point {:?}: rotation must have finite quaternion components",
+                self.name
+            ));
+        }
+        let len_sq: f32 = self.rotation.iter().map(|v| v * v).sum();
+        if !len_sq.is_finite() || len_sq <= 1.0e-12 {
+            return Err(format!(
+                "attach point {:?}: rotation quaternion must be non-zero",
+                self.name
+            ));
+        }
+        let inv = len_sq.sqrt().recip();
+        Ok(Self {
+            name: self.name.clone(),
+            position: self.position,
+            rotation: [
+                self.rotation[0] * inv,
+                self.rotation[1] * inv,
+                self.rotation[2] * inv,
+                self.rotation[3] * inv,
+            ],
+        })
+    }
+
+    /// Column-major 4×4 mesh-space transform matrix for cooked [`crate::PrefabSocket`] output.
+    #[must_use]
+    pub fn to_local_matrix(&self) -> [f32; 16] {
+        let q = regia_core::math::Quat::from_xyzw(
+            self.rotation[0],
+            self.rotation[1],
+            self.rotation[2],
+            self.rotation[3],
+        )
+        .normalize();
+        regia_core::math::Mat4::from_rotation_translation(
+            q,
+            regia_core::math::Vec3::from_array(self.position),
+        )
+        .to_cols_array()
+    }
+}
+
+/// Validates a static attachment point name.
+///
+/// # Errors
+///
+/// A message when `name` is empty, has leading/trailing whitespace, contains control characters,
+/// or exceeds [`MAX_ATTACH_POINT_NAME_LEN`] bytes.
+pub fn validate_attach_point_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("attach point name must not be empty".to_string());
+    }
+    if name.trim() != name {
+        return Err(format!(
+            "attach point name {name:?} must not have leading or trailing whitespace"
+        ));
+    }
+    if name.len() > MAX_ATTACH_POINT_NAME_LEN {
+        return Err(format!(
+            "attach point name {name:?} exceeds {MAX_ATTACH_POINT_NAME_LEN} bytes"
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(format!(
+            "attach point name {name:?} must not contain control characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a mesh's static attachment point list: cap, per-point fields, and per-mesh name
+/// uniqueness.
+///
+/// # Errors
+///
+/// A message describing the first violation.
+pub fn validate_attach_points(points: &[StaticAttachPoint]) -> Result<(), String> {
+    if points.len() > MAX_ATTACH_POINTS {
+        return Err(format!(
+            "{ATTACH_POINTS_KEY} exceeds the cap of {MAX_ATTACH_POINTS} entries (got {})",
+            points.len()
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for point in points {
+        point.validate()?;
+        if !seen.insert(point.name.as_str()) {
+            return Err(format!("duplicate attach point name {:?}", point.name));
+        }
+    }
+    Ok(())
+}
+
+/// Reads and validates static mesh attachment points from a `.meta` `settings` string.
+///
+/// Blank settings, settings that do not parse as a RON object, or settings without
+/// [`ATTACH_POINTS_KEY`] return an empty list. A present key with invalid RON, invalid fields, or
+/// duplicate names returns an error.
+///
+/// # Errors
+///
+/// A message when [`ATTACH_POINTS_KEY`] is present but malformed or fails validation.
+pub fn static_attach_points(settings: Option<&str>) -> Result<Vec<StaticAttachPoint>, String> {
+    let Some(text) = settings.filter(|s| !s.trim().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let Ok(object) = crate::import_rules::SettingsObject::parse(text) else {
+        return Ok(Vec::new());
+    };
+    let Some(raw) = object.get(ATTACH_POINTS_KEY).map(str::trim) else {
+        return Ok(Vec::new());
+    };
+    let points: Vec<StaticAttachPoint> = ron::from_str(raw)
+        .map_err(|e| format!("{ATTACH_POINTS_KEY} must be a list of attachment points: {e}"))?;
+    validate_attach_points(&points)?;
+    Ok(points)
+}
+
+/// Formats static attachment points as canonical compact RON.
+#[must_use]
+pub fn format_attach_points_ron(points: &[StaticAttachPoint]) -> String {
+    let quote = |s: &str| ron::ser::to_string(&s).unwrap_or_else(|_| format!("{s:?}"));
+    let entries: Vec<String> = points
+        .iter()
+        .map(|p| {
+            format!(
+                "(name: {}, position: ({:?}, {:?}, {:?}), rotation: ({:?}, {:?}, {:?}, {:?}))",
+                quote(&p.name),
+                p.position[0],
+                p.position[1],
+                p.position[2],
+                p.rotation[0],
+                p.rotation[1],
+                p.rotation[2],
+                p.rotation[3],
+            )
+        })
+        .collect();
+    format!("[{}]", entries.join(", "))
+}
+
+/// Returns `settings` updated with `points` under [`ATTACH_POINTS_KEY`], preserving every
+/// unrelated setting key, value text, and order.
+///
+/// When `points` is empty, [`ATTACH_POINTS_KEY`] is removed (returning `None` if no other fields
+/// remain). Existing non-blank `settings` that fail to parse as a RON object return an error so
+/// unrelated settings are never silently discarded.
+///
+/// # Errors
+///
+/// Validation errors from [`validate_attach_points`], or a parse error on existing `settings`.
+pub fn with_static_attach_points(
+    settings: Option<&str>,
+    points: &[StaticAttachPoint],
+) -> Result<Option<String>, String> {
+    validate_attach_points(points)?;
+    let mut object = match settings.filter(|s| !s.trim().is_empty()) {
+        Some(text) => crate::import_rules::SettingsObject::parse(text)
+            .map_err(|e| format!("existing settings do not parse as a RON object: {e}"))?,
+        None => crate::import_rules::SettingsObject::default(),
+    };
+    if points.is_empty() {
+        object.fields.retain(|(name, _)| name != ATTACH_POINTS_KEY);
+        return Ok((!object.fields.is_empty()).then(|| object.to_ron()));
+    }
+    let formatted = format_attach_points_ron(points);
+    if let Some((_, slot)) = object
+        .fields
+        .iter_mut()
+        .find(|(name, _)| name == ATTACH_POINTS_KEY)
+    {
+        *slot = formatted;
+    } else {
+        object.fields.push((ATTACH_POINTS_KEY.to_string(), formatted));
+    }
+    Ok(Some(object.to_ron()))
 }
 
 /// Provenance block on a source asset (`specs/23` § 5).
@@ -322,7 +611,8 @@ impl MetaSidecar {
 }
 
 /// The built-in migration chain for `.meta`: `v1 → v2` (ADR-7819), `v2 → v3` (ADR-10405 and
-/// ADR-10569), and `v3 → v4` (ADR-13933, ADR-13956). The same chain runs in `regia upgrade-project`.
+/// ADR-10569), `v3 → v4` (ADR-13933, ADR-13956), and `v4 → v5` (ADR-16599). The same chain runs in
+/// `regia upgrade-project`.
 fn builtin_migrations() -> &'static [VersionStep<MetaSidecar>] {
     &[
         VersionStep {
@@ -340,15 +630,29 @@ fn builtin_migrations() -> &'static [VersionStep<MetaSidecar>] {
             to: 4,
             migrate: migrate_v3_to_v4,
         },
+        VersionStep {
+            from: 4,
+            to: 5,
+            migrate: migrate_v4_to_v5,
+        },
     ]
 }
 
-/// `.meta` v3 → v4: v4 clip importers read [`LOSSLESS_CLIP_NAMES_KEY`] from `settings`, v3 ones
-/// ignored it. The step drops that key so an upgraded v3 file keeps the cook it had (ADR-13933,
+/// `.meta` v4 → v5: v5 mesh importers read [`ATTACH_POINTS_KEY`] from `settings`, while v4 ones
+/// ignored it. The step drops the key so an upgraded v4 file keeps the cook and the empty
+/// attachment list it had (ADR-16599). Every other field keeps its value text and order;
+/// unparseable settings are left alone.
+fn migrate_v4_to_v5(meta: &mut MetaSidecar) -> Result<(), String> {
+    meta.settings = settings_without_key(meta.settings.take(), ATTACH_POINTS_KEY);
+    Ok(())
+}
+
+/// `.meta` v3 → v4: v4 importers read [`LOSSLESS_CLIP_NAMES_KEY`] from `settings`, while v3 ones
+/// ignored it. The step drops the key so an upgraded v3 file keeps the cook it had (ADR-13933,
 /// ADR-13956). Every other field keeps its value text and order; unparseable settings are left
 /// alone.
 fn migrate_v3_to_v4(meta: &mut MetaSidecar) -> Result<(), String> {
-    meta.settings = settings_without_lossless_clip_names(meta.settings.take());
+    meta.settings = settings_without_key(meta.settings.take(), LOSSLESS_CLIP_NAMES_KEY);
     Ok(())
 }
 
@@ -396,15 +700,15 @@ fn settings_without_v3_fracture_keys(settings: Option<String>) -> Option<String>
     Some(object.to_ron())
 }
 
-/// `settings` with [`LOSSLESS_CLIP_NAMES_KEY`] removed: unchanged when it has none or does not
-/// parse, `None` when it was the only field. A v2 importer ignored the key (ADR-13933).
-fn settings_without_lossless_clip_names(settings: Option<String>) -> Option<String> {
+/// `settings` with the field `key` removed: unchanged when it has none or does not parse, `None`
+/// when it was the only field.
+fn settings_without_key(settings: Option<String>, key: &str) -> Option<String> {
     let text = settings?;
     let Ok(mut object) = crate::import_rules::SettingsObject::parse(&text) else {
         return Some(text);
     };
     let before = object.fields.len();
-    object.fields.retain(|(name, _)| name != LOSSLESS_CLIP_NAMES_KEY);
+    object.fields.retain(|(name, _)| name != key);
     if object.fields.len() == before {
         Some(text)
     } else if object.fields.is_empty() {
@@ -420,26 +724,8 @@ fn settings_without_lossless_clip_names(settings: Option<String>) -> Option<Stri
 /// value text and order. Settings that do not parse as a RON object are left alone (no v1 importer
 /// read the key from them either).
 fn migrate_v1_to_v2(meta: &mut MetaSidecar) -> Result<(), String> {
-    meta.settings = settings_without_lossless_clips(meta.settings.take());
+    meta.settings = settings_without_key(meta.settings.take(), LOSSLESS_CLIPS_KEY);
     Ok(())
-}
-
-/// `settings` with the [`LOSSLESS_CLIPS_KEY`] field removed: unchanged when it has none or does not
-/// parse, `None` when it was the only field.
-fn settings_without_lossless_clips(settings: Option<String>) -> Option<String> {
-    let text = settings?;
-    let Ok(mut object) = crate::import_rules::SettingsObject::parse(&text) else {
-        return Some(text);
-    };
-    let before = object.fields.len();
-    object.fields.retain(|(name, _)| name != LOSSLESS_CLIPS_KEY);
-    if object.fields.len() == before {
-        Some(text)
-    } else if object.fields.is_empty() {
-        None
-    } else {
-        Some(object.to_ron())
-    }
 }
 
 /// The versions a built-in migration step leaves (`from` side), for `cargo xtask check-formats`
@@ -464,6 +750,7 @@ pub fn meta_schema_fingerprint() -> String {
             .chain(META_V3_FRACTURE_KEYS)
             .chain(std::iter::once(&LOSSLESS_CLIP_NAMES_KEY))
             .chain(META_V4_RETARGET_KEYS)
+            .chain(std::iter::once(&ATTACH_POINTS_KEY))
             .map(|key| (*key).to_string())
             .collect(),
         META_V3_FRACTURE_KEYS
@@ -473,6 +760,10 @@ pub fn meta_schema_fingerprint() -> String {
         META_V4_RETARGET_KEYS
             .iter()
             .map(|key| format!("retarget.{key}"))
+            .collect(),
+        regia_core::schema::serde_field_names::<StaticAttachPoint>()
+            .into_iter()
+            .map(|field| format!("{ATTACH_POINTS_KEY}.{field}"))
             .collect(),
     ])
 }
@@ -766,5 +1057,116 @@ mod georeference_tests {
         .expect("migration");
         assert_eq!(migrated.format_version, META_FORMAT_VERSION);
         assert_eq!(migrated.settings, meta.settings);
+    }
+}
+
+#[cfg(test)]
+mod attach_points_tests {
+    use super::*;
+
+    fn sample_meta(version: u32, settings: Option<&str>) -> String {
+        let id = "67e55044-10b1-426f-9247-bb680e5fe0c8";
+        match settings {
+            Some(text) => format!(
+                "(\n    format_version: {version},\n    id: \"{id}\",\n    importer: \"gltf\",\n    settings: {text:?},\n)\n"
+            ),
+            None => {
+                format!("(\n    format_version: {version},\n    id: \"{id}\",\n    importer: \"gltf\",\n)\n")
+            }
+        }
+    }
+
+    #[test]
+    fn kib_static_attachment_import_meta_roundtrip_and_validation() {
+        let base = Some("(forward: Keep, scale: 1.5, meshlets: true)");
+        let points = vec![
+            StaticAttachPoint::new("muzzle", [0.0, 0.25, -1.2], [0.0, 0.0, 0.0, 1.0]),
+            StaticAttachPoint::new("scope", [0.0, 0.4, 0.1], [0.0, 0.707_106_77, 0.0, 0.707_106_77]),
+        ];
+        let updated = with_static_attach_points(base, &points)
+            .expect("write attach_points")
+            .expect("non-empty settings");
+        assert!(updated.contains("forward: Keep"));
+        assert!(updated.contains("scale: 1.5"));
+        assert!(updated.contains("meshlets: true"));
+        let decoded = static_attach_points(Some(&updated)).expect("decode attach_points");
+        assert_eq!(decoded, points);
+
+        let cleared = with_static_attach_points(Some(&updated), &[])
+            .expect("clear attach_points")
+            .expect("unrelated settings kept");
+        assert_eq!(cleared, "(forward: Keep, scale: 1.5, meshlets: true)");
+        assert!(with_static_attach_points(None, &[]).expect("empty").is_none());
+
+        // Refusals: empty name, whitespace padding, duplicate, non-finite, zero quaternion, non-unit.
+        assert!(StaticAttachPoint::at_origin("").validate().is_err());
+        assert!(StaticAttachPoint::at_origin(" muzzle ").validate().is_err());
+        assert!(StaticAttachPoint::at_origin("bad\nname").validate().is_err());
+        assert!(
+            StaticAttachPoint::new("a", [f32::NAN, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            StaticAttachPoint::new("a", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            StaticAttachPoint::new("a", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 2.0])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            validate_attach_points(&[
+                StaticAttachPoint::at_origin("dup"),
+                StaticAttachPoint::at_origin("dup"),
+            ])
+            .is_err()
+        );
+        // Existing unparseable settings must not be silently overwritten.
+        assert!(with_static_attach_points(Some("(broken"), &points).is_err());
+    }
+
+    #[test]
+    fn kib_static_attachment_import_old_versions_migrate_and_future_refuses() {
+        let with_both = "(forward: Keep, attach_points: [(name: \"old\", position: (1.0, 2.0, 3.0), rotation: (0.0, 0.0, 0.0, 1.0))], meshlets: true)";
+        for v in [1, 2, 3, 4] {
+            let migrated = MetaSidecar::from_ron(sample_meta(v, Some(with_both)).as_bytes())
+                .unwrap_or_else(|e| panic!("v{v} should migrate: {e}"));
+            assert_eq!(migrated.format_version, META_FORMAT_VERSION);
+            assert_eq!(
+                migrated.settings.as_deref(),
+                Some("(forward: Keep, meshlets: true)"),
+                "v{v} migration drops attach_points and preserves unrelated settings"
+            );
+            assert!(
+                static_attach_points(migrated.settings.as_deref())
+                    .expect("empty")
+                    .is_empty()
+            );
+        }
+        // v5 keeps attach_points and unrelated settings.
+        let v5 = MetaSidecar::from_ron(sample_meta(5, Some(with_both)).as_bytes()).expect("v5");
+        assert_eq!(v5.format_version, META_FORMAT_VERSION);
+        assert_eq!(v5.settings.as_deref(), Some(with_both));
+        let pts = static_attach_points(v5.settings.as_deref()).expect("v5 attach_points");
+        assert_eq!(pts.len(), 1);
+        assert_eq!(pts[0].name, "old");
+
+        // Future version refuses cleanly.
+        let future = sample_meta(META_FORMAT_VERSION + 1, Some(with_both));
+        assert!(matches!(
+            MetaSidecar::from_ron(future.as_bytes()),
+            Err(MetaError::UnsupportedVersion { found, supported })
+                if found == META_FORMAT_VERSION + 1 && supported == META_FORMAT_VERSION
+        ));
+
+        // Schema fingerprint includes attach_points and its fields.
+        let fp = meta_schema_fingerprint();
+        assert!(fp.contains("attach_points"), "{fp}");
+        assert!(fp.contains("attach_points.name"), "{fp}");
+        assert!(fp.contains("attach_points.position"), "{fp}");
+        assert!(fp.contains("attach_points.rotation"), "{fp}");
     }
 }

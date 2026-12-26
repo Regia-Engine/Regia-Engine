@@ -73,6 +73,8 @@ same home link): its tick syncs arrive late, so its estimate of the server tick 
   tracks its inputs on the rule that a tick is returned once connects with
   `ClientConfig::restamp_after_clock_step` off (default on; ADR-17262): nothing is returned again, and no input is due
   until the target passes the last tick already returned.
+  `due_ticks(now)` returns the same ticks with a `redelivered` flag, true for a tick this connection handed out before
+  ([Ticks due again](#ticks-due-again-after-a-clock-step-adr-20133)).
   Until the connection has measured a round trip of its own, the round trip is the handshake's: the shortest of its
   legs, each counted from a flight's first send to the last `receive` that did not hold the answer, less one tick for
   the server's wait (ADR-10096). So the estimate is on the server's tick from the accept on, on any path; before, it
@@ -260,3 +262,40 @@ and a full datagram's transmission time. Read
 input and acknowledgment cadence. On the host, `net.peers` reports the snapshot producer's
 allowance in bytes per second in `link.send_allowance_bps`. The full join, input and order checks run in
 `regia_net_soak --test thin_links` (ADR-13198).
+
+## Ticks due again after a clock step (ADR-20133)
+
+After a server stall or `skip_ticks` the client's clock can step back, and the due input ticks restart at the server's
+tick. Ticks the game already had are then due a second time, with fresh inputs. `NetClient::due_ticks(now)` marks them:
+
+```rust
+# fn frame<G: regia_net::NetGame, S: regia_net::DatagramSocket>(
+#     client: &mut regia_net::NetClient<G, S>,
+#     now: u64,
+#     step_local: impl Fn(u64),
+#     sample: impl Fn() -> G::Input,
+# ) -> Result<(), regia_net::SendError> {
+for due in client.due_ticks(now) {
+    if !due.redelivered {
+        step_local(due.tick); // once per tick
+    }
+    client.send_input(due.tick, sample())?; // every due tick
+}
+# Ok(())
+# }
+```
+
+- Send the input of a redelivered tick. The server dropped the first one if it was stamped too far ahead, and keeps the
+  first one if it still holds it.
+- The flag covers one connection. A new connection, a resumed one included, starts with no tick marked.
+- `ClientConfig::restamp_after_clock_step: false` stops the restart. No tick is due twice then, but no input goes out
+  until the clock passes the last tick returned (880 ms after a 2 s stall, against 48 ms).
+- `net.status` counts the repeats in a client's `input_timing.ticks_redelivered`. An excerpt after one 2 s stall:
+
+```json
+{"bridge": true, "endpoints": [{"label": "client", "role": "client",
+  "input_timing": {"lead_ticks": 4, "clock_resyncs": 0, "ticks_redelivered": 52}}]}
+```
+
+A count that grows during a match means the server keeps stalling; `net.stats` `clock_steps_back` and
+`input_timing.clock_reanchors` say which kind of step it was. Check: `cargo test -p regia_net --test due_tick_redelivery`.

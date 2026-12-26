@@ -191,6 +191,7 @@ fn drawn(app: &mut App) -> usize {
         camera: ExtractedCamera {
             eye: [0.0; 3],
             target: [0.0, 0.0, -1.0],
+            up: [0.0, 1.0, 0.0],
             fov_y: 1.0,
             near: 0.1,
             far: 1000.0,

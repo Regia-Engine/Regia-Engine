@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Every optional `regia` feature must be forwarded by `regia_dylib`, so the shared engine copy
-//! can be built with the same feature list as the launcher. The `default` list must equal
-//! `regia`'s, and the `regia` dependency must take its defaults off (otherwise
+//! Every optional `regia_internal` feature must be forwarded by `regia_dylib`, so the shared engine
+//! copy can be built with the same feature list as the launcher. The `default` list must equal
+//! `regia_internal`'s, and the `regia_internal` dependency must take its defaults off (otherwise
 //! `--no-default-features --features server` still builds the client stack).
 
 use std::collections::BTreeMap;
@@ -68,16 +68,16 @@ fn items(value: &str) -> Vec<String> {
 
 #[test]
 fn forwards_every_regia_feature() {
-    let regia = include_str!("../../regia/Cargo.toml");
+    let regia = include_str!("../../regia_internal/Cargo.toml");
     let dylib = include_str!("../Cargo.toml");
     let regia_features = features(regia);
     let dylib_features = features(dylib);
     assert!(
         regia_features.contains_key("physics2d"),
-        "parser must find the regia features"
+        "parser must find the regia_internal features"
     );
     for name in regia_features.keys().filter(|k| *k != "default") {
-        let want = format!("regia/{name}");
+        let want = format!("regia_internal/{name}");
         assert!(
             dylib_features.get(name).is_some_and(|v| v.contains(&want)),
             "regia_dylib must forward feature `{name}` as \"{want}\""
@@ -87,16 +87,19 @@ fn forwards_every_regia_feature() {
 
 #[test]
 fn default_features_mirror_regia() {
-    let regia = features(include_str!("../../regia/Cargo.toml"));
+    let regia = features(include_str!("../../regia_internal/Cargo.toml"));
     let dylib = features(include_str!("../Cargo.toml"));
-    let mut want = regia.get("default").cloned().expect("regia has a default list");
+    let mut want = regia
+        .get("default")
+        .cloned()
+        .expect("regia_internal has a default list");
     let mut got = dylib
         .get("default")
         .cloned()
-        .expect("regia_dylib must declare a `default` feature mirroring regia's");
+        .expect("regia_dylib must declare a `default` feature mirroring regia_internal's");
     want.sort();
     got.sort();
-    assert_eq!(got, want, "regia_dylib `default` must equal regia's");
+    assert_eq!(got, want, "regia_dylib `default` must equal regia_internal's");
 }
 
 #[test]
@@ -105,11 +108,11 @@ fn regia_dependency_has_default_features_off() {
     let line = dylib
         .lines()
         .map(strip_comment)
-        .find(|l| l.trim_start().starts_with("regia = "))
-        .expect("regia dependency line");
+        .find(|l| l.trim_start().starts_with("regia_internal = "))
+        .expect("regia_internal dependency line");
     assert!(
         line.replace(' ', "").contains("default-features=false"),
-        "the regia dependency must set default-features = false: {line}"
+        "the regia_internal dependency must set default-features = false: {line}"
     );
 }
 

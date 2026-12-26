@@ -282,3 +282,71 @@ fn removing_the_camera_returns_the_ears_to_the_origin() {
     assert_vec3(heard.first().map_or(Vec3::ZERO, |l| l.1), Vec3::ZERO);
     assert_eq!(heard.first().and_then(|l| l.0), None);
 }
+
+#[test]
+fn changing_the_hull_camera_mode_changes_the_pose_and_contact_together() {
+    use regia_audio::{ListenerContact, ListenerCoupling};
+    use regia_framework::camera::{CameraMode, CameraRig, ChaseCamera};
+    use regia_framework::det_hover::DetHoverHull;
+
+    let mut app = app();
+    let hull = app
+        .world_mut()
+        .spawn((DetHoverHull::DEFAULT, Transform::IDENTITY))
+        .id();
+    let camera = app
+        .world_mut()
+        .spawn((
+            Camera::default(),
+            ChaseCamera { target: hull },
+            CameraRig {
+                mode: CameraMode::FirstPerson(Default::default()),
+                ..Default::default()
+            },
+            Transform::from_translation(Vec3::Y),
+        ))
+        .id();
+    app.update();
+    let audio = app.world().resource::<Audio>();
+    assert_eq!(audio.listener_coupling().vehicle, Some(hull));
+    assert_eq!(audio.listeners()[0].0, Some(camera));
+    let seat = ListenerCoupling {
+        contact: ListenerContact::Vehicle,
+        vehicle: Some(hull),
+        ..Default::default()
+    };
+    let ears = app
+        .world_mut()
+        .spawn((AudioListener::default(), seat.clone(), Transform::IDENTITY))
+        .id();
+    app.world_mut().get_mut::<CameraRig>(camera).expect("rig").mode =
+        CameraMode::ThirdPerson(Default::default());
+    app.world_mut()
+        .get_mut::<Transform>(camera)
+        .expect("pose")
+        .translation = Vec3::Z * 10.0;
+    app.update();
+    assert_eq!(listeners(&app)[0].0, Some(camera));
+    assert_eq!(listeners(&app)[0].1, Vec3::Z * 10.0);
+    assert_eq!(
+        app.world().resource::<Audio>().listeners()[0].1.velocity,
+        Vec3::ZERO
+    );
+    app.world_mut()
+        .get_mut::<Transform>(camera)
+        .expect("pose")
+        .translation
+        .z += 1.0;
+    app.update();
+    assert!(app.world().resource::<Audio>().listeners()[0].1.velocity.z > 0.0);
+    let coupling = app.world().resource::<Audio>().listener_coupling();
+    assert_eq!(
+        (coupling.vehicle, coupling.contact),
+        (None, ListenerContact::None)
+    );
+    app.world_mut().get_mut::<CameraRig>(camera).expect("rig").mode =
+        CameraMode::FirstPerson(Default::default());
+    app.update();
+    assert_eq!(listeners(&app)[0].0, Some(ears));
+    assert_eq!(app.world().resource::<Audio>().listener_coupling(), &seat);
+}

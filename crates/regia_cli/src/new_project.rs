@@ -9,58 +9,12 @@
 //! template is the M20 sample stripped to a playable starter. The Quick template is one crate with one
 //! `src/main.rs` on `regia::quick` (no editor, launcher or Android crates).
 //!
-//! `regia_editor` keeps a copy of this module (`scaffold`). The two crates are both
-//! Tools, so they cannot share it through a dependency.
+//! Shared requests, validation, rendering and writes live in `regia_templates`. This module
+//! resolves the engine source and adapts the owned CLI progress payload.
 
 use std::path::{Path, PathBuf};
 
-/// What `regia new` was asked to create.
-#[derive(Debug, Clone)]
-pub struct NewProjectRequest {
-    /// Display name (`Regia.toml` `[project] name`). Also the source of the crate name.
-    pub name: String,
-    /// Template id. M11 accepts `blank`; M20 adds `first_person` and `third_person`; spec 91 adds
-    /// `top_down`; `quick` is the single-file quick app; `net-game` (also `net_game`) is the dedicated
-    /// server and client of ADR-2039.
-    pub template: String,
-    /// Directory the project folder is created in.
-    pub parent: PathBuf,
-}
-
-/// A project directory `regia new` just wrote.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreatedProject {
-    /// The project root (contains `Regia.toml`).
-    pub root: PathBuf,
-    /// Rust package name of the game crate.
-    pub crate_name: String,
-    /// Reverse-DNS id written into `Regia.toml`.
-    pub id: String,
-}
-
-/// Why `regia new` refused.
-#[derive(Debug, thiserror::Error)]
-pub enum NewProjectError {
-    /// The template is not one this milestone ships.
-    #[error(
-        "unknown template `{0}` (available: `blank`, `first_person`, `third_person`, `top_down`, `quick`, and `net-game`)"
-    )]
-    UnknownTemplate(String),
-    /// The name cannot become a Rust package name, or it would break the TOML.
-    #[error("name `{0}` is empty, not a valid crate name, or contains quotes")]
-    BadName(String),
-    /// The destination exists and is not an empty directory.
-    #[error("project directory already exists: {0}")]
-    Exists(String),
-    /// A write failed, or the engine checkout could not be resolved.
-    #[error("{0}")]
-    Io(String),
-}
-
-/// The files of a template, by template id (the tables live in `regia_templates`).
-fn template_files(template: &str) -> Option<&'static [(&'static str, &'static str)]> {
-    regia_templates::template_files(template)
-}
+pub use regia_templates::{CreatedProject, NewProjectError, NewProjectRequest, crate_name_for};
 
 /// The engine checkout this binary runs from, found at run time (ADR-10544): `REGIA_ENGINE_DIR`
 /// when it names a checkout; else the nearest ancestor of the running executable that holds
@@ -128,37 +82,45 @@ fn engine_root() -> Result<PathBuf, NewProjectError> {
     })
 }
 
-/// Turns a display name into a Rust package name (`"My Game"` → `my_game`), by the rule
-/// `regia new` and the editor share (`regia_templates::project_crate_name`): Rust and Java
-/// reserved words and Windows device names are refused.
-pub fn crate_name_for(name: &str) -> Result<String, NewProjectError> {
-    regia_templates::project_crate_name(name).ok_or_else(|| NewProjectError::BadName(name.to_string()))
-}
-
-fn substitute(text: &str, name: &str, id: &str, crate_name: &str, engine: &str) -> String {
-    text.replace("{{crate_name}}", crate_name)
-        .replace(
-            "{{engine_line}}",
-            &regia_core::engine_version::CURRENT.line().to_string(),
-        )
-        .replace("{{engine}}", engine)
-        .replace("{{name}}", name)
-        .replace("{{id}}", id)
+/// One file [`create_with_progress`] has just written (spec 61 § 6, spec 143 § 3.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {
+    /// Files written so far, counting this one.
+    pub done: usize,
+    /// Files this create writes.
+    pub total: usize,
+    /// Path relative to the project root.
+    pub path: String,
 }
 
 /// Creates the project directory and returns it.
+///
+/// Reports nothing. [`create_with_progress`] is the same write with a callback per file.
 ///
 /// # Errors
 ///
 /// Unknown template, a name that is not a crate name, a destination that already exists,
 /// or an IO failure.
 pub fn create(request: &NewProjectRequest) -> Result<CreatedProject, NewProjectError> {
-    // Check the request before the engine, so a bad name or template is reported as such.
-    template_files(&request.template)
-        .ok_or_else(|| NewProjectError::UnknownTemplate(request.template.clone()))?;
-    crate_name_for(&request.name)?;
+    create_with_progress(request, &mut |_| {})
+}
+
+/// [`create`] that reports each file after it is on disk.
+///
+/// The callback runs once per template file, in write order, `done` from 1 to `total`. A refusal
+/// (bad name, unknown template, missing choice, occupied folder) runs it zero times. A write that
+/// fails after some files still removes the partial project.
+///
+/// # Errors
+///
+/// As [`create`].
+pub fn create_with_progress(
+    request: &NewProjectRequest,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<CreatedProject, NewProjectError> {
+    regia_templates::validate_project_request(request)?;
     let engine = engine_root()?;
-    create_with_engine(request, &engine.to_string_lossy())
+    create_with_engine_progress(request, &engine.to_string_lossy(), progress)
 }
 
 /// Whether `dir` is an engine folder a project can path-depend on (it has `crates/regia`).
@@ -178,56 +140,55 @@ pub fn create_with_engine(
     request: &NewProjectRequest,
     engine: &str,
 ) -> Result<CreatedProject, NewProjectError> {
-    let files = template_files(&request.template)
-        .ok_or_else(|| NewProjectError::UnknownTemplate(request.template.clone()))?;
-    let crate_name = crate_name_for(&request.name)?;
-    // A verbatim `\\?\C:\…` path would reach Cargo as `//?/C:/…` ("invalid path url", ADR-10616).
+    create_with_engine_progress(request, engine, &mut |_| {})
+}
+
+/// [`create_with_engine`] that reports each file after it is on disk.
+///
+/// # Errors
+///
+/// As [`create_with_engine`].
+pub fn create_with_engine_progress(
+    request: &NewProjectRequest,
+    engine: &str,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<CreatedProject, NewProjectError> {
     let engine_text = regia_core::project_path::strip_verbatim(Path::new(engine))
         .to_string_lossy()
         .replace('\\', "/");
-    if engine_text.contains('"') {
-        return Err(NewProjectError::Io(format!(
-            "engine path {engine} cannot be written into Cargo.toml"
-        )));
-    }
-    let id = format!("com.regiaengine.{crate_name}");
-    let root = request.parent.join(&crate_name);
-    if !regia_templates::project_dir_is_free(&root) {
-        return Err(NewProjectError::Exists(root.display().to_string()));
-    }
-    // Validate every substitution before claiming a destination or writing any files.
-    let mut rendered = Vec::with_capacity(files.len());
-    for (rel, text) in files {
-        let mut body = substitute(text, request.name.trim(), &id, &crate_name, &engine_text);
-        if body.contains("{{") {
-            return Err(NewProjectError::Io(format!(
-                "template {rel} still has an unsubstituted placeholder"
-            )));
-        }
-        if *rel == ".cargo/config.toml" {
-            body = home_remap_config(&body)?;
-        }
-        rendered.push((*rel, body));
-    }
-    write_project_files(&root, &rendered)?;
-    tracing::info!(target: "regia_cli", "created project {} ({crate_name})", root.display());
-    Ok(CreatedProject { root, crate_name, id })
-}
-
-/// Append this machine's home directory as the last path remap (ADR-10370).
-fn home_remap_config(config: &str) -> Result<String, NewProjectError> {
-    let home = regia_templates::user_home_dir().ok_or_else(|| {
-        NewProjectError::Io(
-            "HOME (or USERPROFILE) is unset, so the home path remap cannot be written (ADR-10370)".into(),
-        )
-    })?;
-    regia_templates::with_home_path_remap(config, &home).map_err(NewProjectError::Io)
+    let local_engine = Some(Path::new(engine)).filter(|dir| is_engine_dir(dir));
+    regia_templates::create_project(
+        request,
+        &engine_text,
+        &regia_core::engine_version::CURRENT.line().to_string(),
+        local_engine,
+        false,
+        &mut |step| {
+            progress(Progress {
+                done: step.done,
+                total: step.total,
+                path: step.relative_path.to_owned(),
+            })
+        },
+    )
 }
 
 /// Claims the target (new, or an empty directory) and writes the files; on a failure nothing this
 /// call wrote remains (`regia_templates::write_project_dir`, shared with the editor).
-fn write_project_files(root: &Path, files: &[(&str, String)]) -> Result<(), NewProjectError> {
-    regia_templates::write_project_dir(root, files).map_err(|err| match err {
+#[cfg(test)]
+fn write_project_files(
+    root: &Path,
+    files: &[(&str, String)],
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(), NewProjectError> {
+    regia_templates::write_project_dir_with_progress(root, files, &mut |step| {
+        progress(Progress {
+            done: step.done,
+            total: step.total,
+            path: step.relative_path.to_string(),
+        });
+    })
+    .map_err(|err| match err {
         regia_templates::ProjectDirError::Exists(path) => NewProjectError::Exists(path.display().to_string()),
         regia_templates::ProjectDirError::Io(text) => NewProjectError::Io(text),
     })
@@ -299,6 +260,7 @@ mod tests {
                 name: "Pinned".into(),
                 template: "blank".into(),
                 parent: parent.clone(),
+                ..Default::default()
             },
             "git:https://example.invalid/engine#v1",
         )
@@ -314,6 +276,7 @@ mod tests {
                     name: "Quoted".into(),
                     template: "blank".into(),
                     parent: parent.clone(),
+                    ..Default::default()
                 },
                 "a\"b",
             ),
@@ -334,6 +297,7 @@ mod tests {
                     name: format!("Verbatim {template}"),
                     template: template.into(),
                     parent: parent.clone(),
+                    ..Default::default()
                 },
                 r"\\?\C:\Users\me\AppData\Local\Regia\e",
             )
@@ -381,6 +345,7 @@ mod tests {
                 name: "My Game".into(),
                 template: "quick".into(),
                 parent: projects,
+                ..Default::default()
             },
             // What `create` passes: the found checkout's text.
             &raw.to_string_lossy(),
@@ -451,6 +416,7 @@ mod tests {
             name: "My Game".into(),
             template: "blank".into(),
             parent: parent.clone(),
+            ..Default::default()
         };
         let created = create(&request).expect("an empty folder is free");
         assert!(created.root.join("Regia.toml").is_file());
@@ -498,6 +464,7 @@ mod tests {
                 name: "Same Game".into(),
                 template: (*id).to_owned(),
                 parent: parent.to_path_buf(),
+                ..Default::default()
             };
             let first = create(&request(&a)).expect("first");
             let second = create(&request(&b)).expect("second");
@@ -523,6 +490,7 @@ mod tests {
             name: "Hello {{oops}}".into(),
             template: "blank".into(),
             parent: parent.clone(),
+            ..Default::default()
         });
         assert!(result.is_err());
         let root = parent.join("hello_oops");
@@ -534,6 +502,7 @@ mod tests {
                 ("occupied", "file".into()),
                 ("occupied/child", "cannot write".into()),
             ],
+            &mut |_| {},
         );
         assert!(result.is_err());
         assert!(!root.exists());
@@ -541,9 +510,9 @@ mod tests {
             std::fs::read(parent.join("user.bin")).expect("preserved user file"),
             b"user data"
         );
-        write_project_files(&root, &[("Cargo.toml", "[package]".into())]).expect("retry");
+        write_project_files(&root, &[("Cargo.toml", "[package]".into())], &mut |_| {}).expect("retry");
         assert!(matches!(
-            write_project_files(&root, &[]),
+            write_project_files(&root, &[], &mut |_| {}),
             Err(NewProjectError::Exists(_))
         ));
         assert_eq!(
@@ -561,6 +530,7 @@ mod tests {
                 name: name.into(),
                 template: "blank".into(),
                 parent: parent.clone(),
+                ..Default::default()
             });
             assert!(
                 matches!(result, Err(NewProjectError::BadName(_))),
@@ -578,6 +548,7 @@ mod tests {
             name: "My Game".into(),
             template: "blank".into(),
             parent: parent.clone(),
+            ..Default::default()
         })
         .expect("create");
         assert_eq!(created.crate_name, "my_game");
@@ -611,6 +582,7 @@ mod tests {
             name: "My Game".into(),
             template: "blank".into(),
             parent,
+            ..Default::default()
         });
         assert!(again.is_err(), "the directory exists");
         let _ = std::fs::remove_dir_all(&created.root);
@@ -623,6 +595,7 @@ mod tests {
             name: "Hero Quest".into(),
             template: "third_person".into(),
             parent: parent.clone(),
+            ..Default::default()
         })
         .expect("create");
         assert_eq!(created.crate_name, "hero_quest");
@@ -647,6 +620,7 @@ mod tests {
             name: "X".into(),
             template: "fps".into(),
             parent: std::env::temp_dir(),
+            ..Default::default()
         })
         .expect_err("tier");
         let message = err.to_string();
@@ -657,6 +631,51 @@ mod tests {
         assert!(message.contains("quick"), "{message}");
     }
 
+    /// Spec 143 § 3.3: an alias resolves through the descriptors, so `first-person` writes the
+    /// `first_person` project byte for byte; an unknown id still answers `template_not_found`.
+    #[test]
+    fn aliases_create_their_template_and_unknown_ids_are_not_found() {
+        fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+            let mut out = std::collections::BTreeMap::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).expect("read dir") {
+                    let path = entry.expect("entry").path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else {
+                        let rel = path.strip_prefix(root).expect("under root").to_path_buf();
+                        out.insert(rel, std::fs::read(&path).expect("read"));
+                    }
+                }
+            }
+            out
+        }
+        assert_eq!(
+            regia_templates::resolve_template_id("first-person"),
+            Some("first_person")
+        );
+        let (a, b) = (temp_parent("alias-a"), temp_parent("alias-b"));
+        let request = |parent: &Path, template: &str| NewProjectRequest {
+            name: "Alias Game".into(),
+            template: template.to_owned(),
+            parent: parent.to_path_buf(),
+            ..Default::default()
+        };
+        let by_alias = create(&request(&a, "first-person")).expect("alias");
+        let by_id = create(&request(&b, "first_person")).expect("id");
+        assert_eq!(tree(&by_alias.root), tree(&by_id.root));
+        assert!(
+            by_alias.root.join("game/tests/agent_smoke.rs").is_file(),
+            "the first_person files"
+        );
+        let err = create(&request(&a, "first person")).expect_err("unknown");
+        assert!(matches!(err, NewProjectError::UnknownTemplate(_)), "{err}");
+        assert_eq!(err.reason(), "template_not_found");
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
     #[test]
     fn top_down_template_writes_a_playable_starter() {
         let parent = temp_parent("top-down");
@@ -664,6 +683,7 @@ mod tests {
             name: "Lantern Keep".into(),
             template: "top_down".into(),
             parent: parent.clone(),
+            ..Default::default()
         })
         .expect("create");
         assert_eq!(created.crate_name, "lantern_keep");
@@ -696,16 +716,20 @@ mod tests {
             name: "Paddle Ball".into(),
             template: "quick".into(),
             parent: parent.clone(),
+            ..Default::default()
         })
         .expect("create");
         assert_eq!(created.crate_name, "paddle_ball");
         let manifest = std::fs::read_to_string(created.root.join("Cargo.toml")).expect("manifest");
         assert!(manifest.contains("name = \"paddle_ball\""), "{manifest}");
         assert!(manifest.contains("crates/regia\""), "path dep: {manifest}");
+        // The game is its own workspace root, so it also builds inside another workspace's folder, but
+        // it has no member crates.
         assert!(
-            !manifest.contains("[workspace]"),
-            "one crate, not a workspace: {manifest}"
+            manifest.contains("[workspace]\n"),
+            "its own workspace root: {manifest}"
         );
+        assert!(!manifest.contains("members"), "one crate, no members: {manifest}");
         let main = std::fs::read_to_string(created.root.join("src/main.rs")).expect("main");
         assert!(main.contains("regia::quick::app(model)"), "{main}");
         assert!(
@@ -725,6 +749,7 @@ mod tests {
             name: "Walker".into(),
             template: "first_person".into(),
             parent: parent.clone(),
+            ..Default::default()
         })
         .expect("create");
         assert_eq!(created.crate_name, "walker");
@@ -745,6 +770,7 @@ mod tests {
             name: "Gate Run".into(),
             template: "third_person".into(),
             parent: parent.clone(),
+            ..Default::default()
         })
         .expect("create");
         let brief = std::fs::read_to_string(created.root.join("brief.md")).expect("brief.md");
@@ -780,6 +806,7 @@ mod tests {
             name: "Tag Yard".into(),
             template: "net-game".into(),
             parent: parent.clone(),
+            ..Default::default()
         })
         .expect("create");
         assert_eq!(created.crate_name, "tag_yard");
@@ -828,6 +855,7 @@ mod tests {
             name: "Remap Check".into(),
             template: "quick".into(),
             parent: parent.clone(),
+            ..Default::default()
         })
         .expect("create");
         let config = std::fs::read_to_string(created.root.join(".cargo/config.toml")).expect("config");
@@ -855,6 +883,7 @@ mod tests {
             name: "Root Settings".into(),
             template: "blank".into(),
             parent: parent.clone(),
+            ..Default::default()
         })
         .expect("create");
         let config = std::fs::read_to_string(created.root.join(".cargo/config.toml")).expect("config");

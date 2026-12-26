@@ -196,6 +196,7 @@ impl PhysicalCamera {
         let blur = MotionBlur {
             shutter_angle: self.shutter_fraction(),
             samples: self.motion_blur_samples,
+            max_blur_fraction: MotionBlur::MAX_BLUR_FRACTION,
         };
         blur.is_active().then_some(blur)
     }
@@ -397,10 +398,12 @@ impl LensPasses {
                 belt,
                 encoder,
                 &src,
+                size,
                 velocity,
                 inputs.depth,
                 &output,
                 &blur,
+                (inputs.projection.1, inputs.projection.2),
                 inputs.frame,
             )?;
             // Depth of field reads the blurred image; its second pass writes `output` again,

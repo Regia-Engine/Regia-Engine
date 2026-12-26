@@ -660,6 +660,15 @@ pub const PREFS: &[PrefDef] = &[
         tier: PrefTier::Basic,
     },
     PrefDef {
+        key: "viewport.matcap",
+        category: "Viewport",
+        label: "Matcap preset",
+        description: "Built-in matcap preset used when a viewport pane switches to Matcap view (ADR-15975).",
+        kind: PrefKind::Choice(&regia_render::MatcapPreset::NAMES),
+        default: PrefDefault::Text("clay"),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
         key: "autosave.interval_minutes",
         category: "Autosave",
         label: "Autosave interval (minutes)",
@@ -1024,6 +1033,62 @@ pub const PREFS: &[PrefDef] = &[
         description: "How the Play button starts play until a session has started (after that it repeats the last play mode): in the viewport, in a separate window or as Simulate.",
         kind: PrefKind::Choice(crate::play_memory::PLAY_LAUNCH_CHOICES),
         default: PrefDefault::Text("viewport"),
+        tier: PrefTier::Basic,
+    },
+    // Where the play window opens and whether it stays above other windows (`crate::play_window`, ADR-13414).
+    PrefDef {
+        key: crate::play_window::PREF_PLACEMENT,
+        category: "Play",
+        label: "Play window placement",
+        description: "Where the play window opens: remembered (where it was last closed, centered when that spot is on no monitor now), centered on the chosen monitor, or system (the window manager decides).",
+        kind: PrefKind::Choice(crate::play_window::PLACEMENT_CHOICES),
+        default: PrefDefault::Text(crate::play_window::PLACEMENT_REMEMBERED),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::play_window::PREF_MONITOR,
+        category: "Play",
+        label: "Play window monitor",
+        description: "Monitor the play window centers on: -1 for the editor window's monitor, else the monitor's number from 0 (a number past the last monitor uses the editor's).",
+        kind: PrefKind::Int { min: -1, max: 31 },
+        default: PrefDefault::Int(-1),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::play_window::PREF_ON_TOP,
+        category: "Play",
+        label: "Play window always on top",
+        description: "Keep the play window above other windows, the editor's included, while it is open.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(false),
+        tier: PrefTier::Basic,
+    },
+    // What the dock does when play starts and stops (`crate::pie_dock`, ADR-13414).
+    PrefDef {
+        key: crate::pie_dock::PREF_TAB_ON_PLAY,
+        category: "Play",
+        label: "Tab to show on play",
+        description: "Dock tab brought forward when a play session starts (none leaves the dock as it is).",
+        kind: PrefKind::Choice(crate::pie_dock::TAB_CHOICES),
+        default: PrefDefault::Text(crate::pie_dock::TAB_NONE),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::pie_dock::PREF_TAB_ON_STOP,
+        category: "Play",
+        label: "Tab to show on stop",
+        description: "Dock tab brought forward when a play session ends (none leaves the dock as it is).",
+        kind: PrefKind::Choice(crate::pie_dock::TAB_CHOICES),
+        default: PrefDefault::Text(crate::pie_dock::TAB_NONE),
+        tier: PrefTier::Basic,
+    },
+    PrefDef {
+        key: crate::pie_dock::PREF_CLEAR_LOG_ON_PLAY,
+        category: "Play",
+        label: "Clear the Output Log on play",
+        description: "Empty the Output Log's lines when a play session starts, so it shows only the session's output.",
+        kind: PrefKind::Bool,
+        default: PrefDefault::Bool(false),
         tier: PrefTier::Basic,
     },
     // Viewport navigation (ADR-7755): the session defaults of `camera_nav::CameraNav` and the clip planes.
@@ -2582,6 +2647,13 @@ fn apply_one(ctx: Option<&egui::Context>, world: &mut World, key: &str, value: &
             world
                 .get_resource_or_insert_with(crate::viewport::ViewportSettings::default)
                 .realtime = *on;
+        }
+        ("viewport.matcap", PrefValue::Text(name)) => {
+            if let Some(preset) = regia_render::MatcapPreset::from_name(name) {
+                world
+                    .get_resource_or_insert_with(regia_render::MatcapSettings::default)
+                    .source = regia_render::MatcapSource::Builtin(preset);
+            }
         }
         // The camera preview size (ADR-7768).
         ("viewport.camera_preview", PrefValue::Text(name)) => {

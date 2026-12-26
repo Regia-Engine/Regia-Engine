@@ -131,6 +131,18 @@ pub trait StreamAssets {
         None
     }
 
+    /// BLAKE3 of the file `path` names in the project, when this host can read it. The HLOD mesh
+    /// cache mixes it into an embedded material's key so a same-size texture edit misses.
+    /// Default: unknown, and the key uses the material text only.
+    fn file_digest(&self, _path: &str) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// The image file `path` names, decoded for an embedded material's bake. Default: none.
+    fn bake_image_at(&self, _path: &str) -> Option<Arc<BakeImage>> {
+        None
+    }
+
     /// The platform tag the HLOD atlas textures are compressed for (`android` writes ASTC, other
     /// tags BCn; ADR-2483). Default: the host's.
     fn platform(&self) -> &str {
@@ -170,6 +182,14 @@ impl StreamAssets for WithScatter<'_> {
 
     fn bake_material(&self, path: &str) -> Option<Arc<BakeMaterial>> {
         self.assets.bake_material(path)
+    }
+
+    fn file_digest(&self, path: &str) -> Option<[u8; 32]> {
+        self.assets.file_digest(path)
+    }
+
+    fn bake_image_at(&self, path: &str) -> Option<Arc<BakeImage>> {
+        self.assets.bake_image_at(path)
     }
 
     fn platform(&self) -> &str {
@@ -217,6 +237,14 @@ impl StreamAssets for WithNetRelevance<'_> {
 
     fn bake_material(&self, path: &str) -> Option<Arc<BakeMaterial>> {
         self.assets.bake_material(path)
+    }
+
+    fn file_digest(&self, path: &str) -> Option<[u8; 32]> {
+        self.assets.file_digest(path)
+    }
+
+    fn bake_image_at(&self, path: &str) -> Option<Arc<BakeImage>> {
+        self.assets.bake_image_at(path)
     }
 
     fn platform(&self) -> &str {
@@ -302,6 +330,14 @@ impl StreamAssets for WithNavTerrain<'_> {
 
     fn bake_material(&self, path: &str) -> Option<Arc<BakeMaterial>> {
         self.assets.bake_material(path)
+    }
+
+    fn file_digest(&self, path: &str) -> Option<[u8; 32]> {
+        self.assets.file_digest(path)
+    }
+
+    fn bake_image_at(&self, path: &str) -> Option<Arc<BakeImage>> {
+        self.assets.bake_image_at(path)
     }
 
     fn platform(&self) -> &str {
@@ -490,6 +526,25 @@ impl CacheAssets {
         image
     }
 
+    /// A project file named by a material path: `path` under the project root, else under
+    /// `assets/`. A path with an empty, `.` or `..` segment is refused.
+    fn project_file(&self, path: &str) -> Option<PathBuf> {
+        if path.is_empty()
+            || path
+                .split(['/', '\\'])
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return None;
+        }
+        let root = self.project_root.as_ref()?;
+        let direct = root.join(path);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let under_assets = root.join("assets").join(path);
+        under_assets.is_file().then_some(under_assets)
+    }
+
     /// Reads and decodes one cooked texture. Callers remember the result, including `None`.
     fn decode_bake_image(&self, id: AssetId) -> Option<Arc<BakeImage>> {
         let bytes = std::fs::read(self.cache_dir.join(cooked_file_name(id))).ok()?;
@@ -560,6 +615,17 @@ impl StreamAssets for CacheAssets {
             alpha_cutoff: (state.alpha_mode == regia_asset::AlphaMode::Mask).then_some(state.alpha_cutoff),
             vertex_color: true,
         }))
+    }
+
+    fn file_digest(&self, path: &str) -> Option<[u8; 32]> {
+        let bytes = std::fs::read(self.project_file(path)?).ok()?;
+        Some(*blake3::hash(&bytes).as_bytes())
+    }
+
+    fn bake_image_at(&self, path: &str) -> Option<Arc<BakeImage>> {
+        let bytes = std::fs::read(self.project_file(path)?).ok()?;
+        let image = image::load_from_memory(&bytes).ok()?.into_rgba8();
+        BakeImage::new(image.width(), image.height(), image.into_raw()).map(Arc::new)
     }
 
     fn platform(&self) -> &str {
@@ -872,22 +938,138 @@ fn entity_mesh(
         return soup;
     }
     let raw = entity.components.get(MeshSource::type_path())?;
-    if let Some(found) = cache.meshes.get(raw.get_ron()) {
+    let source = decode::<MeshSource>(codec, registry, raw.get_ron()).ok();
+    let document = source
+        .as_ref()
+        .and_then(|source| embedded_material_document(entity, &source.material));
+    let key = mesh_cache_key(
+        raw.get_ron(),
+        source.as_ref(),
+        document.as_deref(),
+        cache.bake,
+        assets,
+    );
+    if let Some(found) = cache.meshes.get(&key) {
         return found.clone();
     }
     let bake = cache.bake;
-    let soup = decode::<MeshSource>(codec, registry, raw.get_ron())
-        .ok()
+    let soup = source
         .and_then(|source| {
             let soup = MeshSoup::builtin(&source.mesh).or_else(|| assets.mesh(&source.mesh))?;
-            let material = (bake && !source.material.is_empty())
-                .then(|| assets.bake_material(&source.material))
-                .flatten();
+            let material = if !bake || source.material.is_empty() {
+                None
+            } else if regia_scene::entity_data::is_embedded(&source.material) {
+                document
+                    .as_deref()
+                    .and_then(|text| bake_embedded_material(text, assets))
+            } else {
+                assets.bake_material(&source.material)
+            };
             Some(soup.with_material(material))
         })
         .map(Arc::new);
-    cache.meshes.insert(raw.get_ron().to_owned(), soup.clone());
+    cache.meshes.insert(key, soup.clone());
     soup
+}
+
+/// The asset documents stored on an entity (`regia_scene::entity_data::EmbeddedAssets`).
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct EmbeddedAssetsRon {
+    assets: Vec<EmbeddedAssetRon>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct EmbeddedAssetRon {
+    name: String,
+    text: String,
+}
+
+/// The `.material.ron` text an `embedded:<name>` material names on this entity.
+fn embedded_material_document(entity: &SceneEntity, material: &str) -> Option<String> {
+    let name = regia_scene::entity_data::embedded_name(material)?;
+    if !name.ends_with(".material.ron") {
+        return None;
+    }
+    let raw = entity
+        .components
+        .get("regia_scene::entity_data::EmbeddedAssets")?;
+    let parsed: EmbeddedAssetsRon = ron::from_str(raw.get_ron()).ok()?;
+    parsed
+        .assets
+        .into_iter()
+        .find(|asset| asset.name == name)
+        .map(|asset| asset.text)
+}
+
+/// Cache key for one mesh component. An embedded material includes its document and the digest
+/// of each texture path, so a same-size color or texture edit does not reuse another entity's soup.
+fn mesh_cache_key(
+    mesh_ron: &str,
+    source: Option<&MeshSource>,
+    document: Option<&str>,
+    bake: bool,
+    assets: &dyn StreamAssets,
+) -> String {
+    let Some(source) = source else {
+        return mesh_ron.to_owned();
+    };
+    if !bake || !regia_scene::entity_data::is_embedded(&source.material) {
+        return mesh_ron.to_owned();
+    }
+    let mut key = String::from(mesh_ron);
+    key.push('\n');
+    let Some(text) = document else {
+        key.push_str("missing");
+        return key;
+    };
+    key.push_str(text);
+    if let Ok(material) = regia_asset::MaterialAssetRon::from_ron(text.as_bytes()) {
+        let mut paths = Vec::new();
+        for slot in [
+            &material.base.base_color_map,
+            &material.base.normal_map,
+            &material.base.orm_map,
+            &material.base.emissive_map,
+        ] {
+            if let Some(regia_asset::TextureSlot::Path(path)) = slot {
+                paths.push(path.as_str());
+            }
+        }
+        paths.sort_unstable();
+        for path in paths {
+            key.push('\n');
+            key.push_str(path);
+            key.push(' ');
+            if let Some(digest) = assets.file_digest(path) {
+                key.push_str(blake3::Hash::from(digest).to_hex().as_str());
+            }
+        }
+    }
+    key
+}
+
+/// A `BakeMaterial` read from an embedded `.material.ron` document.
+fn bake_embedded_material(text: &str, assets: &dyn StreamAssets) -> Option<Arc<BakeMaterial>> {
+    let material = regia_asset::MaterialAssetRon::from_ron(text.as_bytes()).ok()?;
+    let base = &material.base;
+    let state = &material.render_state;
+    let image = |slot: &Option<regia_asset::TextureSlot>| match slot {
+        Some(regia_asset::TextureSlot::Path(path)) => assets.bake_image_at(path),
+        _ => None,
+    };
+    Some(Arc::new(BakeMaterial {
+        base_color: base.base_color,
+        metallic: base.metallic,
+        roughness: base.roughness,
+        base_color_map: image(&base.base_color_map),
+        normal_map: image(&base.normal_map),
+        orm_map: image(&base.orm_map),
+        orm_packed: base.orm_packed,
+        alpha_cutoff: (state.alpha_mode == regia_asset::AlphaMode::Mask).then_some(state.alpha_cutoff),
+        vertex_color: true,
+    }))
 }
 
 fn entity_info(

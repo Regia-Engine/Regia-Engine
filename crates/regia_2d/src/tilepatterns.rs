@@ -290,6 +290,7 @@ mod tests {
             spacing: 0,
             margin: 0,
             tiles: Vec::new(),
+            properties: std::collections::BTreeMap::new(),
         }
     }
 

@@ -31,6 +31,7 @@ fn backdrop_baseline_is_exposed_correctly() {
     let camera = regia_vfx::VfxCamera {
         eye: Vec3::new(0.0, 2.0, 7.0),
         target: Vec3::new(0.0, 1.0, 0.0),
+        up: Vec3::Y,
         fov_y: 55.0f32.to_radians(),
         near: 0.05,
         far: 200.0,

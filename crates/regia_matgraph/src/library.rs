@@ -80,6 +80,25 @@ impl MaterialGraphLibrary {
         Some(self.cache.get_or_compile_tagged(name, graph, switches))
     }
 
+    /// [`Self::compile_with`] for render tier `tier`. `None` is [`Self::compile_with`].
+    /// An unknown tier is [`CompileErrors`] from [`crate::compile::tier_overrides`].
+    pub fn compile_for_tier(
+        &mut self,
+        name: &str,
+        switches: &std::collections::BTreeMap<String, bool>,
+        tier: Option<&str>,
+    ) -> Option<Result<(Arc<CompiledGraph>, bool), CompileErrors>> {
+        let merged = {
+            let graph = &self.entries.get(name)?.graph;
+            match crate::compile::tier_overrides(graph, switches, tier) {
+                Ok(merged) => merged,
+                Err(err) => return Some(Err(err)),
+            }
+        };
+        let graph = &self.entries.get(name)?.graph;
+        Some(self.cache.get_or_compile_tagged(name, graph, &merged))
+    }
+
     /// Compile-cache counters.
     #[must_use]
     pub fn cache_stats(&self) -> CacheStats {
@@ -98,21 +117,23 @@ impl Plugin for MaterialGraphPlugin {
         app.init_resource::<MaterialGraphLibrary>()
             .init_resource::<crate::GraphMaterials>()
             .init_resource::<crate::SharedMaterialValues>()
+            .init_resource::<crate::MaterialQualityScheme>()
             .register_type::<crate::MaterialGraphRef>()
-            .register_type::<crate::LevelSharedParamSet>()
-            .add_message::<regia_scene::level::LevelLoaded>()
-            .add_systems(
-                PostUpdate,
+            .register_type::<crate::MaterialQualityScheme>()
+            .register_type::<crate::LevelSharedParamSet>();
+        crate::register_material_quality_scheme(app.world_mut());
+        app.add_message::<regia_scene::level::LevelLoaded>().add_systems(
+            PostUpdate,
+            (
+                (crate::apply_material_graphs, crate::prewarm_graph_pipelines).chain(),
+                crate::drive_material_clock,
                 (
-                    (crate::apply_material_graphs, crate::prewarm_graph_pipelines).chain(),
-                    crate::drive_material_clock,
-                    (
-                        crate::reset_level_shared_values,
-                        crate::sync_shared_material_values,
-                    )
-                        .chain(),
-                ),
-            );
+                    crate::reset_level_shared_values,
+                    crate::sync_shared_material_values,
+                )
+                    .chain(),
+            ),
+        );
     }
 }
 

@@ -98,7 +98,7 @@ Finding codes of the built-ins: `validate_reference_missing`, `validate_name_inv
 `validate_name_case_collision`, `validate_id_duplicate`, `validate_asset_orphaned`; the texture and
 triangle checks use their validator name as the code.
 
-### Rules (`config/validation.ron`, format_version 1)
+### Rules (`config/validation.ron`, format_version 2)
 
 Format version 2 (spec 32 § 14) adds the optional `write_check` section below; version 1 files load unchanged with default `write_check: (mode: Report, block_play_on: Error)`, and `regia upgrade-project` rewrites `format_version: 1` to `format_version: 2`.
 

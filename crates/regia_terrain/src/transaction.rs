@@ -2972,11 +2972,12 @@ fn notify_ecs_after_deform(
 /// Copies the swash enable flag and bounds before borrowing the terrain, because a resource
 /// and a query cannot be held together. `WaterRenderer::sync_swash_bed` is a no-op until the
 /// swash pass exists.
-fn sync_swash_bed_after_deform(world: &mut World, world_min: [f32; 3], world_max: [f32; 3]) {
+pub(crate) fn sync_swash_bed_after_deform(world: &mut World, world_min: [f32; 3], world_max: [f32; 3]) {
     let Some(settings) = world.get_resource::<crate::water_body::SwashSettings>() else {
         return;
     };
-    if !settings.enabled {
+    // A strip on a host-supplied bed does not follow the terrain.
+    if !settings.enabled || settings.bed != crate::water_body::SwashBed::Terrain {
         return;
     }
     let bounds = settings.config.world_bounds();

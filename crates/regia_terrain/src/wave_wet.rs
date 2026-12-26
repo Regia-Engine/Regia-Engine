@@ -755,6 +755,39 @@ mod tests {
     use crate::{SwashConfig, SwashWetnessSample};
     use std::sync::Arc;
 
+    /// `Params`, the one bound struct of `wave_wet.wgsl`, matches naga's layout. The texel buffers
+    /// are bare arrays, which the contract check does not list.
+    #[test]
+    fn shader_contract_covers_the_compute_structs() {
+        let module = naga::front::wgsl::parse_str(WAVE_WET_WGSL).expect("wave_wet.wgsl parses");
+        let rows: Vec<_> = crate::shader_contract_rows()
+            .into_iter()
+            .filter(|row| row.shader == "wave_wet.wgsl")
+            .collect();
+        assert_eq!(rows.len(), 1);
+        let layouts = regia_render::shader_contract::struct_layouts(&module).expect("layouts");
+        for row in &rows {
+            let layout = layouts.get(row.wgsl_struct).expect("struct");
+            assert_eq!(row.size, layout.size as usize, "{}", row.wgsl_struct);
+            let members: Vec<_> = layout
+                .members
+                .iter()
+                .map(|(name, offset)| (name.as_str(), *offset as usize))
+                .collect();
+            assert_eq!(row.members, members, "{}", row.wgsl_struct);
+        }
+        let report = regia_render::shader_contract::run_contract_ratchet(
+            &[regia_render::shader_contract::ContractInput {
+                file: "wave_wet.wgsl",
+                module: &module,
+            }],
+            &rows,
+            &[],
+        );
+        assert!(report.ok(), "{:?}", report.problems());
+        assert_eq!(report.covered, 1);
+    }
+
     fn grid(width: u32, depth: u32) -> WetnessMask {
         WetnessMask::try_new(0.0, 0.0, 0.25, width, depth, 120.0).expect("mask")
     }

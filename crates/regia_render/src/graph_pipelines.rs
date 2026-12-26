@@ -649,6 +649,7 @@ fn oit_pipeline(
     layout: &wgpu::PipelineLayout,
     target: GraphTarget,
     code: &GraphCode,
+    brdf: crate::BrdfEnergy,
 ) -> Result<wgpu::RenderPipeline, RenderError> {
     let d = &crate::device::TrackedDevice::observe(device);
     let forward = forward_source_with_code(code)?;
@@ -657,13 +658,15 @@ fn oit_pipeline(
         extra.push(crate::hwrt::SUN_SHADOW_RT_DEF);
     }
     let file = "lab_forward_graph.wgsl";
-    let module = module(
-        d,
-        "lab_forward_graph_oit",
-        &forward,
-        file,
-        code_defs(code, &extra),
-    )?;
+    let module = crate::brdf_energy::compose_with_model(brdf, || {
+        module(
+            d,
+            "lab_forward_graph_oit",
+            &forward,
+            file,
+            code_defs(code, &extra),
+        )
+    })?;
     let lab = LabVertex::layout();
     let two = [Some(lab.clone()), Some(UV1_LAYOUT)];
     let one = [Some(lab)];
@@ -702,6 +705,20 @@ pub(crate) fn build_set(
     target: GraphTarget,
     code: &GraphCode,
     build: GraphWarmOptions,
+    brdf: crate::BrdfEnergy,
+) -> Result<GraphPipelineSet, RenderError> {
+    crate::brdf_energy::compose_with_model(brdf, || {
+        build_set_inner(device, layouts, target, code, build, brdf)
+    })
+}
+
+fn build_set_inner(
+    device: &wgpu::Device,
+    layouts: &GraphLayouts,
+    target: GraphTarget,
+    code: &GraphCode,
+    build: GraphWarmOptions,
+    brdf: crate::BrdfEnergy,
 ) -> Result<GraphPipelineSet, RenderError> {
     let d = &crate::device::TrackedDevice::observe(device);
     let pipe = |pass: GraphPassMask, desc: PipelineDesc<'_>| graph_pipe(d, build, pass, desc);
@@ -938,7 +955,7 @@ pub(crate) fn build_set(
     let oit = {
         let (device, layout, code) = (wgpu::Device::clone(device), layouts.forward.clone(), code.clone());
         crate::pipeline_warm::DeferredPipeline::on_demand("graph oit", move || {
-            oit_pipeline(&device, &layout, target, &code)
+            oit_pipeline(&device, &layout, target, &code, brdf)
                 .map_err(|err| tracing::error!(target: "regia_render", "graph oit variant: {err}"))
                 .ok()
         })
@@ -959,7 +976,7 @@ pub(crate) fn build_set(
     })
 }
 
-type SetKey = (GraphTarget, u64);
+type SetKey = (GraphTarget, u64, crate::BrdfEnergy);
 
 /// The work of one queued set. A real job's closure captures the code, the layouts and a
 /// device clone; a closure keeps the workers' shutdown protocol testable without a GPU.
@@ -971,6 +988,31 @@ struct Job {
 }
 
 type Done = (SetKey, Result<GraphPipelineSet, RenderError>);
+
+/// Takes a job while the caller holds the receiver lock. The receive operation may block;
+/// check stop on both sides so an out-of-band stop still answers a job received during it.
+fn receive_job(
+    stop: &std::sync::atomic::AtomicBool,
+    done: &mpsc::Sender<Done>,
+    receive: impl FnOnce() -> Result<Job, mpsc::RecvError>,
+) -> Option<Job> {
+    if stop.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let job = receive().ok()?;
+    if stop.load(std::sync::atomic::Ordering::Acquire) {
+        let Job { key, build } = job;
+        drop(build);
+        let _ = done.send((
+            key,
+            Err(RenderError::Shader(
+                "material graph build cancelled at shutdown".into(),
+            )),
+        ));
+        return None;
+    }
+    Some(job)
+}
 
 /// The message of a caught panic payload (`&str` or `String`; anything else is opaque).
 pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -1162,23 +1204,26 @@ impl GraphPipelineCache {
         self.stop_workers()
     }
 
-    /// Tells the workers to stop without waiting for them: no more builds start, queued jobs
-    /// are dropped unbuilt on this thread, and a worker inside a build ends after it. The clean
-    /// exit calls it first, so a build in flight finishes while the GPU drains instead of in
+    /// Tells the workers to stop without waiting for them: no more jobs are taken after the
+    /// stop transition under the receiver lock. Queued jobs are dropped unbuilt on this thread;
+    /// a worker that already took a job finishes it. The clean exit calls it first, so a build
+    /// in flight finishes while the GPU drains instead of in
     /// the renderer's drop. Returns the queued jobs dropped.
     pub(crate) fn stop_workers(&mut self) -> usize {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
         // Disconnects the queue: idle workers wake from `recv` and exit. A worker waiting in
         // `recv` holds the queue lock, and gets its answer at once now.
         self.jobs = None;
         let Some(rx) = self.job_rx.upgrade() else {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
             return 0;
         };
-        let queued: Vec<Job> = rx
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .try_iter()
-            .collect();
+        let queued: Vec<Job> = {
+            let rx = rx.lock().unwrap_or_else(PoisonError::into_inner);
+            // Receiving a job and accepting it for build must precede this transition, or
+            // leave it in the queue for this thread to drop (see ADR-15494).
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            rx.try_iter().collect()
+        };
         drop(rx);
         for job in &queued {
             self.pending.remove(&job.key);
@@ -1294,25 +1339,11 @@ impl GraphPipelineCache {
                             let Ok(rx) = rx.lock() else {
                                 return;
                             };
-                            match rx.recv() {
-                                Ok(job) => job,
-                                Err(_) => return,
-                            }
+                            let Some(job) = receive_job(&stop, &done, || rx.recv()) else {
+                                return;
+                            };
+                            job
                         };
-                        // The cache is going away: drop the build (and its device clone) unbuilt,
-                        // but answer, so a key taken from the queue after the stop does not
-                        // stay pending for a `settle` that waits on it.
-                        if stop.load(std::sync::atomic::Ordering::Acquire) {
-                            let Job { key, build } = job;
-                            drop(build);
-                            let _ = done.send((
-                                key,
-                                Err(RenderError::Shader(
-                                    "material graph build cancelled at shutdown".into(),
-                                )),
-                            ));
-                            return;
-                        }
                         let _span = tracing::info_span!("material_graph_pipelines_async").entered();
                         let Job { key, build } = job;
                         let _call = gpu.driver_call();
@@ -1381,7 +1412,7 @@ impl GraphPipelineCache {
         let (layouts, device) = (layouts.clone(), device.clone());
         self.send(
             key,
-            Box::new(move || build_set(&device, &layouts, key.0, &code, build)),
+            Box::new(move || build_set(&device, &layouts, key.0, &code, build, key.2)),
         )
     }
 
@@ -1436,7 +1467,8 @@ impl GraphPipelineCache {
         code: &GraphCode,
         build: GraphWarmOptions,
     ) -> bool {
-        let key = (target, code.key());
+        let brdf = crate::brdf_energy::stamp_brdf();
+        let key = (target, code.key(), brdf);
         self.register(key.1, code);
         if self.known(&key) || self.refused.contains(&key) || !self.admitted(key) {
             return false;
@@ -1445,8 +1477,9 @@ impl GraphPipelineCache {
             return true;
         }
         let _span = tracing::info_span!("material_graph_prewarm").entered();
-        let result =
-            crate::compile_budget::with_compile_slot(|| build_set(device, layouts, target, code, build));
+        let result = crate::compile_budget::with_compile_slot(|| {
+            build_set(device, layouts, target, code, build, brdf)
+        });
         self.install(key, result, false);
         true
     }
@@ -1469,7 +1502,8 @@ impl GraphPipelineCache {
         if !self.targets_seen.contains(&target) {
             self.targets_seen.push(target);
         }
-        let set_key = (target, key);
+        let brdf = crate::brdf_energy::stamp_brdf();
+        let set_key = (target, key, brdf);
         if let Some(set) = self.ready.get(&set_key) {
             return Resolved::Ready(Arc::clone(set));
         }
@@ -1496,7 +1530,7 @@ impl GraphPipelineCache {
         }
         let _span = tracing::info_span!("material_graph_pipelines").entered();
         let result = crate::compile_budget::with_compile_slot(|| {
-            build_set(device, layouts, target, &code, GraphWarmOptions::ALL)
+            build_set(device, layouts, target, &code, GraphWarmOptions::ALL, brdf)
         });
         self.install(set_key, result, true);
         match self.ready.get(&set_key) {
@@ -1528,7 +1562,7 @@ impl GraphPipelineCache {
     /// The state of the set for `key` on `target`, for the draws of `passes`. Asks for nothing:
     /// a missing set or pipeline stays missing.
     pub(crate) fn readiness(&self, target: GraphTarget, key: u64, passes: GraphPassMask) -> GraphReadiness {
-        let set_key = (target, key);
+        let set_key = (target, key, crate::brdf_energy::stamp_brdf());
         if let Some(set) = self.ready.get(&set_key) {
             return if set.built_for(passes) {
                 GraphReadiness::Ready
@@ -1629,7 +1663,7 @@ mod worker_tests {
     }
 
     fn key(n: u64) -> SetKey {
-        (GraphTarget::HDR, n)
+        (GraphTarget::HDR, n, crate::BrdfEnergy::Legacy)
     }
 
     fn fake_result() -> Result<GraphPipelineSet, RenderError> {
@@ -1693,37 +1727,43 @@ mod worker_tests {
         }
     }
 
-    /// ADR-269: a build already in the driver is waited for, even past the old 1 s limit that
-    /// abandoned it inside the NVIDIA compiler at process exit; a queued build never starts and
-    /// is dropped on the thread that shuts the cache down.
+    // Each scenario waits for all its workers to hold compile slots before stopping.
+    // Serialize the scenarios so they cannot split the shared budget and deadlock.
+    static SHUTDOWN_TEST: Mutex<()> = Mutex::new(());
+
+    /// A build already in the driver is waited for; a queued build never starts and is
+    /// dropped on the thread that shuts the cache down.
     #[test]
     fn shutdown_waits_for_running_builds_and_drops_queued_ones() {
+        let _serial = SHUTDOWN_TEST.lock().unwrap_or_else(PoisonError::into_inner);
+        check_shutdown_waits_for_running_builds_and_drops_queued_ones();
+    }
+
+    #[test]
+    fn shutdown_drops_queued_jobs_on_the_caller_under_repeated_contention() {
+        let _serial = SHUTDOWN_TEST.lock().unwrap_or_else(PoisonError::into_inner);
+        for _ in 0..50 {
+            check_shutdown_waits_for_running_builds_and_drops_queued_ones();
+        }
+    }
+
+    fn check_shutdown_waits_for_running_builds_and_drops_queued_ones() {
         let mut cache = GraphPipelineCache::default();
         cache.join_wait = Duration::from_secs(30);
         assert!(cache.spawn_workers());
         let workers = cache.workers.len();
-        let started = Arc::new(AtomicUsize::new(0));
+        let (started, starts) = mpsc::channel();
         let finished = Arc::new(AtomicUsize::new(0));
-        let ran = Arc::new(AtomicBool::new(false));
-        let dropped_on = Arc::new(Mutex::new(Vec::new()));
         for n in 0..workers {
-            let (started, finished) = (Arc::clone(&started), Arc::clone(&finished));
-            let dropped_on = Arc::clone(&dropped_on);
+            let (started, finished) = (started.clone(), Arc::clone(&finished));
+            let stop = Arc::clone(&cache.stop);
             assert!(cache.enqueue_build(
                 key(n as u64),
                 Box::new(move || {
-                    started.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(1500));
-                    // Holds the worker inside its build until the shutdown has dropped the
-                    // queued probes. Without it, a test thread descheduled for longer than the
-                    // sleep lets a worker finish and take a probe from the queue before the
-                    // drain. The cap turns a drain that never comes into a failed assertion
-                    // below instead of a hang.
-                    let held = Instant::now();
-                    while dropped_on.lock().unwrap_or_else(PoisonError::into_inner).len() < 3
-                        && held.elapsed() < Duration::from_secs(20)
-                    {
-                        std::thread::sleep(Duration::from_millis(1));
+                    started.send(()).expect("build start receiver");
+                    // No worker finishes until shutdown owns the queue and publishes stop.
+                    while !stop.load(Ordering::Acquire) {
+                        std::thread::yield_now();
                     }
                     finished.fetch_add(1, Ordering::SeqCst);
                     fake_result()
@@ -1731,7 +1771,12 @@ mod worker_tests {
             ));
         }
         // Every worker is inside a build: the next jobs stay queued.
-        wait_for(&started, workers);
+        drop(started);
+        for _ in 0..workers {
+            starts.recv().expect("every worker started a build");
+        }
+        let ran = Arc::new(AtomicBool::new(false));
+        let dropped_on = Arc::new(Mutex::new(Vec::new()));
         for n in 0..3 {
             let probe = Probe {
                 ran: Arc::clone(&ran),
@@ -1773,29 +1818,53 @@ mod worker_tests {
         assert_eq!((stats.pending, stats.failed), (0, workers));
     }
 
-    /// A job a worker takes from the queue after the stop flag is set (it was blocked in `recv`
-    /// when the stop came) is answered, not left pending: `settle` would wait on it forever.
+    /// An out-of-band stop during a receive still answers the taken job, so `settle`
+    /// cannot wait forever. The receive callback fixes the interleaving without a sleep.
     #[test]
     fn a_job_taken_after_the_stop_is_answered_not_left_pending() {
         let mut cache = GraphPipelineCache::default();
-        assert!(cache.spawn_workers());
-        cache.stop.store(true, Ordering::Release);
+        let (tx, rx) = mpsc::channel();
+        cache.jobs = Some(tx);
+        let rx = Mutex::new(rx);
         let ran = Arc::new(AtomicBool::new(false));
         let probe = Probe {
             ran: Arc::clone(&ran),
             dropped_on: Arc::new(Mutex::new(Vec::new())),
         };
-        assert!(cache.enqueue_build(
+        assert!(cache.send(
             key(7),
             Box::new(move || {
                 probe.run();
                 fake_result()
             }),
         ));
+        let rx = rx.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            receive_job(&cache.stop, &cache.done_tx, || {
+                cache.stop.store(true, Ordering::Release);
+                rx.recv()
+            })
+            .is_none()
+        );
+        cache.poll();
+        assert_eq!(cache.stats().pending, 0, "the canceled job must have a result");
         cache.settle();
         assert!(!ran.load(Ordering::SeqCst), "a stopped cache must not build");
         let stats = cache.stats();
         assert_eq!((stats.pending, stats.failed), (0, 1));
+    }
+
+    #[test]
+    fn a_stopped_worker_leaves_queued_jobs_for_the_shutdown_thread() {
+        let mut cache = GraphPipelineCache::default();
+        cache.stop_workers();
+        assert!(!cache.spawn_workers(), "even an empty cache stays stopped");
+        assert!(
+            receive_job(&cache.stop, &cache.done_tx, || {
+                panic!("a stopped worker must not receive another job")
+            })
+            .is_none()
+        );
     }
 
     /// A driver that hangs in a compile: the shutdown gives up after its limit (the last
@@ -1855,14 +1924,18 @@ mod worker_tests {
     /// frame context starts empty.
     #[test]
     fn readiness_reports_pending_refused_failed_and_unrequested_sets() {
+        let _lock = crate::brdf_energy::lock_process_for_test();
+        let _restore = crate::brdf_energy::ProcessRestore(crate::process_brdf_energy());
+        crate::set_process_brdf_energy(crate::BrdfEnergy::Legacy);
         let mut cache = GraphPipelineCache::default();
         assert_eq!(cache.frame_context(), None);
         let t = GraphTarget::HDR;
         let passes = GraphPassMask::ALPHA_BLEND;
+        let brdf = crate::BrdfEnergy::Legacy;
         assert_eq!(cache.readiness(t, 1, passes), GraphReadiness::NotRequested);
-        cache.pending.insert((t, 1));
-        cache.refused.insert((t, 2));
-        cache.failed.insert((t, 3), "bad code".into());
+        cache.pending.insert((t, 1, brdf));
+        cache.refused.insert((t, 2, brdf));
+        cache.failed.insert((t, 3, brdf), "bad code".into());
         assert_eq!(cache.readiness(t, 1, passes), GraphReadiness::Pending);
         assert_eq!(cache.readiness(t, 2, passes), GraphReadiness::Refused);
         assert_eq!(cache.readiness(t, 3, passes), GraphReadiness::Failed);
@@ -1882,6 +1955,34 @@ mod worker_tests {
             (cache.stats().skipped_draws, cache.stats().fallback_draws),
             (2, 1)
         );
+        cache.pending.clear();
+    }
+
+    #[test]
+    fn kib_render_material_models_graph_cache_keys_include_the_model() {
+        let _lock = crate::brdf_energy::lock_process_for_test();
+        let _restore = crate::brdf_energy::ProcessRestore(crate::process_brdf_energy());
+        crate::set_process_brdf_energy(crate::BrdfEnergy::Legacy);
+        let mut cache = GraphPipelineCache::default();
+        let t = GraphTarget::HDR;
+        let passes = GraphPassMask::OPAQUE;
+        cache.pending.insert((t, 42, crate::BrdfEnergy::Legacy));
+        assert_eq!(cache.readiness(t, 42, passes), GraphReadiness::Pending);
+        // Switching the process model mid-session must not hit the Legacy graph entry.
+        crate::set_process_brdf_energy(crate::BrdfEnergy::Compensated);
+        assert_eq!(
+            cache.readiness(t, 42, passes),
+            GraphReadiness::NotRequested,
+            "material-graph pipeline cache must not reuse a Legacy set under Compensated"
+        );
+        // An open frame keeps its latched model even when the process model changes mid-frame.
+        crate::set_process_brdf_energy(crate::BrdfEnergy::Legacy);
+        let frame = crate::brdf_energy::begin_brdf_frame();
+        assert!(frame.is_open());
+        crate::set_process_brdf_energy(crate::BrdfEnergy::Compensated);
+        assert_eq!(cache.readiness(t, 42, passes), GraphReadiness::Pending);
+        drop(frame);
+        assert_eq!(cache.readiness(t, 42, passes), GraphReadiness::NotRequested);
         cache.pending.clear();
     }
 }

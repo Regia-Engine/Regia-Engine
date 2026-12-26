@@ -2,8 +2,12 @@
 
 mod app_state;
 mod event_loop;
+mod marked_text;
 mod monitor;
 mod notification_center;
+mod scene;
+mod scene_state;
+mod text_input;
 mod view;
 mod view_controller;
 mod window;

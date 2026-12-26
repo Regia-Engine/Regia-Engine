@@ -14,7 +14,8 @@
 //! unshadowed), the sky ambient and the frame's extra directional lights. With sun visibility 1
 //! and no extra light, [`LavaLook::crust_lit`] matches the unshadowed sun-plus-ambient product.
 //! [`LavaLook::cast_on`] is the irradiance a 1 m² melt patch sends to one receiver, and
-//! [`LavaLook::heat_haze`] is the weight a distortion pass reads. This module does not bend pixels.
+//! [`LavaLook::heat_haze`] is the weight `regia_render`'s heat-haze pass reads (ADR-16606).
+//! `haze_sources` turns each lava body into one hot-air column for that pass.
 
 use regia_app::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -61,7 +62,7 @@ pub struct LavaHooks {
     pub crust: f32,
     /// Melt radiance at `heat` (cd/m² per channel).
     pub radiance: [f32; 3],
-    /// Weight a heat-haze consumer applies. This crate does not distort the image.
+    /// Weight `regia_render`'s heat-haze pass applies (ADR-16606).
     pub haze: f32,
 }
 
@@ -216,8 +217,8 @@ impl LavaLook {
         std::array::from_fn(|i| radiance[i] * n_dot_l / denom)
     }
 
-    /// Weight a heat-haze consumer applies at `heat` (clamped to 0..=1). Non-finite heat is 0.
-    /// This crate does not bend pixels.
+    /// Weight the heat-haze pass applies at `heat` (clamped to 0..=1, ADR-16606). Non-finite
+    /// heat is 0.
     #[must_use]
     pub fn heat_haze(heat: f32) -> f32 {
         if heat.is_finite() {
@@ -402,6 +403,193 @@ impl LavaLook {
     }
 }
 
+/// One hot-air column for the heat-haze pass (ADR-16606).
+struct HazeGeom {
+    center_xz: [f32; 2],
+    surface_y: f32,
+    radius_m: f32,
+    flow: [f32; 2],
+}
+
+/// Hot-air columns for `regia_render`'s heat-haze pass, one per lava body, in order.
+///
+/// At most [`regia_render::MAX_COLUMNS`]. A body with a non-positive radius or a haze of 0 is
+/// skipped. The radius is the horizontal reach of the body around its mean point, and `haze` is
+/// [`LavaLook::hooks_at`] at that point.
+pub(crate) fn haze_sources(bodies: &[super::WaterBody], seconds: f64) -> Vec<regia_render::LavaHazeColumn> {
+    let mut out = Vec::new();
+    for body in bodies {
+        if out.len() >= regia_render::MAX_COLUMNS {
+            break;
+        }
+        let Some(lava) = body.look.lava else {
+            continue;
+        };
+        let Some(geom) = haze_geom(body) else {
+            continue;
+        };
+        if !(geom.radius_m.is_finite() && geom.radius_m > 0.0) {
+            continue;
+        }
+        let haze = lava.hooks_at(geom.center_xz, geom.flow, seconds).haze;
+        if !(haze.is_finite() && haze > 0.0) {
+            continue;
+        }
+        out.push(regia_render::LavaHazeColumn {
+            center_xz: geom.center_xz,
+            surface_y: geom.surface_y,
+            radius_m: geom.radius_m,
+            height_m: regia_render::COLUMN_HEIGHT_M,
+            haze,
+        });
+    }
+    out
+}
+
+fn point_finite(p: [f32; 3]) -> bool {
+    p.iter().all(|c| c.is_finite())
+}
+
+fn finite_flow(flow: [f32; 2]) -> [f32; 2] {
+    if flow.iter().all(|c| c.is_finite()) {
+        flow
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+fn haze_geom(body: &super::WaterBody) -> Option<HazeGeom> {
+    match &body.shape {
+        super::WaterShape::Plane {
+            center,
+            half_extent,
+            flow,
+        } => {
+            if !point_finite(*center) || !half_extent.iter().all(|c| c.is_finite()) {
+                return None;
+            }
+            Some(HazeGeom {
+                center_xz: [center[0], center[2]],
+                surface_y: center[1],
+                radius_m: half_extent[0].hypot(half_extent[1]),
+                flow: finite_flow(*flow),
+            })
+        }
+        super::WaterShape::Ribbon { points } => ribbon_geom(body, points),
+        super::WaterShape::Outline {
+            level, outline, flow, ..
+        } => {
+            if !level.is_finite() {
+                return None;
+            }
+            let finite: Vec<[f32; 2]> = outline
+                .iter()
+                .copied()
+                .filter(|p| p.iter().all(|c| c.is_finite()))
+                .collect();
+            mean_disc(finite.iter().map(|p| [p[0], *level, p[1]]), finite_flow(*flow))
+        }
+        super::WaterShape::Mesh { vertices, .. } => {
+            let finite: Vec<&super::WaterMeshVertex> =
+                vertices.iter().filter(|v| point_finite(v.position)).collect();
+            if finite.is_empty() {
+                return None;
+            }
+            let mut fx = 0.0f64;
+            let mut fz = 0.0f64;
+            let mut n = 0u32;
+            for v in &finite {
+                if v.flow.iter().all(|c| c.is_finite()) {
+                    fx += f64::from(v.flow[0]);
+                    fz += f64::from(v.flow[1]);
+                    n += 1;
+                }
+            }
+            let flow = if n == 0 {
+                [0.0, 0.0]
+            } else {
+                [(fx / f64::from(n)) as f32, (fz / f64::from(n)) as f32]
+            };
+            mean_disc(finite.iter().map(|v| v.position), flow)
+        }
+    }
+}
+
+fn ribbon_geom(body: &super::WaterBody, points: &[super::RibbonPoint]) -> Option<HazeGeom> {
+    let finite: Vec<usize> = points
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| point_finite(p.position) && p.width.is_finite() && p.width > 0.0)
+        .map(|(i, _)| i)
+        .collect();
+    let geom = mean_disc(finite.iter().map(|&i| points[i].position), [0.0, 0.0])?;
+    let mut radius = 0.0f32;
+    for &i in &finite {
+        let p = &points[i];
+        let d = (p.position[0] - geom.center_xz[0]).hypot(p.position[2] - geom.center_xz[1]);
+        radius = radius.max(d + 0.5 * p.width);
+    }
+    let flow = ribbon_flow(body, points, &finite);
+    Some(HazeGeom {
+        radius_m: radius,
+        flow,
+        ..geom
+    })
+}
+
+fn ribbon_flow(body: &super::WaterBody, points: &[super::RibbonPoint], finite: &[usize]) -> [f32; 2] {
+    if finite.len() < 2 {
+        return [0.0, 0.0];
+    }
+    let a = points[finite[0]].position;
+    let b = points[finite[1]].position;
+    let dx = b[0] - a[0];
+    let dz = b[2] - a[2];
+    let len = dx.hypot(dz);
+    if !(len.is_finite() && len > 0.0) {
+        return [0.0, 0.0];
+    }
+    let speeds = body.point_speeds();
+    let speed = speeds.get(finite[0]).copied().unwrap_or(0.0);
+    if !speed.is_finite() {
+        return [0.0, 0.0];
+    }
+    [dx / len * speed, dz / len * speed]
+}
+
+fn mean_disc(points: impl Iterator<Item = [f32; 3]>, flow: [f32; 2]) -> Option<HazeGeom> {
+    let mut n = 0u32;
+    let mut x = 0.0f64;
+    let mut y = 0.0f64;
+    let mut z = 0.0f64;
+    let mut stored = Vec::new();
+    for p in points {
+        if !point_finite(p) {
+            continue;
+        }
+        x += f64::from(p[0]);
+        y += f64::from(p[1]);
+        z += f64::from(p[2]);
+        n += 1;
+        stored.push(p);
+    }
+    if n == 0 {
+        return None;
+    }
+    let center_xz = [(x / f64::from(n)) as f32, (z / f64::from(n)) as f32];
+    let surface_y = (y / f64::from(n)) as f32;
+    let mut radius = 0.0f32;
+    for p in stored {
+        radius = radius.max((p[0] - center_xz[0]).hypot(p[2] - center_xz[1]));
+    }
+    Some(HazeGeom {
+        center_xz,
+        surface_y,
+        radius_m: radius,
+        flow,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,6 +767,91 @@ mod tests {
         let downstream = err(0.5);
         assert!(downstream < 0.25 * err(0.0), "{downstream} {}", err(0.0));
         assert!(downstream < 0.25 * err(-0.5), "{downstream} {}", err(-0.5));
+    }
+
+    #[test]
+    fn haze_sources_follow_the_body_and_drop_water() {
+        use super::haze_sources;
+        use crate::water_body::{RibbonPoint, WaterBody, WaterLook, WaterMeshVertex, WaterShape};
+
+        let water = WaterBody::plane([1.0, 2.0, 3.0], [4.0, 5.0], WaterLook::lake());
+        assert!(haze_sources(&[water], 0.0).is_empty());
+
+        let lava = WaterBody::plane([1.0, 2.0, 3.0], [3.0, 4.0], WaterLook::lava(LavaLook::default()));
+        let columns = haze_sources(&[lava], 0.0);
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns[0].center_xz, [1.0, 3.0]);
+        assert_eq!(columns[0].surface_y, 2.0);
+        assert_eq!(columns[0].radius_m, 5.0);
+        assert!(columns[0].haze > 0.0);
+        assert_eq!(columns[0].height_m, regia_render::COLUMN_HEIGHT_M);
+
+        let ribbon = WaterBody::ribbon(
+            vec![
+                RibbonPoint {
+                    position: [0.0, 1.0, 0.0],
+                    width: 2.0,
+                    depth: 0.5,
+                    speed: Some(2.0),
+                },
+                RibbonPoint {
+                    position: [4.0, 1.0, 0.0],
+                    width: 2.0,
+                    depth: 0.5,
+                    speed: Some(2.0),
+                },
+            ],
+            WaterLook::lava(LavaLook::default()),
+        );
+        let columns = haze_sources(&[ribbon], 1.0);
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns[0].center_xz, [2.0, 0.0]);
+        assert_eq!(columns[0].surface_y, 1.0);
+        assert_eq!(columns[0].radius_m, 3.0);
+
+        let mut outline = WaterBody::plane([0.0; 3], [1.0, 1.0], WaterLook::lava(LavaLook::default()));
+        outline.shape = WaterShape::Outline {
+            level: 4.0,
+            outline: vec![[0.0, 0.0], [6.0, 0.0], [0.0, 8.0]],
+            holes: Vec::new(),
+            flow: [0.0, 0.0],
+        };
+        let columns = haze_sources(&[outline], 0.0);
+        assert_eq!(columns[0].surface_y, 4.0);
+        assert!(columns[0].radius_m > 0.0);
+
+        let mut mesh = WaterBody::plane([0.0; 3], [1.0, 1.0], WaterLook::lava(LavaLook::default()));
+        mesh.shape = WaterShape::Mesh {
+            vertices: vec![
+                WaterMeshVertex {
+                    position: [0.0, 1.0, 0.0],
+                    flow: [2.0, 0.0],
+                    depth: None,
+                },
+                WaterMeshVertex {
+                    position: [4.0, 1.0, 0.0],
+                    flow: [0.0, 2.0],
+                    depth: None,
+                },
+            ],
+            indices: vec![0, 1, 0],
+        };
+        let columns = haze_sources(&[mesh], 0.0);
+        assert_eq!(columns[0].center_xz, [2.0, 0.0]);
+        assert_eq!(columns[0].radius_m, 2.0);
+
+        let mut bodies = Vec::new();
+        for i in 0..regia_render::MAX_COLUMNS + 1 {
+            bodies.push(WaterBody::plane(
+                [i as f32, 0.0, 0.0],
+                [1.0, 1.0],
+                WaterLook::lava(LavaLook::default()),
+            ));
+        }
+        assert_eq!(haze_sources(&bodies, 0.0).len(), regia_render::MAX_COLUMNS);
+
+        let flat = WaterBody::plane([0.0; 3], [0.0, 0.0], WaterLook::lava(LavaLook::default()));
+        assert!(haze_sources(&[flat], 0.0).is_empty());
     }
 }
 

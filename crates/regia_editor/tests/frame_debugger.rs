@@ -691,7 +691,7 @@ fn draw_target_between_public_slots() {
     let device = regia_render::RenderDevice::shared_headless().expect("lavapipe");
     agent.app.insert_resource(device.clone());
     // Spawn a directional light casting shadows plus a mesh entity so both shadow and depth/HDR
-    // intermediate targets record draws before the first public slot (`after_opaque`).
+    // intermediate targets record draws before the first public slot (`before_blended`).
     agent.app.world_mut().spawn((
         Transform::default(),
         regia_render::DirectionalLight {
@@ -742,7 +742,7 @@ fn draw_target_between_public_slots() {
     let draws = state["draws"].as_array().expect("draws");
 
     // 1. Shadow draws target intermediate shadow cascade/atlas images between frame start and
-    //    `after_opaque` — never exposed by any public GraphSlot checkpoint.
+    //    `before_blended` — never exposed by any public GraphSlot checkpoint.
     let shadow_draws: Vec<&Value> = draws.iter().filter(|d| d["pass"] == "shadows").collect();
     assert!(
         !shadow_draws.is_empty(),
@@ -760,7 +760,7 @@ fn draw_target_between_public_slots() {
             "shadow target is an intermediate image: {draw}"
         );
         assert_eq!(draw["target_after_slot"], Value::Null, "{draw}");
-        assert_eq!(draw["target_before_slot"], json!("after_opaque"), "{draw}");
+        assert_eq!(draw["target_before_slot"], json!("before_blended"), "{draw}");
         let targets = draw["targets"]
             .as_array()
             .unwrap_or_else(|| panic!("missing targets array: {draw}"));
@@ -770,7 +770,7 @@ fn draw_target_between_public_slots() {
         );
     }
 
-    // 2. Depth prepass draws target the intermediate depth image before `after_opaque`.
+    // 2. Depth prepass draws target the intermediate depth image before `before_blended`.
     let depth_draws: Vec<&Value> = draws.iter().filter(|d| d["pass"] == "depth_prepass").collect();
     assert!(!depth_draws.is_empty(), "depth_prepass must record draws");
     for draw in &depth_draws {
@@ -780,7 +780,7 @@ fn draw_target_between_public_slots() {
             "unexpected depth target {target}: {draw}"
         );
         assert_eq!(draw["target_intermediate"], json!(true), "{draw}");
-        assert_eq!(draw["target_before_slot"], json!("after_opaque"), "{draw}");
+        assert_eq!(draw["target_before_slot"], json!("before_blended"), "{draw}");
         let targets = draw["targets"].as_array().expect("depth targets array");
         assert!(targets.iter().any(|t| t == target), "{draw}");
     }
@@ -798,7 +798,7 @@ fn draw_target_between_public_slots() {
     );
     assert_eq!(
         entity_forward["target_before_slot"],
-        json!("after_opaque"),
+        json!("before_blended"),
         "{entity_forward}"
     );
     let forward_targets = entity_forward["targets"]

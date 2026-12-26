@@ -20,8 +20,9 @@ use objc2_foundation::{
     CGRect, CGSize, MainThreadMarker, NSInteger, NSObjectProtocol, NSOperatingSystemVersion,
     NSProcessInfo,
 };
-use objc2_ui_kit::{UIApplication, UICoordinateSpace, UIView, UIWindow};
+use objc2_ui_kit::{UICoordinateSpace, UIView};
 
+use super::scene;
 use super::window::WinitUIWindow;
 use crate::dpi::PhysicalSize;
 use crate::event::{Event, InnerSizeWriter, StartCause, WindowEvent};
@@ -434,7 +435,7 @@ pub(crate) fn set_key_window(mtm: MainThreadMarker, window: &Retained<WinitUIWin
         },
     }
     drop(this);
-    window.makeKeyAndVisible();
+    scene::show(window);
 }
 
 pub(crate) fn queue_gl_or_metal_redraw(mtm: MainThreadMarker, window: Retained<WinitUIWindow>) {
@@ -482,15 +483,19 @@ pub fn did_finish_launching(mtm: MainThreadMarker) {
         // [ApplicationLifecycle] Windows were created before application initialization
         // completed. This may result in incorrect visual appearance.
         // ```
-        let screen = window.screen();
-        let _: () = unsafe { msg_send![&window, setScreen: ptr::null::<AnyObject>()] };
-        window.setScreen(&screen);
+        //
+        // A window of an app with the scene life cycle gets its screen from the scene.
+        if !scene::in_use() {
+            let screen = window.screen();
+            let _: () = unsafe { msg_send![&window, setScreen: ptr::null::<AnyObject>()] };
+            window.setScreen(&screen);
+        }
 
         let controller = window.rootViewController();
         window.setRootViewController(None);
         window.setRootViewController(controller.as_deref());
 
-        window.makeKeyAndVisible();
+        scene::show(&window);
     }
 
     let (windows, events) = AppState::get_mut(mtm).did_finish_launching_transition();
@@ -502,7 +507,7 @@ pub fn did_finish_launching(mtm: MainThreadMarker) {
     // the above window dance hack, could possibly trigger new windows to be created.
     // we can just set those windows up normally, as they were created after didFinishLaunching
     for window in windows {
-        window.makeKeyAndVisible();
+        scene::show(&window);
     }
 }
 
@@ -665,25 +670,13 @@ fn handle_user_events(mtm: MainThreadMarker) {
     }
 }
 
-pub(crate) fn send_occluded_event_for_all_windows(application: &UIApplication, occluded: bool) {
-    let mtm = MainThreadMarker::from(application);
-
-    let mut events = Vec::new();
-    #[allow(deprecated)]
-    for window in application.windows().iter() {
-        if window.is_kind_of::<WinitUIWindow>() {
-            // SAFETY: We just checked that the window is a `winit` window
-            let window = unsafe {
-                let ptr: *const UIWindow = window;
-                let ptr: *const WinitUIWindow = ptr.cast();
-                &*ptr
-            };
-            events.push(EventWrapper::StaticEvent(Event::WindowEvent {
-                window_id: RootWindowId(window.id()),
-                event: WindowEvent::Occluded(occluded),
-            }));
-        }
-    }
+pub(crate) fn send_occluded_event_for_all_windows(mtm: MainThreadMarker, occluded: bool) {
+    let events = scene::windows().into_iter().map(|window| {
+        EventWrapper::StaticEvent(Event::WindowEvent {
+            window_id: RootWindowId(window.id()),
+            event: WindowEvent::Occluded(occluded),
+        })
+    });
     handle_nonuser_events(mtm, events);
 }
 
@@ -721,25 +714,13 @@ pub fn handle_events_cleared(mtm: MainThreadMarker) {
     AppState::get_mut(mtm).events_cleared_transition();
 }
 
-pub(crate) fn terminated(application: &UIApplication) {
-    let mtm = MainThreadMarker::from(application);
-
-    let mut events = Vec::new();
-    #[allow(deprecated)]
-    for window in application.windows().iter() {
-        if window.is_kind_of::<WinitUIWindow>() {
-            // SAFETY: We just checked that the window is a `winit` window
-            let window = unsafe {
-                let ptr: *const UIWindow = window;
-                let ptr: *const WinitUIWindow = ptr.cast();
-                &*ptr
-            };
-            events.push(EventWrapper::StaticEvent(Event::WindowEvent {
-                window_id: RootWindowId(window.id()),
-                event: WindowEvent::Destroyed,
-            }));
-        }
-    }
+pub(crate) fn terminated(mtm: MainThreadMarker) {
+    let events = scene::windows().into_iter().map(|window| {
+        EventWrapper::StaticEvent(Event::WindowEvent {
+            window_id: RootWindowId(window.id()),
+            event: WindowEvent::Destroyed,
+        })
+    });
     handle_nonuser_events(mtm, events);
 
     let mut this = AppState::get_mut(mtm);

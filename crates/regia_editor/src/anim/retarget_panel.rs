@@ -52,6 +52,7 @@ use crate::viewport_agent::Handler;
 
 pub mod bvh_write;
 pub mod goals;
+pub mod solver;
 #[cfg(test)]
 mod tests;
 
@@ -504,6 +505,8 @@ pub struct RetargetPanel {
     baked: Option<(u64, String, Arc<AnimationClip>)>,
     /// The goal check of the preview clip: (revision, clip name, per-goal results).
     goal_report: Option<(u64, String, Vec<regia_animation::GoalCheck>)>,
+    /// Both solvers' quality on the preview clip.
+    comparison: Option<solver::CachedComparison>,
 }
 
 impl RetargetPanel {
@@ -781,8 +784,8 @@ impl RetargetPanel {
         let mut source_pose = skeleton.bind_pose_pose();
         clip.sample_pose(time, &mut source_pose);
         let mut target_pose = Pose::default();
-        if self.goal_preview && !self.setup.ik_goals.is_empty() {
-            // Goals need the whole clip (contacts): sample the bake, as a game plays it.
+        if self.previews_bake() {
+            // These need the frames before this one: sample the bake, as a game plays it.
             let baked = self.baked_preview(&retargeter, &clip);
             target_pose = retargeter.target().bind_pose_pose();
             baked.sample_pose(time, &mut target_pose);
@@ -1209,6 +1212,8 @@ fn state_json(panel: &RetargetPanel) -> Value {
         "batch_job": panel.batch_job(),
         "ik_goals": serde_json::to_value(&panel.setup.ik_goals).unwrap_or(Value::Null),
         "goal_preview": panel.goal_preview,
+        "solver": solver::solver_name(panel.setup.solver),
+        "foot_plant": panel.setup.foot_plant,
     })
 }
 
@@ -1281,7 +1286,9 @@ fn vec3_param(value: &Value) -> Option<Vec3> {
 /// `editor.retarget_map_set { role, source?, target? } | { chain, rest_offset_deg } | { chain, align }`.
 fn retarget_map_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let mut panel = world.get_resource_or_insert_with(RetargetPanel::default);
-    let mut changed = Vec::new();
+    // The solver settings stand alone or go with a role or chain edit.
+    let mut changed = solver::set_from_params(&mut panel, params).map_err(rpc)?;
+    let settings = changed.len();
     if let Some(role) = params.get("role").and_then(Value::as_str) {
         for (key, side) in [("source", Side::Source), ("target", Side::Target)] {
             match params.get(key) {
@@ -1299,7 +1306,7 @@ fn retarget_map_set(world: &mut World, params: &Value) -> Result<Value, RpcError
                 changed.push(key);
             }
         }
-        if changed.is_empty() {
+        if changed.len() == settings {
             return Err(rpc(PanelError::new(
                 "retarget_nothing_to_set",
                 "give `source` and/or `target` (a joint name, or null to clear) with `role`",
@@ -1338,10 +1345,10 @@ fn retarget_map_set(world: &mut World, params: &Value) -> Result<Value, RpcError
                 "give `rest_offset_deg` or `align` with `chain`",
             )));
         }
-    } else {
+    } else if changed.is_empty() {
         return Err(rpc(PanelError::new(
             "retarget_nothing_to_set",
-            "give `role` (with source/target) or `chain` (with rest_offset_deg or align)",
+            "give `role` (with source/target), `chain` (with rest_offset_deg or align), `solver` or `foot_plant`",
         )));
     }
     let mut state = state_json(&panel);
@@ -1349,7 +1356,7 @@ fn retarget_map_set(world: &mut World, params: &Value) -> Result<Value, RpcError
     Ok(state)
 }
 
-/// `editor.retarget_preview { clip?, time?, playing?, goals? }`.
+/// `editor.retarget_preview { clip?, time?, playing?, goals?, compare? }`.
 fn retarget_preview(world: &mut World, params: &Value) -> Result<Value, RpcError> {
     let mut panel = world.get_resource_or_insert_with(RetargetPanel::default);
     if let Some(clip) = params.get("clip").and_then(Value::as_str) {
@@ -1373,6 +1380,12 @@ fn retarget_preview(world: &mut World, params: &Value) -> Result<Value, RpcError
     }
     let time = panel.time;
     let (source_globals, target_globals) = panel.preview_globals(time).map_err(rpc)?;
+    let comparison = if params.get("compare").and_then(Value::as_bool) == Some(true) {
+        let comparison = panel.compare_solvers().map_err(rpc)?;
+        serde_json::to_value(&comparison).map_err(|e| RpcError::internal(e.to_string()))?
+    } else {
+        Value::Null
+    };
     let retargeter = panel.retargeter().map_err(rpc)?;
     let facing = Quat::from_rotation_y(retargeter.facing_yaw());
     let target = retargeter.target();
@@ -1406,7 +1419,10 @@ fn retarget_preview(world: &mut World, params: &Value) -> Result<Value, RpcError
         "time": time,
         "duration": panel.clip_duration(),
         "playing": panel.playing,
-        "goals": panel.goal_preview && !panel.setup.ik_goals.is_empty(),
+        "goals": panel.previews_bake() && !panel.setup.ik_goals.is_empty(),
+        "solver": solver::solver_name(panel.setup.solver),
+        "foot_plant": panel.setup.foot_plant,
+        "comparison": comparison,
         "facing_yaw_deg": retargeter.facing_yaw().to_degrees(),
         "translation_scale": retargeter.scale(),
         "mapped_joints": retargeter.mapped_joints(),
@@ -1543,6 +1559,18 @@ const MAP_SET_PARAMS: &[ParamSchema] = &[
         false,
         "t_pose or a_pose: align the chain to that pose.",
     ),
+    param(
+        "solver",
+        "string",
+        false,
+        "Transfer (default) or WholeBody: how a bake turns the motion into the target's pose.",
+    ),
+    param(
+        "foot_plant",
+        "boolean",
+        false,
+        "Hold each foot where it lands until it lifts.",
+    ),
 ];
 const PREVIEW_PARAMS: &[ParamSchema] = &[
     param("clip", "string", false, "A source clip name."),
@@ -1558,6 +1586,12 @@ const PREVIEW_PARAMS: &[ParamSchema] = &[
         "boolean",
         false,
         "Preview the bake with the IK goals solved (true) or the plain pose transfer (false).",
+    ),
+    param(
+        "compare",
+        "boolean",
+        false,
+        "Also bake the clip with both solvers and return `comparison`.",
     ),
 ];
 const SAVE_PARAMS: &[ParamSchema] = &[param("path", "string", false, "The .retarget.ron to write.")];
@@ -1587,7 +1621,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 params: OPEN_PARAMS,
                 result: "{ open, source: { name, joints, clips }, target: { name, joints }, chains: [{ chain, label, \
                     mapped, roles, rest_offset_deg, rows: [{ role, source, target }] }], other, path, dirty, clip, \
-                    batch_job, ik_goals: [{ roles, mode, weight }], goal_preview }",
+                    batch_job, ik_goals: [{ roles, mode, weight }], goal_preview, solver, foot_plant }",
                 mutating: true,
                 permission: Permission::EditScene,
             },
@@ -1616,7 +1650,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                     (null) that role's joint on each side; `chain` with `rest_offset_deg` [x, y, z] sets the \
                     chain's rest-pose alignment (XYZ Euler degrees, object space, on every role of the chain); \
                     `chain` with `align` (t_pose or a_pose) computes that offset so the target's aim bone points \
-                    along the reference pose while the source is at rest.",
+                    along the reference pose while the source is at rest; `solver` (Transfer or WholeBody) and \
+                    `foot_plant` set how a bake runs, alone or with a role or chain edit.",
                 params: MAP_SET_PARAMS,
                 result: "the panel state plus { changed }",
                 mutating: true,
@@ -1630,12 +1665,15 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "retarget_preview",
                 description: "Set the side-by-side preview (`clip`, `time` in seconds, `playing`, `goals`) and read \
                     it: the source clip is sampled on the source rig and retargeted by the runtime Retargeter of \
-                    the current map (with `goals: true` and IK goals in the map, the bake with its goals solved). \
+                    the current map (with `goals: true` and IK goals in the map, the WholeBody solver or foot \
+                    planting, the bake is sampled instead). `compare: true` adds both solvers' quality on the clip. \
                     Returns per chain the aim bone direction on both rigs (the source's turned by the facing yaw) \
                     and the angle between them, the roots, the facing yaw and the translation scale.",
                 params: PREVIEW_PARAMS,
                 result: "{ clip, time, duration, playing, goals, facing_yaw_deg, translation_scale, mapped_joints, \
-                    source_root, target_root, chains: [{ chain, source_dir, target_dir, angle_deg }] }",
+                    source_root, target_root, chains: [{ chain, source_dir, target_dir, angle_deg }], solver, \
+                    foot_plant, comparison: null | { transfer, whole_body: { foot_slide, joint_limit_hits, \
+                    hand_reach_error_max, hand_reach_error_mean, planted_frames } } }",
                 mutating: false,
                 permission: Permission::Read,
             },
@@ -1717,6 +1755,11 @@ pub(crate) fn retarget_panel_with_device(
     if let Some(edit) = request.goal.take().filter(|_| first_pass) {
         panel.status = Some(goals::apply_edit(&mut panel, edit));
     }
+    if let Some(edit) = request.solver.take().filter(|_| first_pass)
+        && let Some(status) = solver::apply_edit(&mut panel, edit)
+    {
+        panel.status = Some(status);
+    }
     if panel.playing {
         ui.ctx().request_repaint();
     }
@@ -1741,6 +1784,8 @@ struct Request {
     write_bvh: bool,
     /// An IK goal add or remove (applied on the frame's first pass only).
     goal: Option<goals::GoalEdit>,
+    /// A solver setting or comparison (applied on the frame's first pass only).
+    solver: Option<solver::SolverEdit>,
 }
 
 /// A path the panel opens, saves or writes clips to: the agent methods' rule (relative under the
@@ -1789,7 +1834,7 @@ fn apply(world: &mut World, project: &Path, request: Request) {
         }
     }
     if request.write_bvh {
-        let outcome = bvh_write::plan_and_write(world, None, None, 0);
+        let outcome = bvh_write::plan_and_write(world, None, None, 0, &Default::default());
         world.resource_mut::<RetargetPanel>().status = Some(bvh_write::status_line(outcome));
     }
     if request.batch {
@@ -1871,14 +1916,14 @@ fn draw(
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.label(tr!("ed-anim-source", "Source"));
-        let r = ui.add(egui::TextEdit::singleline(&mut panel.source_text).desired_width(160.0));
+        let r = ui.add(crate::controls::floor_singleline(ui, &mut panel.source_text).desired_width(160.0));
         crate::a11y_audit::name(
             r,
             egui::WidgetType::TextEdit,
             &tr!("ed-anim-source-rig", "Source rig"),
         );
         ui.label(tr!("ed-anim-target", "Target"));
-        let r = ui.add(egui::TextEdit::singleline(&mut panel.target_text).desired_width(160.0));
+        let r = ui.add(crate::controls::floor_singleline(ui, &mut panel.target_text).desired_width(160.0));
         crate::a11y_audit::name(
             r,
             egui::WidgetType::TextEdit,
@@ -1904,7 +1949,7 @@ fn draw(
     });
     ui.horizontal_wrapped(|ui| {
         let r = ui.add(
-            egui::TextEdit::singleline(&mut panel.save_text)
+            crate::controls::floor_singleline(ui, &mut panel.save_text)
                 .desired_width(220.0)
                 .hint_text(tr!("ed-anim-path-retarget-ron", "path.retarget.ron")),
         );
@@ -1961,6 +2006,7 @@ fn draw(
     ui.columns(2, |cols| {
         map_list(&mut cols[0], panel, &source, &target, tokens);
         preview(&mut cols[1], panel, (&source, &target), (world, device));
+        solver::solver_settings(&mut cols[1], panel, tokens, &mut request.solver);
         goals::goal_list(&mut cols[1], panel, tokens, &mut request.goal);
         batch(&mut cols[1], panel, &source, tokens, request);
     });
@@ -2219,7 +2265,7 @@ fn batch(
     });
     ui.horizontal_wrapped(|ui| {
         let r = ui.add(
-            egui::TextEdit::singleline(&mut panel.out_dir)
+            crate::controls::floor_singleline(ui, &mut panel.out_dir)
                 .desired_width(220.0)
                 .hint_text(tr!("ed-anim-output-folder", "output folder")),
         );

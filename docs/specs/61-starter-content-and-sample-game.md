@@ -235,7 +235,8 @@ All formats start with `format_version: 1`. A v2 adds a migrator in `regia_asset
     format_version: 1,
     asset: "textures/stone_wall_albedo.png",
     origin: Generated(generator: "regia_texgen:wall_tiler", seed: 90210, params_hash: "b3:..."),
-    // or Authored(author: "Regia"), or Imported(source_url: "...", author: "...")
+    // or Authored(author: "Regia"), or Imported(source_url: "...", author: "..."),
+    // or Assisted(author: "Regia", process: "...") for content made with tool help (ADR-15291)
     license: "LicenseRef-Regia-Starter",   // SPDX id or LicenseRef
     attribution_required: false,
     attribution_text: None,
@@ -245,7 +246,9 @@ All formats start with `format_version: 1`. A v2 adds a migrator in `regia_asset
 ```
 
 `licenses.ron` holds `entries` (list of provenance records), `licenses` (id to full text and URL) and a `summary` count by
-licence id. `template.ron` is described in 2.2. The sample game's `samples/ember_vale/Regia.toml` follows the standard
+licence id. `Assisted` renders like `Authored` in `licenses.ron`, `ATTRIBUTION.md` and the credits page. Every asset of a
+pack in `starter::CC0_ONLY_PACKS` (`core_2d`) and every media file under a template's `assets/` folder is CC0-1.0;
+`starter.verify` and `cargo xtask check-provenance` reject anything else (ADR-15291). `template.ron` is described in 2.2. The sample game's `samples/ember_vale/Regia.toml` follows the standard
 project file; its level, prefab, loc and save formats are the existing ones (no new runtime format is invented by the sample).
 
 Learn checklists are RON: `learn/<id>.checklist.ron` with `title`, `summary`, `estimated_steps`, and a list of steps

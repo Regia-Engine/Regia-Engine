@@ -259,6 +259,25 @@ fn sim_ground_mapping(
             ground.height_scale_m / 65535.0,
         ));
     };
+    if let Some(z) = ground.source_spacing_z_m {
+        return Err(LevelMeshLayersError::Terrain(
+            regia_terrain::LevelTerrainError::Mapping(format!(
+                "terrain_mapping_unrepresentable: the cooked source spacing [{}, {z}] differs on X and Z; \
+                 the mesh-layer ground lattice requires uniform spacing",
+                mapping.cell_m
+            )),
+        ));
+    }
+    if let Some(mask) = &ground.source_valid_mask {
+        return Err(LevelMeshLayersError::Terrain(
+            regia_terrain::LevelTerrainError::Mapping(format!(
+                "terrain_raster_missing_data: {} of {} cooked samples hold no data; \
+                 the mesh-layer ground lattice requires all samples valid",
+                mask.missing,
+                u64::from(mask.cols) * u64::from(mask.rows)
+            )),
+        ));
+    }
     let center = map.grid_origin();
     if center != [0.0, 0.0] {
         return Err(LevelMeshLayersError::GroundOffset {

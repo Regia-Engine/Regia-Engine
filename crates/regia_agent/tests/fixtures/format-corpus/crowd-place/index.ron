@@ -1,0 +1,11 @@
+(
+    format: "crowd-place",
+    entries: [
+        (
+            version: 1,
+            file: "v1.crowdplace.ron",
+            origin: "handwritten for format version 1 (format batch 4, ADR-16641)",
+            exercises: "every generator kind, the four formation sources, jittered-grid sampling, a density map, every archetype pick and locators",
+        ),
+    ],
+)

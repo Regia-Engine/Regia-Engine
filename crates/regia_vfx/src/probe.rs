@@ -647,7 +647,7 @@ impl ProbeRun {
                     emitter: index,
                     pos: Vec3::from_array(job.position),
                     vel: Vec3::from_array(job.velocity),
-                    age: 0.0,
+                    age: job.initial_age.max(0.0),
                     life: job.lifetime,
                     size: job.size,
                     color: job.color,

@@ -72,7 +72,7 @@ impl PrimaryWindowPresented {
 
 /// Which way up a phone or tablet game may be held (spec 140 § 4 rule 5, `[platforms.ios]
 /// orientation`). A rotation within the allowed set is a resize, never a new surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
 pub enum ScreenOrientation {
     /// Landscape left and right.
     Landscape,
@@ -114,9 +114,10 @@ impl ScreenOrientation {
 pub const MANIFEST_IOS_ORIENTATION: &str = "manifest_ios_orientation";
 
 /// How a full-screen mobile window treats the system around it (spec 140 § 4 rule 5, § 6.1).
-/// Read once, when the window is created (iOS applies it through winit's window attributes;
-/// other platforms ignore it): insert it before the first frame.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+/// The window is created with it, and a later change is applied to the open window at the end of the
+/// frame that made it; [`MobileScreenApplied`] says what the window has. iOS only, other platforms
+/// ignore it. A stage change keeps the value unless the next stage inserts its own.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Reflect)]
 pub struct MobileScreen {
     /// The orientations the window may take, within what `Info.plist` allows.
     pub orientation: ScreenOrientation,
@@ -127,6 +128,12 @@ pub struct MobileScreen {
     /// The home indicator bar fades out while the player is not touching near it.
     pub hide_home_indicator: bool,
 }
+
+/// The [`MobileScreen`] the open window has; `None` on platforms that ignore it and before the
+/// window exists. The orientation is what the window allows: UIKit rotates to it when the device
+/// and `Info.plist` allow it too.
+#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MobileScreenApplied(pub Option<MobileScreen>);
 
 impl Default for MobileScreen {
     fn default() -> Self {
@@ -492,8 +499,8 @@ impl Default for Window {
 /// Where the focused text field's caret (or IME composition) is, in the window's physical
 /// pixels, so the OS can open the input method's candidate window next to it (ADR-7208). The
 /// runtime UI writes it every frame a text field is focused; the platform layer hands changes to
-/// the OS window (`set_ime_cursor_area` on desktop; Android has no candidate window to place, so
-/// it is ignored there).
+/// the OS window (`set_ime_cursor_area` on desktop and iOS; Android has no candidate window to
+/// place, so it is ignored there).
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Default)]
 pub struct ImeCursorArea {
     /// The window the rect belongs to (`None`: the primary window).

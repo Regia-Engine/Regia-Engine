@@ -490,9 +490,14 @@ pub fn draw_estimate(ui: &mut egui::Ui, estimate: &BakeEstimate) {
         .default_open(over)
         .show(ui, |ui| {
             if over {
+                let kib_status_color_1 =
+                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, ui.visuals().error_fg_color);
                 ui.colored_label(
-                    crate::theme::tone(ui.ctx(), crate::theme::Tone::Error, ui.visuals().error_fg_color),
-                    tr!("ed-bake-estimate-over-budget", "Over budget: Bake is refused."),
+                    kib_status_color_1,
+                    crate::controls::status_line(
+                        crate::theme::Tone::Error,
+                        tr!("ed-bake-estimate-over-budget", "Over budget: Bake is refused."),
+                    ),
                 );
                 if let Some(advice) = estimate.advice() {
                     ui.label(advice);

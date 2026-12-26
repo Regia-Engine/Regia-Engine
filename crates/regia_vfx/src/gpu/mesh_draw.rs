@@ -25,10 +25,12 @@
 //!
 //! A mesh whose emitter is `lit` is shaded by the frame's sun and ambient (Lambert on the
 //! interpolated normal; under a sky, the sky from above and the ground from below) on both
-//! faces: per mesh, a back-face pass (the rasterizer culls front faces, the fragment shades the
-//! flipped normal) runs before the front-face pass, so without depth writes the sunlit front of
-//! a closed mesh lands over its back and an open mesh seen from behind is still lit. An unlit
-//! mesh keeps the flat tint on both faces in the front pass.
+//! faces. Each instance is submitted back face then front face, and instances stay in the list's
+//! back-to-front order, so a nearer instance's visible face lands over a farther instance. The
+//! scene depth stays read-only. Opaque fragments (alpha at least 0.999) also write a private
+//! depth target during simulation; the colour shader drops a fragment that sits behind a nearer
+//! opaque mesh surface, which is what resolves two opaque meshes that cross. An unlit mesh keeps
+//! the flat tint on both faces of its front instance.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -141,6 +143,10 @@ const BUCKETS: u32 = 65u;
 // One `draw_indexed_indirect` block (5 words) per slot `0..BUCKETS`.
 @group(0) @binding(6) var<storage, read_write> args: array<u32>;
 @group(0) @binding(7) var<uniform> bound: vec4<u32>;
+// The same blocks for the per-instance face draw: index count copied from `args`, instance
+// count twice `args` (back face, then front face, per particle). The test-facing `args`
+// instance count stays the particle count.
+@group(0) @binding(8) var<storage, read_write> face_args: array<u32>;
 
 var<workgroup> wg_slot: array<u32, 256>;
 var<workgroup> wg_count: u32;
@@ -222,7 +228,13 @@ fn mesh_bucket_scan(@builtin(local_invocation_index) t: u32) {
         start = start + wg_total[j];
     }
     buckets[b] = vec2<u32>(start, total);
-    args[t * 5u + 1u] = total;
+    let base = t * 5u;
+    args[base + 1u] = total;
+    face_args[base + 0u] = args[base + 0u];
+    face_args[base + 1u] = total * 2u;
+    face_args[base + 2u] = 0u;
+    face_args[base + 3u] = 0u;
+    face_args[base + 4u] = 0u;
 }
 
 @compute @workgroup_size(256)
@@ -365,6 +377,7 @@ impl BucketPipes {
                     },
                     count: None,
                 },
+                storage(8, false),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -419,6 +432,9 @@ struct BucketGpu {
     /// One indexed indirect block per slot (block 0: the cube): index count (written at
     /// upload), instance count (written by the scan every frame), zeros.
     args: wgpu::Buffer,
+    /// Per-instance face draw: the same index counts, instance count twice the particle count
+    /// (back face then front face). Not what [`RenderMeshDraw::instances`] reports.
+    face_args: wgpu::Buffer,
     /// The built-in cube as slot 0's mesh ([`CUBE_CORNERS`], zero normals).
     cube: RenderMeshGpu,
     /// `x`: the live mesh-particle bound of this frame.
@@ -579,6 +595,11 @@ impl RenderMeshes {
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
         );
+        let face_args = buffer(
+            "vfx render mesh face args",
+            u64::from(BUCKETS) * ARGS_STRIDE,
+            storage | wgpu::BufferUsages::INDIRECT,
+        );
         let bound = buffer(
             "vfx render mesh bound",
             16,
@@ -602,6 +623,7 @@ impl RenderMeshes {
                 entry(5, &buckets),
                 entry(6, &args),
                 entry(7, &bound),
+                entry(8, &face_args),
             ],
         });
         let cube_vertices: Vec<MeshVertex> = CUBE_CORNERS
@@ -617,6 +639,7 @@ impl RenderMeshes {
         self.gpu = Some(BucketGpu {
             buckets,
             args,
+            face_args,
             cube,
             bound,
             bind_group,
@@ -663,32 +686,52 @@ impl RenderMeshes {
     }
 
     /// Records the bucketed draws (bind groups 0 and 1 already set by the caller to the frame
-    /// and the bucketed particle group): the built-in cube first (slot 0, `front`), then per
-    /// registered mesh the back-face pass (`back`: lit instances only) and the front-face pass
-    /// (`front`), each one indexed indirect draw over that slot's instances.
+    /// and the bucketed particle group). The built-in cube is first (slot 0, `front`, the
+    /// test-facing instance count). Each registered mesh then draws from `face_args`: back face
+    /// then front face of each instance. `occ` is bound as group 3 on that pipeline only.
     pub(crate) fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         front: &wgpu::RenderPipeline,
-        back: &wgpu::RenderPipeline,
+        faces: &wgpu::RenderPipeline,
+        occ: &wgpu::BindGroup,
     ) {
         let Some(gpu) = self.gpu.as_ref() else {
             return;
         };
-        fn bind(pass: &mut wgpu::RenderPass<'_>, mesh: &RenderMeshGpu) {
-            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-        }
         pass.set_pipeline(front);
-        bind(pass, &gpu.cube);
+        bind_mesh(pass, &gpu.cube);
         pass.draw_indexed_indirect(&gpu.args, 0);
+        // Group 3 belongs to `faces` only. Bind it after that pipeline is current; the cube
+        // pipeline has three groups and rejects a fourth.
+        self.draw_face_instances(pass, faces, Some(occ));
+    }
+
+    /// The same face instances as [`Self::draw`], without the cube and without group 3.
+    /// The occlusion prepass uses this with a depth-only pipeline.
+    pub(crate) fn draw_occlusion(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline) {
+        self.draw_face_instances(pass, pipeline, None);
+    }
+
+    /// One indexed indirect draw per registered mesh over `face_args` (twice the particle count).
+    /// `occ` is the face pipeline's private depth (group 3); the prepass passes `None`.
+    fn draw_face_instances(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        pipeline: &wgpu::RenderPipeline,
+        occ: Option<&wgpu::BindGroup>,
+    ) {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return;
+        };
+        pass.set_pipeline(pipeline);
+        if let Some(occ) = occ {
+            pass.set_bind_group(3, Some(occ), &[]);
+        }
         for (index, mesh) in self.meshes.iter().enumerate() {
             let offset = (index as u64 + 1) * ARGS_STRIDE;
-            bind(pass, mesh);
-            pass.set_pipeline(back);
-            pass.draw_indexed_indirect(&gpu.args, offset);
-            pass.set_pipeline(front);
-            pass.draw_indexed_indirect(&gpu.args, offset);
+            bind_mesh(pass, mesh);
+            pass.draw_indexed_indirect(&gpu.face_args, offset);
         }
     }
 
@@ -895,43 +938,43 @@ fn upload_vertices(
     }
 }
 
-/// A mesh-asset render pipeline of `format` (`pl_mesh` layout, premultiplied alpha, depth test
-/// without writes, like the cube). The front pipeline (`back == false`: `vs_mesh_asset` and
-/// `fs_mesh`, no culling) draws the cube, unlit meshes on both faces and lit meshes' front
-/// faces; the back pipeline (`vs_mesh_asset_back` and `fs_mesh_back`, front faces culled) draws
-/// lit meshes' back faces with the flipped normal, before the front pass (ADR-7285). Built with
-/// the format's other effect pipelines ([`super::PipeSource::build`]), so the pipeline warm
-/// covers both.
+fn bind_mesh(pass: &mut wgpu::RenderPass<'_>, mesh: &RenderMeshGpu) {
+    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+}
+
+/// Which mesh-asset colour pipeline to build.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeshAssetPipe {
+    /// Bucketed cube (`vs_mesh_asset` / `fs_mesh`). Registered meshes do not use this draw.
+    Front,
+    /// Registered meshes: back face then front face of each instance (`vs_mesh_asset_faces` /
+    /// `fs_mesh_faces`). The layout includes the private occlusion depth.
+    Faces,
+}
+
+/// A mesh-asset colour pipeline of `format` (premultiplied alpha, scene depth tested and not
+/// written). Built with the format's other effect pipelines ([`super::PipeSource::build`]).
 pub(crate) fn build_pipeline(
     device: &TrackedDevice,
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
-    back: bool,
+    which: MeshAssetPipe,
 ) -> wgpu::RenderPipeline {
-    let premult_alpha = wgpu::BlendState {
-        color: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-            operation: wgpu::BlendOperation::Add,
-        },
-        alpha: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
-            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-            operation: wgpu::BlendOperation::Add,
-        },
-    };
+    let premult_alpha = premult_alpha();
+    let faces = which == MeshAssetPipe::Faces;
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(if back {
-            "vfx mesh-asset particles back faces"
+        label: Some(if faces {
+            "vfx mesh-asset particles faces"
         } else {
             "vfx mesh-asset particles"
         }),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module,
-            entry_point: Some(if back {
-                "vs_mesh_asset_back"
+            entry_point: Some(if faces {
+                "vs_mesh_asset_faces"
             } else {
                 "vs_mesh_asset"
             }),
@@ -950,7 +993,7 @@ pub(crate) fn build_pipeline(
         },
         fragment: Some(wgpu::FragmentState {
             module,
-            entry_point: Some(if back { "fs_mesh_back" } else { "fs_mesh" }),
+            entry_point: Some(if faces { "fs_mesh_faces" } else { "fs_mesh" }),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
                 blend: Some(premult_alpha),
@@ -958,22 +1001,77 @@ pub(crate) fn build_pipeline(
             })],
             compilation_options: Default::default(),
         }),
-        primitive: wgpu::PrimitiveState {
-            // Counter-clockwise is the front face (glTF), the default.
-            cull_mode: back.then_some(wgpu::Face::Front),
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(depth_state(false)),
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
         cache: regia_render::pipeline_cache::cache_for(&device).as_deref(),
     })
+}
+
+/// Depth-only pipeline for the opaque mesh prepass (`vs_mesh_asset_faces` / `fs_mesh_occ`).
+/// Writes its own depth target. The scene depth is sampled, not written.
+pub(crate) fn build_occlusion_pipeline(
+    device: &TrackedDevice,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("vfx mesh-asset occlusion"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_mesh_asset_faces"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: VERTEX_STRIDE,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![
+                    0 => Float32x4,
+                    1 => Float32x4,
+                    2 => Float32x4,
+                    3 => Float32x4,
+                    4 => Float32x2
+                ],
+            })],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_mesh_occ"),
+            targets: &[],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(depth_state(true)),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: regia_render::pipeline_cache::cache_for(&device).as_deref(),
+    })
+}
+
+fn premult_alpha() -> wgpu::BlendState {
+    wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+    }
+}
+
+fn depth_state(write: bool) -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        format: wgpu::TextureFormat::Depth32Float,
+        depth_write_enabled: Some(write),
+        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState::default(),
+    }
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 //! fixed tables and seeds, so the checked-in pack regenerates bit-identically.
 //!
 //! Textures are 1 m per repeat on materials (2 m on terrain), albedo and normal maps at
-//! [`TEXTURE_SIZE`] and ORM and height maps at half that. Materials are `.material.ron` v7,
+//! [`TEXTURE_SIZE`] and ORM and height maps at half that. Materials are `.material.ron` v9,
 //! the terrain stack is `.terrain.layers.ron` v5 and the primitives are GLB.
 
 use super::meshgen::{self, Mesh};

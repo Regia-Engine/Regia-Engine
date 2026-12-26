@@ -48,7 +48,7 @@ struct Reservoir {
 @group(1) @binding(2) var gi_normal_tex: texture_2d<f32>;
 @group(1) @binding(3) var gi_motion_tex: texture_2d<f32>;
 @group(1) @binding(4) var gi_scene_depth: texture_depth_2d;
-@group(1) @binding(5) var gi_tlas: acceleration_structure<vertex_return>;
+@group(1) @binding(5) var gi_tlas: acceleration_structure;
 @group(1) @binding(6) var<uniform> ddgi: DdgiUniform;
 @group(1) @binding(7) var<storage, read_write> ddgi_data: array<u32>;
 @group(1) @binding(8) var<storage, read> gi_materials: array<HitMaterial>;
@@ -57,6 +57,9 @@ struct Reservoir {
 @group(1) @binding(11) var<storage, read_write> gi_output: array<Reservoir>;
 @group(1) @binding(12) var<storage, read_write> gi_frame_input: array<vec4<f32>>;
 @group(1) @binding(13) var<storage, read_write> gi_stats: array<atomic<u32>>;
+@group(1) @binding(14) var<storage, read> rt_hit_records: array<RtHitRecord>;
+@group(1) @binding(15) var<storage, read> rt_hit_indices: array<u32>;
+@group(1) @binding(16) var<storage, read> rt_hit_vertices: array<f32>;
 
 const GI_PI: f32 = 3.141592653589793;
 const GI_TAU: f32 = 6.283185307179586;
@@ -137,11 +140,30 @@ fn gi_surface_normal(p: vec2<i32>) -> vec3<f32> {
     return select(vec3<f32>(0.0, 1.0, 0.0), n / len, len > 1e-12);
 }
 
+// A reservoir in a function variable. `Reservoir` is the storage buffers' type, so SPIR-V gives it
+// an explicit layout, which Vulkan forbids on Function variables (ADR-026).
+struct WorkingReservoir {
+    visible: vec4<f32>,
+    hit: vec4<f32>,
+    normals: vec4<f16>,
+    radiance: vec4<f16>,
+    object_hit: vec4<f32>,
+    weights: vec4<f32>,
+}
+
+fn gi_working(r: Reservoir) -> WorkingReservoir {
+    return WorkingReservoir(r.visible, r.hit, r.normals, r.radiance, r.object_hit, r.weights);
+}
+
+fn gi_stored(r: WorkingReservoir) -> Reservoir {
+    return Reservoir(r.visible, r.hit, r.normals, r.radiance, r.object_hit, r.weights);
+}
+
 fn gi_empty() -> Reservoir {
     return Reservoir(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f16>(0.0), vec4<f16>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
 }
 
-fn gi_update(r: ptr<function, Reservoir>, sample: Reservoir, weight: f32, count: f32, roll: f32) {
+fn gi_update(r: ptr<function, WorkingReservoir>, sample: Reservoir, weight: f32, count: f32, roll: f32) {
     if !(weight > 0.0 && weight <= 3.4e38 && count > 0.0 && count <= 3.4e38) {
         return;
     }
@@ -156,11 +178,11 @@ fn gi_update(r: ptr<function, Reservoir>, sample: Reservoir, weight: f32, count:
     }
 }
 
-fn gi_merge(r: ptr<function, Reservoir>, other: Reservoir, target_value: f32, roll: f32) {
+fn gi_merge(r: ptr<function, WorkingReservoir>, other: Reservoir, target_value: f32, roll: f32) {
     gi_update(r, other, max(target_value, 0.0) * other.weights.z * other.weights.y, other.weights.y, roll);
 }
 
-fn gi_finish(r: ptr<function, Reservoir>, target_value: f32, support: f32) {
+fn gi_finish(r: ptr<function, WorkingReservoir>, target_value: f32, support: f32) {
     if target_value > 0.0 && target_value <= 3.4e38 && support > 0.0 && (*r).weights.x <= 3.4e38 {
         (*r).weights.z = (*r).weights.x / (support * target_value);
     } else {
@@ -169,7 +191,7 @@ fn gi_finish(r: ptr<function, Reservoir>, target_value: f32, support: f32) {
     (*r).weights.w = select(0.0, 1.0, (*r).weights.y > 0.0);
 }
 
-fn gi_cap(r: ptr<function, Reservoir>, cap: f32) {
+fn gi_cap(r: ptr<function, WorkingReservoir>, cap: f32) {
     if (*r).weights.y > cap && (*r).weights.y > 0.0 {
         (*r).weights.x *= cap / (*r).weights.y;
         (*r).weights.y = cap;
@@ -225,7 +247,7 @@ fn gi_any_hit(origin: vec3<f32>, direction: vec3<f32>, t_min: f32, t_max: f32) -
         return false;
     }
     gi_count(GI_STAT_VISIBILITY);
-    var query: ray_query<vertex_return>;
+    var query: ray_query;
     rayQueryInitialize(&query, gi_tlas, RayDesc(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0x01u, t_min, t_max, origin, direction));
     while rayQueryProceed(&query) {}
     return rayQueryGetCommittedIntersection(&query).kind != RAY_QUERY_INTERSECTION_NONE;
@@ -260,7 +282,7 @@ fn gi_hit_motion_ok(previous: Reservoir) -> bool {
     let dir = -outward;
     let origin = stored + outward * GI_HIT_MOTION_M;
     gi_count(GI_STAT_VISIBILITY);
-    var query: ray_query<vertex_return>;
+    var query: ray_query;
     rayQueryInitialize(&query, gi_tlas, RayDesc(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0x01u, 0.001, GI_HIT_MOTION_M * 2.0, origin, dir));
     while rayQueryProceed(&query) {}
     let intersection = rayQueryGetCommittedIntersection(&query);
@@ -301,7 +323,7 @@ fn gi_hit_radiance(hit: vec3<f32>, normal: vec3<f32>, outgoing: vec3<f32>, mater
     if ddgi.to_sun.w > 0.0 && nol > 0.0 {
         let offset = rp.ray.x + rp.ray.y * distance(hit, rp.eye.xyz);
         gi_count(GI_STAT_SHADOW);
-        var query: ray_query<vertex_return>;
+        var query: ray_query;
         rayQueryInitialize(&query, gi_tlas, RayDesc(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0x01u, offset, rp.ray.z, hit + normal * offset, to_sun));
         while rayQueryProceed(&query) {}
         let blocked = rayQueryGetCommittedIntersection(&query).kind != RAY_QUERY_INTERSECTION_NONE;
@@ -321,7 +343,7 @@ fn gi_initial(p: vec2<i32>, rng: ptr<function, u32>) -> Reservoir {
     let offset = rp.ray.x + rp.ray.y * distance(visible, rp.eye.xyz);
     let origin = visible + normal * offset;
     gi_count(GI_STAT_INITIAL);
-    var query: ray_query<vertex_return>;
+    var query: ray_query;
     rayQueryInitialize(&query, gi_tlas, RayDesc(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0x01u, offset, rp.ray.z, origin, direction));
     while rayQueryProceed(&query) {}
     let intersection = rayQueryGetCommittedIntersection(&query);
@@ -340,17 +362,16 @@ fn gi_initial(p: vec2<i32>, rng: ptr<function, u32>) -> Reservoir {
     }
     atomicAdd(&gi_stats[GI_STAT_INITIAL_HITS], 1u);
     let hit = origin + direction * intersection.t;
-    let object_vertices = getCommittedHitVertexPositions(&query);
-    let w0 = intersection.object_to_world * vec4<f32>(object_vertices[0], 1.0);
-    let w1 = intersection.object_to_world * vec4<f32>(object_vertices[1], 1.0);
-    let w2 = intersection.object_to_world * vec4<f32>(object_vertices[2], 1.0);
-    var hit_normal = cross(w1 - w0, w2 - w0);
-    let normal_len = length(hit_normal);
-    hit_normal = select(-direction, hit_normal / normal_len, normal_len > 1e-12);
-    if dot(hit_normal, direction) > 0.0 {
-        hit_normal = -hit_normal;
-    }
-    let radiance = gi_hit_radiance(hit, hit_normal, -direction, intersection.instance_custom_data);
+    let attrs = rt_fetch_hit_attributes(
+        intersection.instance_custom_data,
+        intersection.primitive_index,
+        intersection.barycentrics,
+        intersection.object_to_world,
+        intersection.world_to_object,
+        direction,
+    );
+    let hit_normal = attrs.shading_normal;
+    let radiance = gi_hit_radiance(hit, hit_normal, -direction, attrs.material_index);
     return Reservoir(
         vec4<f32>(visible, textureLoad(gi_depth_tex, p, 0).r),
         vec4<f32>(hit, f32(intersection.instance_custom_data)),
@@ -373,7 +394,7 @@ fn gi_initial_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     var rng = gi_seed(i, 0u);
-    var result = gi_empty();
+    var result = gi_working(gi_empty());
     let initial = gi_initial(p, &rng);
     gi_update(&result, initial, gi_luma(vec3<f32>(initial.radiance.rgb)), 1.0, gi_rand(&rng));
 
@@ -401,7 +422,12 @@ fn gi_initial_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (rp.size.w & 4u) != 0u {
                     let hit_normal = ddgi_oct_decode(vec2<f32>(previous.normals.zw));
                     let outgoing = normalize(previous.visible.xyz - previous.hit.xyz);
-                    let revised = gi_hit_radiance(previous.hit.xyz, hit_normal, outgoing, u32(previous.hit.w + 0.5));
+                    let revised = gi_hit_radiance(
+                        previous.hit.xyz,
+                        hit_normal,
+                        outgoing,
+                        rt_hit_material_index(u32(previous.hit.w + 0.5)),
+                    );
                     let old_luma = gi_luma(vec3<f32>(previous.radiance.rgb));
                     let new_luma = gi_luma(revised);
                     if abs(new_luma - old_luma) > rp.validation.x * max(new_luma, old_luma) {
@@ -410,7 +436,7 @@ fn gi_initial_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                 }
                 if accepted {
-                    var history = previous;
+                    var history = gi_working(previous);
                     gi_cap(&history, rp.tol.x);
                     let history_target = gi_target(
                         gi_luma(vec3<f32>(history.radiance.rgb)),
@@ -418,7 +444,7 @@ fn gi_initial_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
                         initial.visible.xyz,
                         history.hit.xyz,
                     );
-                    gi_merge(&result, history, history_target, gi_rand(&rng));
+                    gi_merge(&result, gi_stored(history), history_target, gi_rand(&rng));
                     atomicAdd(&gi_stats[GI_STAT_TEMPORAL], 1u);
                 }
             }
@@ -435,7 +461,7 @@ fn gi_initial_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
         ),
         result.weights.y,
     );
-    gi_temporal[i] = result;
+    gi_temporal[i] = gi_stored(result);
 }
 
 @compute @workgroup_size(8, 8)
@@ -450,7 +476,7 @@ fn gi_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     var rng = gi_seed_static(i, 1u);
-    var result = gi_empty();
+    var result = gi_working(gi_empty());
     let visible = gi_world(p);
     let normal = gi_surface_normal(p);
     let own = gi_temporal[i];
@@ -497,13 +523,13 @@ fn gi_spatial(@builtin(global_invocation_id) gid: vec3<u32>) {
     // The selected path's target also carries its source-to-destination Jacobian (Ouyang et al.
     // Algorithm 4, lines 11 and 20). Using raw radiance here loses that correction and can
     // over- or under-weight every spatially reused path.
-    let selected_jacobian = gi_jacobian(result.visible.xyz, visible, result);
+    let selected_jacobian = gi_jacobian(result.visible.xyz, visible, gi_stored(result));
     gi_finish(
         &result,
         gi_target(gi_luma(vec3<f32>(result.radiance.rgb)), normal, visible, result.hit.xyz) / selected_jacobian,
         result.weights.y,
     );
-    gi_output[i] = result;
+    gi_output[i] = gi_stored(result);
 }
 
 @compute @workgroup_size(8, 8)

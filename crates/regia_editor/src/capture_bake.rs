@@ -1194,6 +1194,7 @@ mod tests {
     fn capture_bake_bytes_equal_the_cli_path() {
         use regia_app::prelude::{Last, MinimalPlugins};
         let (mut game, game_root) = project_app("capture_bake_cli_game");
+        std::fs::write(game_root.join("Regia.toml"), "[agent]\nseat='drive'\n").expect("Drive fixture");
         game.add_plugins(MinimalPlugins);
         regia_render::register_render_types(&mut game);
         game.insert_resource(regia_agent::AgentSettings {

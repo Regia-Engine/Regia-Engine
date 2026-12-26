@@ -18,7 +18,7 @@
 //!   reason; nothing silently falls back to a default material.
 //! - [`cpu_fallback`]: the CPU culling, draw lists, sorted transparency and capped CPU particles
 //!   that replace the GPU-driven passes on the Low tier.
-//! - [`pipelines`]: the Low tier's ten pipelines and five bind group layouts, gated against the
+//! - [`pipelines`]: the Low tier's eleven pipelines and five bind group layouts, gated against the
 //!   probed device before anything is created.
 //! - [`uniforms`]: the host byte layouts of the Low tier's uniform blocks, checked against the
 //!   shaders by the shader-contract ratchet.
@@ -110,6 +110,7 @@ pub const LOW_SHADERS: &[LowShader] = &[
             ("vs_shadow_masked", naga::ShaderStage::Vertex),
             ("fs_shadow_masked", naga::ShaderStage::Fragment),
             ("vs_shadow_skinned", naga::ShaderStage::Vertex),
+            ("vs_shadow_skinned_masked", naga::ShaderStage::Vertex),
         ],
     },
     LowShader {

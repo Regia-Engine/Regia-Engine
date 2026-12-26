@@ -236,7 +236,7 @@ fn saved_poses(ui: &mut egui::Ui, state: &mut PanelState, poses: &[PosePreset]) 
         .filter(|(index, name)| poses.get(*index).is_some_and(|pose| &pose.name == name));
     ui.horizontal_wrapped(|ui| {
         let name = tr!("ed-anim-pose-name", "Pose name");
-        let field = ui.add(egui::TextEdit::singleline(&mut state.name).hint_text(&name));
+        let field = ui.add(crate::controls::floor_singleline(ui, &mut state.name).hint_text(&name));
         crate::a11y_audit::name(field, egui::WidgetType::TextEdit, &name);
         if ui
             .add_enabled(

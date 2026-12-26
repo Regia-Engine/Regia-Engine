@@ -36,13 +36,14 @@ pub fn advise_tab(ui: &mut egui::Ui, world: &mut World) {
     ui.label(tr!("ed-profiler-advise-list-heading", "What to change first"));
     let list = advise_list(world);
     if let Some(error) = list.error {
+        let color = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(230, 90, 70),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(230, 90, 70),
-            ),
-            error,
+            color,
+            crate::controls::status_line(crate::theme::Tone::Error, error),
         );
         return;
     }

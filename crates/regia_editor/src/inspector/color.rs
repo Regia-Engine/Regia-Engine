@@ -550,7 +550,7 @@ fn picker_body(
                 state.hex = to_hex(*rgba, alpha);
                 state.hex_of = Some(*rgba);
             }
-            let response = ui.add(egui::TextEdit::singleline(&mut state.hex).desired_width(90.0));
+            let response = ui.add(crate::controls::floor_singleline(ui, &mut state.hex).desired_width(90.0));
             let response = crate::a11y_audit::name(
                 response,
                 egui::WidgetType::TextEdit,

@@ -25,6 +25,8 @@ pub mod bounds;
 pub mod events;
 pub mod graph_draw;
 pub mod layout;
+#[cfg(test)]
+mod mesh_depth;
 pub mod mesh_draw;
 pub mod radix_sort;
 pub mod shaders;
@@ -165,11 +167,10 @@ struct RenderPipes {
     /// ([`regia_render::pipeline_warm::DeferredPipeline::on_demand`]; `None` = it failed).
     billboard_art: std::collections::HashMap<u32, ArtBillboards>,
     mesh: wgpu::RenderPipeline,
-    /// Registered mesh assets (`.vfx.ron` v8 `render.mesh`) and the bucketed cube, built with
-    /// the rest so the warm covers it (ADR-7261).
+    /// Bucketed cube (`.vfx.ron` v8), built with the rest so the warm covers it (ADR-7261).
     mesh_asset: wgpu::RenderPipeline,
-    /// Lit mesh assets' back faces, drawn before [`Self::mesh_asset`] per mesh (ADR-7285).
-    mesh_asset_back: wgpu::RenderPipeline,
+    /// Registered meshes: back face then front face of each instance, back-to-front (ADR-7285).
+    mesh_asset_faces: wgpu::RenderPipeline,
     decal: wgpu::RenderPipeline,
     trail: wgpu::RenderPipeline,
 }
@@ -310,6 +311,7 @@ struct PipeSource {
     sort_n: u32,
     pl_particles: wgpu::PipelineLayout,
     pl_mesh: wgpu::PipelineLayout,
+    pl_mesh_faces: wgpu::PipelineLayout,
     pl_decal: wgpu::PipelineLayout,
     pl_trail: wgpu::PipelineLayout,
     particle_module: wgpu::ShaderModule,
@@ -576,11 +578,23 @@ impl PipeSource {
         if stop() {
             return Ok(None);
         }
-        let mesh_asset = mesh_draw::build_pipeline(d, &self.pl_mesh, &self.mesh_module, format, false);
+        let mesh_asset = mesh_draw::build_pipeline(
+            d,
+            &self.pl_mesh,
+            &self.mesh_module,
+            format,
+            mesh_draw::MeshAssetPipe::Front,
+        );
         if stop() {
             return Ok(None);
         }
-        let mesh_asset_back = mesh_draw::build_pipeline(d, &self.pl_mesh, &self.mesh_module, format, true);
+        let mesh_asset_faces = mesh_draw::build_pipeline(
+            d,
+            &self.pl_mesh_faces,
+            &self.mesh_module,
+            format,
+            mesh_draw::MeshAssetPipe::Faces,
+        );
         if stop() {
             return Ok(None);
         }
@@ -648,7 +662,7 @@ impl PipeSource {
             billboard_art: std::collections::HashMap::new(),
             mesh,
             mesh_asset,
-            mesh_asset_back,
+            mesh_asset_faces,
             decal,
             trail,
         }))
@@ -928,6 +942,8 @@ pub struct VfxCamera {
     pub eye: Vec3,
     /// Looked-at point.
     pub target: Vec3,
+    /// Up direction of the picture: +Y without roll (`regia_render::ExtractedCamera::up`).
+    pub up: Vec3,
     /// Vertical field of view (radians).
     pub fov_y: f32,
     /// Near plane.
@@ -942,6 +958,7 @@ impl VfxCamera {
         Self {
             eye,
             target,
+            up: Vec3::Y,
             fov_y: 60.0f32.to_radians(),
             near: 0.1,
             far: 250.0,
@@ -950,7 +967,7 @@ impl VfxCamera {
 
     /// View, projection and view-projection for a viewport (`wgpu`-style RH 0..1 depth).
     pub fn matrices(&self, aspect: f32) -> (Mat4, Mat4, Mat4) {
-        let view = regia_render::view_math::look_at_view(self.eye, self.target, Vec3::Y);
+        let view = regia_render::view_math::look_at_view(self.eye, self.target, self.up);
         // The renderer's clip planes (ADR-869): `far = ∞` or a zero near plane would be NaN here.
         let (fov_y, near, far) = regia_render::view_math::usable_projection(self.fov_y, self.near, self.far);
         let proj = regia_core::glam::camera::rh::proj::directx::perspective(fov_y, aspect, near, far);
@@ -1147,6 +1164,15 @@ pub struct VfxPoolCapture {
     pending_shift: Vec3,
 }
 
+/// Private depth of opaque mesh-particle faces for one viewport.
+struct MeshOccTarget {
+    width: u32,
+    height: u32,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bg: wgpu::BindGroup,
+}
+
 /// Everything GPU-side for one VFX context. Created once per device + surface format.
 pub struct VfxGpu {
     // Counted: frame-path bind groups and lazy pipelines show in the hitch counters.
@@ -1263,11 +1289,22 @@ pub struct VfxGpu {
     /// [`Self::bg_particles`] with the bucketed mesh-asset list bound as `lists` (ADR-7261);
     /// built once a render mesh is registered.
     bg_mesh_assets: Option<wgpu::BindGroup>,
+    /// Layout of the private opaque-mesh depth (group 3 of the face colour pipeline).
+    bgl_mesh_occ: wgpu::BindGroupLayout,
+    /// 1×1 far-plane depth, bound when the prepass did not run this frame.
+    mesh_occ_dummy_bg: wgpu::BindGroup,
+    /// Private depth of opaque mesh faces for the current viewport.
+    mesh_occ: Option<MeshOccTarget>,
+    /// The prepass wrote [`Self::mesh_occ`] this frame.
+    mesh_occ_live: bool,
+    /// Depth-only face pipeline. It does not depend on the colour format.
+    pipe_mesh_occ: wgpu::RenderPipeline,
     bg_decal: Option<wgpu::BindGroup>,
 
     // render pipeline layouts (format-independent) + pipelines per colour format (lazily built)
     pl_particles: wgpu::PipelineLayout,
     pl_mesh: wgpu::PipelineLayout,
+    pl_mesh_faces: wgpu::PipelineLayout,
     pl_decal: wgpu::PipelineLayout,
     pl_trail: wgpu::PipelineLayout,
     particle_module: wgpu::ShaderModule,
@@ -1508,9 +1545,10 @@ impl VfxGpu {
             }
         }
         let uniform_stride = 256u64;
-        // The mesh list sorts back to front too (no depth writes: overlapping mesh particles
-        // would draw in gather order). It reuses the same blocks with its own region base and
-        // counter: a second copy, `mesh_sort_offset` bytes after the first.
+        // The mesh list sorts back to front. The scene depth stays read-only, so overlapping
+        // translucent mesh particles would otherwise draw in gather order. Opaque faces also
+        // resolve through a private depth target (`mesh_draw`). It reuses the same blocks with
+        // its own region base and counter: a second copy, `mesh_sort_offset` bytes after the first.
         let alpha_blocks = steps.len();
         if profile.sort {
             let base = sort_n * 2;
@@ -2245,6 +2283,40 @@ impl VfxGpu {
             bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_particles), Some(&bgl_water)],
             immediate_size: 0,
         });
+        let bgl_mesh_occ = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vfx mesh occlusion bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let pl_mesh_faces = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vfx mesh face render layout"),
+            bind_group_layouts: &[
+                Some(&bgl_frame),
+                Some(&bgl_particles),
+                Some(&bgl_water),
+                Some(&bgl_mesh_occ),
+            ],
+            immediate_size: 0,
+        });
+        let pipe_mesh_occ =
+            mesh_draw::build_occlusion_pipeline(&TrackedDevice::new(d.clone()), &pl_mesh, &mesh_module);
+        let mesh_occ_dummy = Self::dummy_depth_texture(d, q);
+        let mesh_occ_dummy_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vfx mesh occlusion dummy"),
+            layout: &bgl_mesh_occ,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&mesh_occ_dummy),
+            }],
+        });
         let pl_decal = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vfx decal render layout"),
             bind_group_layouts: &[Some(&bgl_frame), Some(&bgl_decal)],
@@ -2407,9 +2479,15 @@ impl VfxGpu {
             bg_prepare,
             bg_particles: None,
             bg_mesh_assets: None,
+            bgl_mesh_occ,
+            mesh_occ_dummy_bg,
+            mesh_occ: None,
+            mesh_occ_live: false,
+            pipe_mesh_occ,
             bg_decal: None,
             pl_particles,
             pl_mesh,
+            pl_mesh_faces,
             pl_decal,
             pl_trail,
             particle_module,
@@ -3199,6 +3277,7 @@ impl VfxGpu {
                 vel_size: [j.velocity[0], j.velocity[1], j.velocity[2], j.size],
                 rot_spin: [j.rotation, j.spin, emitter_slot as f32, j.phase.clamp(0.0, 0.999)],
                 color: j.color,
+                age_pad: [j.initial_age.max(0.0), 0.0, 0.0, 0.0],
             });
         }
     }
@@ -3912,7 +3991,7 @@ impl VfxGpu {
         let (view, _proj, view_proj) = camera.matrices(aspect);
         let inv_view_proj = view_proj.inverse();
         let forward = (camera.target - camera.eye).normalize_or_zero();
-        let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+        let right = forward.cross(camera.up).normalize_or(Vec3::X);
         let up = right.cross(forward).normalize_or(Vec3::Y);
         let spawn_count = self.spawn_cpu.len() as u32;
         if spawn_count > 0 {
@@ -4156,6 +4235,9 @@ impl VfxGpu {
                     .record_buckets(&self.queue, &mut pass, self.mesh_sort_n);
             }
         }
+        // Opaque mesh faces, after the buckets exist and before the host colour pass. The
+        // scene depth attachment stays read-only; this target is private.
+        self.record_mesh_occlusion(encoder);
     }
 
     /// The render-mesh slot of the registered mesh `name` (`.vfx.ron` v8 `render.mesh`), for
@@ -4247,17 +4329,107 @@ impl VfxGpu {
         self.render_meshes.index_count(slot)
     }
 
+    /// Records the opaque mesh-face depth after bucketing. Skipped when no mesh is registered
+    /// or the viewport is empty. The colour pass then samples this target, or a far-plane dummy
+    /// when this did not run.
+    fn record_mesh_occlusion(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        self.mesh_occ_live = false;
+        if !self.render_meshes.bucketed() || self.bg_mesh_assets.is_none() {
+            return;
+        }
+        let width = self.frame_cpu.viewport[0] as u32;
+        let height = self.frame_cpu.viewport[1] as u32;
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.ensure_mesh_occ(width, height);
+        let Some(occ) = self.mesh_occ.take() else {
+            return;
+        };
+        let pipe = self.pipe_mesh_occ.clone();
+        let frame = self.bg_frame.clone();
+        let water = self.bg_water.clone();
+        let Some(assets) = self.bg_mesh_assets.clone() else {
+            self.mesh_occ = Some(occ);
+            return;
+        };
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("vfx mesh occlusion"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &occ.view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, Some(&frame), &[]);
+            pass.set_bind_group(1, Some(&assets), &[]);
+            pass.set_bind_group(2, Some(&water), &[]);
+            self.render_meshes.draw_occlusion(&mut pass, &pipe);
+        }
+        self.mesh_occ = Some(occ);
+        self.mesh_occ_live = true;
+    }
+
+    /// Recreates the private mesh depth when the viewport size changes.
+    fn ensure_mesh_occ(&mut self, width: u32, height: u32) {
+        if self
+            .mesh_occ
+            .as_ref()
+            .is_some_and(|target| target.width == width && target.height == height)
+        {
+            return;
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vfx mesh occlusion"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vfx mesh occlusion bg"),
+            layout: &self.bgl_mesh_occ,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+        self.mesh_occ = Some(MeshOccTarget {
+            width,
+            height,
+            _texture: texture,
+            view,
+            bg,
+        });
+    }
+
     /// Draws the mesh particles: with a registered mesh, from the bucketed mesh list (the cube
-    /// from slot 0, then per mesh its lit back faces and its front pass, each over only that
-    /// slot's instances, ADR-7285); otherwise the cube pass over the whole mesh list (`cube`
-    /// pipeline, the indirect block at byte 32). `front` / `back` are the format's mesh-asset
-    /// pipelines; group 1 is set back to `particles` after.
+    /// from slot 0, then each mesh's back face and front face per instance, ADR-7285); otherwise
+    /// the cube pass over the whole mesh list (`cube` pipeline, the indirect block at byte 32).
+    /// `front` / `faces` are the format's mesh-asset pipelines; group 1 is set back to
+    /// `particles` after.
     fn draw_meshes(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         cube: &wgpu::RenderPipeline,
         front: &wgpu::RenderPipeline,
-        back: &wgpu::RenderPipeline,
+        faces: &wgpu::RenderPipeline,
         particles: &wgpu::BindGroup,
     ) {
         let bucketed = self
@@ -4269,8 +4441,16 @@ impl VfxGpu {
             pass.draw_indirect(&self.indirect, 32);
             return;
         };
+        let occ = if self.mesh_occ_live {
+            self.mesh_occ
+                .as_ref()
+                .map(|target| target.bg.clone())
+                .unwrap_or_else(|| self.mesh_occ_dummy_bg.clone())
+        } else {
+            self.mesh_occ_dummy_bg.clone()
+        };
         pass.set_bind_group(1, Some(bg), &[]);
-        self.render_meshes.draw(pass, front, back);
+        self.render_meshes.draw(pass, front, faces, &occ);
         pass.set_bind_group(1, Some(particles), &[]);
     }
 
@@ -4346,6 +4526,7 @@ impl VfxGpu {
             sort_n: self.sort_n,
             pl_particles: self.pl_particles.clone(),
             pl_mesh: self.pl_mesh.clone(),
+            pl_mesh_faces: self.pl_mesh_faces.clone(),
             pl_decal: self.pl_decal.clone(),
             pl_trail: self.pl_trail.clone(),
             particle_module: self.particle_module.clone(),
@@ -4453,13 +4634,13 @@ impl VfxGpu {
             .clone();
         let BillboardPair { add, alpha } = self.billboards_for(format)?;
         let graphs = self.graph_pairs_for(format);
-        let (haze, mesh, mesh_asset, mesh_back, indirect) = {
+        let (haze, mesh, mesh_asset, mesh_faces, indirect) = {
             let pipes = self.pipes_for(format)?;
             (
                 pipes.billboard_haze.clone(),
                 pipes.mesh.clone(),
                 pipes.mesh_asset.clone(),
-                pipes.mesh_asset_back.clone(),
+                pipes.mesh_asset_faces.clone(),
                 self.indirect.clone(),
             )
         };
@@ -4475,7 +4656,7 @@ impl VfxGpu {
         pass.set_pipeline(&alpha);
         pass.draw_indirect(&indirect, 16);
         draw_graph_lists(pass, &graphs, &indirect, 16);
-        self.draw_meshes(pass, &mesh, &mesh_asset, &mesh_back, &bg);
+        self.draw_meshes(pass, &mesh, &mesh_asset, &mesh_faces, &bg);
         Ok(())
     }
 
@@ -4496,13 +4677,13 @@ impl VfxGpu {
             .clone();
         let add = self.billboards_for(format)?.add;
         let graphs = self.graph_pairs_for(format);
-        let (haze, mesh, mesh_asset, mesh_back, indirect) = {
+        let (haze, mesh, mesh_asset, mesh_faces, indirect) = {
             let pipes = self.pipes_for(format)?;
             (
                 pipes.billboard_haze.clone(),
                 pipes.mesh.clone(),
                 pipes.mesh_asset.clone(),
-                pipes.mesh_asset_back.clone(),
+                pipes.mesh_asset_faces.clone(),
                 self.indirect.clone(),
             )
         };
@@ -4514,7 +4695,7 @@ impl VfxGpu {
         pass.set_pipeline(&add);
         pass.draw_indirect(&indirect, 0);
         draw_graph_lists(pass, &graphs, &indirect, 0);
-        self.draw_meshes(pass, &mesh, &mesh_asset, &mesh_back, &bg);
+        self.draw_meshes(pass, &mesh, &mesh_asset, &mesh_faces, &bg);
         Ok(())
     }
 

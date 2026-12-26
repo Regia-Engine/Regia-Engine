@@ -576,13 +576,25 @@ This mount identity is machine/path-specific. The v1 *save key* remains the mani
   parallel group reach the world only through `ModWorld`, on the calling thread, in mod id order.
 - **Entity handles** are the world's own `u64`s. Handles with the high 32 bits all ones (placeholders for entities
   spawned in a running parallel tick) and `u64::MAX` (none) are reserved; a world never issues them.
-- **Check.** `cargo xtask check-lua-core`: the normal + build tree of `-p regia_script_lua --no-default-features` reaches
-  none of `LUA_CORE_FORBIDDEN` (`check-layers` asserts it too), then the library and the `game_owned_world` example
-  build, and the unit, `game_owned_world` and `parallel` tests run, without the feature. The `lua-core` feature-matrix
-  row compiles and lints all targets that way. The dev-dependencies link the ECS into test binaries but do not turn
+- **Check.** `cargo xtask check-lua-core` checks each VM with `--no-default-features` and either
+  `--features lua51` or `--features luau` (§ 19, ADR-17271). Neither normal + build tree may reach any of
+  `LUA_CORE_FORBIDDEN` (`check-layers` asserts it too). Both build the library and the `game_owned_world`
+  example and run the unit, `game_owned_world` and `parallel` tests. The `lua-core` and `script-lua-luau`
+  matrix rows compile and lint all targets. The dev-dependencies link the ECS into test binaries but do not turn
   the `ecs` feature on; tests that need it declare `required-features = ["ecs"]` or `cfg(feature = "ecs")`.
 - **Tests.** `tests/game_owned_world.rs`: a `Vec`-backed world (`examples/support/match_world.rs`) of 200 vehicles,
   8 parallel player mods and a serial referee that spawns and despawns about 100 shells. The world hash is the same
   serial and at 1, 2, 4 and 8 workers when no player reads another's same-tick write, the same at every worker count
   when they do, and a player reads another player's write of the tick only on the next tick.
 - **Bench.** `cargo bench -p regia_script_lua --bench mods_tick -- match` (with or without the feature).
+
+## 19. Luau dialect (ADR-15578)
+
+- **Selection.** Lua 5.1 stays the default (`lua51`). `luau` replaces it. A build enables exactly one. `regia` features `lua` and `luau` are separate; enabling both fails in `regia_script_lua`'s build script. `regia_dylib` forwards `luau`. Native code generation stays off (`LUAU_NATIVE_CODEGEN` is false; mlua's `luau-jit` and `luau-codegen` are not enabled).
+- **Sandbox.** On Luau, after the host API is installed, library tables in the globals are read-only and the thread runs in a proxy environment whose raw keys are those libraries. `luaL_sandbox` also marks `regia` read-only and turns safeenv on; the host clears both, so scripts can assign `regia`'s fields the way they do on Lua 5.1, and a required module sees the globals the entry chunk wrote. `regia.state` is nested and stays writable. Writes to `math`, `string`, `table`, or the string metatable fail. `os`, `io`, `debug`, `buffer`, `bit32`, `utf8` and `vector` are nil. `coroutine` is opened. Lua 5.1 keeps the library-removal sandbox of §§ 3-5.
+- **Budget.** `instruction_budget` is one number. Lua 5.1 counts VM instructions, every `hook_interval`. Luau charges 1 per interrupt, and an interrupt runs at a call or a loop back-edge. `hook_interval` is the Lua 5.1 hook spacing and is not a Luau multiplier. A straight-line chunk may finish past the numeric budget. The watchdog (`max_call_millis`, 0 is off) remains the last resort.
+- **Syntax this dialect adds.** `continue`, compound assignment (`+=`), and type annotations (`function f(x: number): number`) compile on Luau. They are syntax errors on Lua 5.1. The same scripts run on both dialects where the syntax is valid on both.
+- **Type-check report.** `type_check` compiles the chunk as text and does not run it. It checks `regia.NAME(...)` against `regia_api_definitions()`, a generated `.d.luau` stub (`export type Regia`). The analyzer name is `bindings` on both dialects. Codes: `lua_syntax`, `lua_unknown_binding`, `lua_arity`, `lua_too_large`.
+- **Agent.** `lua.dialect` reports `dialect`, `native_codegen` and `sandbox`. `lua.typecheck` returns that report (`ok` when checked and the error list is empty). `lua.run` takes optional `dialect` (`lua51` or `luau`). A different dialect returns `lua_dialect` and does not run the chunk. Omitting it runs this build. Book page `book/agents/lua-dialect.md`.
+- **Licence.** Luau is MIT. The notice is `LUAU_LICENSE_NOTICE` (luau0-src `LICENSE`: Copyright (c) 2022-2025 Aleksandr Orlenko (luau-src crate); Copyright (c) 2019-2024 Roblox Corporation; Copyright (c) 1994–2019 Lua.org, PUC-Rio). The C++ is compiled by `luau0-src` 0.22.0+luau740 inside mlua. It is not copied into this repository.
+- **Tests.** The existing script suite runs under both dialects where the syntax allows. `tests/luau.rs` (feature `luau` only) covers the interrupt budget with the watchdog off, read-only libraries, a writable `regia`, `continue` and compound assignment, a typed function, and the binding report. The Lua 5.1 pattern-matcher parity tests, the exact library-key list, the quicksort-pivot comparison count, and the component-scan instruction window stay on Lua 5.1. Luau checks the same component property in interrupt units (one call's cost, then a second call from zero).

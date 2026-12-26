@@ -18,7 +18,7 @@
 
 use crate::debris::DirtyCell;
 use crate::debris::fixed::{m_to_mm, mm_to_m};
-use crate::geom::height::HeightGrid;
+use crate::geom::height::{HeightGrid, Scale};
 
 /// The range an edited height is clamped to, in millimeters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -58,9 +58,9 @@ fn clipped_square(grid: &HeightGrid, cx: i32, cz: i32, reach: i64) -> Option<(i6
     (x0 <= x1 && z0 <= z1).then_some((x0, x1, z0, z1))
 }
 
-fn usable_scale(grid: &HeightGrid) -> Option<f32> {
+fn usable_scale(grid: &HeightGrid) -> Option<Scale> {
     let s = grid.frame().height_scale;
-    (s.is_finite() && s != 0.0).then_some(s)
+    s.is_usable().then_some(s)
 }
 
 /// Dig a cone crater centered on sample `(cx, cz)`.
@@ -110,7 +110,7 @@ pub fn cone_dig(
             let (ix, iz) = (x as usize, z as usize);
             let now = m_to_mm(grid.sample(ix, iz));
             let next = limits.clamp(i64::from(now) - delta);
-            grid.set_raw_sample(ix, iz, mm_to_m(next) / scale);
+            grid.set_raw_sample(ix, iz, scale.invert(mm_to_m(next)));
             dirty.push((x as i32, z as i32));
         }
     }
@@ -169,7 +169,7 @@ pub fn ring_raise(
             let (ix, iz) = (x as usize, z as usize);
             let now = m_to_mm(grid.sample(ix, iz));
             let next = limits.clamp(i64::from(now) + lift);
-            grid.set_raw_sample(ix, iz, mm_to_m(next) / scale);
+            grid.set_raw_sample(ix, iz, scale.invert(mm_to_m(next)));
             dirty.push((x as i32, z as i32));
         }
     }
@@ -225,7 +225,7 @@ mod tests {
     #[test]
     fn scaled_grid_stores_scaled_samples() {
         let frame = GridFrame {
-            height_scale: 0.5,
+            height_scale: Scale::Mul(0.5),
             ..GridFrame::default()
         };
         let mut g = grid(frame, 5);
@@ -237,7 +237,7 @@ mod tests {
     #[test]
     fn zero_scale_edits_nothing() {
         let frame = GridFrame {
-            height_scale: 0.0,
+            height_scale: Scale::Mul(0.0),
             ..GridFrame::default()
         };
         let mut g = grid(frame, 5);

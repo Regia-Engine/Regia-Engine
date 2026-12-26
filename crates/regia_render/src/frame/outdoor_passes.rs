@@ -145,8 +145,21 @@ impl FrameRenderer {
         // The valley mist picks its tier from the profile and may run the fog pass on a profile
         // without volumetric fog (ADR-1394).
         let mist_only = self.outdoor.plan_mist(scene.quality.volumetric_fog);
-        let run_fog = outdoor_hdr && (scene.quality.volumetric_fog || mist_only) && self.outdoor.wants_fog();
+        // An airless planet has no froxel composite. Aerial perspective is already skipped.
+        let run_fog = outdoor_hdr
+            && !self.outdoor.airless()
+            && (scene.quality.volumetric_fog || mist_only)
+            && self.outdoor.wants_fog();
         let run_volumes = outdoor_hdr && !self.capturing_probe && self.sparse_volumes.active();
+        let mobile = scene.quality.forward_lite != crate::forward_lite::ForwardLite::Off;
+        let splat_budget = if self.splat_scene.settings.enabled_for_mobile(mobile) {
+            self.splat_scene.settings.max_splats
+        } else {
+            0
+        };
+        self.gaussian_splats
+            .set(self.splat_scene.asset.clone(), splat_budget);
+        let run_splats = outdoor_hdr && !self.capturing_probe && self.gaussian_splats.active();
         if outdoor_hdr {
             let target = (
                 color_format,
@@ -163,7 +176,7 @@ impl FrameRenderer {
         // into a copy, or a held camera blended them again onto last frame's every frame (the
         // haze over a held canyon wall brightened 126 → 191 levels in 40 frames, then dropped
         // back the frame the camera moved).
-        if (run_atmo || run_clouds || run_fog || run_volumes)
+        if (run_atmo || run_clouds || run_fog || run_volumes || run_splats)
             && !taau_frozen
             && screen_keyed
             && let Some(cached) = shaded.clone()
@@ -303,6 +316,32 @@ impl FrameRenderer {
                     gi: self.gi_field.as_ref(),
                 },
             );
+        }
+        // Opaque UnlitFog cards and fog-off sky draws go back on after froxel and sparse volumes,
+        // before the caller cuts the encoder for the velocity and TAA resolve.
+        if let Some(color) = shaded.as_ref() {
+            super::forward_pass::replay_composite_redraw(self, encoder, color, depth_view);
+        }
+        if run_splats
+            && !taau_frozen
+            && let Some(color) = shaded.as_ref()
+        {
+            let view = crate::gaussian_splats::SplatView {
+                view_projection: view_proj,
+                eye: regia_core::math::Vec3::from_array(scene.eye),
+                size: [attach_w, attach_h],
+                pre_exposure,
+            };
+            let offset = [0, 0];
+            match self
+                .gaussian_splats
+                .record_tracked(d, q, encoder, &view, depth_view, offset)
+            {
+                Ok(()) => self
+                    .gaussian_splats
+                    .composite_tracked(d, q, encoder, color, color_format, offset),
+                Err(error) => tracing::warn!(%error, "Gaussian splat frame refused"),
+            }
         }
         Ok(shaded)
     }

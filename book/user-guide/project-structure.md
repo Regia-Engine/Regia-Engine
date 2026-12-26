@@ -105,7 +105,8 @@ This runs the registered migrators and rewrites assets in place (specs/12 § 4a)
 the new source and stamps the new line, with a `.bak` of every file it rewrites (a later run keeps it and writes
 `.bak.2`). Every format change ships with its
 migrator, so an older project upgrades cleanly. Run it after every engine update, patch releases too: it changes
-nothing when nothing is needed. It refuses, and writes nothing, when the project needs a newer engine or is older
+nothing when nothing is needed. It also replaces the Windows icon `build.rs` files earlier templates wrote, when you
+have not edited them. It refuses, and writes nothing, when the project needs a newer engine or is older
 than the oldest line this `regia` still upgrades. Then read the Upgrade section of the release notes of each line
 it lists; API changes in your own code are yours to make. The policy and every status code are in
 [Distribution and upgrade (agents)](../agents/distribution-upgrade.md).
@@ -137,6 +138,9 @@ naga = { git = "<engine repository URL>", tag = "v0.8.3" }
 wgpu-hal = { git = "<engine repository URL>", tag = "v0.8.3" }
 winit = { git = "<engine repository URL>", tag = "v0.8.3" }
 ```
+
+An extension under `extensions/` is a build of its own, so its `Cargo.toml` needs the table too; `regia plugin new`
+writes it.
 
 A project without the table does not build for desktop or mobile targets: `regia_render`'s build script stops with
 `engine_patch_table_missing`, the list of what the game would lose and these lines. Add the table with one command

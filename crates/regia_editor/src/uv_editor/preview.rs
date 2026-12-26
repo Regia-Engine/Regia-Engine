@@ -9,12 +9,13 @@
 //!   [`ASYNC_UNWRAP_TRIANGLE_THRESHOLD`]) with deterministic progress reporting and cancellation.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use regia_ecs::prelude::*;
 use regia_gen::edit::EditMesh;
+use regia_render::uv_tiles::{UvTileSet, UvTileSlot, sample_atlas_srgb_u8};
 use regia_render::{CpuMaterial, CpuMesh, ExtractedMesh, LabMaterial, LabTexture};
 
 use super::{
@@ -136,6 +137,13 @@ pub enum EntityUvPreviewMode {
         /// UV channel (`0` = UV0, `1` = UV1 when present on the mesh).
         channel: usize,
     },
+    /// Render a 1001-based multi-tile (UDIM) texture set from disk on `channel` (ADR-16593).
+    MultiTile {
+        /// Map of 1001-based tile ids (`1001`, `1002`, ...) to project-relative texture paths.
+        tiles: BTreeMap<u32, String>,
+        /// UV channel (`0` = UV0, `1` = UV1 when present on the mesh).
+        channel: usize,
+    },
 }
 
 /// Stored editor-only preview override for one entity.
@@ -198,6 +206,120 @@ fn load_texture_override_material(resolved: &Path) -> Result<Arc<CpuMaterial>, U
         }),
         ..LabMaterial::default()
     }))
+}
+
+fn load_multi_tile_override_material(
+    resolved_tiles: &BTreeMap<u32, PathBuf>,
+) -> Result<Arc<CpuMaterial>, UvError> {
+    if resolved_tiles.is_empty() {
+        return Err(UvError::invalid_input(
+            "multi_tile preview requires at least one 1001-based tile texture",
+        ));
+    }
+    let mut tile_set = UvTileSet::new();
+    for (&tile_id, disk_path) in resolved_tiles {
+        let img = image::open(disk_path)
+            .map_err(|e| UvError::new(codes::IO_ERROR, format!("{}: {e}", disk_path.display())))?;
+        let rgba8 = img.to_rgba8();
+        let (width, height) = rgba8.dimensions();
+        if width == 0 || height == 0 {
+            return Err(UvError::invalid_input(format!(
+                "tile {tile_id} texture has zero dimensions"
+            )));
+        }
+        tile_set
+            .insert_albedo(
+                tile_id,
+                LabTexture {
+                    width,
+                    height,
+                    rgba: rgba8.into_raw(),
+                },
+            )
+            .map_err(|e| UvError::invalid_input(e.to_string()))?;
+    }
+    let mut mat = LabMaterial {
+        base_color: [1.0; 4],
+        unlit: true,
+        ..LabMaterial::default()
+    };
+    tile_set
+        .apply_to_material(&mut mat)
+        .map_err(|e| UvError::invalid_input(e.to_string()))?;
+    Ok(Arc::new(mat))
+}
+
+/// Sets an editor-only 1001-based multi-tile UV preview override on `entity`. Does not modify
+/// saved materials, entity components, the undo stack or the level dirty flag.
+///
+/// # Errors
+///
+/// [`codes::INVALID_INPUT`] for a missing entity, empty tile map or invalid tile id;
+/// [`codes::IO_ERROR`] when any tile texture fails to decode.
+pub fn set_entity_multi_tile_preview(
+    world: &mut World,
+    entity: Entity,
+    tiles: &BTreeMap<u32, (String, PathBuf)>,
+    channel: usize,
+) -> Result<Vec<u32>, UvError> {
+    if world.get_entity(entity).is_err() {
+        return Err(UvError::invalid_input(format!(
+            "entity {entity:?} does not exist in the edit world"
+        )));
+    }
+    let mut resolved = BTreeMap::new();
+    let mut rel_map = BTreeMap::new();
+    let mut cache_key = String::from("multi_tile:");
+    for (&tile_id, (rel, disk)) in tiles {
+        resolved.insert(tile_id, disk.clone());
+        rel_map.insert(tile_id, rel.clone());
+        cache_key.push_str(&format!("{tile_id}={};", disk.display()));
+    }
+    let cached = world
+        .get_resource::<LevelUvPreviews>()
+        .and_then(|p| p.texture_cache.get(&cache_key).cloned());
+    let mat = match cached {
+        Some(m) => m,
+        None => load_multi_tile_override_material(&resolved)?,
+    };
+    let tile_ids: Vec<u32> = rel_map.keys().copied().collect();
+    let mut previews = world.get_resource_or_insert_with(LevelUvPreviews::default);
+    previews.texture_cache.insert(cache_key, Arc::clone(&mat));
+    previews.overrides.insert(
+        entity,
+        EntityUvPreviewOverride {
+            mode: EntityUvPreviewMode::MultiTile {
+                tiles: rel_map,
+                channel,
+            },
+            material: mat,
+        },
+    );
+    Ok(tile_ids)
+}
+
+/// Evaluates the RGBA8 albedo sample of `entity`'s active editor UV preview override at `uv`
+/// using the exact runtime multi-tile atlas sampler (`regia_render::uv_tiles::sample_atlas_srgb_u8`),
+/// ensuring editor and runtime material samples match on every tile (1001, 1002, ...).
+#[must_use]
+pub fn sample_entity_uv_preview(world: &World, entity: Entity, uv: [f32; 2]) -> Option<[u8; 4]> {
+    let previews = world.get_resource::<LevelUvPreviews>()?;
+    let ov = previews.overrides.get(&entity)?;
+    let albedo = ov.material.albedo.as_ref()?;
+    let sample_uv = match ov.mode {
+        EntityUvPreviewMode::Checker { density, .. } => {
+            let scale = density / 4.0;
+            [uv[0] * scale, uv[1] * scale]
+        }
+        EntityUvPreviewMode::Original => return None,
+        EntityUvPreviewMode::Texture { .. } | EntityUvPreviewMode::MultiTile { .. } => uv,
+    };
+    Some(sample_atlas_srgb_u8(
+        albedo,
+        ov.material.uv_tile_grid,
+        UvTileSlot::Albedo,
+        sample_uv,
+    ))
 }
 
 /// Sets or removes an editor-only UV preview override on `entity`. Does not modify the entity,
@@ -267,6 +389,9 @@ pub fn set_entity_uv_preview(
             );
             Ok(())
         }
+        EntityUvPreviewMode::MultiTile { .. } => Err(UvError::invalid_input(
+            "use set_entity_multi_tile_preview for multi-tile preview overrides",
+        )),
     }
 }
 
@@ -303,7 +428,9 @@ pub fn apply_level_uv_previews(world: &World, meshes: &mut [ExtractedMesh]) {
         let (uv_scale, channel) = match ov.mode {
             EntityUvPreviewMode::Original => continue,
             EntityUvPreviewMode::Checker { density, channel } => (density / 4.0, channel),
-            EntityUvPreviewMode::Texture { channel, .. } => (1.0, channel),
+            EntityUvPreviewMode::Texture { channel, .. } | EntityUvPreviewMode::MultiTile { channel, .. } => {
+                (1.0, channel)
+            }
         };
         let needs_uv1 = channel == 1 && draw.uv1.is_some();
         let needs_scale = (uv_scale - 1.0).abs() > 1e-4;

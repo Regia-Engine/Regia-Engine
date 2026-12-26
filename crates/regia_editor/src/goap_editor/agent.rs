@@ -102,8 +102,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         "Include the canonical text it would save.",
                     )]
                 },
-                "{ path, name, dirty, revision, valid, issue, selected_action, selected_goal, pushed, facts, \
-                 actions, goals, ron? }",
+                "{ path, name, dirty, revision, valid, issue, selected_action, selected_goal, pushed, \
+                 live: [{ entity, path, action, steps, planning }], facts, actions, goals, ron? }",
                 false,
             ),
             goap_state as Handler,
@@ -411,6 +411,13 @@ fn goap_state(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         "selected_action": editor.selected_action,
         "selected_goal": editor.selected_goal,
         "pushed": editor.pushed,
+        "live": editor.live.iter().map(|row| json!({
+            "entity": row.entity,
+            "path": row.path,
+            "action": row.action,
+            "steps": row.steps,
+            "planning": row.planning,
+        })).collect::<Vec<_>>(),
         "facts": facts,
         "actions": actions,
         "goals": goals,

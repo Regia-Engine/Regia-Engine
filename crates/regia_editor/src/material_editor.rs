@@ -526,7 +526,7 @@ impl MaterialEditorState {
 }
 
 /// The [`LabMaterial`] the frame renderer consumes: base PBR parameters plus
-/// emissive and alpha mode, so those edits show in the preview immediately.
+/// emissive, alpha mode, and real-world tile size, so those edits show in the preview immediately.
 #[must_use]
 pub fn preview_material(material: &MaterialAssetRon) -> LabMaterial {
     LabMaterial {
@@ -539,6 +539,7 @@ pub fn preview_material(material: &MaterialAssetRon) -> LabMaterial {
             AlphaMode::Mask => ALPHA_MASK,
             AlphaMode::Blend => ALPHA_BLEND,
         },
+        real_size_mm: material.real_size_mm,
         ..LabMaterial::default()
     }
 }
@@ -1379,6 +1380,65 @@ pub fn material_editor_panel(
                     }
                 });
 
+            // Physical size (real_size_mm, ADR-15974).
+            ui.strong(tr!("ed-material-editor-physical-size", "Physical size"));
+            let mut has_real_size = material.real_size_mm.is_some();
+            if ui
+                .checkbox(
+                    &mut has_real_size,
+                    tr!("ed-material-editor-real-size", "Real size (mm)"),
+                )
+                .on_hover_text(tr!(
+                    "ed-material-editor-real-size-hint",
+                    "Physical width and height of one UV tile in millimeters"
+                ))
+                .changed()
+            {
+                state.edit(|m| {
+                    m.real_size_mm = if has_real_size {
+                        Some([1000.0, 1000.0])
+                    } else {
+                        None
+                    };
+                });
+            }
+            if let Some([mut w_mm, mut h_mm]) = material.real_size_mm {
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label(tr!("ed-material-editor-width", "Width"));
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut w_mm)
+                                .speed(1.0)
+                                .range(0.01..=1_000_000.0)
+                                .suffix(" mm"),
+                        )
+                        .changed();
+                    ui.label(tr!("ed-material-editor-height", "Height"));
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut h_mm)
+                                .speed(1.0)
+                                .range(0.01..=1_000_000.0)
+                                .suffix(" mm"),
+                        )
+                        .changed();
+                });
+                if changed && w_mm.is_finite() && h_mm.is_finite() && w_mm > 0.0 && h_mm > 0.0 {
+                    state.edit_in_gesture(pointer_gesture(ui), |m| {
+                        m.real_size_mm = Some([w_mm, h_mm]);
+                    });
+                }
+                if let Some([su, sv]) = regia_asset::real_size_mm_to_uv_scale([w_mm, h_mm]) {
+                    ui.weak(tr!(
+                        "ed-material-editor-world-uv-scale",
+                        "world UV scale: { $u } × { $v } tiles/m",
+                        u = format!("{su:.3}"),
+                        v = format!("{sv:.3}")
+                    ));
+                }
+            }
+
             // Shader + parent info (read-only summary).
             ui.separator();
             let shader = match &material.shader {
@@ -2140,6 +2200,41 @@ mod tests {
         assert_eq!(state.undo.len(), 1, "one drag is one local undo step");
         assert!(state.undo());
         assert_eq!(state.material.base.roughness, before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_size_mm_edits_undo_save_and_propagate_to_preview() {
+        let dir = temp_project("mat-real-size");
+        let path = dir.join("brick.material.ron");
+        std::fs::write(
+            &path,
+            MaterialAssetRon::default_standard()
+                .to_ron_string()
+                .expect("serialize"),
+        )
+        .expect("write");
+
+        let mut state = MaterialEditorState::default();
+        state.open(&path).expect("open");
+        assert_eq!(state.material.real_size_mm, None);
+        assert_eq!(preview_material(&state.material).real_size_mm, None);
+
+        state.edit(|m| m.real_size_mm = Some([500.0, 500.0]));
+        assert_eq!(state.material.real_size_mm, Some([500.0, 500.0]));
+        let preview = preview_material(&state.material);
+        assert_eq!(preview.real_size_mm, Some([500.0, 500.0]));
+        assert_eq!(preview.world_uv_scale(), Some([2.0, 2.0]));
+
+        state.save().expect("save");
+        let mut reopened = MaterialEditorState::default();
+        reopened.open(&path).expect("reopen");
+        assert_eq!(reopened.material.real_size_mm, Some([500.0, 500.0]));
+
+        assert!(state.undo());
+        assert_eq!(state.material.real_size_mm, None);
+        assert!(state.redo());
+        assert_eq!(state.material.real_size_mm, Some([500.0, 500.0]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

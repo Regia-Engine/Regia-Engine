@@ -4,7 +4,8 @@
 //!
 //! The panel shows the fact table, the action list with each action's preconditions and effects as
 //! chips, the goal list with each goal's conditions and weights, the runtime's validation error inline,
-//! and a "plan from state" preview: a start state typed per fact, planned by the runtime planner, with
+//! a "plan from state" preview, and, while the game plays, a live list of running agents (path, current
+//! action, plan steps). The preview is a start state typed per fact, planned by the runtime planner, with
 //! the steps, their costs and leaves, and the total cost. Every document edit is a [`GoapEdit`] snapshot
 //! on the editor's shared [`UndoStack`], so `editor.undo` and Ctrl+Z revert it in order with level
 //! edits.
@@ -862,8 +863,26 @@ pub struct GoapEditor {
     push_pending: bool,
     /// The agent paths the last push updated.
     pub pushed: Vec<String>,
+    /// Running agents in the play world, refreshed by [`pump`] even when nothing was just saved.
+    /// Empty when the game is not playing.
+    pub live: Vec<GoapLiveAgent>,
     /// Panel state (text fields, preview start state).
     pub ui: panel::PanelState,
+}
+
+/// One running GOAP agent, as the panel and `editor.goap_state` show it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoapLiveAgent {
+    /// The agent's entity bits in the play world.
+    pub entity: u64,
+    /// The `.goap.ron` path the agent loaded (empty when it was built in code).
+    pub path: String,
+    /// The current action name, empty when the agent has no current step.
+    pub action: String,
+    /// Plan step names, in order.
+    pub steps: Vec<String>,
+    /// Whether a search is in progress.
+    pub planning: bool,
 }
 
 impl GoapEditor {
@@ -1071,6 +1090,26 @@ pub fn edit(
     Ok(())
 }
 
+/// Running `GoapAgent`s, sorted by entity bits so the panel order does not follow spawn order.
+fn snapshot_live(play: &mut World) -> Vec<GoapLiveAgent> {
+    let mut query = play.query::<(Entity, &regia_ai::GoapAgent)>();
+    let mut rows: Vec<GoapLiveAgent> = query
+        .iter(play)
+        .map(|(entity, agent)| GoapLiveAgent {
+            entity: entity.to_bits(),
+            path: agent.path.clone(),
+            action: agent.current_action().unwrap_or("").to_string(),
+            steps: agent
+                .plan()
+                .map(|plan| plan.steps().iter().map(|step| step.name.clone()).collect())
+                .unwrap_or_default(),
+            planning: agent.is_planning(),
+        })
+        .collect();
+    rows.sort_by_key(|row| row.entity);
+    rows
+}
+
 /// Whether `agent_path` (under `assets/`) names the file `open` (the open document's path).
 fn names_file(open: Option<&Path>, agent_path: &str) -> bool {
     !agent_path.is_empty() && open.is_some_and(|open| open.ends_with(Path::new(agent_path)))
@@ -1086,12 +1125,16 @@ pub fn pump(edit: &mut World, session: Option<&mut PieSession>) {
 
 /// [`pump`] against any play world (the headless tests drive one directly).
 pub fn pump_world(edit: &mut World, play: Option<&mut World>) {
-    let Some(mut editor) = edit.get_resource_mut::<GoapEditor>() else {
+    if !edit.contains_resource::<GoapEditor>() {
         return;
-    };
+    }
     let Some(play) = play else {
+        edit.resource_mut::<GoapEditor>().live.clear();
         return;
     };
+    let live = snapshot_live(play);
+    let mut editor = edit.resource_mut::<GoapEditor>();
+    editor.live = live;
     if !std::mem::take(&mut editor.push_pending) {
         return;
     }

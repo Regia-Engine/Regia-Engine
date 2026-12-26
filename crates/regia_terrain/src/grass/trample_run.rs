@@ -11,10 +11,13 @@
 
 use regia_app::prelude::*;
 use regia_render::Camera;
+use regia_render::foliage_dynamics::blowdown::FoliageForceSources;
 use regia_render::foliage_dynamics::config::FoliageConfig;
 use regia_render::foliage_dynamics::contact::{FoliagePusher, FoliagePushers, FoliageSyntheticPushers};
 use regia_render::foliage_dynamics::probe::FoliagePassProbe;
-use regia_render::foliage_dynamics::system::{FoliageClock, update_foliage_dynamics};
+use regia_render::foliage_dynamics::system::{
+    FoliageClock, prepare_foliage_blowdown, update_foliage_dynamics,
+};
 use regia_scene::GlobalTransform;
 use regia_scene::wind_field::WindField;
 
@@ -392,8 +395,96 @@ pub fn update_grass_trample(
     t.last_frame = Some(frame);
 }
 
-/// Registers [`GrassTrample`] and [`update_grass_trample`] (`PostUpdate`, after transform
-/// propagation, before the foliage run time).
+/// `PostUpdate` system (before [`update_grass_trample`]): stamps active external foliage force
+/// sources (downwash cones and expanding radial shock fronts) into [`GrassTrample`] so grass
+/// bends under rotor wash and flattens radially away from a shock origin (ADR-15928).
+pub fn update_grass_blowdown(
+    mut trample: ResMut<GrassTrample>,
+    sources: Option<Res<FoliageForceSources>>,
+    clock: Option<Res<FoliageClock>>,
+    cameras: Query<&GlobalTransform, With<Camera>>,
+) {
+    let Some(sources) = sources.as_deref() else {
+        return;
+    };
+    if !trample.enabled || sources.is_empty() {
+        return;
+    }
+    let _span = tracing::debug_span!("grass_trample::blowdown").entered();
+    let (tick, fraction, hz) = match clock.as_deref() {
+        Some(c) => (
+            c.tick + u64::from(c.auto_advance),
+            if c.auto_advance {
+                1.0
+            } else {
+                c.fraction.clamp(0.0, 1.0)
+            },
+            if c.hz.is_finite() && c.hz > 0.0 {
+                c.hz
+            } else {
+                60.0
+            },
+        ),
+        None => (trample.own_tick + 1, 1.0, trample.hz),
+    };
+    let stamp_tick = if fraction >= 1.0 {
+        tick
+    } else {
+        tick.saturating_sub(1)
+    };
+    let first = match trample.last_tick {
+        None => stamp_tick,
+        Some(last) if stamp_tick > last => {
+            (last + 1).max(stamp_tick.saturating_sub(u64::from(TRAMPLE_MAX_TICKS_PER_FRAME) - 1))
+        }
+        Some(_) => stamp_tick + 1,
+    };
+    if first > stamp_tick {
+        return;
+    }
+    trample.field.rebase_for(stamp_tick);
+    if let Some(eye) = cameras.iter().next() {
+        let e = eye.translation();
+        trample.field.recenter([e.x, e.z]);
+    }
+    for k in first..=stamp_tick {
+        let prepared = sources.prepare(k, hz);
+        if prepared.is_empty() {
+            continue;
+        }
+        for fp in prepared.downwash_footprints() {
+            if fp.speed_m_per_s >= 5.0 {
+                let strength = ((fp.speed_m_per_s - 3.0) / 28.0).clamp(0.15, 1.0);
+                let crushed = fp.speed_m_per_s >= 26.0;
+                trample.field.stamp_radial_blowdown(
+                    fp.center_xz,
+                    [0.0, fp.radius_m],
+                    strength,
+                    crushed,
+                    false,
+                    k,
+                );
+            }
+        }
+        for shock in prepared.shock_stamps() {
+            if shock.front_overpressure_pa >= 1_200.0 {
+                let strength = (shock.front_overpressure_pa / 12_000.0).clamp(0.35, 1.0);
+                let crushed = shock.front_overpressure_pa >= 3_500.0;
+                trample.field.stamp_radial_blowdown(
+                    [shock.origin[0], shock.origin[2]],
+                    [shock.r_inner_m, shock.r_outer_m],
+                    strength,
+                    crushed,
+                    crushed,
+                    k,
+                );
+            }
+        }
+    }
+}
+
+/// Registers [`GrassTrample`], [`update_grass_blowdown`], and [`update_grass_trample`]
+/// (`PostUpdate`, after transform propagation, before the foliage run time).
 pub struct GrassTramplePlugin;
 
 impl Plugin for GrassTramplePlugin {
@@ -401,9 +492,11 @@ impl Plugin for GrassTramplePlugin {
         app.init_resource::<GrassTrample>();
         app.add_systems(
             PostUpdate,
-            update_grass_trample
+            (update_grass_blowdown, update_grass_trample)
+                .chain()
                 .in_set(GrassTrampleSet)
                 .after(regia_scene::propagate::propagate_transforms)
+                .after(prepare_foliage_blowdown)
                 .before(update_foliage_dynamics),
         );
     }

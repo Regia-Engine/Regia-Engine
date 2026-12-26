@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/pickup_flag.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 404,
+        params_hash: "b3:a8170dac2d174b84a1639bfda18cb5a3451b5eff24f9e5f2eef92dad559c07c5",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:7a4dee1e44b111823c7bed5ade2e7c4fe53aab8c2386d9288aa7b68ca5f4297f",
+)

@@ -54,6 +54,9 @@ struct AgentArgs {
 
 #[derive(Debug, Subcommand)]
 enum CliCommand {
+    /// Configure the project.
+    #[command(subcommand)]
+    Project(commands::project::ProjectCommand),
     /// Talk to a running Regia Engine app through the agent protocol (specs/23).
     Agent(AgentArgs),
     /// Build a distributable package (Linux tar.gz, Windows zip, Android APK/AAB with release signing);
@@ -125,6 +128,9 @@ enum CliCommand {
     /// (`cornell`, `furnace`, `rolling-hills`) or a bake description (`.ron`); `--inspect` reads
     /// an existing `.flmap`.
     BakeLightmaps(commands::bake_lightmaps::BakeLightmapsArgs),
+    /// Bake the mesh maps (normal, height, occlusion and more) of a batch manifest, high mesh onto
+    /// low mesh, up to 8192 texels; `--report` writes the JSON report, `--json` prints it.
+    BakeMeshMaps(commands::bake_mesh_maps::BakeMeshMapsArgs),
     /// What a built APK or AAB is made of: sizes per native ABI, paks, assets, dex, resources;
     /// `--json` for tools, `--budget-mb` to fail over a size.
     ApkSize(commands::apk_size::ApkSizeArgs),
@@ -136,6 +142,10 @@ enum CliCommand {
     /// resolves each file and prints every error with its code and field path.
     #[command(subcommand)]
     Rules(commands::rules::RulesCommand),
+    /// Crowd files: `crowd check <file>...` runs the engine's loaders over brains, motion trees, placements,
+    /// archetypes and bakes, and prints every problem with its code and field path.
+    #[command(subcommand)]
+    Crowd(commands::crowd::CrowdCommand),
     /// Vehicle feel: `feel compare BEFORE.feelrec AFTER.feelrec --tol T.feeltol.ron` checks a run
     /// against a baseline (exit 1 when a metric moved); `feel record --scenario <name> --out FILE`
     /// runs a built-in feel scenario (ADR-14792).
@@ -159,9 +169,10 @@ enum CliCommand {
     #[command(subcommand)]
     Assets(commands::assets_query::AssetsCommand),
     /// Signed self-update manifests: `update keygen` makes a signing key, `update manifest` writes and signs a
-    /// release's manifest, `update verify` checks one against the game's public keys.
-    #[command(subcommand)]
-    Update(commands::update_sign::UpdateCommand),
+    /// release's manifest, `update verify` checks one against the game's public keys. Without a subcommand,
+    /// `update --from DIR [--verify-only]` checks a release's signed SHA256SUMS and swaps the engine's binaries,
+    /// `update --rollback` puts the kept version back (ADR-15344).
+    Update(commands::update_sign::UpdateArgs),
     /// Content chunks: cook a DLC or patch chunk against a frozen base (specs/40).
     #[command(subcommand)]
     Content(commands::content::ContentCommand),
@@ -470,12 +481,15 @@ fn main() -> ExitCode {
         CliCommand::Steam(commands::steam::SteamCommand::Upload(args)) => {
             // Credentials live in the environment only (specs/24 § 3): never in Regia.toml,
             // never on disk, never in logs. A dry run sends nothing and needs none (ADR-11314).
-            let credentials = if args.dry_run {
-                Ok(commands::steam::SteamCredentials::from_env_or_unset())
-            } else {
-                commands::steam::SteamCredentials::from_env()
-            };
-            credentials.and_then(|credentials| commands::steam::upload(args, &credentials).map(drop))
+            // An illegal `--retries` is refused before that read.
+            commands::steam::check_retry_bound(args.retries).and_then(|_| {
+                let credentials = if args.dry_run {
+                    Ok(commands::steam::SteamCredentials::from_env_or_unset())
+                } else {
+                    commands::steam::SteamCredentials::from_env()
+                };
+                credentials.and_then(|credentials| commands::steam::upload(args, &credentials).map(drop))
+            })
         }
         CliCommand::Steam(commands::steam::SteamCommand::InputManifest(args)) => {
             commands::steam::input_manifest(args).map(|out| {
@@ -486,6 +500,7 @@ fn main() -> ExitCode {
         }
         CliCommand::Steam(commands::steam::SteamCommand::Layout(args)) => commands::steam::layout(args),
         CliCommand::Cook(args) => commands::cook::run(args).map(drop),
+        CliCommand::Project(args) => commands::project::run(args),
         CliCommand::UpgradeProject(args) => commands::upgrade_project::run(args).map(drop),
         CliCommand::Preview(args) => commands::preview::run(args).map(drop),
         CliCommand::Run(args) => commands::run::run(args),
@@ -496,9 +511,11 @@ fn main() -> ExitCode {
         CliCommand::Clean(args) => commands::clean::run(args),
         CliCommand::New(args) => commands::new_project::run(args).map(drop),
         CliCommand::BakeLightmaps(args) => commands::bake_lightmaps::run(args),
+        CliCommand::BakeMeshMaps(args) => commands::bake_mesh_maps::run(args),
         CliCommand::ApkSize(args) => commands::apk_size::run(args),
         CliCommand::Table(command) => commands::table::run(command),
         CliCommand::Rules(command) => commands::rules::run(command),
+        CliCommand::Crowd(command) => commands::crowd::run(command),
         CliCommand::Feel(command) => commands::feel::run(command),
         CliCommand::Terrain(_) => unreachable!(),
         CliCommand::DccFeed(command) => commands::dcc_feed::run(command),
@@ -829,10 +846,9 @@ mod tests {
         assert!(
             Cli::try_parse_from(["regia", "new", "My Game", "--template", "blank", "--path", "/tmp"]).is_ok()
         );
-        assert!(
-            Cli::try_parse_from(["regia", "new"]).is_err(),
-            "a name is required"
-        );
+        // The name is asked on a terminal, so the parser takes the bare form; `new_project` refuses
+        // it without a terminal (spec 143 § 3.6).
+        assert!(Cli::try_parse_from(["regia", "new"]).is_ok());
         assert!(Cli::try_parse_from(["regia", "doctor", "--platform", "android"]).is_ok());
         assert!(Cli::try_parse_from(["regia", "package", "--platform", "linux", "--steam"]).is_ok());
         assert!(Cli::try_parse_from(["regia", "package", "--server", "--platform", "windows"]).is_ok());

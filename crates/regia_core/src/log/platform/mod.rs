@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Session leases that exclude writers/retention while allowing external log readers.
 
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 mod windows;
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 pub(super) use windows::{create, try_open};
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(windows))]
 use std::{
     fs::{File, OpenOptions, TryLockError},
     io,
     path::Path,
 };
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(windows))]
 /// Creates and leases a session file.
 pub(super) fn create(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
@@ -21,7 +21,7 @@ pub(super) fn create(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(windows))]
 /// Tries to lease an inactive session file.
 pub(super) fn try_open(path: &Path) -> io::Result<Option<File>> {
     let file = OpenOptions::new().read(true).write(true).open(path)?;

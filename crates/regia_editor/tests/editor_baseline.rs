@@ -978,6 +978,10 @@ fn layout_normalizes_unknown_repeated_and_new_panels() {
         ],
         floating: Vec::new(),
         instances: Default::default(),
+        closed_tabs: Vec::new(),
+        grid: None,
+        motion_db: None,
+        pinned_inspectors: Vec::new(),
     };
     let (dock, report) = doc.to_dock().expect("builds");
     assert_eq!(report.dropped, ["gone_panel", "viewport", "ext"]);
@@ -1042,6 +1046,10 @@ fn layout_files_refuse_newer_too_deep_and_empty() {
         known_panels: Vec::new(),
         floating: Vec::new(),
         instances: Default::default(),
+        closed_tabs: Vec::new(),
+        grid: None,
+        motion_db: None,
+        pinned_inspectors: Vec::new(),
     };
     assert_eq!(
         LayoutDoc::from_text(&deep.to_text()).unwrap_err().code(),
@@ -1056,12 +1064,23 @@ fn layout_files_refuse_newer_too_deep_and_empty() {
         known_panels: Vec::new(),
         floating: Vec::new(),
         instances: Default::default(),
+        closed_tabs: Vec::new(),
+        grid: None,
+        motion_db: None,
+        pinned_inspectors: Vec::new(),
     };
     assert_eq!(empty.to_dock().unwrap_err().code(), "layout_invalid");
     // A newer file in the way is not overwritten.
     let dir = unique_dir("layout-newer");
     let file = dir.join("editor_layout.ron");
-    std::fs::write(&file, "(format_version: 5, root: Tabs(tabs: []))").expect("write");
+    std::fs::write(
+        &file,
+        format!(
+            "(format_version: {}, root: Tabs(tabs: []))",
+            editor_layout::EDITOR_LAYOUT_FORMAT_VERSION + 1
+        ),
+    )
+    .expect("write");
     let doc = LayoutDoc::from_dock(&editor_layout::default_dock());
     assert_eq!(
         editor_layout::write_layout_file(&file, &doc).unwrap_err().code(),

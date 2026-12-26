@@ -152,6 +152,7 @@ pub struct AgentTransport(Client);
 impl RemoteTransport for AgentTransport {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, RemoteError> {
         self.0.call(method, params).map_err(|err| match err {
+            ended if crate::launch_grant::grant_ended(&ended) => RemoteError::Connection(ended.to_string()),
             ClientError::Rpc(rpc) => RemoteError::Refused(format!("{} ({})", rpc.message, rpc.code)),
             other => RemoteError::Connection(other.to_string()),
         })
@@ -159,17 +160,14 @@ impl RemoteTransport for AgentTransport {
 }
 
 /// Connects to the runtime advertised in agent directory `dir` (`endpoint.json` + `token`), with a
-/// [`CALL_TIMEOUT`] read timeout.
+/// [`CALL_TIMEOUT`] read timeout. A game this editor started is reached with its run grant.
 ///
 /// # Errors
 ///
 /// [`RemoteError::Connection`] when the directory has no endpoint yet or the connection fails
 /// (the client refuses any endpoint that is not loopback).
 pub fn connect_agent_dir(dir: &std::path::Path) -> Result<AgentTransport, RemoteError> {
-    let (endpoint, token) = regia_agent::endpoint::read(dir)
-        .map_err(|e| RemoteError::Connection(format!("no endpoint in {} yet: {e}", dir.display())))?;
-    let mut client =
-        Client::connect(&endpoint.url, &token).map_err(|e| RemoteError::Connection(e.to_string()))?;
+    let mut client = crate::launch_grant::connect(dir).map_err(RemoteError::Connection)?;
     client
         .set_read_timeout(Some(CALL_TIMEOUT))
         .map_err(|e| RemoteError::Connection(e.to_string()))?;
@@ -1902,8 +1900,10 @@ fn asset_picker(
     let mut picked = None;
     ui.menu_button("\u{1f50d}", |ui| {
         let mut search = ui.data(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
-        let field = ui
-            .add(egui::TextEdit::singleline(&mut search).hint_text(tr!("ed-remote-world-search", "search")));
+        let field = ui.add(
+            crate::controls::floor_singleline(ui, &mut search)
+                .hint_text(tr!("ed-remote-world-search", "search")),
+        );
         crate::a11y_audit::name(
             field,
             egui::WidgetType::TextEdit,
@@ -2002,7 +2002,7 @@ fn field_ui(
             None => {
                 ui.horizontal(|ui| {
                     ui.label(&label);
-                    let response = ui.add(egui::TextEdit::singleline(text).id(id));
+                    let response = ui.add(crate::controls::floor_singleline(ui, text).id(id));
                     let response = crate::a11y_audit::name(response, egui::WidgetType::TextEdit, &label);
                     if response.has_focus() {
                         pass.active = true;
@@ -2197,6 +2197,7 @@ fn editor_remote_select(world: &mut World, params: &Value) -> Result<Value, RpcE
 
 /// `editor.remote_set { component, path?, value }`.
 fn editor_remote_set(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    crate::launch_grant::refuse_assistant_edit(world)?;
     let component = params
         .get("component")
         .and_then(Value::as_str)
@@ -2298,8 +2299,9 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "remote_set",
                 description: "The remote Inspector's edit: set a field (or the whole component) on every selected \
                     runtime entity that has the component, in one scene.apply_edits transaction, then read them \
-                    back. Changes are not saved to the level. remote_no_selection, remote_bad_path, \
-                    remote_not_connected, remote_call_failed.",
+                    back. Changes are not saved to the level. An assistant needs the drive seat: \
+                    seat_staging_unsupported. remote_no_selection, remote_bad_path, remote_not_connected, \
+                    remote_call_failed.",
                 params: &[
                     ParamSchema {
                         name: "component",
@@ -2793,6 +2795,7 @@ pub(crate) mod tests {
         pub(crate) fn start_with(tag: &str, dev: Option<regia_framework::dev_launch::DevLaunch>) -> Self {
             let project = regia_test_utils::unique_temp_dir(&format!("remote-world-{tag}"));
             std::fs::create_dir_all(&project).expect("project dir");
+            std::fs::write(project.join("Regia.toml"), "[agent]\nseat='drive'\n").expect("Drive fixture");
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (ready_tx, ready_rx) = std::sync::mpsc::channel();
             let (thread_stop, thread_project) = (stop.clone(), project.clone());

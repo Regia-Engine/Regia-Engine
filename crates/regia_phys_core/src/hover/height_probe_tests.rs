@@ -8,7 +8,7 @@ use std::cell::Cell;
 use super::HoverGround;
 use super::ground::GroundView;
 use crate::geom::TerrainHeight;
-use crate::geom::height::{GridFrame, HeightGrid, HeightInterp};
+use crate::geom::height::{GridFrame, HeightGrid, HeightInterp, Scale};
 use crate::geom::tris::{LayeredGroundParams, StaticTriSet};
 use crate::linalg::Vec3;
 use crate::motion::terrain_slide::terrain_wall_slide;
@@ -33,7 +33,7 @@ fn grid() -> HeightGrid {
             origin: [-16.0, -16.0],
             spacing: 2.0,
             mirror_x: false,
-            height_scale: 1.0,
+            height_scale: Scale::IDENTITY,
             ..GridFrame::default()
         },
         HeightInterp::Bilinear,

@@ -7,7 +7,7 @@
 //! - § 3 an `AudioEmitter` playing a `SoundCue` (the new `cue`/`cue_name` + `CueAssets`).
 //!
 //! Headless offline mixer, fixed frame steps; no wall clock. (§ 1 `config/audio.ron` at runtime is
-//! `regia::DefaultPlugins` and is tested in `crates/regia/src/lib.rs::audio_config_tests`.)
+//! `regia::DefaultPlugins` and is tested in `crates/regia_internal/src/lib.rs::audio_config_tests`.)
 
 use std::time::Duration;
 

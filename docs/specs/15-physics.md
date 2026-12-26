@@ -455,3 +455,14 @@ optional contact hooks, returning `Unsupported` by default. `regia_physics::Cont
 Depth is geometric separation along the returned manifold normal; mesh/height-field targets remain
 surfaces. The [batch guide](../../book/agents/physics-contact-batch.md) specifies geometry methods,
 iteration thresholds, buffer warm-up and the read-only `physics.overlap_contacts_batch` protocol.
+
+
+## Collision-aware hull cooking (ADR-15487, ADR-17335)
+
+`convex_decomposition::collision_aware` is an additive pure Rust adaptation of CoACD's MIT cost, MCTS and merge code. Existing hull and capped clipping/BVH helpers replace all upstream third-party geometry. The default remains the existing voxel-volume splitter. No frozen asset settings or hull-set encoding change.
+
+`Params` controls normalized length threshold, maximum hulls, surface sample count, seed, MCTS budget/branching/depth, actual cut depth and merge pass. The cost is the maximum of sampled bidirectional surface Hausdorff distance and 0.3 times the volume-difference sphere radius. Coordinates are normalized by the source's largest extent. Every vertex and triangle centroid is sampled, plus area-weighted random points. This is a sampling estimate, not a certified continuous error bound. Merge scoring retains all post-cut leaf meshes, sums their disjoint volumes, and filters internal cut interfaces using generalized winding-number probes (`2e-6` normalized) against sibling leaves.
+
+Closed, consistently wound input only; all-inward input is flipped. Malformed, empty, flat, open and nonmanifold inputs fail with stable codes. Hull/depth/search limits may prevent meeting quality; the raw API and agent method expose `threshold_met: false`, while the asset cook rejects it. Same build/platform and ordered inputs plus seed produce identical hulls and operation stats. Runtime simulation is unchanged.
+
+`collision_cook::{hulls_for_cooked_mesh_with_backend,cook_collision_sub_assets_with_backend}` take an in-memory `CollisionBackend`; old wrappers choose `Voxel`. Backend and all new parameters enter the cache key. `physics.decompose { asset | mesh, params? }` returns full hull geometry and stats; heavy and read-only, with a deferred worker reply and one active cook per world. See `book/agents/collision-aware-decomposition.md` and `book/user-guide/collision-cooking.md`. Acceptance: closed L-block, torus and bowl meet sampled concavity, bowl merge reduces hull count while keeping exterior-union distance within threshold, torus seeded output repeats, restrictive hull limits report unmet quality, malformed mesh fuzz mutations never panic, and an A/B table uses one normalized `f64` exterior-union distance evaluator (`measure_concavity`).

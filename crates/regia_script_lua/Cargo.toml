@@ -1,6 +1,6 @@
 [package]
 name = "regia_script_lua"
-description = "Embedded Lua 5.1 for mods (docs/specs/84-lua-mods.md, ADR-1751): sandboxed states, instruction and memory budgets, error isolation, agent surface. Optional, behind regia's `lua` feature."
+description = "Embedded Lua 5.1 or Luau mods (docs/specs/84-lua-mods.md, ADR-1751, ADR-15578): sandboxed states, instruction and memory budgets, error isolation, agent surface. Optional, behind regia's `lua` or `luau` feature. One build speaks one dialect."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,9 +14,9 @@ workspace = true
 # The ECS adapter: `EcsModWorld`, `LuaModsPlugin` (and its `lua.*` agent methods, save sections and
 # fuzz targets), `ModFiles::from_mods_vfs`, and the `Component`/`Reflect`/`Resource` derives on
 # `LuaComponent`, `LuaValue` and `LuaMods` (ADR-16218). A game that owns its own simulation builds
-# with `default-features = false` and implements `ModWorld`/`ModWorldView` itself; that build links
-# no ECS crate (`cargo xtask check-lua-core`).
-default = ["ecs"]
+# with `default-features = false`, picks a dialect (`lua51` or `luau`) and implements
+# `ModWorld`/`ModWorldView` itself; that build links no ECS crate (`cargo xtask check-lua-core`).
+default = ["ecs", "lua51"]
 ecs = [
     "dep:regia_agent",
     "dep:regia_app",
@@ -25,6 +25,11 @@ ecs = [
     "dep:regia_asset",
     "dep:regia_scene",
 ]
+# PUC-Rio Lua 5.1.5. The default dialect.
+lua51 = ["mlua/lua51"]
+# Luau. Mutually exclusive with `lua51` (build.rs). Does not enable mlua's `luau-jit` or
+# `luau-codegen`, so native code generation stays off.
+luau = ["mlua/luau"]
 
 [dependencies]
 regia_agent = { workspace = true, optional = true }
@@ -40,8 +45,10 @@ regia_scene = { workspace = true, optional = true }
 blake3 = { workspace = true }
 # `regia.query_batch` (ADR-16097): the deterministic spatial index and its batch, run on the compute pool.
 regia_phys_core = { workspace = true }
-# The Lua 5.1.5 C runtime, compiled from source by lua-src (no system Lua), bound by mlua (ADR-1751).
-mlua = { workspace = true }
+# The script VM, compiled from source (no system Lua), bound by mlua. `vendored` and `send` are
+# always on. Exactly one of `lua51` (Lua 5.1.5 via lua-src) or `luau` (Luau via luau0-src) is
+# selected above (ADR-1751, ADR-15578). Native code generation stays off.
+mlua = { workspace = true, features = ["vendored", "send"] }
 postcard = { workspace = true }
 ron = { workspace = true }
 serde = { workspace = true }
@@ -60,7 +67,7 @@ regia_test_utils = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 # Test targets that drive the ECS adapter (`LuaModsPlugin`, `EcsModWorld`, the `mods://` mount, the
-# agent fuzz registry): skipped by `--no-default-features`, which tests the ECS-free host.
+# agent fuzz registry): skipped without the `ecs` feature, which tests the ECS-free host.
 [[test]]
 name = "ecs"
 required-features = ["ecs"]

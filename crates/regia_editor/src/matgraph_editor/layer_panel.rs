@@ -579,10 +579,12 @@ fn move_edit(from: usize, to: usize) -> PendingEdit {
 /// disabled at the cap).
 fn add_row_ui(ui: &mut egui::Ui, state: &mut LayerPanelState, count: usize, pending: &mut Vec<PendingEdit>) {
     ui.horizontal(|ui| {
-        let field = ui.add(egui::TextEdit::singleline(&mut state.add_layer).hint_text(tr!(
-            "ed-matgraph-editor-layer-add-hint",
-            "assets/…/name.matlayer.ron"
-        )));
+        let field = ui.add(
+            crate::controls::floor_singleline(ui, &mut state.add_layer).hint_text(tr!(
+                "ed-matgraph-editor-layer-add-hint",
+                "assets/…/name.matlayer.ron"
+            )),
+        );
         crate::a11y_audit::name(
             field,
             egui::WidgetType::TextEdit,
@@ -688,7 +690,7 @@ fn draft_field(
     spoken: &str,
 ) -> Option<String> {
     let mut text = drafts.get(&key).cloned().unwrap_or_else(|| current.to_string());
-    let response = ui.add(egui::TextEdit::singleline(&mut text));
+    let response = ui.add(crate::controls::floor_singleline(ui, &mut text));
     let response = crate::a11y_audit::name(response, egui::WidgetType::TextEdit, spoken);
     if response.lost_focus() {
         drafts.remove(&key);

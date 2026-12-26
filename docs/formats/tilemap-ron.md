@@ -1,4 +1,4 @@
-# .tilemap.ron — Frozen tilemap v3
+# .tilemap.ron — Frozen tilemap v4
 
 Spec: `docs/specs/22-tier2.md` § T2.10. Code: `regia_2d::tilemap` (`TileMapAsset`). Example:
 [`tilemap.example.ron`](tilemap.example.ron).
@@ -9,8 +9,8 @@ A `.tilemap.ron` is a tile map (orthogonal, isometric, staggered or hexagonal): 
 and object layers. It is exactly what the Tiled importer (`regia_asset_pipeline::tiled_import`)
 produces from a `.tmx` or `.tmj`, so a generator can target it directly, and `regia cook` accepts
 `.tilemap.ron`, `.tmx` and `.tmj` alike (`.tsx`/`.tsj` tilesets are read through the maps that use
-them). Version **3** (v2 added the `Isometric`, `Staggered` and `Hexagonal` orientations, ADR-2597;
-v3 added scene tiles, `TileDef.scene`, ADR-12509; every older file reads unchanged and
+them). Version **4** (v2 added the `Isometric`, `Staggered` and `Hexagonal` orientations, ADR-2597;
+v3 added scene tiles, `TileDef.scene`, ADR-12509; v4 added tileset `properties`; every older file reads unchanged and
 `regia upgrade-project` rewrites its version number); a newer version is rejected before the body is parsed; the loader runs the
 migration chain on older files and `regia upgrade-project` lists the format (`specs/12` § 4a).
 The shape is hashed by `cargo xtask check-formats`.
@@ -66,7 +66,8 @@ TileMapAsset {
     properties: { String: PropertyValue },
 }
 TilesetDef { name, first_gid, image, image_width, image_height, tile_width, tile_height,
-             columns, tile_count, spacing = 0, margin = 0, tiles: [TileDef] = [] }
+             columns, tile_count, spacing = 0, margin = 0, tiles: [TileDef] = [],
+             properties = {} }           // v4
 TileDef { id, class = "", collision = Empty, animation: [TileFrame] = [], properties = {},
           scene: Option<String> = None }    // v3, omitted when None
 TileFrame { tile: u32, duration_ms: u32 }
@@ -86,8 +87,12 @@ step rewrites the version number and an image-only tile writes no `scene` field.
 
 ## Cooked form
 
-`regia_2d::CookedTileMap` (type path `regia_2d::CookedTileMap`, postcard, own payload version):
+`regia_2d::CookedTileMap` (type path `regia_2d::CookedTileMap`, postcard, own payload version 3):
 the map plus one uncompressed RGBA8 image per tileset (pixel art stays exact; BCn would blur it).
+Payload version 3 adds tileset `properties` (including `regia.filter`). Older cooked payloads are
+refused and must be recooked; the importer version moved with it, so `regia cook` does that by
+itself. `regia.sort_layer`, `regia.order` and `regia.y_sort` on a
+tile layer, and `regia.filter` on a tileset, are ordinary properties.
 
 ## Importer limits
 

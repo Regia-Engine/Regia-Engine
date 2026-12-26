@@ -15,12 +15,22 @@ mod android;
 mod desktop;
 #[cfg(any(all(target_os = "ios", has_window), test))]
 mod display_rate;
+/// The system's Bonjour service (`crate::bonjour`).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) mod dns_sd;
+#[cfg(target_os = "freebsd")]
+pub(crate) mod freebsd;
 #[cfg(target_os = "ios")]
 mod ios;
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "macos"
+))]
 #[path = "unix/lifeline.rs"]
 pub(crate) mod lifeline;
-#[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -108,7 +118,7 @@ pub(crate) use desktop::{
 };
 #[cfg(target_os = "ios")]
 pub(crate) use ios::exit_immediately;
-#[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) use linux::exit_immediately;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{exit_immediately, log_previous_exits};
@@ -118,18 +128,11 @@ pub(crate) use web::exit_immediately;
 pub(crate) use windows::{cpu_model, exit_immediately, saved_games_dir};
 
 /// Sets the desktop application id on new windows (Wayland `app_id`, X11 `WM_CLASS`).
-#[cfg(all(
-    has_window,
-    unix,
-    not(any(target_os = "android", target_os = "macos", target_os = "ios"))
-))]
+#[cfg(all(has_window, any(target_os = "linux", target_os = "freebsd")))]
 pub(crate) use linux::with_app_id;
 
 /// Windows, macOS and Android have no per-window application id; the attributes are unchanged.
-#[cfg(all(
-    has_window,
-    not(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))
-))]
+#[cfg(all(has_window, not(any(target_os = "linux", target_os = "freebsd"))))]
 pub(crate) fn with_app_id(
     attrs: winit::window::WindowAttributes,
     _app_id: &str,
@@ -161,7 +164,7 @@ pub(crate) use windows::accesskit_adapter;
 /// work, and the agent reports why nothing reaches the OS.
 #[cfg(all(
     feature = "accesskit-adapters",
-    not(any(target_os = "linux", target_os = "macos", windows, target_os = "android"))
+    not(any(target_os = "linux", target_os = "android", target_os = "macos", windows))
 ))]
 pub(crate) mod accesskit_adapter {
     use crate::accessibility::{AccessKitBridge, OsAccessKitAdapter};
@@ -236,17 +239,27 @@ pub(crate) fn test_exclusive_mode(_mode: &winit::monitor::VideoModeHandle) -> Re
 }
 
 // The host's UTC offset for wall-clock display (ADR-8586). Windows zone rules (KI-ED-070).
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "macos"
+))]
 mod local_time;
 #[cfg(any(windows, test))]
 mod tz_rules;
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "android",
+    target_os = "macos"
+))]
 pub(crate) use local_time::local_utc_offset_seconds;
 #[cfg(windows)]
 pub(crate) use windows::local_utc_offset_seconds;
 
 /// No time zone reader on this target: wall times are shown in UTC.
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+#[cfg(any(target_os = "ios", target_arch = "wasm32"))]
 pub(crate) fn local_utc_offset_seconds(_unix_secs: i64) -> Option<i32> {
     None
 }
@@ -260,13 +273,9 @@ pub(crate) use android::{instance_lock_dir, process_alive, raise_instance_window
 pub(crate) use ios::hide_window_now;
 #[cfg(target_os = "ios")]
 pub(crate) use ios::{instance_lock_dir, process_alive, raise_instance_window};
-#[cfg(all(
-    has_window,
-    unix,
-    not(any(target_os = "android", target_os = "macos", target_os = "ios"))
-))]
+#[cfg(all(has_window, any(target_os = "linux", target_os = "freebsd")))]
 pub(crate) use linux::hide_window_now;
-#[cfg(all(unix, not(any(target_os = "android", target_os = "macos", target_os = "ios"))))]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) use linux::{instance_lock_dir, process_alive, raise_instance_window};
 #[cfg(all(target_os = "macos", has_window))]
 pub(crate) use macos::hide_window_now;
@@ -285,11 +294,7 @@ pub(crate) use windows::FrameTimerResolution;
 // Cursor-grab backend classification and platform fallback seam (ADR-11565).
 #[cfg(all(target_os = "android", has_window))]
 pub(crate) use android::{apply_cursor_grab, cursor_grab_backend};
-#[cfg(all(
-    has_window,
-    unix,
-    not(any(target_os = "android", target_os = "macos", target_os = "ios"))
-))]
+#[cfg(all(has_window, any(target_os = "linux", target_os = "freebsd")))]
 pub(crate) use linux::{apply_cursor_grab, cursor_grab_backend};
 #[cfg(all(target_os = "macos", has_window))]
 pub(crate) use macos::{apply_cursor_grab, cursor_grab_backend};
@@ -297,13 +302,13 @@ pub(crate) use macos::{apply_cursor_grab, cursor_grab_backend};
 pub(crate) use windows::{apply_cursor_grab, cursor_grab_backend};
 
 /// Generic cursor-grab fallback for other OSes with a winit window, iOS included (ADR-11565).
-#[cfg(all(has_window, any(target_os = "ios", not(any(unix, windows)))))]
+#[cfg(all(has_window, any(target_os = "ios", target_arch = "wasm32")))]
 pub(crate) fn cursor_grab_backend(_window: &winit::window::Window) -> crate::cursor_grab::CursorGrabBackend {
     crate::cursor_grab::CursorGrabBackend::Other
 }
 
 /// Generic cursor-grab application for other OSes with a winit window, iOS included (ADR-11565).
-#[cfg(all(has_window, any(target_os = "ios", not(any(unix, windows)))))]
+#[cfg(all(has_window, any(target_os = "ios", target_arch = "wasm32")))]
 pub(crate) fn apply_cursor_grab(
     window: &winit::window::Window,
     requested: crate::CursorGrab,

@@ -23,8 +23,38 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "safety.rs",
+        4,
+        "`audit_targets` summarizes any call's `entity`, `entities` and path parameters for its audit row (KI-ED-119): a wrong-typed field names no target there, and the method's own handler validates it (ADR-11459); the fourth copies `ignore_check: true` into that row, and `editor.play` refuses a non-boolean",
+    ),
+    (
+        "audit_gate.rs",
+        1,
+        "compares `action` with `staged_preview` to drop the audit row of a preview: a wrong type is not a preview, so the row is written, and the method's own handler validates it",
+    ),
+    (
+        "diag_push.rs",
+        7,
+        "reads the log and diagnostics documents this process composed and the child's `accepts` line, whose wrong types classify as not accepted or invalid; none is a request parameter",
+    ),
+    (
+        "foliage_blowdown.rs",
         3,
-        "`audit_targets` summarizes any call's `entity`, `entities` and path parameters for its audit row (KI-ED-119): a wrong-typed field names no target there, and the method's own handler validates it (ADR-11459)",
+        "`kind`, `id` and the ranged numbers of `req_f32_range` are required: a miss or a wrong type is refused with `bad`",
+    ),
+    (
+        "hull_water.rs",
+        1,
+        "`hulls` is required: a miss or a wrong type is refused through the `let .. else` with `bad_mesh`",
+    ),
+    (
+        "profiler_advise.rs",
+        9,
+        "reads the advise report and the causes this module built (`cause_lines`, pass evidence, the suggested change's `method`), not request parameters",
+    ),
+    (
+        "write_check.rs",
+        26,
+        "reads the parameters and the answer of a write whose handler already returned `Ok`, to find the entities it touched: a value of the wrong type names none, and the check never fails the write",
     ),
     (
         "runtime.rs",
@@ -43,8 +73,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "dispatch.rs",
-        12,
-        "the edit-gate flags `dry_run` / `applied` (the method handlers validate `dry_run` themselves) and the audit summary text of each authored change, which only describes the call",
+        16,
+        "the edit-gate flags `dry_run` / `applied` (the method handlers validate `dry_run` themselves), the audit summary text of each authored change, which only describes the call, and the `verify` route of `profiler.advise`, whose handler refuses a non-boolean on the other route, and the `staged` flag of the reply this process composed, which names the audit outcome",
     ),
     (
         "loading.rs",
@@ -160,6 +190,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "procgen_wfc.rs",
         2,
         "`tiles[i].sockets` is refused through `ok_or_else(bad)` unless it is four strings; `tiles_have_sockets` only picks the model kind and the tile reader refuses a wrong-typed `tiles`",
+    ),
+    (
+        "mcp_content.rs",
+        9,
+        "reads the answer of an image tool that already returned `Ok` (the base64 keys, sizes and scores of its caption), not request parameters",
     ),
     (
         "ragdoll_active.rs",

@@ -273,9 +273,8 @@ fn layout_json(world: &World, layout: &ViewportLayout) -> Value {
     })
 }
 
-/// `editor.viewport_layout`.
-fn viewport_layout(world: &mut World, params: &Value) -> Result<Value, RpcError> {
-    let mut layout = world.get_resource_or_insert_with(ViewportLayout::default).clone();
+/// Applies `preset`, `kinds` and `active`. On error the caller discards `layout`.
+fn apply_layout_params(layout: &mut ViewportLayout, params: &Value) -> Result<(), RpcError> {
     if let Some(name) = params.get("preset").filter(|v| !v.is_null()) {
         let name = name
             .as_str()
@@ -309,12 +308,6 @@ fn viewport_layout(world: &mut World, params: &Value) -> Result<Value, RpcError>
                     ),
                 )
             })?;
-            if (index == 0) != (kind == ViewKind::Perspective) {
-                return Err(bad(
-                    "bad_view",
-                    format!("pane {index}: pane 0 is the perspective pane and the others are orthographic"),
-                ));
-            }
             next[index].kind = kind;
         }
         layout.panes = next;
@@ -337,9 +330,57 @@ fn viewport_layout(world: &mut World, params: &Value) -> Result<Value, RpcError>
         }
         layout.active = index;
     }
-    let out = layout_json(world, &layout);
-    world.insert_resource(layout);
-    Ok(out)
+    Ok(())
+}
+
+/// `editor.viewport_layout`.
+fn viewport_layout(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    let instance = match params.get("instance") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .ok_or_else(|| RpcError::wrong_type("instance", "a viewport instance id"))?,
+        ),
+    };
+    if let Some(id) = instance {
+        let known = world
+            .get_resource::<crate::viewport_instance::ViewportInstances>()
+            .is_some_and(|registry| registry.get(id).is_some());
+        if !known {
+            return Err(RpcError::not_found(
+                format!("no viewport instance {id}"),
+                "list them with editor.viewport_instances",
+            ));
+        }
+    }
+    if world.get_resource::<ViewportLayout>().is_none() {
+        world.insert_resource(ViewportLayout::default());
+    }
+    let mut layout = match instance {
+        Some(id) => {
+            let Some(current) = world
+                .get_resource::<crate::viewport_instance::ViewportInstances>()
+                .and_then(|registry| registry.get(id).map(|record| record.instance.layout.clone()))
+            else {
+                return Err(RpcError::not_found(
+                    format!("no viewport instance {id}"),
+                    "list them with editor.viewport_instances",
+                ));
+            };
+            current
+        }
+        None => world.resource::<ViewportLayout>().clone(),
+    };
+    apply_layout_params(&mut layout, params)?;
+    if let Some(id) = instance {
+        crate::viewport_instance::ViewportInstances::edit(world, id, false, |record| {
+            record.layout = layout.clone();
+        });
+    } else {
+        world.insert_resource(layout.clone());
+    }
+    Ok(layout_json(world, &layout))
 }
 
 /// The methods of this module.
@@ -382,10 +423,19 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             MethodSchema {
                 name: "editor.viewport_layout",
                 tool: "viewport_layout",
-                description: "The main viewport's pane layout: 1 pane, 2 side by side or stacked, 3 (one large plus \
+                description: "A viewport's pane layout: 1 pane, 2 side by side or stacked, 3 (one large plus \
                     two) or 4. Each pane keeps its own camera, view kind, view mode, quality preset and show flags \
-                    (ADR-14089). Without params, reads it. Error codes: bad_layout, bad_view, bad_pane.",
+                    (ADR-14089). `instance` names an independent viewport (omitted: the main viewport), including \
+                    an orthographic pane 0. Without params, reads the main layout. Error codes: bad_layout, bad_view, \
+                    bad_pane. An unknown instance is the existing not-found error (`no viewport instance {id}`).",
                 params: &[
+                    ParamSchema {
+                        name: "instance",
+                        kind: "integer",
+                        required: false,
+                        description: "Viewport instance id (the widget's id, including 0). Omit for the main viewport. \
+                            An unknown id is not found and changes nothing.",
+                    },
                     ParamSchema {
                         name: "preset",
                         kind: "string",
@@ -396,8 +446,8 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                         name: "kinds",
                         kind: "array",
                         required: false,
-                        description: "View kind per pane index (null keeps one): pane 0 perspective, panes 1-3 one of \
-                            top, front, side, bottom, back, opposite_side.",
+                        description: "View kind per pane index (null keeps one): perspective, top, front, side, \
+                            bottom, back or opposite_side. Pane 0 may be orthographic.",
                     },
                     ParamSchema {
                         name: "active",
@@ -483,15 +533,106 @@ mod tests {
             err.data.as_ref().and_then(|d| d.get("code")),
             Some(&json!("bad_layout"))
         );
-        let err = viewport_layout(&mut w, &json!({ "kinds": ["top"] })).expect_err("pane 0");
-        assert_eq!(
-            err.data.as_ref().and_then(|d| d.get("code")),
-            Some(&json!("bad_view"))
-        );
+        let out = viewport_layout(&mut w, &json!({ "kinds": ["top"] })).expect("pane 0 orthographic");
+        assert_eq!(out["panes"][0]["kind"], json!("top"));
         let err = camera_to_selection(&mut w, &json!({})).expect_err("nothing selected");
         assert_eq!(
             err.data.as_ref().and_then(|d| d.get("code")),
             Some(&json!("nothing_selected"))
+        );
+    }
+
+    /// KIF-1821: pane 0 may be orthographic. An unknown view name is still `bad_view`.
+    #[test]
+    fn kib_editor_layout_state_ortho_pane_zero() {
+        let mut w = world();
+        let out = viewport_layout(&mut w, &json!({ "kinds": ["top"] })).expect("pane 0 orthographic");
+        assert_eq!(out["panes"][0]["kind"], json!("top"));
+        assert_eq!(w.resource::<ViewportLayout>().panes[0].kind, ViewKind::Top);
+        let err = viewport_layout(&mut w, &json!({ "kinds": ["not_a_view"] })).expect_err("unknown view");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d.get("code")),
+            Some(&json!("bad_view"))
+        );
+        assert_eq!(
+            w.resource::<ViewportLayout>().panes[0].kind,
+            ViewKind::Top,
+            "a refused kind must not change the layout"
+        );
+    }
+
+    /// KIF-1822: `editor.viewport_layout` edits the named instance, including an orthographic pane 0.
+    #[test]
+    fn kib_editor_layout_state_instance_layout_matches_the_widget() {
+        use crate::viewport_instance::{ViewportInstance, ViewportInstances};
+        let mut w = world();
+        ViewportInstances::publish(&mut w, &ViewportInstance::new(1));
+        ViewportInstances::publish(&mut w, &ViewportInstance::new(2));
+        ViewportInstances::publish(&mut w, &ViewportInstance::new(0));
+        let out = viewport_layout(&mut w, &json!({ "instance": 0, "kinds": ["front"] }))
+            .expect("instance 0 pane 0 orthographic");
+        assert_eq!(out["panes"][0]["kind"], json!("front"));
+        assert_eq!(
+            w.resource::<ViewportLayout>().panes[0].kind,
+            ViewKind::Perspective,
+            "the main viewport stays perspective"
+        );
+        assert_eq!(
+            w.resource::<ViewportInstances>()
+                .get(0)
+                .expect("instance 0")
+                .instance
+                .layout
+                .panes[0]
+                .kind,
+            ViewKind::Front
+        );
+        let out = viewport_layout(
+            &mut w,
+            &json!({ "instance": 2, "preset": "quad", "kinds": [null, "side"] }),
+        )
+        .expect("instance 2");
+        assert_eq!(out["panes"][1]["kind"], json!("side"));
+        assert_eq!(w.resource::<ViewportLayout>().panes[1].kind, ViewKind::Top);
+        assert_eq!(
+            w.resource::<ViewportInstances>()
+                .get(1)
+                .expect("instance 1")
+                .instance
+                .layout
+                .panes[1]
+                .kind,
+            ViewKind::Top,
+            "editing instance 2 must leave instance 1"
+        );
+        assert_eq!(
+            w.resource::<ViewportInstances>()
+                .get(2)
+                .expect("instance 2")
+                .instance
+                .layout
+                .panes[1]
+                .kind,
+            ViewKind::Side
+        );
+        let before = w.resource::<ViewportLayout>().clone();
+        let err = viewport_layout(&mut w, &json!({ "instance": 404, "kinds": [null, "back"] }))
+            .expect_err("unknown instance");
+        assert!(
+            err.message.contains("no viewport instance"),
+            "invalid id must match the widget's unknown-instance error, got {err:?}"
+        );
+        assert_eq!(w.resource::<ViewportLayout>().panes[1].kind, before.panes[1].kind);
+        assert_eq!(
+            w.resource::<ViewportInstances>()
+                .get(2)
+                .expect("instance 2")
+                .instance
+                .layout
+                .panes[1]
+                .kind,
+            ViewKind::Side,
+            "a refused id must not edit another instance"
         );
     }
 

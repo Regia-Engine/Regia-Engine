@@ -1,0 +1,11 @@
+(
+    format: "groom",
+    entries: [
+        (
+            version: 1,
+            file: "v1.ron",
+            origin: "frozen copy of the fuzz-target registry fixture",
+            exercises: "the current v1 groom format: two guide groups with per-point widths, mesh root bindings, interpolation and shading",
+        ),
+    ],
+)

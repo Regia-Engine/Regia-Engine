@@ -326,6 +326,7 @@ pub const fn is_stage_debug_view_supported(mode: regia_render::DebugViewMode) ->
             | DebugViewMode::AmbientOcclusion
             | DebugViewMode::Overdraw
             | DebugViewMode::MipLevel
+            | DebugViewMode::Matcap
     )
 }
 
@@ -1319,6 +1320,8 @@ pub struct AssetViewerState {
     pub lod_strip: Option<LodStrip>,
     /// The texture viewer's size rows, one per enabled platform target (ADR-14937).
     pub texture_targets: crate::texture_targets::TextureTargetReadout,
+    /// The mesh viewer's static attachment points editor state (AST-20, ADR-16599).
+    pub attach_points: crate::mesh_attach_points::AttachPointsUiState,
 }
 
 impl AssetViewerState {
@@ -1342,6 +1345,7 @@ impl AssetViewerState {
         self.texture_view = None;
         self.lod_strip = None;
         self.anim = AnimViewerState::default();
+        self.attach_points.reset();
         match load_asset(root, library, path) {
             Ok(loaded) => self.loaded = loaded,
             Err(err) => {
@@ -1491,13 +1495,14 @@ pub fn asset_viewer_panel(
     };
     ui.heading(&path);
     if let Some(err) = &state.error {
+        let kib_status_color_1 = crate::theme::tone(
+            ui.ctx(),
+            crate::theme::Tone::Error,
+            egui::Color32::from_rgb(255, 120, 100),
+        );
         ui.colored_label(
-            crate::theme::tone(
-                ui.ctx(),
-                crate::theme::Tone::Error,
-                egui::Color32::from_rgb(255, 120, 100),
-            ),
-            err,
+            kib_status_color_1,
+            crate::controls::status_line(crate::theme::Tone::Error, err),
         );
         return;
     }
@@ -1621,6 +1626,7 @@ pub fn asset_viewer_panel(
             if let Some(toast) = &state.helper_toast {
                 ui.weak(toast);
             }
+            crate::mesh_attach_points::mesh_viewer_section(ui, &mut state.attach_points, root, &path);
             crate::preview_scene::preview_scene_controls(ui, &mut state.scene.settings);
             state.scene.tick(ui.ctx());
             let lod = lods.get(state.lod).or_else(|| lods.first());
@@ -2780,6 +2786,11 @@ pub fn run_helper_requests(ctx: &egui::Context, state: &mut AssetViewerState, wo
         };
         state.sprite_cut.toast = Some(toast);
     }
+    crate::mesh_attach_points::run_pending_viewer_edit(
+        &mut state.attach_points,
+        state.path.as_deref(),
+        world,
+    );
 }
 
 /// `editor.mesh_helper`.

@@ -75,7 +75,7 @@ struct Outcome {
 }
 
 fn run(tag: &str, takes: &'static str) -> Outcome {
-    let project = regia_test_utils::unique_temp_dir(&format!("render-out-job-audio-{tag}"));
+    let project = regia_test_utils::unique_drive_project(&format!("render-out-job-audio-{tag}"));
     let mut app = App::new();
     app.insert_resource(AudioSettings {
         headless: true,

@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/enemy_bat.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 301,
+        params_hash: "b3:95138b86f47eeb7574c81c3e931046f9efadc78e9a4960c8e11dfc2f5a09e23a",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:86f28223ebca2165bd879617b21646d06185053dcecc8c98cdd9b3869b69c9db",
+)

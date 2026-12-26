@@ -55,5 +55,11 @@
             origin: "frozen copy of the fuzz-target registry fixture stamped at version 9 with mesh_blend_px set",
             exercises: "the current version: adds optional real_size_mm, card_maps (T2 strand, T3 flow), and mesh_blend_px (screen-space seam width in pixels)",
         ),
+        (
+            version: 9,
+            file: "v9-silhouette.ron",
+            origin: "hand-written rock material in the shape the loader writes at version 9",
+            exercises: "the silhouette_pom block folded into version 9 (fade distances, opt-in, clip mask, cook-time curvature)",
+        ),
     ],
 )

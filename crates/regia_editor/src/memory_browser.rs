@@ -795,7 +795,7 @@ fn snapshots_ui(ui: &mut egui::Ui, world: &mut World, report: Option<&Value>) {
                 ui.label(tr!("ed-memory-browser-name", "Name"));
                 // Agent twin: `editor.memory_snapshot { action: "take", name }`.
                 let field = ui.add(
-                    egui::TextEdit::singleline(&mut browser.name)
+                    crate::controls::floor_singleline(ui, &mut browser.name)
                         .hint_text(tr!("ed-memory-browser-snapshot-n", "Snapshot <n>"))
                         .desired_width(160.0),
                 );

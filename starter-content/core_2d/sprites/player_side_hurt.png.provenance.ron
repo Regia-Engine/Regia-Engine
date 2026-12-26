@@ -1,0 +1,15 @@
+(
+    format_version: 1,
+    asset: "sprites/player_side_hurt.png",
+    origin: Generated(
+        generator: "regia_templates:pixelgen",
+        seed: 104,
+        params_hash: "b3:3961239168169c07485b294891793af852a833e95cad10e4f55cd718a79ca609",
+    ),
+    license: "CC0-1.0",
+    attribution_required: false,
+    attribution_text: None,
+    copyright_holder: Some("Sphenisca Regia LLC"),
+    created: "2026-12-12",
+    content_hash: "b3:4be093d7c6998fee43a7a6182d5bff6a2c0175bbe3c1c3ad6985611ee4c56c04",
+)

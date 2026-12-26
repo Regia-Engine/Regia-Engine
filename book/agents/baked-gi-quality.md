@@ -48,8 +48,9 @@ Parameters:
 The result is `{ samples, lookup, scales, sun_relight, from_frame }`:
 
 - `samples`: one per point, `{ irradiance_over_pi, components: { sun_bounce, sky, fill, emissive, extra_suns },
-  coverage, visibility }`. `extra_suns` (`.fgiv` v6, ADR-10494) is always zero here: the lookup folds a volume's
-  extra suns into `sun_bounce`, which follows the frame's sun.
+  coverage, visibility }`. `extra_suns` (`.fgiv` v6, ADR-10494, ADR-15791) is evaluated separately from
+  `sun_bounce` and scaled by `BakedGiSettings::extra_sun_scale` (default 1.0), unaffected by `follow_sun` or
+  `sun_relight`.
 - `lookup`: the switches this call used.
 - `scales` and `sun_relight`: the light factors and the ground factor applied.
 - `from_frame`: whether those came from the last frame. When it is `false`, no frame has used the volume yet,

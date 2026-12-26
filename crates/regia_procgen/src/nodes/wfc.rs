@@ -14,8 +14,12 @@ use crate::nodes::{
 };
 use crate::value::SettingValue;
 use crate::wfc::{
-    Boundary, CellConstraints, GridSize, OverlappingModel, SampleGrid, Symmetry, TileClass, TileSpec,
+    Boundary, CellConstraints, GridSize, OverlappingModel, SampleGrid, Symmetry, TileClass, TileId, TileSpec,
     TiledModel, WfcError, WfcModel, WfcOptions,
+};
+use crate::wfc_constraints::{
+    BorderConstraint, BorderSides, CountConstraint, GlobalConstraints, PathConstraint, TileTagMap,
+    WfcConstraintError, solve_constrained_cancellable, tiles_and_exits_for_tile_specs,
 };
 
 /// The family table.
@@ -56,6 +60,32 @@ pub(crate) const NODES: &[BuiltinNode] = &[BuiltinNode::new(
             "\"\"",
             "tiled, 2D: tile name forced on every border cell (any of its variants; empty = none)",
         ),
+        set(
+            "tile_tags",
+            T::Any,
+            "[]",
+            "Optional tag groups: [(tag: \"road\", tiles: [\"road\", \"cross\"])]",
+        ),
+        set(
+            "border_constraints",
+            T::Any,
+            "[]",
+            "Global border rules: [(tiles?: [...], tags?: [...], sockets?: [...], sides?: [...], exclude_sides?: [...], invert_area?: false, ban?: false)]",
+        ),
+        set(
+            "count_constraints",
+            T::Any,
+            "[]",
+            "Global count rules: [(tiles?: [...], tags?: [...], sockets?: [...], min?: 1, max?: 10, eager?: false)]",
+        ),
+        set(
+            "path_constraints",
+            T::Any,
+            "[]",
+            "Global path rules: [(tiles?: [...], tags?: [...], sockets?: [...], endpoints?: [(0, 0), (7, 7)], single_component?: false, edged?: true)]",
+        ),
+        num("max_restarts", T::Int, "16", 0.0, 1000.0, "Maximum deterministic restarts for global constraints"),
+        num("block_repair_attempts", T::Int, "8", 0.0, 64.0, "Maximum sub-block repair attempts for global constraints"),
         num(
             "seed",
             T::Int,
@@ -78,8 +108,9 @@ pub(crate) const NODES: &[BuiltinNode] = &[BuiltinNode::new(
 )
 .checked(check_solve)];
 
-/// A built model plus, per tile id, `(name, base name, quarter turns, mirrored)`.
-type Built = (WfcModel, Vec<(String, String, u8, bool)>);
+/// A built model, per-tile metadata `(name, base name, quarter turns, mirrored)`, and the
+/// declared [`TileSpec`]s (for socket-based constraint resolution on tiled models).
+type Built = (WfcModel, Vec<(String, String, u8, bool)>, Vec<TileSpec>);
 
 fn symmetry(s: &Settings) -> Symmetry {
     Symmetry::from_name(s.text("symmetry")).unwrap_or_default()
@@ -235,7 +266,7 @@ fn build_with(s: &Settings, table: Option<&crate::data::Table>) -> Result<Built,
                 (symbol.clone(), symbol, 0, false)
             })
             .collect();
-        return Ok((WfcModel::Overlapping(model), names));
+        return Ok((WfcModel::Overlapping(model), names, Vec::new()));
     }
     let tiles = match table {
         Some(t) => table_tiles(t).map_err(bad)?,
@@ -252,7 +283,7 @@ fn build_with(s: &Settings, table: Option<&crate::data::Table>) -> Result<Built,
             (t.name.clone(), base, v.rotation, v.mirrored)
         })
         .collect();
-    Ok((WfcModel::Tiled(model), names))
+    Ok((WfcModel::Tiled(model), names, tiles))
 }
 
 fn check_solve(s: &Settings) -> Vec<(String, String)> {
@@ -286,6 +317,349 @@ fn wfc_error(e: WfcError) -> NodeError {
         WfcError::Cancelled => "cancelled",
     };
     NodeError::new(code, e.to_string())
+}
+
+fn wfc_constraint_error(e: WfcConstraintError) -> NodeError {
+    NodeError::new(e.code(), e.to_string())
+}
+
+fn resolve_tile_ref(
+    val: &SettingValue,
+    names: &[(String, String, u8, bool)],
+) -> Result<Vec<TileId>, NodeError> {
+    if let Some(id) = val.as_i64() {
+        let Ok(idx) = usize::try_from(id) else {
+            return Err(NodeError::new(
+                "wfc_invalid_model",
+                "tile id must be non-negative",
+            ));
+        };
+        if idx >= names.len() {
+            return Err(NodeError::new(
+                "wfc_invalid_model",
+                format!("tile id {idx} is outside 0..{}", names.len()),
+            ));
+        }
+        return Ok(vec![idx]);
+    }
+    if let Some(name) = val.as_text() {
+        let exact: Vec<TileId> = names
+            .iter()
+            .enumerate()
+            .filter(|(_, (n, _, _, _))| n == name)
+            .map(|(i, _)| i)
+            .collect();
+        if !exact.is_empty() {
+            return Ok(exact);
+        }
+        let by_base: Vec<TileId> = names
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, base, _, _))| base == name)
+            .map(|(i, _)| i)
+            .collect();
+        if !by_base.is_empty() {
+            return Ok(by_base);
+        }
+        return Err(NodeError::new(
+            "wfc_invalid_model",
+            format!("constraint names unknown tile `{name}`"),
+        ));
+    }
+    Err(NodeError::new(
+        "setting_type",
+        "tile reference must be a tile name or integer id",
+    ))
+}
+
+fn build_node_tags(s: &Settings, names: &[(String, String, u8, bool)]) -> Result<TileTagMap, NodeError> {
+    let mut map = TileTagMap::new();
+    // Optional inline `tags: [...]` on `tiles` entries.
+    if let Some(items) = s.get("tiles").and_then(SettingValue::as_items) {
+        for item in items {
+            let Some(tile_name) = item.field("name").and_then(SettingValue::as_text) else {
+                continue;
+            };
+            if let Some(tag_items) = item.field("tags").and_then(SettingValue::as_items) {
+                let ids: Vec<TileId> = names
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (n, base, _, _))| n == tile_name || base == tile_name)
+                    .map(|(i, _)| i)
+                    .collect();
+                for tag in tag_items {
+                    if let Some(t) = tag.as_text() {
+                        map.insert_all(t, &ids);
+                    }
+                }
+            }
+        }
+    }
+    // Top-level `tile_tags: [(tag: "road", tiles: ["road", "cross"])]`.
+    if let Some(items) = s.get("tile_tags").and_then(SettingValue::as_items) {
+        for entry in items {
+            let tag = entry
+                .field("tag")
+                .and_then(SettingValue::as_text)
+                .ok_or_else(|| NodeError::new("setting_type", "tile_tags[] needs a `tag` string"))?;
+            let list = entry
+                .field("tiles")
+                .and_then(SettingValue::as_items)
+                .ok_or_else(|| NodeError::new("setting_type", "tile_tags[] needs a `tiles` list"))?;
+            for item in list {
+                let ids = resolve_tile_ref(item, names)?;
+                map.insert_all(tag, &ids);
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn parse_sides_list(val: Option<&SettingValue>) -> Result<Option<BorderSides>, NodeError> {
+    let Some(val) = val else {
+        return Ok(None);
+    };
+    let items = val
+        .as_items()
+        .ok_or_else(|| NodeError::new("setting_type", "`sides` must be a list of face names"))?;
+    let mut mask = BorderSides::NONE;
+    for item in items {
+        let name = item
+            .as_text()
+            .ok_or_else(|| NodeError::new("setting_type", "side name must be text"))?;
+        let side = BorderSides::from_name(name)
+            .ok_or_else(|| NodeError::new("setting_type", format!("unknown border side `{name}`")))?;
+        mask = mask | side;
+    }
+    Ok(Some(mask))
+}
+
+struct ResolvedSelector {
+    tiles: Vec<TileId>,
+    /// Directional exits when the selector included `sockets`. `None` when it did not.
+    exits: Option<Vec<[bool; 6]>>,
+    /// `sockets` was the only selector, so a path defaults to exit connectivity.
+    sockets_only: bool,
+}
+
+fn resolve_selector(
+    entry: &SettingValue,
+    model: &WfcModel,
+    specs: &[TileSpec],
+    names: &[(String, String, u8, bool)],
+    tags: &TileTagMap,
+) -> Result<ResolvedSelector, NodeError> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut has_non_socket = false;
+    if let Some(list) = entry.field("tiles").and_then(SettingValue::as_items) {
+        has_non_socket = true;
+        for item in list {
+            for id in resolve_tile_ref(item, names)? {
+                ids.insert(id);
+            }
+        }
+    }
+    if let Some(list) = entry.field("tags").and_then(SettingValue::as_items) {
+        has_non_socket = true;
+        for item in list {
+            let tag = item
+                .as_text()
+                .ok_or_else(|| NodeError::new("setting_type", "`tags` entries must be strings"))?;
+            let found = tags.tiles(tag);
+            if found.is_empty() {
+                return Err(NodeError::new(
+                    "wfc_invalid_model",
+                    format!("constraint names unknown tag `{tag}`"),
+                ));
+            }
+            for &id in found {
+                ids.insert(id);
+            }
+        }
+    }
+    let mut socket_exits = None;
+    if let Some(list) = entry.field("sockets").and_then(SettingValue::as_items) {
+        let labels: Vec<&str> = list
+            .iter()
+            .map(|v| {
+                v.as_text()
+                    .ok_or_else(|| NodeError::new("setting_type", "`sockets` entries must be strings"))
+            })
+            .collect::<Result<_, _>>()?;
+        let WfcModel::Tiled(tiled) = model else {
+            return Err(NodeError::new(
+                "wfc_invalid_model",
+                "`sockets` selector requires a tiled socket model",
+            ));
+        };
+        if specs.is_empty() {
+            return Err(NodeError::new(
+                "wfc_invalid_model",
+                "`sockets` selector requires socket tiles",
+            ));
+        }
+        let (sock_ids, exits) = tiles_and_exits_for_tile_specs(tiled, specs, &labels);
+        for id in sock_ids {
+            ids.insert(id);
+        }
+        // Keep the exit table even when `tiles` or `tags` are also set, so an explicit
+        // `edged: true` can use it. The sockets-only default is recorded separately.
+        socket_exits = Some(exits);
+    }
+    let resolved: Vec<TileId> = ids.into_iter().collect();
+    if resolved.is_empty() {
+        return Err(NodeError::new(
+            "wfc_invalid_model",
+            "constraint must select at least one tile via `tiles`, `tags` or `sockets`",
+        ));
+    }
+    Ok(ResolvedSelector {
+        tiles: resolved,
+        sockets_only: socket_exits.is_some() && !has_non_socket,
+        exits: socket_exits,
+    })
+}
+
+fn parse_node_global_constraints(
+    s: &Settings,
+    model: &WfcModel,
+    specs: &[TileSpec],
+    names: &[(String, String, u8, bool)],
+) -> Result<GlobalConstraints, NodeError> {
+    let borders_raw = s
+        .get("border_constraints")
+        .and_then(SettingValue::as_items)
+        .unwrap_or(&[]);
+    let counts_raw = s
+        .get("count_constraints")
+        .and_then(SettingValue::as_items)
+        .unwrap_or(&[]);
+    let paths_raw = s
+        .get("path_constraints")
+        .and_then(SettingValue::as_items)
+        .unwrap_or(&[]);
+    if borders_raw.is_empty() && counts_raw.is_empty() && paths_raw.is_empty() {
+        return Ok(GlobalConstraints::new());
+    }
+    let tags = build_node_tags(s, names)?;
+    let mut global = GlobalConstraints::new()
+        .with_max_restarts(s.i("max_restarts").clamp(0, 1000) as usize)
+        .with_block_repair_attempts(s.i("block_repair_attempts").clamp(0, 64) as usize);
+
+    for entry in borders_raw {
+        let resolved = resolve_selector(entry, model, specs, names, &tags)?;
+        let sides = parse_sides_list(entry.field("sides"))?;
+        let exclude_sides = parse_sides_list(entry.field("exclude_sides"))?.unwrap_or(BorderSides::NONE);
+        let invert_area = entry
+            .field("invert_area")
+            .and_then(SettingValue::as_bool)
+            .unwrap_or(false);
+        let ban = entry
+            .field("ban")
+            .and_then(SettingValue::as_bool)
+            .unwrap_or(false);
+        global.borders.push(BorderConstraint {
+            tiles: resolved.tiles,
+            sides,
+            exclude_sides,
+            invert_area,
+            ban,
+        });
+    }
+    for entry in counts_raw {
+        let resolved = resolve_selector(entry, model, specs, names, &tags)?;
+        let min = match entry.field("min") {
+            None => None,
+            Some(v) => Some(v.as_i64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| {
+                NodeError::new("setting_type", "count `min` must be a non-negative integer")
+            })?),
+        };
+        let max = match entry.field("max") {
+            None => None,
+            Some(v) => Some(v.as_i64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| {
+                NodeError::new("setting_type", "count `max` must be a non-negative integer")
+            })?),
+        };
+        if min.is_none() && max.is_none() {
+            return Err(NodeError::new(
+                "wfc_invalid_model",
+                "count constraint needs at least one of `min` or `max`",
+            ));
+        }
+        let eager = entry
+            .field("eager")
+            .and_then(SettingValue::as_bool)
+            .unwrap_or(false);
+        global.counts.push(CountConstraint {
+            tiles: resolved.tiles,
+            min,
+            max,
+            eager,
+        });
+    }
+    for entry in paths_raw {
+        let resolved = resolve_selector(entry, model, specs, names, &tags)?;
+        let tiles = resolved.tiles;
+        let socket_exits = resolved.exits;
+        let sockets_only = resolved.sockets_only;
+        let mut endpoints = Vec::new();
+        if let Some(ep_list) = entry.field("endpoints").and_then(SettingValue::as_items) {
+            for ep in ep_list {
+                let coords = ep.as_items().ok_or_else(|| {
+                    NodeError::new("setting_type", "path endpoint must be (x, y) or (x, y, z)")
+                })?;
+                let vals: Vec<usize> = coords
+                    .iter()
+                    .map(|v| {
+                        v.as_i64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .ok_or_else(|| NodeError::new("setting_type", "endpoint coordinate must be >= 0"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                match vals.as_slice() {
+                    [x, y] => endpoints.push([*x, *y, 0]),
+                    [x, y, z] => endpoints.push([*x, *y, *z]),
+                    _ => {
+                        return Err(NodeError::new(
+                            "setting_type",
+                            "path endpoint must be (x, y) or (x, y, z)",
+                        ));
+                    }
+                }
+            }
+        }
+        let single_component = entry
+            .field("single_component")
+            .and_then(SettingValue::as_bool)
+            .unwrap_or(endpoints.is_empty());
+        let use_pick_heuristic = entry
+            .field("use_pick_heuristic")
+            .and_then(SettingValue::as_bool)
+            .unwrap_or(true);
+        let edged_opt = entry.field("edged").and_then(SettingValue::as_bool);
+        let mut path = PathConstraint::between(tiles, endpoints)
+            .with_single_component(single_component)
+            .with_pick_heuristic(use_pick_heuristic);
+        // Omitted `edged` follows exit connectivity only for a sockets-only selector.
+        // An explicit `edged: true` needs that exit table; falling back to adjacency
+        // would report a path that does not share directional sockets.
+        let want_exits = match edged_opt {
+            Some(true) => true,
+            Some(false) => false,
+            None => sockets_only,
+        };
+        if want_exits {
+            let Some(exits) = socket_exits else {
+                return Err(NodeError::new(
+                    "wfc_invalid_model",
+                    "path `edged` requires a `sockets` selector so directional exits are known",
+                ));
+            };
+            path = path.with_exits(exits);
+        }
+        global.paths.push(path);
+    }
+    Ok(global)
 }
 
 /// The solver seed: the `seed` setting when it is not negative, else the generator-derived seed.
@@ -328,6 +702,7 @@ fn bounds_grid(inputs: &[Bundle], s: &Settings) -> Result<Option<GridCover>, Nod
 }
 
 fn eval_solve(ctx: &mut NodeCtx<'_>, inputs: &[Bundle], s: &Settings) -> Result<Vec<Bundle>, NodeError> {
+    let _span = tracing::info_span!(target: "regia_procgen", "procgen.wfc_solve").entered();
     let mut size = grid_size(s).map_err(|m| NodeError::new("setting_out_of_range", m))?;
     let mut origin = s.v3("origin");
     if let Some((min, [nx, nz])) = bounds_grid(inputs, s)? {
@@ -348,7 +723,7 @@ fn eval_solve(ctx: &mut NodeCtx<'_>, inputs: &[Bundle], s: &Settings) -> Result<
             crate::data::Payload::Table(t) => Some(t),
             _ => None,
         });
-    let (model, names) = build_with(s, table).map_err(|(code, m)| NodeError::new(code, m))?;
+    let (model, names, specs) = build_with(s, table).map_err(|(code, m)| NodeError::new(code, m))?;
     let mut constraints = CellConstraints::new();
     let border = s.text("border");
     if !border.is_empty() && size.depth == 1 && matches!(model, WfcModel::Tiled(_)) {
@@ -361,6 +736,7 @@ fn eval_solve(ctx: &mut NodeCtx<'_>, inputs: &[Bundle], s: &Settings) -> Result<
         }
         constraints = CellConstraints::with_border_2d(size, &allowed);
     }
+    let global = parse_node_global_constraints(s, &model, &specs, &names)?;
     let boundary = if s.b("periodic") {
         Boundary::Periodic
     } else {
@@ -370,10 +746,18 @@ fn eval_solve(ctx: &mut NodeCtx<'_>, inputs: &[Bundle], s: &Settings) -> Result<
         .with_boundary(boundary)
         .with_max_backtracks(s.i("max_backtracks").max(0) as usize);
     let seed = solver_seed(ctx, s);
-    let grid = crate::wfc::solve_cancellable(&model, size, &constraints, seed, &opts, &|| {
-        ctx.check_cancel().is_err()
-    })
-    .map_err(wfc_error)?;
+    let grid = if global.is_empty() {
+        crate::wfc::solve_cancellable(&model, size, &constraints, seed, &opts, &|| {
+            ctx.check_cancel().is_err()
+        })
+        .map_err(wfc_error)?
+    } else {
+        solve_constrained_cancellable(&model, size, &constraints, &global, seed, &opts, &|| {
+            ctx.check_cancel().is_err()
+        })
+        .map_err(wfc_constraint_error)?
+        .0
+    };
 
     let cell = s.f("cell_m");
     let half = (cell * 0.5) as f32;

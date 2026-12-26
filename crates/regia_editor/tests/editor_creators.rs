@@ -718,24 +718,32 @@ fn the_project_browser_template_picker_creates_a_third_person_project() {
         };
         // The templates are in the New project dialog.
         ui.click("New project", &mut draw);
-        for (_, label) in regia_editor::project::BROWSER_TEMPLATES {
+        let offered = regia_editor::project::browser_templates();
+        let labels: Vec<&str> = offered.iter().map(|(_, label)| *label).collect();
+        assert_eq!(
+            labels,
+            ["Blank", "First Person", "Third Person", "Top Down", "Net Game"]
+        );
+        // The gallery shows the curated templates; More adds the rest (spec 143 § 3.5).
+        ui.settle(&mut draw);
+        assert!(ui.find("Top Down").is_none(), "{}", ui.all_text());
+        ui.click("More", &mut draw);
+        for (_, label) in offered {
             ui.settle(&mut draw);
             assert!(ui.find(label).is_some(), "{label} offered: {}", ui.all_text());
         }
         ui.click("Third Person", &mut draw);
+        ui.click("Next", &mut draw);
+        ui.click("Next", &mut draw);
         ui.click("Create project", &mut draw);
     }
     assert_eq!(action, Some(regia_editor::project::BrowserAction::Create));
     assert_eq!(state.template, "third_person");
     // What the shell does with the action.
     let mut world = World::new();
-    let opened = regia_editor::project::create_and_open(
-        &mut world,
-        &state.name,
-        Path::new(&state.parent),
-        &state.template,
-    )
-    .expect("create");
+    let (created, opened) =
+        regia_editor::project::create_and_open_with(&mut world, &state.choices()).expect("create");
+    assert_eq!(created.seat, regia_templates::AgentSeat::Assist);
     assert!(
         opened.root.join("game/src/hud.rs").is_file(),
         "the Third Person template's files, not Blank's"
@@ -928,9 +936,10 @@ fn the_project_settings_panel_has_one_physics_matrix_that_removes_any_unnamed_la
         "{}",
         ui.all_text()
     );
-    // The refusal shows in the section (the click landed and was refused, not missed).
-    ui.settle(&mut draw);
-    assert!(ui.all_text().contains("layer_in_use"), "{}", ui.all_text());
+    // The refusal goes to the notification center (the click landed and was refused, not missed).
+    let messages: Vec<&str> = settings.physics_messages().collect();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("layer_in_use"), "{messages:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
 

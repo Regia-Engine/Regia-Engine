@@ -233,6 +233,8 @@ pub fn known_fields(importer: &str) -> Option<&'static [&'static str]> {
         "orm_channel_order",
         "alpha_cutoff",
         "heightfield",
+        // Rate-distortion pass of the desktop BC7 cook (ADR-16305).
+        "bc7_rdo",
     ];
     const GLTF: &[&str] = &[
         "generate_lods",
@@ -254,6 +256,10 @@ pub fn known_fields(importer: &str) -> Option<&'static [&'static str]> {
         // Per-mesh skip and per-material binding (ADR-8376).
         "meshes",
         "materials",
+        // Per-vertex principal-frame curvature (ADR-16822).
+        "compute_curvature",
+        // Static attachment points (ADR-16599).
+        "attach_points",
     ];
     const FBX: &[&str] = &[
         "scale",

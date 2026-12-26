@@ -976,7 +976,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                 tool: "layout_get",
                 description: "The editor's dock layout as last drawn: the tree of tab groups and splits by panel id, where it came from (default, project, user, session) and what the last restore dropped or added.",
                 params: &[],
-                result: "{ layout: { format_version, root, known_panels } | null, panels, source, dropped, added, pending_requests, format_version, panel_regions: { panel_id: [x,y,w,h] in logical points }, pixels_per_point: number | null, focused_widget: string | null }",
+                result: "{ layout: { format_version, root, known_panels, floating, instances, closed_tabs, grid, motion_db, pinned_inspectors } | null, panels, source, dropped, added, pending_requests, format_version, panel_regions: { panel_id: [x,y,w,h] in logical points }, pixels_per_point: number | null, focused_widget: string | null }",
                 mutating: false,
                 permission: Permission::Read,
             },

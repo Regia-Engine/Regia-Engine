@@ -2634,7 +2634,7 @@ mod tests {
     /// Review baked-light #4: the plan reports the runtime binding size, and a layout above the
     /// portable 128 MiB fails at build time with `bake_volume_too_large` instead of baking a
     /// volume the renderer drops on load. A Bore Twelve-sized brick set (262,144 probes at 8 × 8
-    /// moments, about 86 MB) still fits.
+    /// moments, about 90 MB at 5 runtime SH components) still fits.
     #[test]
     fn oversized_volumes_fail_with_a_clear_error() {
         let job = build_v1(V1);
@@ -2647,12 +2647,12 @@ mod tests {
                  moment_resolution: {res}, max_distance: Some(8.0)))"
             )
         };
-        // 64³ probes at 8 × 8 texels: 262,144 × 328 + 48 bytes, plus the brick lookup grid the
-        // renderer uploads behind the brick table (ADR-1835): one brick in 2 × 2 × 2 cells is
-        // 8 header + 2 × 8 cell + 8 list words, 128 bytes.
+        // 64³ probes at 8 × 8 texels: 262,144 × 344 (5 runtime SH records, ADR-15791) + 48 bytes,
+        // plus the brick lookup grid the renderer uploads behind the brick table (ADR-1835): one
+        // brick in 2 × 2 × 2 cells is 8 header + 2 × 8 cell + 8 list words, 128 bytes.
         let fits = build_v1(&big(63.0, 8));
         assert_eq!(fits.layout.probe_count(), 1 << 18);
-        assert_eq!(fits.plan.volume_bytes, (1u64 << 18) * 328 + 48 + 128);
+        assert_eq!(fits.plan.volume_bytes, (1u64 << 18) * 344 + 48 + 128);
         assert!(fits.plan.volume_bytes <= PORTABLE_VOLUME_BYTES);
         // The same brick at 32 × 32 texels needs about 1.0 GiB.
         let err = GiBakeDescription::from_ron(&big(63.0, 32))

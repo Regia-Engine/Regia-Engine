@@ -145,6 +145,8 @@ pub(crate) enum PlayData {
     /// Streaming sound.
     #[cfg(not(target_arch = "wasm32"))]
     Streaming(StreamingSoundData<FromFileError>),
+    /// Procedural multirotor synthesizer sound.
+    RotorSynth(crate::rotor_audio::RotorSynthData),
 }
 
 /// Power of the easings that make a crossfade equal-power. Kira fades a sound's volume linearly
@@ -179,6 +181,7 @@ impl PlayData {
             Self::Static(data) => Self::Static(data.fade_in_tween(tween)),
             #[cfg(not(target_arch = "wasm32"))]
             Self::Streaming(data) => Self::Streaming(data.fade_in_tween(tween)),
+            Self::RotorSynth(data) => Self::RotorSynth(data),
         }
     }
 }
@@ -553,6 +556,14 @@ impl SoundAsset {
     pub(crate) fn static_frames(&self) -> Option<(&[kira::Frame], u32)> {
         match &self.source {
             SoundSource::Static(data) => Some((&data.frames, data.sample_rate)),
+            SoundSource::Streaming(_) => None,
+        }
+    }
+
+    /// Cloned `Arc` slice of decoded frames and sample rate, for zero-copy custom DSP sources.
+    pub(crate) fn static_frames_arc(&self) -> Option<(Arc<[kira::Frame]>, u32)> {
+        match &self.source {
+            SoundSource::Static(data) => Some((Arc::clone(&data.frames), data.sample_rate)),
             SoundSource::Streaming(_) => None,
         }
     }

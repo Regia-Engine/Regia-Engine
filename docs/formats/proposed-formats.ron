@@ -6,6 +6,7 @@
     // terrain-mesh-layers and terrain-mesh-layers-cooked left this list when work item W-06 built them (ADR-8112).
     // dsp-graph left it when work item v08-dsp-format built it (ADR-10313).
     // rig-graph left it when work item R-02 v08-rig-graph-format registered `.riggraph.ron` v1 (spec 104).
+    // crowd-brain, crowd-motion-tree, crowd-place and crowd-bake left it when their loaders were built (ADR-16641).
     formats: [
         (
             name: "voxel-field",

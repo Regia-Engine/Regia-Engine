@@ -1127,7 +1127,7 @@ pub fn status_bar_slot(ui: &mut egui::Ui, world: &mut World) {
         VcsState::Ready(_) => format!("\u{b7} \u{2387} {label}"),
         _ => format!("\u{b7} {label}"),
     };
-    let slot = ui.small_button(text);
+    let slot = ui.add(crate::controls::floor_button(ui, text));
     if slot
         .on_hover_text(tr!(
             "ed-vcs-revision-control-view-revision-control",

@@ -301,7 +301,7 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
             m(
                 "editor.curve_view",
                 "curve_view",
-                "The multi-curve views: list the curves of the clip panel (the open clip's curves and property tracks) or of the sequence curve panel (every float and vec3 component), show, hide, lock or unlock one, and set the layout (overlay, stacked, normalized) and the ghost of the curve before edits. View state, not undoable. Errors: unknown_curve, curve_view_bad_layout.",
+                "The multi-curve views: list the curves of the clip panel (the open clip's curves and property tracks) or of the sequence curve panel (every float and vec3 component), show, hide, lock, unlock or solo one, and set the layout (overlay, stacked, normalized) and the ghost of the curve before edits. View state, not undoable. Errors: unknown_curve, curve_view_bad_layout.",
                 &const {
                     [
                         p("panel", "string", true, "anim_clip | seq_curve."),
@@ -320,12 +320,85 @@ pub fn methods() -> Vec<(MethodSchema, Handler)> {
                             false,
                             "Show (true) or hide (false) the ghost of the curve before edits.",
                         ),
+                        p(
+                            "solo",
+                            "boolean",
+                            false,
+                            "Solo (true) or unsolo (false) it. A soloed curve is the only one drawn until every solo is cleared.",
+                        ),
                     ]
                 },
-                "{ panel, curves: [{ key, label, palette_index, visible, locked, edited }], layout, ghost }",
+                "{ panel, curves: [{ key, label, palette_index, visible, locked, solo, edited }], layout, ghost }",
                 true,
             ),
             curve_view as Handler,
+        ),
+        (
+            m(
+                "editor.curve_editor",
+                "curve_editor",
+                "Edit one curve of the clip panel: add_key, move_key, set_tangent, euler_filter, or evaluate at t. One undo entry for a change; evaluate does not edit. seq_curve is refused. Errors: curve_editor_bad_op, curve_editor_bad_mode, curve_editor_bad_index, curve_editor_bad_time, curve_editor_locked, unknown_curve.",
+                &const {
+                    [
+                        p("panel", "string", true, "anim_clip. seq_curve is refused."),
+                        p(
+                            "curve",
+                            "string",
+                            true,
+                            "The curve's key from editor.curve_view (curve:<name>, property:<path>).",
+                        ),
+                        p(
+                            "op",
+                            "string",
+                            true,
+                            "add_key | move_key | set_tangent | euler_filter | evaluate.",
+                        ),
+                        p(
+                            "index",
+                            "integer",
+                            false,
+                            "Key index for move_key and set_tangent.",
+                        ),
+                        p(
+                            "time",
+                            "number",
+                            false,
+                            "Key time in seconds for add_key and move_key.",
+                        ),
+                        p("value", "number", false, "Key value for add_key and move_key."),
+                        p(
+                            "mode",
+                            "string",
+                            false,
+                            "set_tangent: auto | auto_clamped | linear | constant | free | aligned | broken.",
+                        ),
+                        p(
+                            "left",
+                            "number",
+                            false,
+                            "set_tangent incoming slope. Aligned copies it to both sides.",
+                        ),
+                        p("right", "number", false, "set_tangent outgoing slope."),
+                        p(
+                            "weight_left",
+                            "number",
+                            false,
+                            "set_tangent incoming weight, clamped to 0..=1.",
+                        ),
+                        p(
+                            "weight_right",
+                            "number",
+                            false,
+                            "set_tangent outgoing weight, clamped to 0..=1.",
+                        ),
+                        p("period", "number", false, "euler_filter period (default 360)."),
+                        p("t", "number", false, "evaluate: sample time in seconds."),
+                    ]
+                },
+                "{ panel, curve, op, value?, keys: [{ time, value, mode, weight_left, weight_right }], changed }",
+                true,
+            ),
+            curve_editor as Handler,
         ),
         (
             m(
@@ -2222,12 +2295,16 @@ fn curve_view(world: &mut World, params: &Value) -> Result<Value, RpcError> {
         }
         let visible = params.get("visible").and_then(Value::as_bool);
         let locked = params.get("locked").and_then(Value::as_bool);
+        let solo = params.get("solo").and_then(Value::as_bool);
         let apply = |multi: &mut super::curve_view::MultiCurve| {
             if let Some(v) = visible {
                 multi.set_visible(key, v);
             }
             if let Some(l) = locked {
                 multi.set_locked(key, l);
+            }
+            if let Some(s) = solo {
+                multi.set_solo(key, s);
             }
         };
         if panel == "anim_clip" {
@@ -2289,6 +2366,7 @@ fn curve_view(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                 "palette_index": i,
                 "visible": multi.visible(key),
                 "locked": multi.is_locked(key),
+                "solo": multi.is_solo(key),
                 "edited": edited,
             })
         })
@@ -2413,6 +2491,327 @@ fn cleanup_error(e: regia_framework::sequencer::edit::EditError) -> RpcError {
     )
 }
 
+fn curve_editor_number(params: &Value, name: &str, required: bool) -> Result<Option<f32>, RpcError> {
+    match params.get(name) {
+        None | Some(Value::Null) if !required => Ok(None),
+        Some(v) => {
+            let Some(number) = v.as_f64() else {
+                return Err(coded(
+                    "curve_editor_bad_time",
+                    format!("`{name}` must be a finite number"),
+                    "see book/agents/curve-editor.md",
+                ));
+            };
+            let value = number as f32;
+            if !value.is_finite() {
+                return Err(coded(
+                    "curve_editor_bad_time",
+                    format!("`{name}` must be a finite number, got {number}"),
+                    "see book/agents/curve-editor.md",
+                ));
+            }
+            Ok(Some(value))
+        }
+        _ => Err(coded(
+            "curve_editor_bad_time",
+            format!("`{name}` must be a finite number"),
+            "see book/agents/curve-editor.md",
+        )),
+    }
+}
+
+fn curve_editor_index(params: &Value, required: bool) -> Result<Option<usize>, RpcError> {
+    match params.get("index") {
+        None | Some(Value::Null) if !required => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                coded(
+                    "curve_editor_bad_index",
+                    "`index` must be a key index (an integer >= 0)",
+                    "key indices count from 0 in time order",
+                )
+            }),
+        _ => Err(coded(
+            "curve_editor_bad_index",
+            "`index` must be a key index (an integer >= 0)",
+            "key indices count from 0 in time order",
+        )),
+    }
+}
+
+fn curve_key_rows(
+    curve: &regia_animation::curve::Curve,
+    handles: &[regia_animation::curve_tangents::CurveKeyHandles],
+) -> Vec<Value> {
+    use regia_animation::curve_tangents::infer_handle;
+    curve
+        .keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let handle = handles
+                .get(index)
+                .copied()
+                .unwrap_or_else(|| infer_handle(&curve.keys, index));
+            json!({
+                "time": key.location,
+                "value": key.value,
+                "mode": handle.mode.name(),
+                "weight_left": handle.left_weight,
+                "weight_right": handle.right_weight,
+            })
+        })
+        .collect()
+}
+
+fn apply_curve_editor_op(
+    op: &str,
+    params: &Value,
+    after: &mut regia_animation::curve::Curve,
+    handles_after: &mut Vec<regia_animation::curve_tangents::CurveKeyHandles>,
+) -> Result<&'static str, RpcError> {
+    use super::curve_view::{CurveAction, apply_authored};
+    use regia_animation::curve_tangents::TangentMode;
+
+    match op {
+        "add_key" => {
+            let time = curve_editor_number(params, "time", true)?.unwrap_or(0.0);
+            let value = curve_editor_number(params, "value", true)?.unwrap_or(0.0);
+            apply_authored(after, handles_after, &CurveAction::Add(time, value)).map_err(|message| {
+                coded(
+                    "curve_editor_bad_time",
+                    message,
+                    "see book/agents/curve-editor.md",
+                )
+            })?;
+            Ok("add curve key")
+        }
+        "move_key" => {
+            let index = curve_editor_index(params, true)?.unwrap_or(0);
+            let time = curve_editor_number(params, "time", true)?.unwrap_or(0.0);
+            let value = curve_editor_number(params, "value", true)?.unwrap_or(0.0);
+            apply_authored(after, handles_after, &CurveAction::Move(index, time, value)).map_err(
+                |message| {
+                    let code = if message.contains("no key") {
+                        "curve_editor_bad_index"
+                    } else {
+                        "curve_editor_bad_time"
+                    };
+                    coded(code, message, "see book/agents/curve-editor.md")
+                },
+            )?;
+            Ok("move curve key")
+        }
+        "set_tangent" => {
+            let index = curve_editor_index(params, true)?.unwrap_or(0);
+            let mode_name = str_param(params, "mode")?;
+            let mode = TangentMode::from_name(mode_name).ok_or_else(|| {
+                coded(
+                    "curve_editor_bad_mode",
+                    format!("unknown tangent mode {mode_name:?}"),
+                    "auto | auto_clamped | linear | constant | free | aligned | broken",
+                )
+            })?;
+            let left = curve_editor_number(params, "left", false)?;
+            let right = curve_editor_number(params, "right", false)?;
+            let action = if left.is_some() || right.is_some() {
+                let left = left.unwrap_or(0.0);
+                CurveAction::SetTangents {
+                    index,
+                    mode,
+                    left,
+                    right: right.unwrap_or(left),
+                }
+            } else {
+                CurveAction::SetMode(index, mode)
+            };
+            apply_authored(after, handles_after, &action).map_err(|message| {
+                coded(
+                    "curve_editor_bad_index",
+                    message,
+                    "see book/agents/curve-editor.md",
+                )
+            })?;
+            let weight_left = curve_editor_number(params, "weight_left", false)?;
+            let weight_right = curve_editor_number(params, "weight_right", false)?;
+            if weight_left.is_some() || weight_right.is_some() {
+                let current = handles_after.get(index).copied();
+                let left = weight_left.unwrap_or_else(|| {
+                    current
+                        .map(|h| h.left_weight)
+                        .unwrap_or(regia_animation::curve_tangents::UNWEIGHTED_TANGENT_WEIGHT)
+                });
+                let right = weight_right.unwrap_or_else(|| {
+                    current
+                        .map(|h| h.right_weight)
+                        .unwrap_or(regia_animation::curve_tangents::UNWEIGHTED_TANGENT_WEIGHT)
+                });
+                apply_authored(
+                    after,
+                    handles_after,
+                    &CurveAction::SetWeights { index, left, right },
+                )
+                .map_err(|message| {
+                    coded(
+                        "curve_editor_bad_index",
+                        message,
+                        "see book/agents/curve-editor.md",
+                    )
+                })?;
+            }
+            Ok("set curve tangent")
+        }
+        "euler_filter" => {
+            let period = curve_editor_number(params, "period", false)?.unwrap_or(360.0);
+            if period <= 0.0 {
+                return Err(coded(
+                    "curve_editor_bad_time",
+                    "period must be a finite number greater than 0",
+                    "degrees use 360",
+                ));
+            }
+            apply_authored(after, handles_after, &CurveAction::EulerFilter(period)).map_err(|message| {
+                coded(
+                    "curve_editor_bad_time",
+                    message,
+                    "see book/agents/curve-editor.md",
+                )
+            })?;
+            Ok("euler filter")
+        }
+        _ => Err(coded(
+            "curve_editor_bad_op",
+            format!("unknown op {op:?}"),
+            "add_key | move_key | set_tangent | euler_filter | evaluate",
+        )),
+    }
+}
+
+/// `editor.curve_editor`: add, move, set a tangent, unwrap rotations, or sample one clip curve.
+fn curve_editor(world: &mut World, params: &Value) -> Result<Value, RpcError> {
+    use regia_animation::curve_tangents::value_at_authored;
+
+    let panel = str_param(params, "panel")?.to_string();
+    let key = str_param(params, "curve")?.to_string();
+    let op = str_param(params, "op")?.to_string();
+    if panel != "anim_clip" {
+        return Err(coded(
+            "curve_editor_bad_op",
+            "curve_editor edits anim_clip",
+            "pass panel anim_clip; sequence curves stay on editor.curve_cleanup",
+        ));
+    }
+    let listed = listed_curves(world, &panel)?;
+    if !listed.iter().any(|(k, _, _)| k == &key) {
+        return Err(coded(
+            "unknown_curve",
+            format!("the {panel} panel lists no curve {key:?}"),
+            "call editor.curve_view { panel } for the keys",
+        ));
+    }
+    let locked = editor(world).ui.curves.is_locked(&key);
+    if locked && op != "evaluate" {
+        return Err(coded(
+            "curve_editor_locked",
+            format!("the curve {key:?} is locked"),
+            "unlock it with editor.curve_view { panel, curve, locked: false }",
+        ));
+    }
+    let (property, name) = match key.split_once(':') {
+        Some(("property", name)) => (true, name.to_string()),
+        Some((_, name)) => (false, name.to_string()),
+        None => (false, key.clone()),
+    };
+    let (clip, found) = {
+        let mut e = editor(world);
+        let e = &mut *e;
+        let clip =
+            e.ui.clip
+                .clone()
+                .or_else(|| e.rig_or_demo().clip_names().first().cloned());
+        let found = clip
+            .as_deref()
+            .and_then(|c| e.docs.edits.clip(c))
+            .and_then(|edits| {
+                if property {
+                    edits
+                        .property_tracks
+                        .iter()
+                        .find(|t| t.path == name)
+                        .map(|t| (t.curve.clone(), t.handles.clone()))
+                } else {
+                    edits
+                        .curves
+                        .iter()
+                        .find(|c| c.name == name)
+                        .map(|c| (c.curve.clone(), c.handles.clone()))
+                }
+            });
+        (clip, found)
+    };
+    let (Some(clip), Some((curve, handles))) = (clip, found) else {
+        return Err(coded(
+            "unknown_curve",
+            format!("the anim_clip panel lists no curve {key:?}"),
+            "call editor.curve_view { panel } for the keys",
+        ));
+    };
+    if op == "evaluate" {
+        let t = curve_editor_number(params, "t", true)?.unwrap_or(0.0);
+        let value = value_at_authored(&curve, &handles, t);
+        return Ok(json!({
+            "panel": panel,
+            "curve": key,
+            "op": op,
+            "t": t,
+            "value": value,
+            "keys": curve_key_rows(&curve, &handles),
+            "changed": false,
+        }));
+    }
+    let mut after = curve.clone();
+    let mut handles_after = handles.clone();
+    let label = apply_curve_editor_op(&op, params, &mut after, &mut handles_after)?;
+    let changed = after != curve || handles_after != handles;
+    let rows = curve_key_rows(&after, &handles_after);
+    let value = value_at_authored(&after, &handles_after, 0.0);
+    if changed {
+        edit(world, label, None, move |d| {
+            let edits = d.edits.clip_mut(&clip);
+            if property {
+                let track = edits
+                    .property_tracks
+                    .iter_mut()
+                    .find(|t| t.path == name)
+                    .ok_or_else(|| format!("no curve {name}"))?;
+                track.curve = after;
+                track.handles = handles_after;
+            } else {
+                let edit = edits
+                    .curves
+                    .iter_mut()
+                    .find(|c| c.name == name)
+                    .ok_or_else(|| format!("no curve {name}"))?;
+                edit.curve = after;
+                edit.handles = handles_after;
+            }
+            Ok(())
+        })
+        .map_err(bad)?;
+    }
+    Ok(json!({
+        "panel": panel,
+        "curve": key,
+        "op": op,
+        "value": value,
+        "keys": rows,
+        "changed": changed,
+    }))
+}
+
 /// `editor.curve_cleanup`: one clean-up tool or retime on one curve of a multi-curve view, as one
 /// undo entry (none when the curve does not change).
 fn curve_cleanup(world: &mut World, params: &Value) -> Result<Value, RpcError> {
@@ -2461,18 +2860,18 @@ fn curve_cleanup(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                         .property_tracks
                         .iter()
                         .find(|t| t.path == name)
-                        .map(|t| t.curve.clone())
+                        .map(|t| (t.curve.clone(), t.handles.clone()))
                 } else {
                     edits
                         .curves
                         .iter()
                         .find(|c| c.name == name)
-                        .map(|c| c.curve.clone())
+                        .map(|c| (c.curve.clone(), c.handles.clone()))
                 }
             });
             (clip, curve)
         };
-        let (Some(clip), Some(curve)) = (clip, curve) else {
+        let (Some(clip), Some((curve, handles))) = (clip, curve) else {
             return Err(coded(
                 "unknown_curve",
                 format!("the anim_clip panel lists no curve {key:?}"),
@@ -2480,8 +2879,9 @@ fn curve_cleanup(world: &mut World, params: &Value) -> Result<Value, RpcError> {
             ));
         };
         let mut after = curve.clone();
-        let report = op.run(&mut after, 0).map_err(cleanup_error)?;
-        let changed = after != curve;
+        let mut updated = handles.clone();
+        let report = op.run_authored(&mut after, &mut updated).map_err(cleanup_error)?;
+        let changed = after != curve || updated != handles;
         if changed {
             let label = if matches!(op, crate::curve_cleanup::CleanupOp::Retime(_)) {
                 "retime keys"
@@ -2495,15 +2895,17 @@ fn curve_cleanup(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                         .property_tracks
                         .iter_mut()
                         .find(|t| t.path == name)
-                        .map(|t| &mut t.curve)
+                        .map(|t| (&mut t.curve, &mut t.handles))
                 } else {
                     edits
                         .curves
                         .iter_mut()
                         .find(|c| c.name == name)
-                        .map(|c| &mut c.curve)
+                        .map(|c| (&mut c.curve, &mut c.handles))
                 };
-                *slot.ok_or("the curve is gone")? = after;
+                let (target, weights) = slot.ok_or("the curve is gone")?;
+                *target = after;
+                *weights = updated;
                 Ok(())
             })
             .map_err(bad)?;
@@ -2817,10 +3219,18 @@ fn anim_clip(world: &mut World, params: &Value) -> Result<Value, RpcError> {
                     edits.property_tracks.retain(|t| t.path != name);
                     edits
                         .property_tracks
-                        .push(regia_animation::authoring::EditPropertyTrack { path: name, curve });
+                        .push(regia_animation::authoring::EditPropertyTrack {
+                            path: name,
+                            curve,
+                            handles: Vec::new(),
+                        });
                 } else {
                     edits.curves.retain(|c| c.name != name);
-                    edits.curves.push(regia_animation::authoring::EditCurve { name, curve });
+                    edits.curves.push(regia_animation::authoring::EditCurve {
+                        name,
+                        curve,
+                        handles: Vec::new(),
+                    });
                 }
                 Ok(())
             }
@@ -4479,6 +4889,181 @@ mod tests {
                 .resource::<crate::seq_curve_panel::SeqCurvePanel>()
                 .curves
                 .is_locked("track:1:2")
+        );
+        let out = call(
+            &mut world,
+            "editor.curve_view",
+            json!({ "panel": "anim_clip", "curve": "curve:Lean", "solo": true }),
+        )
+        .expect("solo");
+        assert_eq!(out["curves"][0]["solo"], true, "{out}");
+        assert!(world.resource::<AnimEditor>().ui.curves.is_solo("curve:Lean"));
+        assert!(!world.resource::<AnimEditor>().ui.curves.visible("curve:Bob"));
+    }
+
+    /// `editor.curve_editor` adds and moves keys, sets a tangent, unwraps a rotation and samples.
+    #[test]
+    fn curve_editor_edits_samples_and_refuses_bad_input() {
+        let mut world = world();
+        call(&mut world, "editor.anim_rig", json!({ "source": "demo" })).expect("rig");
+        call(
+            &mut world,
+            "editor.anim_clip",
+            json!({ "clip": "Walk", "op": "set_curve", "name": "Line", "keys": [[0.0, 0.0], [2.0, 4.0]] }),
+        )
+        .expect("line");
+        call(
+            &mut world,
+            "editor.anim_clip",
+            json!({
+                "clip": "Walk",
+                "op": "set_curve",
+                "name": "Spin",
+                "keys": [[0.0, 0.0], [1.0, 10.0], [2.0, 350.0], [3.0, 340.0]]
+            }),
+        )
+        .expect("spin");
+        world.resource_mut::<AnimEditor>().ui.clip = Some("Walk".into());
+
+        let err = call(
+            &mut world,
+            "editor.curve_editor",
+            json!({ "panel": "seq_curve", "curve": "track:0:0", "op": "evaluate" }),
+        )
+        .expect_err("seq");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("curve_editor_bad_op")
+        );
+
+        let err = call(
+            &mut world,
+            "editor.curve_editor",
+            json!({ "panel": "anim_clip", "curve": "curve:Missing", "op": "evaluate" }),
+        )
+        .expect_err("missing");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("unknown_curve")
+        );
+
+        let err = call(
+            &mut world,
+            "editor.curve_editor",
+            json!({ "panel": "anim_clip", "curve": "curve:Line", "op": "move_key", "index": -1, "time": 0.0, "value": 0.0 }),
+        )
+        .expect_err("index");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("curve_editor_bad_index")
+        );
+
+        let err = call(
+            &mut world,
+            "editor.curve_editor",
+            json!({ "panel": "anim_clip", "curve": "curve:Line", "op": "add_key", "time": 1e40, "value": 0.0 }),
+        )
+        .expect_err("time");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("curve_editor_bad_time")
+        );
+
+        let err = call(
+            &mut world,
+            "editor.curve_editor",
+            json!({ "panel": "anim_clip", "curve": "curve:Line", "op": "set_tangent", "index": 0, "mode": "nope" }),
+        )
+        .expect_err("mode");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("curve_editor_bad_mode")
+        );
+
+        let out = call(
+            &mut world,
+            "editor.curve_editor",
+            json!({ "panel": "anim_clip", "curve": "curve:Line", "op": "evaluate", "t": 1.0 }),
+        )
+        .expect("eval");
+        let value = out["value"].as_f64().expect("value");
+        assert!((value - 2.0).abs() < 1e-4, "{out}");
+        assert_eq!(out["changed"], false);
+
+        let out = call(
+            &mut world,
+            "editor.curve_editor",
+            json!({ "panel": "anim_clip", "curve": "curve:Line", "op": "add_key", "time": 1.0, "value": 2.0 }),
+        )
+        .expect("add");
+        assert_eq!(out["changed"], true);
+        assert_eq!(out["keys"].as_array().map(Vec::len), Some(3));
+
+        let out = call(
+            &mut world,
+            "editor.curve_editor",
+            json!({ "panel": "anim_clip", "curve": "curve:Line", "op": "move_key", "index": 1, "time": 1.0, "value": 3.0 }),
+        )
+        .expect("move");
+        let moved = out["keys"][1]["value"].as_f64().expect("moved");
+        assert!((moved - 3.0).abs() < 1e-4, "{out}");
+
+        let out = call(
+            &mut world,
+            "editor.curve_editor",
+            json!({
+                "panel": "anim_clip",
+                "curve": "curve:Line",
+                "op": "set_tangent",
+                "index": 1,
+                "mode": "auto",
+                "weight_right": 0.5
+            }),
+        )
+        .expect("tangent");
+        assert_eq!(out["keys"][1]["mode"], "auto");
+        let weight = out["keys"][1]["weight_right"].as_f64().expect("weight");
+        assert!((weight - 0.5).abs() < 1e-4, "{out}");
+
+        let out = call(
+            &mut world,
+            "editor.curve_editor",
+            json!({ "panel": "anim_clip", "curve": "curve:Spin", "op": "euler_filter" }),
+        )
+        .expect("euler");
+        let values: Vec<f64> = out["keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .map(|k| k["value"].as_f64().expect("value"))
+            .collect();
+        for (got, want) in values.iter().zip([0.0, 10.0, -10.0, -20.0]) {
+            assert!((got - want).abs() < 1e-4, "{values:?}");
+        }
+
+        call(
+            &mut world,
+            "editor.curve_view",
+            json!({ "panel": "anim_clip", "curve": "curve:Line", "locked": true }),
+        )
+        .expect("lock");
+        let err = call(
+            &mut world,
+            "editor.curve_editor",
+            json!({ "panel": "anim_clip", "curve": "curve:Line", "op": "add_key", "time": 4.0, "value": 0.0 }),
+        )
+        .expect_err("locked");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some("curve_editor_locked")
+        );
+        assert!(
+            call(
+                &mut world,
+                "editor.curve_editor",
+                json!({ "panel": "anim_clip", "curve": "curve:Line", "op": "evaluate", "t": 0.0 }),
+            )
+            .is_ok()
         );
     }
 

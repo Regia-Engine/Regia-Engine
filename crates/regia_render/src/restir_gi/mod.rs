@@ -29,10 +29,11 @@ mod cpu;
 mod gpu;
 
 pub use cpu::{HIT_MOTION_METRES, RestirGiWork};
-/// The composed ReSTIR GI module, for the DX12 shader checks (`shader_hlsl`).
-#[cfg(test)]
-pub(crate) use gpu::SOURCE;
+/// The composed ReSTIR GI module (global-buffer hit attributes, no `vertex_return`).
+pub use gpu::SOURCE as RESTIR_GI_WGSL;
 pub use gpu::{RestirGiGpu, RestirGiInputs};
+/// Internal alias for DX12 shader checks (`shader_hlsl`).
+pub(crate) use gpu::{SOURCE, contract_rows};
 
 #[cfg(test)]
 use regia_core::glam::Vec3;
@@ -144,7 +145,8 @@ pub enum RestirGiFallback {
     Off,
     /// `EXPERIMENTAL_RAY_QUERY` is absent.
     NoRayQuery,
-    /// `EXPERIMENTAL_RAY_HIT_VERTEX_RETURN` is absent.
+    /// Retained for protocol compatibility; no longer returned since global-buffer hit-attribute
+    /// fetch removed the `EXPERIMENTAL_RAY_HIT_VERTEX_RETURN` requirement (ADR-16043, ADR-16679).
     NoVertexReturn,
     /// `restir_gi_fallback` returns this when `main_view` is false. The frame recorder does not
     /// ask: a texture view returns before the support record is built, and the published report
@@ -211,7 +213,8 @@ pub struct RestirGiSupport {
     pub requested: bool,
     /// The device has `EXPERIMENTAL_RAY_QUERY`.
     pub ray_query: bool,
-    /// The device has `EXPERIMENTAL_RAY_HIT_VERTEX_RETURN`.
+    /// Whether the device has `EXPERIMENTAL_RAY_HIT_VERTEX_RETURN`. Ignored by
+    /// [`restir_gi_fallback`] since global-buffer hit-attribute fetch (ADR-16043, ADR-16679).
     pub vertex_return: bool,
     /// This is the main view.
     pub main_view: bool,
@@ -227,6 +230,9 @@ pub struct RestirGiSupport {
 }
 
 /// The first fallback of a frame, or `None` when ReSTIR GI can run.
+///
+/// Global-buffer hit-attribute fetch (ADR-16043, ADR-16679) removes the
+/// `EXPERIMENTAL_RAY_HIT_VERTEX_RETURN` requirement, so `s.vertex_return` does not gate this path.
 #[must_use]
 pub const fn restir_gi_fallback(s: RestirGiSupport) -> Option<RestirGiFallback> {
     if !s.requested {
@@ -234,9 +240,6 @@ pub const fn restir_gi_fallback(s: RestirGiSupport) -> Option<RestirGiFallback> 
     }
     if !s.ray_query {
         return Some(RestirGiFallback::NoRayQuery);
-    }
-    if !s.vertex_return {
-        return Some(RestirGiFallback::NoVertexReturn);
     }
     if !s.main_view {
         return Some(RestirGiFallback::SecondaryView);
@@ -517,10 +520,17 @@ mod tests {
     #[test]
     fn selection_runs_only_with_every_requirement_and_names_each_fallback() {
         assert_eq!(restir_gi_fallback(support()), None);
+        // An adapter/device without vertex_return enables ReSTIR GI via global buffers.
+        assert_eq!(
+            restir_gi_fallback(RestirGiSupport {
+                vertex_return: false,
+                ..support()
+            }),
+            None
+        );
         let cases = [
             ("requested", RestirGiFallback::Off),
             ("ray_query", RestirGiFallback::NoRayQuery),
-            ("vertex_return", RestirGiFallback::NoVertexReturn),
             ("main_view", RestirGiFallback::SecondaryView),
             ("single_sample", RestirGiFallback::Multisampled),
             ("linear_hdr", RestirGiFallback::NotLinearHdr),
@@ -532,7 +542,6 @@ mod tests {
             match field {
                 "requested" => s.requested = false,
                 "ray_query" => s.ray_query = false,
-                "vertex_return" => s.vertex_return = false,
                 "main_view" => s.main_view = false,
                 "single_sample" => s.single_sample = false,
                 "linear_hdr" => s.linear_hdr = false,

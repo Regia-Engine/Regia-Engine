@@ -357,7 +357,7 @@ pub(crate) fn controls(
         ui.checkbox(&mut bones, view.bones_name());
         let label = tr!("ed-anim-preview-mesh-path", "Preview mesh path");
         let text = ui.add(
-            egui::TextEdit::singleline(&mut path)
+            crate::controls::floor_singleline(ui, &mut path)
                 .id(id)
                 .hint_text(label.clone()),
         );

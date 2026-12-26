@@ -80,7 +80,7 @@ fn autosave_index_load(text: &str) -> Result<String, String> {
 }
 
 fn tool_manifest_fixture() -> String {
-    r#"format = 1
+    r#"format = 2
 id = "level-notes"
 name = "Level Notes"
 version = "0.2.0"
@@ -91,6 +91,9 @@ program = "level-notes"
 args = ["--editor-tool"]
 autostart = false
 env = { LEVEL_NOTES_PANEL = "1" }
+restart = "on-crash"
+heartbeat_secs = 30
+limits = { memory_mb = 2048, cpu_secs = 3600 }
 
 [scope]
 permissions = ["read", "edit_scene"]
@@ -214,7 +217,7 @@ mod tests {
         assert_eq!((kept.docs.len(), dropped), (0, 1));
 
         let tool = tool_manifest_load("id = \"x\"\n[launch]\nprogram = \"p\"\n").expect_err("no format");
-        assert_eq!(tool, "`format = 1` is missing");
+        assert_eq!(tool, "`format = 2` is missing");
         let tool = tool_manifest_load("format = 1\nid = \"x\"\n[launch]\nprogram = \"p\"\nnew_key = 1\n")
             .expect_err("unknown key");
         assert!(tool.starts_with("invalid manifest: "), "{tool}");

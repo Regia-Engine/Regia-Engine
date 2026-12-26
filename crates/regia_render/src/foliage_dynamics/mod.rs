@@ -35,6 +35,7 @@ pub(crate) mod shadow_drift;
 mod source;
 mod wind_volume;
 
+pub mod blowdown;
 pub mod config;
 pub mod contact;
 pub mod gpu;
@@ -45,6 +46,14 @@ pub mod t0;
 pub mod tiers;
 pub mod weather;
 
+pub use blowdown::{
+    BLOWDOWN_SNAPSHOT_MAGIC, BLOWDOWN_SNAPSHOT_VERSION, BlowdownForest, BlowdownForestSnapshot,
+    BlowdownForestSummary, BlowdownInstanceSnapshot, BlowdownParams, BlowdownSpecies, DownwashFootprint,
+    FoliageBlowdownOverride, FoliageBlowdownState, FoliageForceKind, FoliageForceSource,
+    FoliageForceSourceEntry, FoliageForceSources, FoliageFractureRecord, ForceSample, ForestFractureKind,
+    ForestInstanceState, MAX_FOLIAGE_FORCE_SOURCES, MAX_PERMANENT_LEAN_RAD, PreparedForceFrame, ShockStamp,
+    blowdown_params, lean_xz_to_quat, rankine_hugoniot_wind_and_q,
+};
 pub use bounds::{
     BoneSphere, ClusterMotionTable, MotionExtras, cull_radius, group_radii, instance_mode_bounds, modal_drift,
 };
@@ -84,8 +93,8 @@ pub use source::{
     PlantBoneOverride, PlantDynSource, PlantSourceBone, check_plantdyn_ron, plantdyn_ron_migration_sources,
     plantdyn_ron_schema_fingerprint,
 };
+pub use system::{FoliageBendSample, FoliageDynamicsRuntime, FoliageWeatherEvent};
 pub use system::{FoliageClock, FoliageDynamicsPlugin, FoliagePlantModel};
-pub use system::{FoliageDynamicsRuntime, FoliageWeatherEvent};
 pub(crate) use t0::contract_rows as t0_contract_rows;
 pub use tiers::{FoliageDynamics, FoliageDynamicsState};
 pub use wind_volume::{WindFieldGpu, WindLevel, WindSlice, WindUpdateReport, WindVolumeConfig};

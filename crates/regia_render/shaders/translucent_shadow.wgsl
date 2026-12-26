@@ -74,6 +74,7 @@ struct CasterMaterial {
     hair_c: vec4<f32>,
     hair_d: vec4<f32>,
     hair_e: vec4<f32>,
+    uv_tile: vec4<f32>,
 #ifdef TEXTURE_TABLE
     // Texture table indices (`regia_render::texture_table`, ADR-863); slot 0 (base colour) is
     // the low half of the first word.

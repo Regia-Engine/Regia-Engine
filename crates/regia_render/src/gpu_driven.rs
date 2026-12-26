@@ -197,14 +197,22 @@ struct PipeKey {
     restir_di: bool,
     /// The forward module's per-frame blocks (ADR-10767).
     extras: crate::ForwardExtras,
+    /// The BRDF model latched when this colour pipeline was asked for (ADR-15816).
+    brdf: crate::BrdfEnergy,
 }
 
+/// Which instanced depth-prepass pipeline a batch draws with.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct DepthPipeKey {
-    double_sided: bool,
-    samples: u32,
+pub(crate) struct DepthPipeKey {
+    /// Back faces draw too.
+    pub(crate) double_sided: bool,
+    /// Sample count of the depth target; `0` reads as `1`.
+    pub(crate) samples: u32,
     /// Mask pipelines keep `discard`. Opaque pipelines omit it so early-Z stays on.
-    alpha_test: bool,
+    pub(crate) alpha_test: bool,
+    /// Silhouette POM mode: `0` = geometric (early-Z on), `1` = flat `SILHOUETTE_POM`,
+    /// `2` = curved `SILHOUETTE_POM` + `SILHOUETTE_CURVATURE` (slot-1 curvature buffer; ADR-16822).
+    pub(crate) silhouette: u8,
 }
 
 /// One rigid instance packed into the shadow/depth object buffer.
@@ -1279,6 +1287,7 @@ impl GpuCuller {
             studio_off,
             restir_di,
             extras,
+            brdf: crate::brdf_energy::stamp_brdf(),
         };
         let mut missing: Vec<PipeKey> = Vec::new();
         for &variant in variants {
@@ -1339,12 +1348,13 @@ impl GpuCuller {
             studio_off,
             restir_di,
             extras,
+            brdf,
         } = key;
         let _manifest = crate::pipeline_manifest::scope(
             crate::pipeline_manifest::kinds::GPU_DRIVEN_COLOR,
             || {
                 format!(
-                    "format={format:?};encode={encode};double_sided={double_sided};samples={samples};alpha_test={alpha_test};instanced={instanced};sun_rt={sun_rt};studio_off={studio_off};restir_di={restir_di};extras={extras:?}"
+                    "format={format:?};encode={encode};double_sided={double_sided};samples={samples};alpha_test={alpha_test};instanced={instanced};sun_rt={sun_rt};studio_off={studio_off};restir_di={restir_di};extras={extras:?};brdf={brdf:?}"
                 )
             },
         );
@@ -1371,13 +1381,15 @@ impl GpuCuller {
                 naga_oil::compose::ShaderDefValue::Bool(true),
             );
         }
-        let module = shader_module(
-            device,
-            "lab_forward_gpu",
-            "lab_forward.wgsl",
-            include_str!("../shaders/lab_forward.wgsl"),
-            defs,
-        )?;
+        let module = crate::brdf_energy::compose_with_model(brdf, || {
+            shader_module(
+                device,
+                "lab_forward_gpu",
+                "lab_forward.wgsl",
+                include_str!("../shaders/lab_forward.wgsl"),
+                defs,
+            )
+        })?;
         let multisample = wgpu::MultisampleState {
             count: samples.max(1),
             mask: u64::MAX,
@@ -1677,7 +1689,7 @@ impl GpuCuller {
 
     /// Depth-prepass pipeline (storage objects).
     ///
-    /// `alpha_test` compiles `fs_depth` with `discard` for masked materials.
+    /// `key.alpha_test` compiles `fs_depth` with `discard` for masked materials.
     /// Opaque draws leave it off: a `discard` disables early-Z for every fragment
     /// in the pipeline, which is most of the prepass cost on a fully opaque scene.
     pub(crate) fn instanced_depth_pipeline(
@@ -1685,9 +1697,7 @@ impl GpuCuller {
         device: &wgpu::Device,
         view_bgl: &wgpu::BindGroupLayout,
         mat_bgl: &wgpu::BindGroupLayout,
-        double_sided: bool,
-        samples: u32,
-        alpha_test: bool,
+        key: DepthPipeKey,
     ) -> Result<wgpu::RenderPipeline, RenderError> {
         let device = &crate::device::TrackedDevice::observe(device);
         self.ensure_object_layout(device)?;
@@ -1707,26 +1717,42 @@ impl GpuCuller {
             }));
         }
         let key = DepthPipeKey {
-            double_sided,
-            samples: samples.max(1),
-            alpha_test,
+            samples: key.samples.max(1),
+            ..key
         };
+        let DepthPipeKey {
+            double_sided,
+            samples,
+            alpha_test,
+            silhouette,
+        } = key;
         if let Some(pipe) = self.depth_pipes.get(&key) {
             return Ok(pipe.clone());
         }
-        let _manifest =
-            crate::pipeline_manifest::scope(crate::pipeline_manifest::kinds::GPU_DRIVEN_DEPTH, || {
-                let DepthPipeKey {
-                    double_sided,
-                    samples,
-                    alpha_test,
-                } = key;
-                format!("double_sided={double_sided};samples={samples};alpha_test={alpha_test}")
-            });
+        let _manifest = crate::pipeline_manifest::scope(
+            crate::pipeline_manifest::kinds::GPU_DRIVEN_DEPTH,
+            || {
+                format!(
+                    "double_sided={double_sided};samples={samples};alpha_test={alpha_test};silhouette={silhouette}"
+                )
+            },
+        );
         let mut defs = HashMap::new();
         defs.insert("GPU_DRIVEN".into(), naga_oil::compose::ShaderDefValue::Bool(true));
         if alpha_test {
             defs.insert("ALPHA_TEST".into(), naga_oil::compose::ShaderDefValue::Bool(true));
+        }
+        if silhouette > 0 {
+            defs.insert(
+                "SILHOUETTE_POM".into(),
+                naga_oil::compose::ShaderDefValue::Bool(true),
+            );
+        }
+        if silhouette >= 2 {
+            defs.insert(
+                "SILHOUETTE_CURVATURE".into(),
+                naga_oil::compose::ShaderDefValue::Bool(true),
+            );
         }
         let module = shader_module(
             device,
@@ -1735,6 +1761,18 @@ impl GpuCuller {
             include_str!("../shaders/lab_forward.wgsl"),
             defs,
         )?;
+        const CURV_ATTRS: [wgpu::VertexAttribute; 1] = [wgpu::VertexAttribute {
+            offset: 0,
+            shader_location: 7,
+            format: wgpu::VertexFormat::Float32x2,
+        }];
+        let curv_layout = wgpu::VertexBufferLayout {
+            array_stride: 8,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &CURV_ATTRS,
+        };
+        let one = [Some(LabVertex::layout())];
+        let two = [Some(LabVertex::layout()), Some(curv_layout)];
         let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(match (alpha_test, double_sided) {
                 (true, false) => "instanced depth mask",
@@ -1750,7 +1788,7 @@ impl GpuCuller {
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_main"),
-                buffers: &[Some(LabVertex::layout())],
+                buffers: if silhouette >= 2 { &two[..] } else { &one[..] },
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {

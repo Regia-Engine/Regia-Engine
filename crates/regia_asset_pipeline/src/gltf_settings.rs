@@ -78,6 +78,18 @@ pub struct GltfImporterSettings {
     /// or another project material instead of the embedded one, named by the material sub-asset
     /// key (`material/<key>`). A material no entry names draws embedded. Empty by default.
     pub materials: Vec<MaterialImportSettings>,
+    /// Compute per-vertex `CURVATURE` (`[k_t, k_b]`, `1/m`) from mesh normals at cook time for
+    /// every primitive in this glTF that does not already supply `_CURVATURE` (ADR-16822). Off by
+    /// default: primitives without `_CURVATURE` stay flat-POM unless a per-mesh entry in
+    /// [`Self::meshes`] opts in.
+    #[serde(default)]
+    pub compute_curvature: bool,
+    /// Named static mesh attachment points in mesh space (`.meta` v5, ADR-13598, ADR-16599):
+    /// `attach_points: [(name: "muzzle", position: (0.0, 1.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0))]`.
+    /// Empty by default. Merged into cooked `prefab/sockets` (`PrefabSocketSet`) and surfaced as
+    /// attach targets in the editor inspector.
+    #[serde(default)]
+    pub attach_points: Vec<regia_asset::StaticAttachPoint>,
 }
 
 /// One glTF animation's clip options in the `.meta` settings (`clips: [(animation: "Take 001",
@@ -170,6 +182,8 @@ const KNOWN_GLTF_SETTING_KEYS: &[&str] = &[
     "contact_curves",
     "meshes",
     "materials",
+    "compute_curvature",
+    "attach_points",
 ];
 
 /// What collision the importer cooks from the meshes.
@@ -232,6 +246,8 @@ impl Default for GltfImporterSettings {
             contact_curves: None,
             meshes: Vec::new(),
             materials: Vec::new(),
+            compute_curvature: false,
+            attach_points: Vec::new(),
         }
     }
 }
@@ -372,6 +388,16 @@ impl GltfImporterSettings {
         })
     }
 
+    /// Validates [`Self::attach_points`] (unique non-empty names, finite positions, unit finite
+    /// quaternions, and entry cap).
+    ///
+    /// # Errors
+    ///
+    /// A message describing the first invalid attachment point.
+    pub fn validate_attach_points(&self) -> Result<(), String> {
+        regia_asset::validate_attach_points(&self.attach_points)
+    }
+
     /// The uniform scale to bake. A non-finite or non-positive [`Self::scale`] warns and returns
     /// `1.0` (a negative scale would flip winding; the cook does not treat it as a protocol error).
     #[must_use]
@@ -435,6 +461,10 @@ pub struct MeshImportSettings {
     /// ids during cooking.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ids: Vec<(String, regia_asset::AssetId)>,
+    /// Compute per-vertex `CURVATURE` (`[k_t, k_b]`, `1/m`) from mesh normals at cook time when
+    /// this mesh does not supply `_CURVATURE` (ADR-16822). Default `false`.
+    #[serde(default)]
+    pub compute_curvature: bool,
 }
 
 /// One glTF material's option in the `.meta` settings (`materials: [(material: "paint", mode:
@@ -490,6 +520,10 @@ pub struct PartOptions {
     pub skip_meshes: std::collections::BTreeSet<String>,
     /// Material key -> the project material the parts draw with instead.
     pub materials: std::collections::BTreeMap<String, regia_asset::AssetId>,
+    /// Compute `CURVATURE` from mesh normals for every mesh lacking `_CURVATURE` (ADR-16822).
+    pub compute_curvature_all: bool,
+    /// Mesh keys that opted into cook-time `CURVATURE` computation when lacking `_CURVATURE`.
+    pub curvature_meshes: std::collections::BTreeSet<String>,
 }
 
 impl GltfImporterSettings {
@@ -507,6 +541,13 @@ impl GltfImporterSettings {
                 .materials
                 .iter()
                 .filter_map(|m| m.mode.asset().map(|asset| (m.material.clone(), asset)))
+                .collect(),
+            compute_curvature_all: self.compute_curvature,
+            curvature_meshes: self
+                .meshes
+                .iter()
+                .filter(|m| m.compute_curvature)
+                .map(|m| m.mesh.clone())
                 .collect(),
         }
     }
@@ -537,21 +578,19 @@ fn format_meshes_ron(meshes: &[MeshImportSettings]) -> String {
     let entries: Vec<String> = meshes
         .iter()
         .map(|m| {
-            if m.ids.is_empty() {
-                format!("(mesh: {}, skip: {})", quote(&m.mesh), m.skip)
-            } else {
+            let mut fields = vec![format!("mesh: {}", quote(&m.mesh)), format!("skip: {}", m.skip)];
+            if !m.ids.is_empty() {
                 let ids: Vec<String> = m
                     .ids
                     .iter()
                     .map(|(p, id)| format!("({}, {})", quote(p), quote(&id.to_string())))
                     .collect();
-                format!(
-                    "(mesh: {}, skip: {}, ids: [{}])",
-                    quote(&m.mesh),
-                    m.skip,
-                    ids.join(", ")
-                )
+                fields.push(format!("ids: [{}]", ids.join(", ")));
             }
+            if m.compute_curvature {
+                fields.push("compute_curvature: true".into());
+            }
+            format!("({})", fields.join(", "))
         })
         .collect();
     format!("[{}]", entries.join(", "))
@@ -645,6 +684,7 @@ pub fn fold_preserved_mesh_ids(
                 mesh: mesh.clone(),
                 skip: false,
                 ids: ids.clone(),
+                compute_curvature: false,
             });
             changed = true;
         }
@@ -967,7 +1007,8 @@ mod tests {
         );
         let known = "(generate_lods: (count: 2), meshlets: true, drop_double_sided_on_closed: true, \
             vertex_ao: true, skin_influences: 8, fracture: None, collision: ConvexDecomposition, \
-            collision_hulls: (), voxel_far: None, forward: Keep, scale: 1.0)";
+            collision_hulls: (), voxel_far: None, forward: Keep, scale: 1.0, \
+            compute_curvature: true)";
         assert!(
             unknown_setting_keys(known).is_empty(),
             "{:?}",
@@ -1198,5 +1239,102 @@ mod tests {
         assert!(skipped_mesh_keys(Some("(not ron")).is_empty());
         assert_eq!(mesh_key_of("mesh/a~3/primitive_12"), Some("a~3"));
         assert_eq!(mesh_key_of("material/a"), None);
+    }
+
+    /// ADR-16822: folding preserved ids rewrites the `meshes` text and keeps each entry's
+    /// `compute_curvature`.
+    #[test]
+    fn folding_preserved_ids_keeps_the_curvature_option() {
+        let id = asset_id(7);
+        let mut meta = regia_asset::MetaSidecar::new("gltf", asset_id(1));
+        meta.settings = Some(format!(
+            "(meshes: [(mesh: \"a\", skip: true, ids: [(\"mesh/a/primitive_0\", \"{id}\")])])"
+        ));
+        let next =
+            "(meshes: [(mesh: \"a\", compute_curvature: true), (mesh: \"b\", compute_curvature: true)])";
+        let folded = fold_preserved_mesh_ids(&meta, Some(next)).expect("settings");
+        let settings = GltfImporterSettings::try_from_meta_string(Some(&folded)).expect("parse");
+        assert_eq!(settings.meshes[0].ids.len(), 1, "{folded}");
+        assert!(settings.meshes.iter().all(|m| m.compute_curvature), "{folded}");
+    }
+
+    #[test]
+    fn kib_static_attachment_import_settings_key_and_cooked_sockets() {
+        let dir = regia_test_utils::unique_temp_dir("kib-static-attach-settings");
+        let glb_path = dir.join("prop.glb");
+        std::fs::write(&glb_path, crate::fuzz_entry::glb_fixture()).expect("write glb");
+
+        let settings = "(forward: Convert, scale: 1.0, meshlets: false, attach_points: [(name: \"muzzle\", position: (0.5, 1.0, -0.25), rotation: (0.0, 0.0, 0.0, 1.0))])";
+        assert!(
+            unknown_setting_keys(settings).is_empty(),
+            "attach_points must be a known glTF settings key: {:?}",
+            unknown_setting_keys(settings)
+        );
+        assert!(
+            regia_asset::meta_schema_fingerprint().contains("attach_points"),
+            "meta schema fingerprint must track attach_points"
+        );
+
+        let imported = crate::import_gltf_path(
+            &glb_path,
+            asset_id(42),
+            crate::Forward::Convert,
+            "linux",
+            Some(settings),
+            crate::project_texture_quality::default_texture_quality(),
+        )
+        .expect("import with attach_points");
+        let muzzle = imported
+            .sockets
+            .sockets
+            .iter()
+            .find(|s| s.name == "muzzle")
+            .expect("cooked prefab/sockets must include static attach point");
+        assert!((muzzle.local_matrix[12] - 0.5).abs() < 1e-5);
+        assert!((muzzle.local_matrix[13] - 1.0).abs() < 1e-5);
+        assert!((muzzle.local_matrix[14] - (-0.25)).abs() < 1e-5);
+
+        let dup_settings = "(attach_points: [(name: \"muzzle\", position: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0)), (name: \"muzzle\", position: (1.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0))])";
+        assert!(
+            crate::import_gltf_path(
+                &glb_path,
+                asset_id(42),
+                crate::Forward::Convert,
+                "linux",
+                Some(dup_settings),
+                crate::project_texture_quality::default_texture_quality(),
+            )
+            .is_err(),
+            "duplicate attach_points names must be refused"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kib_static_attachment_import_v3_migration_preserves_unrelated_settings() {
+        let v3_with_attach = format!(
+            "(\n    format_version: 3,\n    id: \"{}\",\n    importer: \"gltf\",\n    settings: \"(forward: Keep, scale: 2.0, attach_points: [(name: \\\"old\\\", position: (1.0, 2.0, 3.0), rotation: (0.0, 0.0, 0.0, 1.0))], meshlets: true)\",\n)\n",
+            asset_id(77)
+        );
+        let migrated = regia_asset::MetaSidecar::from_ron(v3_with_attach.as_bytes()).expect("migrate v3");
+        assert_eq!(migrated.format_version, regia_asset::META_FORMAT_VERSION);
+        let settings = migrated.settings.as_deref().unwrap_or_default();
+        assert!(
+            !settings.contains("attach_points"),
+            "migrating a v3 file must drop ignored attach_points: {settings}"
+        );
+        assert!(
+            settings.contains("forward: Keep"),
+            "unrelated forward preserved: {settings}"
+        );
+        assert!(
+            settings.contains("scale: 2.0"),
+            "unrelated scale preserved: {settings}"
+        );
+        assert!(
+            settings.contains("meshlets: true"),
+            "unrelated meshlets preserved: {settings}"
+        );
     }
 }
